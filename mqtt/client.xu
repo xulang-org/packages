@@ -17,6 +17,48 @@ pub struct Message {
     pub qos int
 }
 
+pub struct ConnectOptions {
+    pub client_id string
+    pub username string
+    pub password string
+    pub clean_session bool
+    pub keepalive int
+    pub will_topic string
+    pub will_message string
+    pub will_qos int
+    pub will_retain bool
+}
+
+pub fn default_connect_options(client_id string) ConnectOptions {
+    << ConnectOptions{
+        client_id: client_id,
+        username: "",
+        password: "",
+        clean_session: true,
+        keepalive: 60,
+        will_topic: "",
+        will_message: "",
+        will_qos: 0,
+        will_retain: false
+    }
+}
+
+pub struct RichMessage {
+    pub topic string
+    pub payload string
+    pub qos int
+    pub retain bool
+    pub dup bool
+    pub packet_id int
+}
+
+struct RawPacket {
+    pub b0 int
+    pub pkt_type int
+    pub flags int
+    pub body string
+}
+
 fn safe_close(fd int) {
     if fd >= 0 {
         net.conn_close(fd) >>> (e) {
@@ -55,57 +97,101 @@ fn (c $&Client) read_exact(n int) string {
 }
 
 pub fn connect_opts(addr string, client_id string, username string, password string, clean_session bool, keepalive int) Client {
+    $opts := default_connect_options(client_id)
+    opts.username = username
+    opts.password = password
+    opts.clean_session = clean_session
+    opts.keepalive = keepalive
+    << connect_with_options(addr, opts) >>>
+}
+
+pub fn connect_with_options(addr string, opts ConnectOptions) Client {
     fd := net.dial(strings.clone(&addr)) >>> (err) {
         >> errors.new("mqtt: dial failed: " + err.msg())
     }
     $c := Client{
         fd: fd,
         addr: addr,
-        client_id: client_id + "",
+        client_id: opts.client_id + "",
         next_pid: 1
     }
 
     $connect_flags := 0
-    if clean_session {
-        connect_flags = connect_flags | 2 // CleanSession = bit 1
+    if opts.clean_session { connect_flags = connect_flags | 2 }
+    if opts.will_topic.len > 0 {
+        connect_flags = connect_flags | 4
+        connect_flags = connect_flags | ((opts.will_qos & 3) << 3)
+        if opts.will_retain { connect_flags = connect_flags | 32 }
     }
-    if username.len > 0 {
-        connect_flags = connect_flags | 128 // Username = bit 7
-    }
-    if password.len > 0 {
-        connect_flags = connect_flags | 64 // Password = bit 6
-    }
+    if opts.username.len > 0 { connect_flags = connect_flags | 128 }
+    if opts.password.len > 0 { connect_flags = connect_flags | 64 }
 
     $var_hdr := encode_str("MQTT")
-    var_hdr.push_byte(4)  // Level 4 (3.1.1)
+    var_hdr.push_byte(4)
     var_hdr.push_byte(connect_flags)
-    var_hdr = var_hdr + encode_u16(keepalive)
+    $ka := opts.keepalive
+    if ka < 0 { ka = 60 }
+    var_hdr = var_hdr + encode_u16(ka)
 
-    $payload := encode_str(client_id)
-    if username.len > 0 {
-        payload = payload + encode_str(username)
+    $payload := encode_str(opts.client_id)
+    if opts.will_topic.len > 0 {
+        payload = payload + encode_str(opts.will_topic)
+        payload = payload + encode_str(opts.will_message)
     }
-    if password.len > 0 {
-        payload = payload + encode_str(password)
-    }
+    if opts.username.len > 0 { payload = payload + encode_str(opts.username) }
+    if opts.password.len > 0 { payload = payload + encode_str(opts.password) }
 
     rem_len := encode_var_len(var_hdr.len + payload.len)
     $pkt := ""
-    pkt.push_byte(16) // 0x10 = CONNECT
+    pkt.push_byte(16)
     pkt = pkt + rem_len + var_hdr + payload
 
-    c.write_raw(pkt) >>>
+    c.write_raw(pkt) >>> (err) {
+        safe_close(c.fd)
+        >> err
+    }
 
-    // Read CONNACK response (4 bytes: 0x20 0x02 SessionPresent ReturnCode)
-    ack := c.read_exact(4) >>>
+    ack := c.read_exact(4) >>> (err) {
+        safe_close(c.fd)
+        >> err
+    }
     if (ack[0] & 255) != 32 || (ack[1] & 255) != 2 {
+        safe_close(c.fd)
         >> errors.new("mqtt: invalid CONNACK header")
     }
     ret_code := ack[3] & 255
     if ret_code != 0 {
+        safe_close(c.fd)
         >> errors.new("mqtt: connection rejected with code " + str(ret_code))
     }
     << c
+}
+
+fn (c $&Client) alloc_pid() int {
+    c.next_pid = c.next_pid + 1
+    if c.next_pid > 65535 { c.next_pid = 1 }
+    << c.next_pid
+}
+
+fn (c $&Client) read_packet() RawPacket {
+    hdr := c.read_exact(1) >>>
+    b0 := hdr[0] & 255
+    $rlen := 0
+    $mult := 1
+    $cnt := 0
+    while true {
+        if cnt >= 4 { >> errors.new("mqtt: malformed remaining length") }
+        b_str := c.read_exact(1) >>>
+        b := b_str[0] & 255
+        rlen = rlen + (b & 127) * mult
+        if rlen > MAX_PACKET_BYTES { >> errors.new("mqtt: packet exceeds max size") }
+        cnt = cnt + 1
+        if (b & 128) == 0 { <- }
+        mult = mult * 128
+    }
+    $body := ""
+    if rlen > 0 { body = c.read_exact(rlen) >>> }
+    << RawPacket{b0: b0, pkt_type: b0 >> 4, flags: b0 & 15, body: body}
 }
 
 pub fn connect(addr string, client_id string) Client {
@@ -130,121 +216,132 @@ pub fn (c $&Client) ping() bool {
     << (resp[0] & 255) == 208 && (resp[1] & 255) == 0 // 0xD0 0x00 = PINGRESP
 }
 
-pub fn (c $&Client) publish(topic string, payload string, qos int) int {
-    c.next_pid = c.next_pid + 1
-    if c.next_pid > 65535 {
-        c.next_pid = 1
-    }
-    pid := c.next_pid
-
-    $var_hdr := encode_str(topic)
-    $fixed_type := 48 // 0x30 = PUBLISH QoS 0
-    if qos == 1 {
-        fixed_type = 50  // 0x32 = PUBLISH QoS 1
-        var_hdr = var_hdr + encode_u16(pid)
-    }
-
-    rem_len := encode_var_len(var_hdr.len + payload.len)
-    $pkt := ""
-    pkt.push_byte(fixed_type)
-    pkt = pkt + rem_len + var_hdr + payload
-
+pub fn (c $&Client) publish_opts(topic string, payload string, qos int, retain bool) int {
+    $pid := 0
+    if qos > 0 { pid = c.alloc_pid() }
+    pkt := encode_publish_packet(topic, payload, qos, retain, false, pid)
     c.write_raw(pkt) >>>
 
     if qos == 1 {
         while true {
-            hdr := c.read_exact(1) >>>
-            pkt_type := (hdr[0] & 255) >> 4
-            $rlen := 0
-            $multiplier := 1
-            while true {
-                b_str := c.read_exact(1) >>>
-                b := b_str[0] & 255
-                rlen = rlen + (b & 127) * multiplier
-                multiplier = multiplier * 128
-                if (b & 128) == 0 {
-                    <-
-                }
-            }
-            body := c.read_exact(rlen) >>>
-            if pkt_type == 4 { // PUBACK
-                <-
-            }
+            p := c.read_packet() >>>
+            if p.pkt_type == 4 && p.body.len >= 2 && decode_u16(&p.body, 0) == pid { <- }
+        }
+    } else if qos == 2 {
+        while true {
+            p := c.read_packet() >>>
+            if p.pkt_type == 5 && p.body.len >= 2 && decode_u16(&p.body, 0) == pid { <- }
+        }
+        c.write_raw(encode_pub_ctrl(0x62, pid)) >>>
+        while true {
+            p2 := c.read_packet() >>>
+            if p2.pkt_type == 7 && p2.body.len >= 2 && decode_u16(&p2.body, 0) == pid { <- }
         }
     }
     << 0
+}
+
+pub fn (c $&Client) publish(topic string, payload string, qos int) int {
+    << c.publish_opts(topic, payload, qos, false) >>>
+}
+
+pub fn (c $&Client) subscribe_multi(topics []string, qoss []int) []int {
+    pid := c.alloc_pid()
+    var_hdr := encode_u16(pid)
+    $payload := ""
+    for i in 0:topics.len {
+        $q := 0
+        if i < qoss.len { q = qoss[i] & 3 }
+        payload = payload + encode_str(topics[i])
+        payload.push_byte(q)
+    }
+    rem_len := encode_var_len(var_hdr.len + payload.len)
+    $pkt := ""
+    pkt.push_byte(130)
+    pkt = pkt + rem_len + var_hdr + payload
+    c.write_raw(pkt) >>>
+
+    while true {
+        p := c.read_packet() >>>
+        if p.pkt_type == 9 && p.body.len >= 3 {
+            rpid := decode_u16(&p.body, 0)
+            if rpid == pid {
+                $codes := []int{}
+                for j in 2:p.body.len {
+                    rc := p.body[j] & 255
+                    if rc == 0x80 { >> errors.new("mqtt: subscription rejected (0x80)") }
+                    codes.push(rc)
+                }
+                << codes
+            }
+        }
+    }
+    << []int{}
 }
 
 pub fn (c $&Client) subscribe(topic string, qos int) int {
-    c.next_pid = c.next_pid + 1
-    if c.next_pid > 65535 {
-        c.next_pid = 1
-    }
-    pid := c.next_pid
+    _ := c.subscribe_multi([topic], [qos]) >>>
+    << 0
+}
 
+pub fn (c $&Client) unsubscribe(topics []string) int {
+    pid := c.alloc_pid()
     var_hdr := encode_u16(pid)
-    $payload := encode_str(topic)
-    payload.push_byte(qos & 3)
-
+    $payload := ""
+    for i in 0:topics.len {
+        payload = payload + encode_str(topics[i])
+    }
     rem_len := encode_var_len(var_hdr.len + payload.len)
     $pkt := ""
-    pkt.push_byte(130) // 0x82 = SUBSCRIBE
+    pkt.push_byte(162) // 0xA2 = UNSUBSCRIBE
     pkt = pkt + rem_len + var_hdr + payload
-
     c.write_raw(pkt) >>>
 
-    // Read SUBACK (5 bytes: 0x90 0x03 pid_msb pid_lsb return_code)
-    ack := c.read_exact(5) >>>
-    if (ack[0] & 255) != 144 {
-        >> errors.new("mqtt: expected SUBACK")
+    while true {
+        p := c.read_packet() >>>
+        if p.pkt_type == 11 && p.body.len >= 2 && decode_u16(&p.body, 0) == pid { <- }
     }
     << 0
 }
 
-pub fn (c $&Client) read_message() Message {
+pub fn (c $&Client) read_rich_message() RichMessage {
     while true {
-        hdr := c.read_exact(1) >>>
-        b0 := hdr[0] & 255
-        pkt_type := b0 >> 4
-        qos := (b0 >> 1) & 3
-
-        $rlen := 0
-        $multiplier := 1
-        while true {
-            b_str := c.read_exact(1) >>>
-            b := b_str[0] & 255
-            rlen = rlen + (b & 127) * multiplier
-            multiplier = multiplier * 128
-            if (b & 128) == 0 {
-                <-
-            }
-        }
-
-        body := c.read_exact(rlen) >>>
-
-        if pkt_type == 3 { // PUBLISH
-            topic_len := decode_u16(&body, 0)
-            topic := body[2:(2 + topic_len)]
-            $payload_start := 2 + topic_len
+        p := c.read_packet() >>>
+        if p.pkt_type == 3 {
+            qos := (p.b0 >> 1) & 3
+            retain := (p.b0 & 1) != 0
+            dup := (p.b0 & 8) != 0
+            topic_len := decode_u16(&p.body, 0)
+            if 2 + topic_len > p.body.len { >> errors.new("mqtt: malformed PUBLISH topic") }
+            topic := p.body[2:(2 + topic_len)] + ""
+            $off := 2 + topic_len
+            $pid := 0
             if qos > 0 {
-                pid_msb := body[payload_start] & 255
-                pid_lsb := body[payload_start + 1] & 255
-                payload_start = payload_start + 2
-
+                if off + 2 > p.body.len { >> errors.new("mqtt: missing PUBLISH packet id") }
+                pid = decode_u16(&p.body, off)
+                off = off + 2
                 if qos == 1 {
-                    $puback := ""
-                    puback.push_byte(64) // 0x40 = PUBACK
-                    puback.push_byte(2)  // Rem len = 2
-                    puback.push_byte(pid_msb)
-                    puback.push_byte(pid_lsb)
-                    c.write_raw(puback) >>>
+                    c.write_raw(encode_pub_ctrl(0x40, pid)) >>>
+                } else if qos == 2 {
+                    c.write_raw(encode_pub_ctrl(0x50, pid)) >>>
+                    while true {
+                        p2 := c.read_packet() >>>
+                        if p2.pkt_type == 6 && p2.body.len >= 2 && decode_u16(&p2.body, 0) == pid { <- }
+                    }
+                    c.write_raw(encode_pub_ctrl(0x70, pid)) >>>
                 }
             }
-            payload := body[payload_start:body.len]
-            << Message{topic: topic, payload: payload, qos: qos}
+            $msg_payload := ""
+            if off < p.body.len { msg_payload = p.body[off:p.body.len] + "" }
+            << RichMessage{topic: topic, payload: msg_payload, qos: qos, retain: retain, dup: dup, packet_id: pid}
         }
     }
-    << Message{topic: "", payload: "", qos: 0}
+    << RichMessage{topic: "", payload: "", qos: 0, retain: false, dup: false, packet_id: 0}
+}
+
+pub fn (c $&Client) read_message() Message {
+    rm := c.read_rich_message() >>>
+    << Message{topic: rm.topic, payload: rm.payload, qos: rm.qos}
 }
 
 pub fn (c $&Client) disconnect() int {

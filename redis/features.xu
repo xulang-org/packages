@@ -1,0 +1,405 @@
+@"github.com/xulang-org/packages/redis"
+
+#errors
+#strconv
+
+pub struct PubSubMessage {
+    pub kind string
+    pub pattern string
+    pub channel string
+    pub payload string
+    pub count int
+}
+
+pub struct StreamEntry {
+    pub id string
+    pub fields []string
+}
+
+pub struct StreamMessages {
+    pub stream string
+    pub entries []StreamEntry
+}
+
+pub struct ScanResult {
+    pub cursor string
+    pub items []string
+}
+
+// ---- Transactions ----
+
+pub fn (c $&Client) watch(keys []string) string {
+    $args := ["WATCH"]
+    for i in 0:keys.len { args.push(keys[i]) }
+    v := c.do(args) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) unwatch() string {
+    v := c.do(["UNWATCH"]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) multi() string {
+    v := c.do(["MULTI"]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) discard() string {
+    v := c.do(["DISCARD"]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) exec_raw() Value {
+    v := c.do(["EXEC"]) >>>
+    if v.is_err() { >> errors.new(v.str_val) }
+    << v
+}
+
+pub fn (c $&Client) exec() []Value {
+    v := c.exec_raw() >>>
+    if v.is_nil() { >> errors.new("redis: transaction aborted") }
+    << v.elements() >>>
+}
+
+pub fn (c $&Client) exec_tx(p $&Pipeline) []Value {
+    if p.count == 0 { << []Value{} }
+    raw := encode_cmd(["MULTI"]) + p.raw + encode_cmd(["EXEC"])
+    cnt := p.count
+    p.raw = ""
+    p.count = 0
+    c.write_raw(raw) >>>
+    m_reply := c.read_value() >>>
+    if m_reply.is_err() { >> errors.new(m_reply.str_val) }
+    for i in 0:cnt {
+        q_reply := c.read_value() >>>
+        if q_reply.is_err() { >> errors.new(q_reply.str_val) }
+    }
+    exec_reply := c.read_value() >>>
+    if exec_reply.is_err() { >> errors.new(exec_reply.str_val) }
+    if exec_reply.is_nil() { >> errors.new("redis: transaction aborted") }
+    << exec_reply.elements() >>>
+}
+
+// ---- Pub/Sub ----
+
+pub fn parse_pubsub_value(v &Value) PubSubMessage {
+    if v.is_err() { >> errors.new(v.str_val) }
+    if v.typ != TYPE_ARR && v.typ != TYPE_PUSH {
+        >> errors.new("redis: unexpected pubsub reply")
+    }
+    elems := v.elements() >>>
+    if elems.len < 3 { >> errors.new("redis: malformed pubsub message") }
+    kind := elems[0].as_string() >>>
+    if kind == "pmessage" {
+        if elems.len < 4 { >> errors.new("redis: malformed pmessage") }
+        pat := elems[1].as_string() >>>
+        ch := elems[2].as_string() >>>
+        pl := elems[3].as_string() >>>
+        << PubSubMessage{kind: kind, pattern: pat, channel: ch, payload: pl, count: 0}
+    }
+    if kind == "message" {
+        ch := elems[1].as_string() >>>
+        pl := elems[2].as_string() >>>
+        << PubSubMessage{kind: kind, pattern: "", channel: ch, payload: pl, count: 0}
+    }
+    ch := elems[1].as_string_or("") >>>
+    cnt := elems[2].as_int() >>>
+    << PubSubMessage{kind: kind, pattern: "", channel: ch, payload: "", count: cnt}
+}
+
+pub fn (c $&Client) publish(channel string, message string) int {
+    v := c.do(["PUBLISH", channel, message]) >>>
+    << v.as_int() >>>
+}
+
+pub fn (c $&Client) subscribe(channels []string) []PubSubMessage {
+    if channels.len == 0 { << []PubSubMessage{} }
+    $args := ["SUBSCRIBE"]
+    for i in 0:channels.len { args.push(channels[i]) }
+    c.write_raw(encode_cmd(args)) >>>
+    $out := []PubSubMessage{}
+    for i in 0:channels.len {
+        v := c.read_value() >>>
+        out.push(parse_pubsub_value(&v) >>>)
+    }
+    << out
+}
+
+pub fn (c $&Client) psubscribe(patterns []string) []PubSubMessage {
+    if patterns.len == 0 { << []PubSubMessage{} }
+    $args := ["PSUBSCRIBE"]
+    for i in 0:patterns.len { args.push(patterns[i]) }
+    c.write_raw(encode_cmd(args)) >>>
+    $out := []PubSubMessage{}
+    for i in 0:patterns.len {
+        v := c.read_value() >>>
+        out.push(parse_pubsub_value(&v) >>>)
+    }
+    << out
+}
+
+pub fn (c $&Client) unsubscribe(channels []string) []PubSubMessage {
+    $args := ["UNSUBSCRIBE"]
+    for i in 0:channels.len { args.push(channels[i]) }
+    c.write_raw(encode_cmd(args)) >>>
+    $expect := channels.len
+    if expect == 0 { expect = 1 }
+    $out := []PubSubMessage{}
+    for i in 0:expect {
+        v := c.read_value() >>>
+        out.push(parse_pubsub_value(&v) >>>)
+    }
+    << out
+}
+
+pub fn (c $&Client) punsubscribe(patterns []string) []PubSubMessage {
+    $args := ["PUNSUBSCRIBE"]
+    for i in 0:patterns.len { args.push(patterns[i]) }
+    c.write_raw(encode_cmd(args)) >>>
+    $expect := patterns.len
+    if expect == 0 { expect = 1 }
+    $out := []PubSubMessage{}
+    for i in 0:expect {
+        v := c.read_value() >>>
+        out.push(parse_pubsub_value(&v) >>>)
+    }
+    << out
+}
+
+pub fn (c $&Client) read_message() PubSubMessage {
+    v := c.read_value() >>>
+    << parse_pubsub_value(&v) >>>
+}
+
+// ---- Streams ----
+
+fn parse_stream_entry(v &Value) StreamEntry {
+    elems := v.elements() >>>
+    if elems.len < 2 { >> errors.new("redis: malformed stream entry") }
+    id := elems[0].as_string() >>>
+    $fields := []string{}
+    if !elems[1].is_nil() {
+        fields = elems[1].as_strings() >>>
+    }
+    << StreamEntry{id: id, fields: fields}
+}
+
+fn parse_stream_entries(v &Value) []StreamEntry {
+    $out := []StreamEntry{}
+    if v.is_nil() { << out }
+    if v.is_err() { >> errors.new(v.str_val) }
+    elems := v.elements() >>>
+    for i in 0:elems.len {
+        out.push(parse_stream_entry(&elems[i]) >>>)
+    }
+    << out
+}
+
+fn parse_xread_reply(v &Value) []StreamMessages {
+    $out := []StreamMessages{}
+    if v.is_nil() { << out }
+    if v.is_err() { >> errors.new(v.str_val) }
+    elems := v.elements() >>>
+    if v.typ == TYPE_MAP {
+        $i := 0
+        while i + 1 < elems.len {
+            next_i := i + 1
+            sname := elems[i].as_string() >>>
+            entries := parse_stream_entries(&elems[next_i]) >>>
+            out.push(StreamMessages{stream: sname, entries: entries})
+            i += 2
+        }
+        << out
+    }
+    for i in 0:elems.len {
+        pair := elems[i].elements() >>>
+        if pair.len < 2 { >> errors.new("redis: malformed xread entry") }
+        sname := pair[0].as_string() >>>
+        entries := parse_stream_entries(&pair[1]) >>>
+        out.push(StreamMessages{stream: sname, entries: entries})
+    }
+    << out
+}
+
+pub fn (c $&Client) xadd(stream string, id string, fields []string) string {
+    if fields.len == 0 || fields.len % 2 != 0 {
+        >> errors.new("redis: xadd requires non-empty field-value pairs")
+    }
+    $sid := id
+    if sid.len == 0 { sid = "*" }
+    $args := ["XADD", stream, sid]
+    for i in 0:fields.len { args.push(fields[i]) }
+    v := c.do(args) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) xadd_maxlen(stream string, maxlen int, approx bool, id string, fields []string) string {
+    if fields.len == 0 || fields.len % 2 != 0 {
+        >> errors.new("redis: xadd requires non-empty field-value pairs")
+    }
+    $sid := id
+    if sid.len == 0 { sid = "*" }
+    $args := ["XADD", stream, "MAXLEN"]
+    if approx { args.push("~") }
+    args.push(str(maxlen))
+    args.push(sid)
+    for i in 0:fields.len { args.push(fields[i]) }
+    v := c.do(args) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) xlen(stream string) int {
+    v := c.do(["XLEN", stream]) >>>
+    << v.as_int() >>>
+}
+
+pub fn (c $&Client) xrange(stream string, start string, end string, count int) []StreamEntry {
+    $args := ["XRANGE", stream, start, end]
+    if count > 0 {
+        args.push("COUNT")
+        args.push(str(count))
+    }
+    v := c.do(args) >>>
+    << parse_stream_entries(&v) >>>
+}
+
+pub fn (c $&Client) xread(streams []string, ids []string, count int, block_ms int) []StreamMessages {
+    if streams.len == 0 || streams.len != ids.len {
+        >> errors.new("redis: xread requires matching streams and ids")
+    }
+    $args := ["XREAD"]
+    if count > 0 {
+        args.push("COUNT")
+        args.push(str(count))
+    }
+    if block_ms >= 0 {
+        args.push("BLOCK")
+        args.push(str(block_ms))
+    }
+    args.push("STREAMS")
+    for i in 0:streams.len { args.push(streams[i]) }
+    for i in 0:ids.len { args.push(ids[i]) }
+    v := c.do(args) >>>
+    << parse_xread_reply(&v) >>>
+}
+
+pub fn (c $&Client) xgroup_create(stream string, group string, id string, mkstream bool) string {
+    $sid := id
+    if sid.len == 0 { sid = "$$" }
+    $args := ["XGROUP", "CREATE", stream, group, sid]
+    if mkstream { args.push("MKSTREAM") }
+    v := c.do(args) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) xreadgroup(group string, consumer string, streams []string, ids []string, count int, block_ms int) []StreamMessages {
+    if streams.len == 0 || streams.len != ids.len {
+        >> errors.new("redis: xreadgroup requires matching streams and ids")
+    }
+    $args := ["XREADGROUP", "GROUP", group, consumer]
+    if count > 0 {
+        args.push("COUNT")
+        args.push(str(count))
+    }
+    if block_ms >= 0 {
+        args.push("BLOCK")
+        args.push(str(block_ms))
+    }
+    args.push("STREAMS")
+    for i in 0:streams.len { args.push(streams[i]) }
+    for i in 0:ids.len { args.push(ids[i]) }
+    v := c.do(args) >>>
+    << parse_xread_reply(&v) >>>
+}
+
+pub fn (c $&Client) xack(stream string, group string, ids []string) int {
+    if ids.len == 0 { << 0 }
+    $args := ["XACK", stream, group]
+    for i in 0:ids.len { args.push(ids[i]) }
+    v := c.do(args) >>>
+    << v.as_int() >>>
+}
+
+// ---- Lua Scripting ----
+
+pub fn (c $&Client) eval(script string, keys []string, args []string) Value {
+    $cmd := ["EVAL", script, str(keys.len)]
+    for i in 0:keys.len { cmd.push(keys[i]) }
+    for i in 0:args.len { cmd.push(args[i]) }
+    v := c.do(cmd) >>>
+    if v.is_err() { >> errors.new(v.str_val) }
+    << v
+}
+
+pub fn (c $&Client) evalsha(sha1 string, keys []string, args []string) Value {
+    $cmd := ["EVALSHA", sha1, str(keys.len)]
+    for i in 0:keys.len { cmd.push(keys[i]) }
+    for i in 0:args.len { cmd.push(args[i]) }
+    v := c.do(cmd) >>>
+    if v.is_err() { >> errors.new(v.str_val) }
+    << v
+}
+
+pub fn (c $&Client) script_load(script string) string {
+    v := c.do(["SCRIPT", "LOAD", script]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) script_exists(shas []string) []bool {
+    if shas.len == 0 { << []bool{} }
+    $args := ["SCRIPT", "EXISTS"]
+    for i in 0:shas.len { args.push(shas[i]) }
+    v := c.do(args) >>>
+    if v.is_err() { >> errors.new(v.str_val) }
+    elems := v.elements() >>>
+    $out := []bool{}
+    for i in 0:elems.len {
+        n := elems[i].as_int() >>>
+        out.push(n != 0)
+    }
+    << out
+}
+
+// ---- Cursor Iteration (SCAN) ----
+
+fn parse_scan_value(v &Value) ScanResult {
+    if v.is_err() { >> errors.new(v.str_val) }
+    elems := v.elements() >>>
+    if elems.len < 2 { >> errors.new("redis: malformed scan response") }
+    cur := elems[0].as_string() >>>
+    items := elems[1].as_strings() >>>
+    << ScanResult{cursor: cur, items: items}
+}
+
+fn (c $&Client) scan_cmd(base []string, cursor string, match_pat string, count int) ScanResult {
+    $args := []string{}
+    for i in 0:base.len { args.push(base[i]) }
+    args.push(cursor)
+    if match_pat.len > 0 {
+        args.push("MATCH")
+        args.push(match_pat)
+    }
+    if count > 0 {
+        args.push("COUNT")
+        args.push(str(count))
+    }
+    v := c.do(args) >>>
+    << parse_scan_value(&v) >>>
+}
+
+pub fn (c $&Client) scan(cursor string, match_pat string, count int) ScanResult {
+    << c.scan_cmd(["SCAN"], cursor, match_pat, count) >>>
+}
+
+pub fn (c $&Client) hscan(key string, cursor string, match_pat string, count int) ScanResult {
+    << c.scan_cmd(["HSCAN", key], cursor, match_pat, count) >>>
+}
+
+pub fn (c $&Client) sscan(key string, cursor string, match_pat string, count int) ScanResult {
+    << c.scan_cmd(["SSCAN", key], cursor, match_pat, count) >>>
+}
+
+pub fn (c $&Client) zscan(key string, cursor string, match_pat string, count int) ScanResult {
+    << c.scan_cmd(["ZSCAN", key], cursor, match_pat, count) >>>
+}

@@ -15,8 +15,8 @@ const OFF_LIB = 0
 const OFF_LOADED = 8
 const OFF_OK = 16
 const OFF_SYMS = 24
-const SYM_COUNT = 45
-const BLOB_SIZE = 384
+const SYM_COUNT = 47
+const BLOB_SIZE = 408
 
 const SYM_VK_CREATE_INSTANCE = 0
 const SYM_VK_DESTROY_INSTANCE = 1
@@ -63,6 +63,8 @@ const SYM_VK_CREATE_FENCE = 41
 const SYM_VK_DESTROY_FENCE = 42
 const SYM_VK_WAIT_FOR_FENCES = 43
 const SYM_VK_RESET_FENCES = 44
+const SYM_VK_FREE_DESC_SETS = 45
+const SYM_VK_FREE_CMD_BUFFERS = 46
 
 const VK_QUEUE_COMPUTE_BIT = 2
 const VK_MEM_HOST_VISIBLE = 2
@@ -117,6 +119,8 @@ extern "C" fn xv_vk_create_fence(fn_ptr c_ptr, dev c_ptr, info c_ptr, alloc c_pt
 extern "C" fn xv_vk_destroy_fence(fn_ptr c_ptr, dev c_ptr, fence u64, alloc c_ptr) = dynamic
 extern "C" fn xv_vk_wait_for_fences(fn_ptr c_ptr, dev c_ptr, cnt u32, fences c_ptr, wait_all u32, timeout u64) c_int = dynamic
 extern "C" fn xv_vk_reset_fences(fn_ptr c_ptr, dev c_ptr, cnt u32, fences c_ptr) c_int = dynamic
+extern "C" fn xv_vk_free_desc_sets(fn_ptr c_ptr, dev c_ptr, pool u64, cnt u32, sets c_ptr) c_int = dynamic
+extern "C" fn xv_vk_free_cmd_buffers(fn_ptr c_ptr, dev c_ptr, pool u64, cnt u32, bufs c_ptr) = dynamic
 
 pub struct VulkanPipeline {
     pub shader_mod u64
@@ -204,6 +208,8 @@ fn sym_name(i int) string {
     if i == SYM_VK_DESTROY_FENCE { << "vkDestroyFence" }
     if i == SYM_VK_WAIT_FOR_FENCES { << "vkWaitForFences" }
     if i == SYM_VK_RESET_FENCES { << "vkResetFences" }
+    if i == SYM_VK_FREE_DESC_SETS { << "vkFreeDescriptorSets" }
+    if i == SYM_VK_FREE_CMD_BUFFERS { << "vkFreeCommandBuffers" }
     << ""
 }
 
@@ -253,7 +259,7 @@ fn ensure() bool {
             for i in 0:SYM_COUNT {
                 n := sym_name(i)
                 f := ffi.dlsym(lib, &n)
-                if ffi.is_null(f) {
+                if ffi.is_null(f) && i < SYM_VK_FREE_DESC_SETS {
                     ok = false
                     <-
                 }
@@ -298,8 +304,29 @@ fn create_vk_instance() c_ptr {
         ffi.write_u32(ici, 0, u32(1)) // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
         ffi.write_ptr(ici, 24, app)
 
-        rc := int(xv_vk_create_instance(sym(SYM_VK_CREATE_INSTANCE), ici, ffi.null(), inst_box))
-        inst := ffi.read_ptr(inst_box, 0)
+        $rc := -1
+        $inst := ffi.null()
+        if xu_target_os() == 0 {
+            ext_name := ffi.cstring(&"VK_KHR_portability_enumeration")
+            ext_arr := ffi.calloc(8)
+            if !ffi.is_null(ext_name) && !ffi.is_null(ext_arr) {
+                ffi.write_ptr(ext_arr, 0, ext_name)
+                ffi.write_u32(ici, 16, u32(1)) // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+                ffi.write_u32(ici, 48, u32(1))
+                ffi.write_ptr(ici, 56, ext_arr)
+                rc = int(xv_vk_create_instance(sym(SYM_VK_CREATE_INSTANCE), ici, ffi.null(), inst_box))
+                inst = ffi.read_ptr(inst_box, 0)
+            }
+            if !ffi.is_null(ext_arr) { ffi.free(ext_arr) }
+            if !ffi.is_null(ext_name) { ffi.free(ext_name) }
+        }
+        if rc != 0 || ffi.is_null(inst) {
+            ffi.write_u32(ici, 16, u32(0))
+            ffi.write_u32(ici, 48, u32(0))
+            ffi.write_ptr(ici, 56, ffi.null())
+            rc = int(xv_vk_create_instance(sym(SYM_VK_CREATE_INSTANCE), ici, ffi.null(), inst_box))
+            inst = ffi.read_ptr(inst_box, 0)
+        }
         ffi.free(name)
         ffi.free(inst_box)
         ffi.free(ici)
@@ -777,6 +804,25 @@ pub fn (d &VulkanDevice) create_pipeline(spirv_words &[]int, num_bindings int, p
     }
 }
 
+fn free_dispatch_handles(d &VulkanDevice, cmd_box c_ptr, dset_box c_ptr) {
+    unsafe {
+        if !ffi.is_null(cmd_box) {
+            fc := sym(SYM_VK_FREE_CMD_BUFFERS)
+            if !ffi.is_null(fc) {
+                xv_vk_free_cmd_buffers(fc, d.device, d.cmd_pool, u32(1), cmd_box)
+            }
+            ffi.free(cmd_box)
+        }
+        if !ffi.is_null(dset_box) {
+            fd := sym(SYM_VK_FREE_DESC_SETS)
+            if !ffi.is_null(fd) {
+                _ := xv_vk_free_desc_sets(fd, d.device, d.desc_pool, u32(1), dset_box)
+            }
+            ffi.free(dset_box)
+        }
+    }
+}
+
 pub fn (d &VulkanDevice) dispatch(p &VulkanPipeline, bufs &[]int, sizes &[]int, push_words &[]int, gx int, gy int, gz int) int {
     if d.closed || p.closed { >> errors.new("vulkan_native: closed handle") }
     unsafe {
@@ -831,7 +877,7 @@ pub fn (d &VulkanDevice) dispatch(p &VulkanPipeline, bufs &[]int, sizes &[]int, 
         ffi.free(cbai)
         if rc2 != 0 || ffi.is_null(cmd) {
             ffi.free(cmd_box)
-            ffi.free(dset_box)
+            free_dispatch_handles(d, ffi.null(), dset_box)
             _ := vk_err("vkAllocateCommandBuffers", rc2) >>>
         }
 
@@ -841,8 +887,7 @@ pub fn (d &VulkanDevice) dispatch(p &VulkanPipeline, bufs &[]int, sizes &[]int, 
         rc3 := int(xv_vk_begin_cmd_buffer(sym(SYM_VK_BEGIN_CMD_BUFFER), cmd, cbbi))
         ffi.free(cbbi)
         if rc3 != 0 {
-            ffi.free(cmd_box)
-            ffi.free(dset_box)
+            free_dispatch_handles(d, cmd_box, dset_box)
             _ := vk_err("vkBeginCommandBuffer", rc3) >>>
         }
 
@@ -857,8 +902,7 @@ pub fn (d &VulkanDevice) dispatch(p &VulkanPipeline, bufs &[]int, sizes &[]int, 
         xv_vk_cmd_dispatch(sym(SYM_VK_CMD_DISPATCH), cmd, u32(gx), u32(gy), u32(gz))
         rc4 := int(xv_vk_end_cmd_buffer(sym(SYM_VK_END_CMD_BUFFER), cmd))
         if rc4 != 0 {
-            ffi.free(cmd_box)
-            ffi.free(dset_box)
+            free_dispatch_handles(d, cmd_box, dset_box)
             _ := vk_err("vkEndCommandBuffer", rc4) >>>
         }
 
@@ -868,10 +912,12 @@ pub fn (d &VulkanDevice) dispatch(p &VulkanPipeline, bufs &[]int, sizes &[]int, 
         ffi.write_ptr(si, 48, cmd_box)
         rc5 := int(xv_vk_queue_submit(sym(SYM_VK_QUEUE_SUBMIT), d.queue, u32(1), si, u64(0)))
         ffi.free(si)
-        ffi.free(cmd_box)
-        ffi.free(dset_box)
-        if rc5 != 0 { _ := vk_err("vkQueueSubmit", rc5) >>> }
+        if rc5 != 0 {
+            free_dispatch_handles(d, cmd_box, dset_box)
+            _ := vk_err("vkQueueSubmit", rc5) >>>
+        }
         rc6 := int(xv_vk_queue_wait_idle(sym(SYM_VK_QUEUE_WAIT_IDLE), d.queue))
+        free_dispatch_handles(d, cmd_box, dset_box)
         if rc6 != 0 { _ := vk_err("vkQueueWaitIdle", rc6) >>> }
         << 0
     }

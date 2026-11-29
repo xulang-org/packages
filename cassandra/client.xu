@@ -8,6 +8,8 @@ pub struct Client {
     pub host string
     pub port int
     pub keyspace string
+    pub username string
+    pub password string
 }
 
 fn parse_int_def(s string, def int) int {
@@ -53,8 +55,17 @@ pub fn new_client(endpoint string, keyspace string) Client {
     << Client{
         host: host,
         port: port,
-        keyspace: keyspace
+        keyspace: keyspace,
+        username: "",
+        password: ""
     }
+}
+
+pub fn new_client_auth(endpoint string, keyspace string, username string, password string) Client {
+    $c := new_client(endpoint, keyspace)
+    c.username = username
+    c.password = password
+    << c
 }
 
 fn read_exact(fd int, need int) string {
@@ -128,14 +139,37 @@ pub fn (c Client) connect() int {
     }
 
     if resp.opcode == OPCODE_ERROR {
+        err_msg := decode_cql_error(&resp.body)
         safe_close(fd)
-        >> errors.new("cassandra startup error: opcode 0")
+        >> errors.new("cassandra startup error: " + err_msg)
     }
 
-    // Opcode READY (2) indicates success
-    if resp.opcode != OPCODE_READY {
-        // Some nodes might send AUTHENTICATE (3)
-        // For standard local tests without auth, it should be READY
+    if resp.opcode == OPCODE_AUTHENTICATE {
+        if c.username.len == 0 {
+            safe_close(fd)
+            >> errors.new("cassandra: authentication required")
+        }
+        auth_pkt := build_auth_response_plain(c.username, c.password, 1)
+        write_all(fd, auth_pkt) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        auth_resp := c.read_frame(fd) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        if auth_resp.opcode == OPCODE_ERROR {
+            err_msg := decode_cql_error(&auth_resp.body)
+            safe_close(fd)
+            >> errors.new("cassandra auth error: " + err_msg)
+        }
+        if auth_resp.opcode != OPCODE_AUTH_SUCCESS {
+            safe_close(fd)
+            >> errors.new("cassandra: unexpected auth response opcode " + str(auth_resp.opcode))
+        }
+    } else if resp.opcode != OPCODE_READY {
+        safe_close(fd)
+        >> errors.new("cassandra: unexpected startup opcode " + str(resp.opcode))
     }
 
     // If keyspace is configured, execute USE keyspace
@@ -151,12 +185,105 @@ pub fn (c Client) connect() int {
             >> err
         }
         if q_resp.opcode == OPCODE_ERROR {
+            err_msg := decode_cql_error(&q_resp.body)
             safe_close(fd)
-            >> errors.new("cassandra USE keyspace failed")
+            >> errors.new("cassandra USE keyspace failed: " + err_msg)
         }
     }
 
     << fd
+}
+
+pub fn (c Client) query_on_fd(fd int, cql string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    pkt := build_query_frame_opts(cql, 1, consistency, values, page_size, paging_state)
+    write_all(fd, pkt) >>>
+    resp := c.read_frame(fd) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected query response opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>>
+}
+
+pub fn (c Client) query(cql string) RowsResult {
+    fd := c.connect() >>>
+    res := c.query_on_fd(fd, cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "") >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) query_paged(cql string, consistency int, page_size int, paging_state string) RowsResult {
+    fd := c.connect() >>>
+    res := c.query_on_fd(fd, cql, consistency, &[]QueryValue{}, page_size, paging_state) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) prepare_on_fd(fd int, cql string) PreparedQuery {
+    pkt := build_prepare_frame(cql, 1)
+    write_all(fd, pkt) >>>
+    resp := c.read_frame(fd) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected prepare response opcode " + str(resp.opcode))
+    }
+    << decode_prepared_result(&resp.body) >>>
+}
+
+pub fn (c Client) prepare(cql string) PreparedQuery {
+    fd := c.connect() >>>
+    res := c.prepare_on_fd(fd, cql) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) execute_prepared_on_fd(fd int, stmt_id string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    pkt := build_execute_frame(stmt_id, 1, consistency, values, page_size, paging_state)
+    write_all(fd, pkt) >>>
+    resp := c.read_frame(fd) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected execute response opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>>
+}
+
+pub fn (c Client) batch_on_fd(fd int, batch_type int, queries &[]BatchQuery, consistency int) string {
+    pkt := build_batch_frame(batch_type, queries, consistency, 1)
+    write_all(fd, pkt) >>>
+    resp := c.read_frame(fd) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected batch response opcode " + str(resp.opcode))
+    }
+    << "VOID"
+}
+
+pub fn (c Client) batch(batch_type int, queries &[]BatchQuery, consistency int) string {
+    fd := c.connect() >>>
+    res := c.batch_on_fd(fd, batch_type, queries, consistency) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
 }
 
 pub fn (c Client) execute_on_fd(fd int, cql string) string {
@@ -165,22 +292,12 @@ pub fn (c Client) execute_on_fd(fd int, cql string) string {
 
     resp := c.read_frame(fd) >>>
     if resp.opcode == OPCODE_ERROR {
-        // Decode error code & message
-        if resp.body.len >= 6 {
-            err_code := decode_u32(resp.body[0] & 255, resp.body[1] & 255, resp.body[2] & 255, resp.body[3] & 255)
-            msg_len := decode_u16(resp.body[4] & 255, resp.body[5] & 255)
-            $err_msg := "unknown"
-            if 6 + msg_len <= resp.body.len {
-                err_msg = resp.body[6:(6 + msg_len)]
-            }
-            >> errors.new("cql error (" + str(err_code) + "): " + err_msg)
-        }
-        >> errors.new("cql error")
+        >> errors.new(decode_cql_error(&resp.body))
     }
 
     if resp.opcode == OPCODE_RESULT {
         if resp.body.len >= 4 {
-            kind := decode_u32(resp.body[0] & 255, resp.body[1] & 255, resp.body[2] & 255, resp.body[3] & 255)
+            kind := decode_u32_at(&resp.body, 0)
             if kind == RESULT_KIND_VOID {
                 << "VOID"
             } else if kind == RESULT_KIND_SCHEMA_CHANGE {
@@ -188,10 +305,7 @@ pub fn (c Client) execute_on_fd(fd int, cql string) string {
             } else if kind == RESULT_KIND_SET_KEYSPACE {
                 << "SET_KEYSPACE"
             } else if kind == RESULT_KIND_ROWS {
-                // Rows result
                 if resp.body.len >= 12 {
-                    // Extract metadata
-                    // Simple text indicator with body length for testing
                     << "ROWS (len=" + str(resp.body.len) + ")"
                 }
                 << "ROWS"

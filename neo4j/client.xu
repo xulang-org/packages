@@ -3,9 +3,10 @@
 #net
 #net/http
 #crypto/tls
+#encoding/base64
+#encoding/json
 #errors
 #strings
-#encoding/base64
 transport #github.com/xulang-org/packages/transport
 
 pub struct Neo4jClient {
@@ -16,6 +17,29 @@ pub struct Neo4jClient {
     pub password string
     pub database string
     pub auth_header string
+}
+
+pub struct CypherStatement {
+    pub statement string
+    pub params_json string
+}
+
+pub struct CypherResult {
+    pub columns []string
+    pub rows [][]string
+    pub raw_json string
+}
+
+pub struct Transaction {
+    pub client Neo4jClient
+    pub tx_id string
+    pub closed bool
+}
+
+struct Neo4jHttpResp {
+    pub status_code int
+    pub location string
+    pub body string
 }
 
 fn parse_int_def(s string, def int) int {
@@ -117,61 +141,119 @@ fn escape_json(s string) string {
     << out
 }
 
-pub fn (c Neo4jClient) execute(stmt string) string {
-    if c.secure {
-        escaped := escape_json(stmt)
-        payload := "{\"statements\":[{\"statement\":\"" + escaped + "\"}]}"
-        path := "/db/" + c.database + "/tx/commit"
-        $req := "POST " + path + " HTTP/1.1\r\n"
-        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
-        req = req + "Authorization: " + c.auth_header + "\r\n"
-        req = req + "Content-Type: application/json\r\n"
-        req = req + "Accept: application/json; charset=UTF-8\r\n"
-        req = req + "Content-Length: " + str(payload.len) + "\r\n"
-        req = req + "Connection: close\r\n\r\n" + payload
-        ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
-        cfg := tls.new_config(c.host + "")
-        resp := transport.request_raw(ep, cfg, req, "POST") >>>
-        if resp.status_code < 200 || resp.status_code >= 300 { >> errors.new("neo4j: HTTP status " + str(resp.status_code) + ": " + resp.body) }
-        needle := "\"errors\":["
-        pos := strings.index_of(&resp.body, needle + "")
-        if pos >= 0 && pos + needle.len < resp.body.len && (resp.body[pos + needle.len] & 255) != 93 { >> errors.new("neo4j cypher error: " + resp.body) }
-        << resp.body
+fn neo4j_lookup_header(headers &string, name_lower string) string {
+    $pos := 0
+    while pos < headers.len {
+        $eol := pos
+        while eol < headers.len && ((*headers)[eol] & 255) != 10 { eol += 1 }
+        $line_end := eol
+        if line_end > pos && ((*headers)[line_end - 1] & 255) == 13 { line_end -= 1 }
+        line := (*headers)[pos:line_end] + ""
+        colon := strings.index_byte(&line, 58)
+        if colon > 0 {
+            k := strings.to_lower(&line[0:colon])
+            if k == name_lower {
+                v := line[colon + 1:line.len] + ""
+                << strings.trim_space(&v)
+            }
+        }
+        pos = eol + 1
     }
-    addr := c.host + ":" + str(c.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) {
-        >> errors.new("neo4j dial failed: " + err.msg())
-    }
-    res := c.execute_on_fd(fd, stmt, false) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    safe_close(fd)
-    << res
+    << ""
 }
 
-pub fn (c Neo4jClient) execute_on_fd(fd int, stmt string, keep_alive bool) string {
-    $reusable := false
-    << c.execute_response(fd, stmt, keep_alive, $&reusable) >>>
+fn check_neo4j_errors(body &string) bool {
+    trimmed := strings.trim_space(body)
+    if trimmed.len == 0 { << true }
+    d := json.parse(body)
+    if !d.ok() { >> errors.new("neo4j: invalid JSON response: " + d.error()) }
+    errs := d.get(d.root(), "errors")
+    if errs >= 0 && d.is_list(errs) && d.count(errs) > 0 {
+        e0 := d.at(errs, 0)
+        $code := ""
+        $msg := ""
+        if d.is_dict(e0) {
+            cn := d.get(e0, "code")
+            if cn >= 0 && d.is_string(cn) { code = d.as_string(cn) >>> }
+            mn := d.get(e0, "message")
+            if mn >= 0 && d.is_string(mn) { msg = d.as_string(mn) >>> }
+        }
+        if code.len > 0 || msg.len > 0 {
+            >> errors.new("neo4j cypher error (" + code + "): " + msg)
+        }
+        >> errors.new("neo4j cypher error: " + *body)
+    }
+    << true
 }
 
-fn (c Neo4jClient) execute_response(fd int, stmt string, keep_alive bool, reusable $&bool) string {
-    escaped := escape_json(stmt)
-    payload := "{\"statements\":[{\"statement\":\"" + escaped + "\"}]}"
+pub fn parse_cypher_results(body &string) []CypherResult {
+    d := json.parse(body)
+    if !d.ok() { >> errors.new("neo4j: invalid JSON response: " + d.error()) }
+    res_list := d.get(d.root(), "results")
+    if res_list < 0 || !d.is_list(res_list) { >> errors.new("neo4j: missing results array") }
+    $out := []CypherResult{}
+    for i in 0:d.count(res_list) {
+        rnode := d.at(res_list, i)
+        if !d.is_dict(rnode) { >> errors.new("neo4j: invalid result entry") }
+        $cols := []string{}
+        cnode := d.get(rnode, "columns")
+        if cnode >= 0 && d.is_list(cnode) {
+            for j in 0:d.count(cnode) {
+                col := d.at(cnode, j)
+                if d.is_string(col) { cols.push(d.as_string(col) >>>) }
+                else { cols.push(d.text(col)) }
+            }
+        }
+        $rows := [][]string{}
+        dnode := d.get(rnode, "data")
+        if dnode >= 0 && d.is_list(dnode) {
+            for j in 0:d.count(dnode) {
+                entry := d.at(dnode, j)
+                rvec := d.get(entry, "row")
+                $row := []string{}
+                if rvec >= 0 && d.is_list(rvec) {
+                    for k in 0:d.count(rvec) {
+                        cell := d.at(rvec, k)
+                        if d.is_null(cell) { row.push("") }
+                        else if d.is_string(cell) { row.push(d.as_string(cell) >>>) }
+                        else if d.is_number(cell) || d.is_bool(cell) { row.push(d.text(cell)) }
+                        else { row.push(d.encode(cell) >>>) }
+                    }
+                }
+                rows.push(row)
+            }
+        }
+        raw_entry := d.encode(rnode) >>>
+        out.push(CypherResult{columns: cols, rows: rows, raw_json: raw_entry})
+    }
+    << out
+}
 
-    path := "/db/" + c.database + "/tx/commit"
-    $req := "POST " + path + " HTTP/1.1\r\n"
+fn build_statements_payload(stmts &[]CypherStatement) string {
+    $out := "{\"statements\":["
+    for i in 0:stmts.len {
+        if i > 0 { out = out + "," }
+        st_sql := stmts[i].statement + ""
+        out = out + "{\"statement\":" + json.quote(&st_sql)
+        if stmts[i].params_json.len > 0 {
+            out = out + ",\"parameters\":" + stmts[i].params_json
+        }
+        out = out + "}"
+    }
+    << out + "]}"
+}
+
+fn (c Neo4jClient) request_path_on_fd(fd int, method string, path string, payload string, keep_alive bool, reusable $&bool) Neo4jHttpResp {
+    *reusable = false
+    $req := method + " " + path + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
-    req = req + "Authorization: " + c.auth_header + "\r\n"
+    if c.auth_header.len > 0 { req = req + "Authorization: " + c.auth_header + "\r\n" }
     req = req + "Content-Type: application/json\r\n"
     req = req + "Accept: application/json; charset=UTF-8\r\n"
     req = req + "Content-Length: " + str(payload.len) + "\r\n"
-    if keep_alive {
-        req = req + "Connection: keep-alive\r\n\r\n"
-    } else {
-        req = req + "Connection: close\r\n\r\n"
-    }
-    req = req + payload
+    if keep_alive { req = req + "Connection: keep-alive\r\n\r\n" }
+    else { req = req + "Connection: close\r\n\r\n" }
+    if payload.len > 0 { req = req + payload }
 
     $off := 0
     while off < req.len {
@@ -183,29 +265,186 @@ fn (c Neo4jClient) execute_response(fd int, stmt string, keep_alive bool, reusab
         off = off + n
     }
 
-    resp := http.read_response(fd, "POST") >>>
+    resp := http.read_response(fd, method + "") >>>
     if resp.status_code < 200 || resp.status_code >= 300 {
         >> errors.new("neo4j: HTTP status " + str(resp.status_code) + ": " + resp.body)
     }
-    body := resp.body
+    loc := neo4j_lookup_header(&resp.headers, "location")
+    *reusable = keep_alive && resp.reusable(method)
+    << Neo4jHttpResp{status_code: resp.status_code, location: loc, body: resp.body}
+}
 
-    // Check if errors array is non-empty
-    err_needle := "\"errors\":["
-    $err_pos := -1
-    $e_idx := 0
-    while e_idx + err_needle.len <= body.len {
-        if body[e_idx:(e_idx + err_needle.len)] == err_needle {
-            err_pos = e_idx + err_needle.len
-            <-
+fn (c Neo4jClient) request_path(method string, path string, payload string) Neo4jHttpResp {
+    if c.secure {
+        $req := method + " " + path + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        if c.auth_header.len > 0 { req = req + "Authorization: " + c.auth_header + "\r\n" }
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Accept: application/json; charset=UTF-8\r\n"
+        req = req + "Content-Length: " + str(payload.len) + "\r\n"
+        req = req + "Connection: close\r\n\r\n"
+        if payload.len > 0 { req = req + payload }
+        ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+        cfg := tls.new_config(c.host + "")
+        resp := transport.request_raw(ep, cfg, req, method + "") >>>
+        if resp.status_code < 200 || resp.status_code >= 300 {
+            >> errors.new("neo4j: HTTP status " + str(resp.status_code) + ": " + resp.body)
         }
-        e_idx = e_idx + 1
+        loc := neo4j_lookup_header(&resp.headers, "location")
+        << Neo4jHttpResp{status_code: resp.status_code, location: loc, body: resp.body}
     }
-    if err_pos >= 0 && err_pos < body.len {
-        if (body[err_pos] & 255) != 93 { // not ']'
-            >> errors.new("neo4j cypher error: " + body)
-        }
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial(strings.clone(&addr)) >>> (err) {
+        >> errors.new("neo4j dial failed: " + err.msg())
     }
+    $reusable := false
+    res := c.request_path_on_fd(fd, method, path, payload, false, $&reusable) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
 
-    *reusable = keep_alive && resp.reusable("POST")
-    << body
+pub fn (c Neo4jClient) execute(stmt string) string {
+    << c.execute_params(stmt, "") >>>
+}
+
+pub fn (c Neo4jClient) execute_params(stmt string, params_json string) string {
+    payload := build_statements_payload(&[CypherStatement{statement: stmt, params_json: params_json}])
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path("POST", path, payload) >>>
+    check_neo4j_errors(&resp.body) >>>
+    << resp.body
+}
+
+pub fn (c Neo4jClient) execute_on_fd(fd int, stmt string, keep_alive bool) string {
+    $reusable := false
+    << c.execute_response(fd, stmt, keep_alive, $&reusable) >>>
+}
+
+fn (c Neo4jClient) execute_response(fd int, stmt string, keep_alive bool, reusable $&bool) string {
+    payload := build_statements_payload(&[CypherStatement{statement: stmt, params_json: ""}])
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path_on_fd(fd, "POST", path, payload, keep_alive, reusable) >>>
+    check_neo4j_errors(&resp.body) >>>
+    << resp.body
+}
+
+fn (c Neo4jClient) execute_params_on_fd(fd int, stmt string, params_json string, keep_alive bool, reusable $&bool) string {
+    payload := build_statements_payload(&[CypherStatement{statement: stmt, params_json: params_json}])
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path_on_fd(fd, "POST", path, payload, keep_alive, reusable) >>>
+    check_neo4j_errors(&resp.body) >>>
+    << resp.body
+}
+
+fn copy_cypher_result(src &CypherResult) CypherResult {
+    $cols := []string{}
+    for i in 0:src.columns.len { cols.push(src.columns[i] + "") }
+    $rows := [][]string{}
+    for r in 0:src.rows.len {
+        $row := []string{}
+        for c in 0:src.rows[r].len { row.push(src.rows[r][c] + "") }
+        rows.push(row)
+    }
+    << CypherResult{columns: cols, rows: rows, raw_json: src.raw_json + ""}
+}
+
+pub fn (c Neo4jClient) query(stmt string, params_json string) CypherResult {
+    body := c.execute_params(stmt, params_json) >>>
+    results := parse_cypher_results(&body) >>>
+    if results.len == 0 { << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: body} }
+    << copy_cypher_result(&results[0])
+}
+
+fn (c Neo4jClient) query_on_fd(fd int, stmt string, params_json string, keep_alive bool, reusable $&bool) CypherResult {
+    body := c.execute_params_on_fd(fd, stmt, params_json, keep_alive, reusable) >>>
+    results := parse_cypher_results(&body) >>>
+    if results.len == 0 { << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: body} }
+    << copy_cypher_result(&results[0])
+}
+
+pub fn (c Neo4jClient) execute_batch(stmts []CypherStatement) []CypherResult {
+    payload := build_statements_payload(&stmts)
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path("POST", path, payload) >>>
+    check_neo4j_errors(&resp.body) >>>
+    << parse_cypher_results(&resp.body) >>>
+}
+
+fn (c Neo4jClient) execute_batch_on_fd(fd int, stmts []CypherStatement, keep_alive bool, reusable $&bool) []CypherResult {
+    payload := build_statements_payload(&stmts)
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path_on_fd(fd, "POST", path, payload, keep_alive, reusable) >>>
+    check_neo4j_errors(&resp.body) >>>
+    << parse_cypher_results(&resp.body) >>>
+}
+
+fn extract_tx_id(location string, body &string) string {
+    $src := location + ""
+    if src.len == 0 && body.len > 0 {
+        d := json.parse(body)
+        if d.ok() && d.is_dict(d.root()) {
+            cn := d.get(d.root(), "commit")
+            if cn >= 0 && d.is_string(cn) { src = d.as_string(cn) >>> (_) { << "" } }
+        }
+    }
+    marker := "/tx/"
+    mlen := marker.len
+    idx := strings.index_of(&src, marker)
+    if idx < 0 { << "" }
+    rest := src[(idx + mlen):src.len] + ""
+    slash := strings.index_byte(&rest, 47)
+    if slash >= 0 { << rest[0:slash] + "" }
+    << rest
+}
+
+pub fn (c Neo4jClient) begin_tx() Transaction {
+    path := "/db/" + c.database + "/tx"
+    resp := c.request_path("POST", path, "{\"statements\":[]}") >>>
+    check_neo4j_errors(&resp.body) >>>
+    tx_id := extract_tx_id(resp.location, &resp.body)
+    if tx_id.len == 0 {
+        >> errors.new("neo4j: server did not return transaction id")
+    }
+    c_copy := Neo4jClient{
+        host: c.host + "",
+        port: c.port,
+        secure: c.secure,
+        user: c.user + "",
+        password: c.password + "",
+        database: c.database + "",
+        auth_header: c.auth_header + ""
+    }
+    << Transaction{client: c_copy, tx_id: tx_id, closed: false}
+}
+
+pub fn (tx $&Transaction) execute(stmt string, params_json string) CypherResult {
+    if tx.closed { >> errors.new("neo4j: transaction already closed") }
+    payload := build_statements_payload(&[CypherStatement{statement: stmt, params_json: params_json}])
+    path := "/db/" + tx.client.database + "/tx/" + tx.tx_id
+    resp := tx.client.request_path("POST", path, payload) >>>
+    check_neo4j_errors(&resp.body) >>>
+    results := parse_cypher_results(&resp.body) >>>
+    if results.len == 0 { << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: resp.body} }
+    << copy_cypher_result(&results[0])
+}
+
+pub fn (tx $&Transaction) commit() bool {
+    if tx.closed { >> errors.new("neo4j: transaction already closed") }
+    path := "/db/" + tx.client.database + "/tx/" + tx.tx_id + "/commit"
+    resp := tx.client.request_path("POST", path, "{\"statements\":[]}") >>>
+    tx.closed = true
+    check_neo4j_errors(&resp.body) >>>
+    << true
+}
+
+pub fn (tx $&Transaction) rollback() bool {
+    if tx.closed { << true }
+    path := "/db/" + tx.client.database + "/tx/" + tx.tx_id
+    resp := tx.client.request_path("DELETE", path, "") >>>
+    tx.closed = true
+    check_neo4j_errors(&resp.body) >>>
+    << true
 }

@@ -3,6 +3,7 @@
 #net
 #net/http
 #crypto/tls
+#crypto/x509
 #time
 #errors
 #strings
@@ -11,6 +12,7 @@ transport #github.com/xulang-org/packages/transport
 pub struct Response {
     pub status_code int
     pub body string
+    pub headers string
 }
 
 pub struct Client {
@@ -20,6 +22,13 @@ pub struct Client {
     pub access_key string
     pub secret_key string
     pub region string
+    pub session_token string
+    pub virtual_host bool
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
 }
 
 fn parse_int_def(s string, def int) int {
@@ -62,13 +71,60 @@ pub fn new_client(endpoint string, access_key string, secret_key string, region 
         reg = "us-east-1"
     }
     << Client{
-        host: host,
+        host: host + "",
         port: port,
         secure: secure,
         access_key: access_key,
         secret_key: secret_key,
-        region: reg
+        region: reg,
+        session_token: "",
+        virtual_host: false,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: ""
     }
+}
+
+pub fn (c $&Client) set_session_token(token string) {
+    c.session_token = token + ""
+}
+
+pub fn (c $&Client) set_virtual_host(vh bool) {
+    c.virtual_host = vh
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_server_name(sni string) {
+    c.tls_server_name = sni + ""
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+fn (c &Client) build_tls_config() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 {
+        sni = c.tls_server_name + ""
+    }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("s3: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
 }
 
 fn pad2(n int) string {
@@ -91,15 +147,93 @@ fn get_amz_dates() []string {
     << [amz_date, date_stamp]
 }
 
+fn format_host_header(host string, port int, secure bool) string {
+    if (!secure && port == 80) || (secure && port == 443) {
+        << host + ""
+    }
+    << host + ":" + str(port)
+}
+
+fn split_path_query(raw string) []string {
+    qpos := strings.index_byte(&raw, 63)
+    if qpos < 0 {
+        << [raw + "", ""]
+    }
+    << [raw[0:qpos] + "", raw[qpos + 1:raw.len] + ""]
+}
+
+fn header_value_ci(headers &string, name_lower string) string {
+    if headers.len == 0 || name_lower.len == 0 { << "" }
+    lines := strings.split(headers, "\r\n")
+    for i in 0:lines.len {
+        line := &lines[i]
+        colon := strings.index_byte(line, 58)
+        if colon < 1 { -> }
+        k := strings.to_lower(&(*line)[0:colon])
+        if k == name_lower {
+            << strings.trim_space(&(*line)[colon + 1:line.len])
+        }
+    }
+    << ""
+}
+
+fn xml_tag_value(xml &string, tag string) string {
+    open := "<" + tag + ">"
+    close := "</" + tag + ">"
+    s := strings.index_of(xml, open + "")
+    if s < 0 { << "" }
+    rest := (*xml)[s + open.len:xml.len]
+    e := strings.index_of(&rest, close + "")
+    if e < 0 { << "" }
+    << rest[0:e]
+}
+
+fn xml_all_blocks(xml &string, tag string) []string {
+    open := "<" + tag + ">"
+    close := "</" + tag + ">"
+    $out := []string{}
+    $pos := 0
+    while pos < xml.len {
+        tail := (*xml)[pos:xml.len]
+        s := strings.index_of(&tail, open + "")
+        if s < 0 { <- }
+        after := tail[s + open.len:tail.len]
+        e := strings.index_of(&after, close + "")
+        if e < 0 { <- }
+        out.push(after[0:e])
+        pos = pos + s + open.len + e + close.len
+    }
+    << out
+}
+
+fn xml_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 38 { out.push_str("&amp;") }
+        else if b == 60 { out.push_str("&lt;") }
+        else if b == 62 { out.push_str("&gt;") }
+        else if b == 34 { out.push_str("&quot;") }
+        else if b == 39 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+    << out
+}
+
 pub fn (c $&Client) request(method string, path string, body string, content_type string) Response {
+    pq := split_path_query(path)
+    << c.request_ex(method, pq[0], pq[1], body, content_type, []string{}, []string{}) >>>
+}
+
+pub fn (c $&Client) request_ex(method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string) Response {
     if c.secure {
         ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
-        cfg := tls.new_config(c.host + "")
+        cfg := c.build_tls_config() >>>
         $tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>> (err) {
             >> errors.new("s3: TLS dial failed: " + err.msg())
         }
         $reusable := false
-        result := c.request_on_transport($&tc, method, path, body, content_type, $&reusable) >>> (err) {
+        result := c.request_ex_on_transport($&tc, method, path, query, body, content_type, extra_names, extra_vals, $&reusable) >>> (err) {
             tc.close()
             >> err
         }
@@ -111,7 +245,7 @@ pub fn (c $&Client) request(method string, path string, body string, content_typ
         >> errors.new("s3: dial failed: " + err.msg())
     }
     $reusable := false
-    result := c.request_on_fd(fd, method, path, body, content_type, $&reusable) >>> (err) {
+    result := c.request_ex_on_fd(fd, method, path, query, body, content_type, extra_names, extra_vals, $&reusable) >>> (err) {
         safe_close(fd)
         >> err
     }
@@ -120,24 +254,86 @@ pub fn (c $&Client) request(method string, path string, body string, content_typ
 }
 
 fn (c $&Client) request_at(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
-    if c.secure { << c.request(method, path, body, content_type) >>> }
-    if fd < 0 { << c.request(method, path, body, content_type) >>> }
-    << c.request_on_fd(fd, method, path, body, content_type, reusable) >>>
+    pq := split_path_query(path)
+    << c.request_ex_at(fd, method, pq[0], pq[1], body, content_type, []string{}, []string{}, reusable) >>>
 }
 
-fn (c $&Client) build_request(method string, path string, body string, content_type string) string {
-    $p := path
+fn (c $&Client) request_ex_at(fd int, method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, reusable $&bool) Response {
+    if c.secure { << c.request_ex(method, path, query, body, content_type, extra_names, extra_vals) >>> }
+    if fd < 0 { << c.request_ex(method, path, query, body, content_type, extra_names, extra_vals) >>> }
+    << c.request_ex_on_fd(fd, method, path, query, body, content_type, extra_names, extra_vals, reusable) >>>
+}
+
+fn (c $&Client) target_host_and_path(bucket string, key string) []string {
+    $k := key + ""
+    while k.len > 0 && (k[0] & 255) == 47 { k = k[1:k.len] }
+    if c.virtual_host && bucket.len > 0 {
+        vh := bucket + "." + c.host
+        $p := "/" + k
+        << [vh, p]
+    }
+    if bucket.len == 0 {
+        << [c.host + "", "/"]
+    }
+    if k.len == 0 {
+        << [c.host + "", "/" + bucket]
+    }
+    << [c.host + "", "/" + bucket + "/" + k]
+}
+
+fn (c $&Client) build_request_ex(method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, host_override string) string {
+    $p := path + ""
     if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    $eff_host := c.host + ""
+    if host_override.len > 0 {
+        eff_host = host_override + ""
+    } else if c.virtual_host && p.len > 1 {
+        rest := p[1:p.len]
+        slash := strings.index_byte(&rest, 47)
+        if slash < 0 {
+            eff_host = rest + "." + c.host
+            p = "/"
+        } else if slash > 0 {
+            bucket_part := rest[0:slash]
+            eff_host = bucket_part + "." + c.host
+            p = rest[slash:rest.len]
+            if p.len == 0 { p = "/" }
+        }
+    }
+    enc_p := uri_encode(p + "", false)
+    canon_q := canonical_query_string(query + "")
+    $req_target := enc_p + ""
+    if canon_q.len > 0 { req_target = enc_p + "?" + canon_q }
+
     dates := get_amz_dates()
     amz_date := dates[0]
     date_stamp := dates[1]
     payload_hash := sha256_hex(body + "")
-    host_hdr := c.host + ":" + str(c.port)
-    auth_hdr := compute_auth_header(method + "", p + "", host_hdr + "", c.access_key + "", c.secret_key + "", c.region + "", amz_date + "", date_stamp, payload_hash + "")
-    $req := method + " " + p + " HTTP/1.1\r\n"
+    host_hdr := format_host_header(eff_host, c.port, c.secure)
+
+    $extra_hdrs := ""
+    $n_extra := extra_names.len
+    if extra_vals.len < n_extra { n_extra = extra_vals.len }
+    for i in 0:n_extra {
+        extra_hdrs = extra_hdrs + extra_names[i] + ": " + extra_vals[i] + "\r\n"
+    }
+
+    auth_hdr := compute_auth_header_ex(
+        method + "", p + "", query + "", host_hdr + "",
+        c.access_key + "", c.secret_key + "", c.session_token + "",
+        c.region + "", amz_date + "", date_stamp, payload_hash + "",
+        extra_names, extra_vals
+    )
+    $req := method + " " + req_target + " HTTP/1.1\r\n"
     req = req + "Host: " + host_hdr + "\r\n"
     req = req + "x-amz-date: " + amz_date + "\r\n"
     req = req + "x-amz-content-sha256: " + payload_hash + "\r\n"
+    if c.session_token.len > 0 {
+        req = req + "x-amz-security-token: " + c.session_token + "\r\n"
+    }
+    if extra_hdrs.len > 0 {
+        req = req + extra_hdrs
+    }
     req = req + "Authorization: " + auth_hdr + "\r\n"
     if content_type.len > 0 { req = req + "Content-Type: " + content_type + "\r\n" }
     req = req + "Content-Length: " + str(body.len) + "\r\n"
@@ -146,20 +342,19 @@ fn (c $&Client) build_request(method string, path string, body string, content_t
     << req
 }
 
-fn (c $&Client) request_on_transport(tc $&transport.Conn, method string, path string, body string, content_type string, reusable $&bool) Response {
+fn (c $&Client) request_ex_on_transport(tc $&transport.Conn, method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, reusable $&bool) Response {
     *reusable = false
-    req := c.build_request(method + "", path, body, content_type)
+    req := c.build_request_ex(method + "", path, query, body, content_type, extra_names, extra_vals, "")
     tc.write_all(req) >>> (err) { >> errors.new("s3: TLS write failed: " + err.msg()) }
     resp := transport.read_response(tc, method + "") >>>
     *reusable = resp.status_code >= 200 && resp.status_code < 300 && resp.reusable(method + "")
-    << Response{status_code: resp.status_code, body: resp.body}
+    << Response{status_code: resp.status_code, body: resp.body, headers: resp.headers}
 }
 
-fn (c $&Client) request_on_fd(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
+fn (c $&Client) request_ex_on_fd(fd int, method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, reusable $&bool) Response {
     *reusable = false
-    req := c.build_request(method + "", path, body, content_type)
+    req := c.build_request_ex(method + "", path, query, body, content_type, extra_names, extra_vals, "")
 
-    // Send request
     $off := 0
     while off < req.len {
         part := req[off:req.len]
@@ -172,10 +367,9 @@ fn (c $&Client) request_on_fd(fd int, method string, path string, body string, c
         off = off + n
     }
 
-    // Read response
     resp := http.read_response(fd, method + "") >>> (err) {
         >> err
     }
     *reusable = resp.status_code >= 200 && resp.status_code < 300 && resp.reusable(method + "")
-    << Response{status_code: resp.status_code, body: resp.body}
+    << Response{status_code: resp.status_code, body: resp.body, headers: resp.headers}
 }

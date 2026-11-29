@@ -1,6 +1,61 @@
 @"github.com/xulang-org/packages/consul"
 
 #errors
+#encoding/base64
+#encoding/json
+#net/url
+#strings
+
+pub struct KVPair {
+    pub key string
+    pub value string
+    pub create_index int
+    pub modify_index int
+    pub lock_index int
+    pub flags int
+    pub session string
+}
+
+fn clean_consul_key(key string) string {
+    $k := key
+    if k.len > 0 && (k[0] & 255) == 47 { k = k[1:k.len] }
+    << url.path_escape(&k)
+}
+
+fn consul_json_str(d &json.Doc, obj int, field string) string {
+    n := d.get(obj, field)
+    if n >= 0 && d.is_string(n) { << d.as_string(n) >>> (_) { << "" } }
+    << ""
+}
+
+fn consul_json_int(d &json.Doc, obj int, field string) int {
+    n := d.get(obj, field)
+    if n >= 0 && d.is_number(n) { << d.as_int(n) >>> (_) { << 0 } }
+    << 0
+}
+
+fn parse_kv_pairs(raw &string) []KVPair {
+    $out := []KVPair{}
+    d := json.parse(raw)
+    if !d.ok() || !d.is_list(d.root()) { << out }
+    for i in 0:d.count(d.root()) {
+        item := d.at(d.root(), i)
+        if !d.is_dict(item) { -> }
+        val_b64 := consul_json_str(&d, item, "Value")
+        $decoded := ""
+        if val_b64.len > 0 { decoded = base64.decode_string(val_b64) >>> (_) { << out } }
+        out.push(KVPair{
+            key: consul_json_str(&d, item, "Key"),
+            value: decoded,
+            create_index: consul_json_int(&d, item, "CreateIndex"),
+            modify_index: consul_json_int(&d, item, "ModifyIndex"),
+            lock_index: consul_json_int(&d, item, "LockIndex"),
+            flags: consul_json_int(&d, item, "Flags"),
+            session: consul_json_str(&d, item, "Session")
+        })
+    }
+    << out
+}
 
 pub fn (c $&Client) put_kv(key string, val string) bool {
     $reusable := false
@@ -49,4 +104,161 @@ fn (c $&Client) delete_kv_at(fd int, key string, reusable $&bool) bool {
         << false
     }
     << resp.status_code == 200
+}
+
+pub fn (c $&Client) get_kv_pair(key string) KVPair {
+    $reusable := false
+    << c.get_kv_pair_at(-1, key, $&reusable) >>>
+}
+
+fn (c $&Client) get_kv_pair_at(fd int, key string, reusable $&bool) KVPair {
+    resp := c.request_at(fd, "GET", "/v1/kv/" + clean_consul_key(key), "", reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("consul: kv pair not found (status " + str(resp.status_code) + ")")
+    }
+    pairs := parse_kv_pairs(&resp.body)
+    if pairs.len == 0 { >> errors.new("consul: empty kv pair response") }
+    << KVPair{
+        key: pairs[0].key + "",
+        value: pairs[0].value + "",
+        create_index: pairs[0].create_index,
+        modify_index: pairs[0].modify_index,
+        lock_index: pairs[0].lock_index,
+        flags: pairs[0].flags,
+        session: pairs[0].session + ""
+    }
+}
+
+pub fn (c $&Client) list_kv(prefix string) []KVPair {
+    $reusable := false
+    << c.list_kv_at(-1, prefix, $&reusable) >>>
+}
+
+fn (c $&Client) list_kv_at(fd int, prefix string, reusable $&bool) []KVPair {
+    resp := c.request_at(fd, "GET", "/v1/kv/" + clean_consul_key(prefix) + "?recurse", "", reusable) >>>
+    if resp.status_code == 404 { << []KVPair{} }
+    if resp.status_code != 200 {
+        >> errors.new("consul: list_kv failed (status " + str(resp.status_code) + ")")
+    }
+    << parse_kv_pairs(&resp.body)
+}
+
+pub fn (c $&Client) put_kv_cas(key string, val string, cas_index int) bool {
+    $reusable := false
+    << c.put_kv_cas_at(-1, key, val, cas_index, $&reusable)
+}
+
+fn (c $&Client) put_kv_cas_at(fd int, key string, val string, cas_index int, reusable $&bool) bool {
+    resp := c.request_at(fd, "PUT", "/v1/kv/" + clean_consul_key(key) + "?cas=" + str(cas_index), val, reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) == "true"
+}
+
+pub fn (c $&Client) delete_kv_prefix(prefix string) bool {
+    $reusable := false
+    << c.delete_kv_prefix_at(-1, prefix, $&reusable)
+}
+
+fn (c $&Client) delete_kv_prefix_at(fd int, prefix string, reusable $&bool) bool {
+    resp := c.request_at(fd, "DELETE", "/v1/kv/" + clean_consul_key(prefix) + "?recurse", "", reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) watch_kv(key string, wait_index int, wait_time string) KVPair {
+    $reusable := false
+    << c.watch_kv_at(-1, key, wait_index, wait_time, $&reusable) >>>
+}
+
+fn (c $&Client) watch_kv_at(fd int, key string, wait_index int, wait_time string, reusable $&bool) KVPair {
+    $wt := wait_time
+    if wt.len == 0 { wt = "10s" }
+    path := "/v1/kv/" + clean_consul_key(key) + "?index=" + str(wait_index) + "&wait=" + url.query_escape(&wt)
+    resp := c.request_at(fd, "GET", path, "", reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("consul: watch_kv failed (status " + str(resp.status_code) + ")")
+    }
+    pairs := parse_kv_pairs(&resp.body)
+    if pairs.len == 0 { >> errors.new("consul: empty watch_kv response") }
+    << KVPair{
+        key: pairs[0].key + "",
+        value: pairs[0].value + "",
+        create_index: pairs[0].create_index,
+        modify_index: pairs[0].modify_index,
+        lock_index: pairs[0].lock_index,
+        flags: pairs[0].flags,
+        session: pairs[0].session + ""
+    }
+}
+
+pub fn (c $&Client) create_session(name string, ttl string, behavior string) string {
+    $reusable := false
+    << c.create_session_at(-1, name, ttl, behavior, $&reusable) >>>
+}
+
+fn (c $&Client) create_session_at(fd int, name string, ttl string, behavior string, reusable $&bool) string {
+    $beh := behavior
+    if beh.len == 0 { beh = "release" }
+    $body := "{\"Behavior\":" + json.quote(&beh)
+    if name.len > 0 { body = body + ",\"Name\":" + json.quote(&name) }
+    if ttl.len > 0 { body = body + ",\"TTL\":" + json.quote(&ttl) }
+    body = body + "}"
+    resp := c.request_at(fd, "PUT", "/v1/session/create", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("consul: create_session failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    d := json.parse(&resp.body)
+    if d.ok() && d.is_dict(d.root()) {
+        sid := consul_json_str(&d, d.root(), "ID")
+        if sid.len > 0 { << sid }
+    }
+    >> errors.new("consul: missing session ID")
+}
+
+pub fn (c $&Client) renew_session(session_id string) bool {
+    $reusable := false
+    << c.renew_session_at(-1, session_id, $&reusable)
+}
+
+fn (c $&Client) renew_session_at(fd int, session_id string, reusable $&bool) bool {
+    resp := c.request_at(fd, "PUT", "/v1/session/renew/" + url.path_escape(&session_id), "", reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) destroy_session(session_id string) bool {
+    $reusable := false
+    << c.destroy_session_at(-1, session_id, $&reusable)
+}
+
+fn (c $&Client) destroy_session_at(fd int, session_id string, reusable $&bool) bool {
+    resp := c.request_at(fd, "PUT", "/v1/session/destroy/" + url.path_escape(&session_id), "", reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) acquire_kv_lock(key string, val string, session_id string) bool {
+    $reusable := false
+    << c.acquire_kv_lock_at(-1, key, val, session_id, $&reusable)
+}
+
+fn (c $&Client) acquire_kv_lock_at(fd int, key string, val string, session_id string, reusable $&bool) bool {
+    path := "/v1/kv/" + clean_consul_key(key) + "?acquire=" + url.query_escape(&session_id)
+    resp := c.request_at(fd, "PUT", path, val, reusable) >>> (err) { << false }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) == "true"
+}
+
+pub fn (c $&Client) release_kv_lock(key string, val string, session_id string) bool {
+    $reusable := false
+    << c.release_kv_lock_at(-1, key, val, session_id, $&reusable)
+}
+
+fn (c $&Client) release_kv_lock_at(fd int, key string, val string, session_id string, reusable $&bool) bool {
+    path := "/v1/kv/" + clean_consul_key(key) + "?release=" + url.query_escape(&session_id)
+    resp := c.request_at(fd, "PUT", path, val, reusable) >>> (err) { << false }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) == "true"
 }

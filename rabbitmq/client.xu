@@ -251,7 +251,7 @@ pub fn (c $&Client) declare_queue(queue_name string, durable bool) int {
     c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
 
     // Read Queue.Declare-Ok (Class 50, Method 11)
-    resp := c.read_frame() >>>
+    resp := c.read_non_heartbeat_frame() >>>
     if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
         >> errors.new("rabbitmq: invalid Queue.Declare response")
     }
@@ -284,7 +284,7 @@ pub fn (c $&Client) declare_exchange(exchange_name string, exchange_type string,
     payload := build_method_payload(CLASS_EXCHANGE, 10, args)
     c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
 
-    resp := c.read_frame() >>>
+    resp := c.read_non_heartbeat_frame() >>>
     if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
         >> errors.new("rabbitmq: invalid Exchange.Declare response")
     }
@@ -302,7 +302,7 @@ pub fn (c $&Client) bind_queue(queue_name string, exchange_name string, routing_
     payload := build_method_payload(CLASS_QUEUE, 20, args)
     c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
 
-    resp := c.read_frame() >>>
+    resp := c.read_non_heartbeat_frame() >>>
     if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
         >> errors.new("rabbitmq: invalid Queue.Bind response")
     }
@@ -416,7 +416,7 @@ pub fn (c $&Client) close() {
             <<
         }
 
-        // Read Connection.Close-Ok
+    // Read Connection.Close-Ok
         c.read_frame() >>> (e) {
             safe_close(c.fd)
             c.fd = -1
@@ -426,4 +426,294 @@ pub fn (c $&Client) close() {
         safe_close(c.fd)
         c.fd = -1
     }
+}
+
+pub fn (c $&Client) read_non_heartbeat_frame() Frame {
+    while true {
+        f := c.read_frame() >>>
+        if f.frame_type == FRAME_HEARTBEAT {
+            c.send_frame(FRAME_HEARTBEAT, 0, "") >>>
+            ->
+        }
+        << f
+    }
+    << Frame{frame_type: 0, channel: 0, payload: ""}
+}
+
+pub fn (c $&Client) open_channel(channel_id int) int {
+    ch_open_args := encode_shortstr("")
+    ch_open_payload := build_method_payload(CLASS_CHANNEL, 10, ch_open_args)
+    c.send_frame(FRAME_METHOD, channel_id, ch_open_payload) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        >> errors.new("rabbitmq: expected Channel.Open-Ok")
+    }
+    c_id := decode_i16(resp.payload + "", 0)
+    m_id := decode_i16(resp.payload + "", 2)
+    if c_id != CLASS_CHANNEL || m_id != 11 {
+        >> errors.new("rabbitmq: unexpected Channel.Open response class=" + str(c_id) + " method=" + str(m_id))
+    }
+    c.channel_id = channel_id
+    << channel_id
+}
+
+pub fn (c $&Client) basic_qos(prefetch_size int, prefetch_count int, global bool) int {
+    $args := encode_i32(prefetch_size) + encode_i16(prefetch_count)
+    if global { args = args + encode_i8(1) } else { args = args + encode_i8(0) }
+    payload := build_method_payload(CLASS_BASIC, 10, args)
+    c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        >> errors.new("rabbitmq: invalid Basic.Qos-Ok response")
+    }
+    c_id := decode_i16(resp.payload + "", 0)
+    m_id := decode_i16(resp.payload + "", 2)
+    if c_id != CLASS_BASIC || m_id != 11 {
+        >> errors.new("rabbitmq: expected Basic.Qos-Ok")
+    }
+    << 0
+}
+
+pub fn (c $&Client) confirm_select() bool {
+    payload := build_method_payload(CLASS_CONFIRM, 10, encode_i8(0))
+    c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        >> errors.new("rabbitmq: invalid Confirm.Select-Ok response")
+    }
+    c_id := decode_i16(resp.payload + "", 0)
+    m_id := decode_i16(resp.payload + "", 2)
+    if c_id != CLASS_CONFIRM || m_id != 11 {
+        >> errors.new("rabbitmq: expected Confirm.Select-Ok")
+    }
+    << true
+}
+
+pub fn (c $&Client) publish_props(exchange_name string, routing_key string, message_body string, props PublishProperties, mandatory bool) int {
+    $pub_args := encode_i16(0) + encode_shortstr(exchange_name) + encode_shortstr(routing_key)
+    if mandatory { pub_args = pub_args + encode_i8(1) } else { pub_args = pub_args + encode_i8(0) }
+    pub_payload := build_method_payload(CLASS_BASIC, 40, pub_args)
+    c.send_frame(FRAME_METHOD, c.channel_id, pub_payload) >>>
+
+    $hdr_payload := encode_i16(CLASS_BASIC) + encode_i16(0) + encode_i64(message_body.len)
+    hdr_payload = hdr_payload + encode_basic_properties(&props)
+    c.send_frame(FRAME_HEADER, c.channel_id, hdr_payload) >>>
+
+    $off := 0
+    chunk_max := 131000
+    while off < message_body.len {
+        $end := off + chunk_max
+        if end > message_body.len { end = message_body.len }
+        part := message_body[off:end] + ""
+        c.send_frame(FRAME_BODY, c.channel_id, part) >>>
+        off = end
+    }
+    << 0
+}
+
+pub fn (c $&Client) wait_confirm() bool {
+    while true {
+        f := c.read_non_heartbeat_frame() >>>
+        if f.frame_type == FRAME_METHOD && f.payload.len >= 4 {
+            c_id := decode_i16(f.payload + "", 0)
+            m_id := decode_i16(f.payload + "", 2)
+            if c_id == CLASS_BASIC && m_id == 80 { << true }
+            if c_id == CLASS_BASIC && m_id == 120 { << false }
+            if c_id == CLASS_CHANNEL && m_id == 40 {
+                >> errors.new("rabbitmq: channel closed during confirm")
+            }
+        }
+    }
+    << false
+}
+
+fn (c $&Client) read_content_delivery(consumer_tag string, dtag int, redelivered bool, exchange string, rkey string, msg_count int) Delivery {
+    hdr_frame := c.read_non_heartbeat_frame() >>>
+    if hdr_frame.frame_type != FRAME_HEADER || hdr_frame.payload.len < 14 {
+        >> errors.new("rabbitmq: expected content header frame")
+    }
+    body_size := decode_i64(hdr_frame.payload + "", 4)
+    props := decode_basic_properties(&hdr_frame.payload, 12)
+    $total_body := ""
+    while total_body.len < body_size {
+        bf := c.read_non_heartbeat_frame() >>>
+        if bf.frame_type != FRAME_BODY {
+            >> errors.new("rabbitmq: expected content body frame")
+        }
+        total_body = total_body + bf.payload
+    }
+    << Delivery{
+        found: true,
+        consumer_tag: consumer_tag,
+        delivery_tag: dtag,
+        redelivered: redelivered,
+        exchange: exchange,
+        routing_key: rkey,
+        message_count: msg_count,
+        body: total_body,
+        content_type: props.content_type,
+        correlation_id: props.correlation_id,
+        reply_to: props.reply_to,
+        message_id: props.message_id + "",
+        delivery_mode: props.delivery_mode,
+        headers: clone_str_map(&props.headers)
+    }
+}
+
+pub fn (c $&Client) get_delivery(queue_name string, auto_ack bool) Delivery {
+    $get_args := encode_i16(0) + encode_shortstr(queue_name)
+    if auto_ack { get_args = get_args + encode_i8(1) } else { get_args = get_args + encode_i8(0) }
+    get_payload := build_method_payload(CLASS_BASIC, 70, get_args)
+    c.send_frame(FRAME_METHOD, c.channel_id, get_payload) >>>
+
+    m_frame := c.read_non_heartbeat_frame() >>>
+    if m_frame.frame_type != FRAME_METHOD || m_frame.payload.len < 4 {
+        >> errors.new("rabbitmq: invalid Basic.Get response")
+    }
+    c_id := decode_i16(m_frame.payload + "", 0)
+    m_id := decode_i16(m_frame.payload + "", 2)
+    if c_id == CLASS_BASIC && m_id == 72 { << empty_delivery() }
+    if c_id != CLASS_BASIC || m_id != 71 || m_frame.payload.len < 13 {
+        >> errors.new("rabbitmq: unexpected Basic.Get response class=" + str(c_id) + " method=" + str(m_id))
+    }
+    dtag := decode_i64(m_frame.payload + "", 4)
+    redel := (m_frame.payload[12] & 255) != 0
+    ex_res := decode_shortstr(&m_frame.payload, 13)
+    rk_res := decode_shortstr(&m_frame.payload, ex_res.next)
+    $mcnt := 0
+    if rk_res.next + 4 <= m_frame.payload.len {
+        mcnt = decode_i32(m_frame.payload + "", rk_res.next)
+    }
+    << c.read_content_delivery("", dtag, redel, ex_res.val, rk_res.val, mcnt) >>>
+}
+
+pub fn (c $&Client) basic_consume(queue_name string, consumer_tag string, no_ack bool) string {
+    $args := encode_i16(0) + encode_shortstr(queue_name) + encode_shortstr(consumer_tag)
+    $flags := 0
+    if no_ack { flags = flags | 2 }
+    args = args + encode_i8(flags) + encode_empty_table()
+    payload := build_method_payload(CLASS_BASIC, 20, args)
+    c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 5 {
+        >> errors.new("rabbitmq: invalid Basic.Consume-Ok response")
+    }
+    c_id := decode_i16(resp.payload + "", 0)
+    m_id := decode_i16(resp.payload + "", 2)
+    if c_id != CLASS_BASIC || m_id != 21 {
+        >> errors.new("rabbitmq: expected Basic.Consume-Ok")
+    }
+    tag_res := decode_shortstr(&resp.payload, 4)
+    << tag_res.val
+}
+
+pub fn (c $&Client) basic_cancel(consumer_tag string) int {
+    args := encode_shortstr(consumer_tag) + encode_i8(0)
+    payload := build_method_payload(CLASS_BASIC, 30, args)
+    c.send_frame(FRAME_METHOD, c.channel_id, payload) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        >> errors.new("rabbitmq: invalid Basic.Cancel-Ok response")
+    }
+    c_id := decode_i16(resp.payload + "", 0)
+    m_id := decode_i16(resp.payload + "", 2)
+    if c_id != CLASS_BASIC || m_id != 31 {
+        >> errors.new("rabbitmq: expected Basic.Cancel-Ok")
+    }
+    << 0
+}
+
+pub fn (c $&Client) next_delivery() Delivery {
+    while true {
+        f := c.read_non_heartbeat_frame() >>>
+        if f.frame_type == FRAME_METHOD && f.payload.len >= 4 {
+            c_id := decode_i16(f.payload + "", 0)
+            m_id := decode_i16(f.payload + "", 2)
+            if c_id == CLASS_BASIC && m_id == 60 {
+                ctag_res := decode_shortstr(&f.payload, 4)
+                $pos := ctag_res.next
+                if pos + 9 > f.payload.len { >> errors.new("rabbitmq: malformed Basic.Deliver") }
+                dtag := decode_i64(f.payload + "", pos)
+                pos = pos + 8
+                redel := (f.payload[pos] & 255) != 0
+                pos = pos + 1
+                ex_res := decode_shortstr(&f.payload, pos)
+                rk_res := decode_shortstr(&f.payload, ex_res.next)
+                << c.read_content_delivery(ctag_res.val, dtag, redel, ex_res.val, rk_res.val, 0) >>>
+            }
+            if c_id == CLASS_CHANNEL && m_id == 40 {
+                >> errors.new("rabbitmq: channel closed while awaiting delivery")
+            }
+        }
+    }
+    << empty_delivery()
+}
+
+pub fn (c $&Client) basic_ack(delivery_tag int, multiple bool) int {
+    $args := encode_i64(delivery_tag)
+    if multiple { args = args + encode_i8(1) } else { args = args + encode_i8(0) }
+    << c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_BASIC, 80, args)) >>>
+}
+
+pub fn (c $&Client) basic_nack(delivery_tag int, multiple bool, requeue bool) int {
+    $flags := 0
+    if multiple { flags = flags | 1 }
+    if requeue { flags = flags | 2 }
+    args := encode_i64(delivery_tag) + encode_i8(flags)
+    << c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_BASIC, 120, args)) >>>
+}
+
+pub fn (c $&Client) basic_reject(delivery_tag int, requeue bool) int {
+    $args := encode_i64(delivery_tag)
+    if requeue { args = args + encode_i8(1) } else { args = args + encode_i8(0) }
+    << c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_BASIC, 90, args)) >>>
+}
+
+pub fn (c $&Client) unbind_queue(queue_name string, exchange_name string, routing_key string) int {
+    args := encode_i16(0) + encode_shortstr(queue_name) + encode_shortstr(exchange_name) + encode_shortstr(routing_key) + encode_empty_table()
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_QUEUE, 50, args)) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 { >> errors.new("rabbitmq: invalid Queue.Unbind-Ok") }
+    if decode_i16(resp.payload + "", 0) != CLASS_QUEUE || decode_i16(resp.payload + "", 2) != 51 {
+        >> errors.new("rabbitmq: expected Queue.Unbind-Ok")
+    }
+    << 0
+}
+
+pub fn (c $&Client) purge_queue(queue_name string) int {
+    args := encode_i16(0) + encode_shortstr(queue_name) + encode_i8(0)
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_QUEUE, 30, args)) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 8 { >> errors.new("rabbitmq: invalid Queue.Purge-Ok") }
+    if decode_i16(resp.payload + "", 0) != CLASS_QUEUE || decode_i16(resp.payload + "", 2) != 31 {
+        >> errors.new("rabbitmq: expected Queue.Purge-Ok")
+    }
+    << decode_i32(resp.payload + "", 4)
+}
+
+pub fn (c $&Client) delete_queue(queue_name string, if_unused bool, if_empty bool) int {
+    $flags := 0
+    if if_unused { flags = flags | 1 }
+    if if_empty { flags = flags | 2 }
+    args := encode_i16(0) + encode_shortstr(queue_name) + encode_i8(flags)
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_QUEUE, 40, args)) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 8 { >> errors.new("rabbitmq: invalid Queue.Delete-Ok") }
+    if decode_i16(resp.payload + "", 0) != CLASS_QUEUE || decode_i16(resp.payload + "", 2) != 41 {
+        >> errors.new("rabbitmq: expected Queue.Delete-Ok")
+    }
+    << decode_i32(resp.payload + "", 4)
+}
+
+pub fn (c $&Client) delete_exchange(exchange_name string, if_unused bool) int {
+    $flags := 0
+    if if_unused { flags = flags | 1 }
+    args := encode_i16(0) + encode_shortstr(exchange_name) + encode_i8(flags)
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_EXCHANGE, 20, args)) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 { >> errors.new("rabbitmq: invalid Exchange.Delete-Ok") }
+    if decode_i16(resp.payload + "", 0) != CLASS_EXCHANGE || decode_i16(resp.payload + "", 2) != 21 {
+        >> errors.new("rabbitmq: expected Exchange.Delete-Ok")
+    }
+    << 0
 }

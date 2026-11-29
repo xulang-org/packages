@@ -42,14 +42,30 @@ fn synth_ascii_lower_byte(ch int) int {
 fn synth_tokens(s &string) []string {
     $out := []string{}
     $cur := ""
-    for i in 0:s.len {
-        ch := synth_ascii_lower_byte((*s)[i] & 255)
-        is_alnum := (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
-        if is_alnum {
-            cur.push_str(string_from_byte(ch))
-        } else if cur.len > 0 {
-            out.push(cur)
-            cur = ""
+    $i := 0
+    while i < s.len {
+        b0 := (*s)[i] & 255
+        if b0 < 128 {
+            ch := synth_ascii_lower_byte(b0)
+            is_alnum := (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+            if is_alnum {
+                cur.push_str(string_from_byte(ch))
+            } else if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            i += 1
+        } else {
+            if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            $clen := 2
+            if b0 >= 240 { clen = 4 }
+            else if b0 >= 224 { clen = 3 }
+            if i + clen > s.len { clen = s.len - i }
+            out.push((*s)[i:(i + clen)])
+            i += clen
         }
     }
     if cur.len > 0 { out.push(cur) }
@@ -231,16 +247,14 @@ pub fn save_jsonl(path string, content &string) int {
 }
 
 pub fn dedup_exact(items &[]string) []string {
+    $seen := map[string]bool{}
     $out := []string{}
     for i in 0:items.len {
-        $seen := false
-        for j in 0:out.len {
-            if out[j] == items[i] {
-                seen = true
-                <-
-            }
+        s := items[i] + ""
+        if !seen.get_or(s, false) {
+            seen[s] = true
+            out.push(s)
         }
-        if !seen { out.push(items[i] + "") }
     }
     << out
 }
@@ -366,6 +380,78 @@ pub fn distill_dataset_openai(teacher &openai.Client, teacher_model string, prom
             output: strings.trim_space(&resp.content),
             system: system_prompt + ""
         })
+    }
+    << out
+}
+
+fn parse_sft_examples_from_raw(raw_content &string, system_hint string) []SftExample {
+    raw := strip_code_fences(raw_content)
+    doc := json.parse(&raw)
+    if !doc.ok() {
+        >> errors.new("synth: invalid JSON response from SFT generator")
+    }
+    $arr := doc.root()
+    if doc.is_dict(arr) && doc.has(arr, "examples") {
+        arr = doc.get(arr, "examples") >>>
+    }
+    if !doc.is_list(arr) {
+        >> errors.new("synth: expected JSON array of SftExample")
+    }
+    $out := []SftExample{}
+    cnt := doc.count(arr)
+    for i in 0:cnt {
+        item := doc.at(arr, i) >>>
+        if !doc.is_dict(item) { -> }
+        out.push(SftExample{
+            instruction: synth_json_str_or(&doc, item, "instruction", ""),
+            input: synth_json_str_or(&doc, item, "input", ""),
+            output: synth_json_str_or(&doc, item, "output", ""),
+            system: synth_json_str_or(&doc, item, "system", system_hint + "")
+        })
+    }
+    << out
+}
+
+pub fn generate_sft_with(gen fn(&string) string, topic string, count int, system_prompt string) []SftExample {
+    $n := count
+    if n <= 0 { n = 3 }
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples as a JSON array with keys instruction, input, output."
+    if system_prompt.len > 0 {
+        usr = usr + "\nTarget system persona: " + system_prompt
+    }
+    raw := gen(&usr)
+    << parse_sft_examples_from_raw(&raw, system_prompt) >>>
+}
+
+pub fn generate_dpo_with(gen_chosen fn(&string) string, gen_rejected fn(&string) string, prompt string) DpoPair {
+    c := gen_chosen(&prompt)
+    r := gen_rejected(&prompt)
+    << DpoPair{
+        prompt: prompt + "",
+        chosen: strings.trim_space(&c),
+        rejected: strings.trim_space(&r)
+    }
+}
+
+pub fn generate_rlvr_with(gen fn(&string, int) string, verify fn(&string, &string) bool,
+                          tasks &[]RlvrTask, max_attempts int) []SftExample {
+    $attempts := max_attempts
+    if attempts <= 0 { attempts = 1 }
+    $out := []SftExample{}
+    for ti in 0:tasks.len {
+        t := &tasks[ti]
+        for a in 0:attempts {
+            cand := gen(&t.prompt, a)
+            if verify(&cand, &t.expected) {
+                out.push(SftExample{
+                    instruction: t.prompt + "",
+                    input: "",
+                    output: strings.trim_space(&cand),
+                    system: ""
+                })
+                <-
+            }
+        }
     }
     << out
 }

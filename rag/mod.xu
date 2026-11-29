@@ -32,6 +32,22 @@ pub struct SearchHit {
 pub struct MemoryStore {
     pub dim int
     pub chunks []Chunk
+    flat_vecs []f32
+    bm25_doc_lens []int
+    bm25_doc_tfs []map[string]int
+    bm25_df map[string]int
+    bm25_total_len int
+    bm25_dirty bool
+}
+
+pub struct MetaFilter {
+    pub key string
+    pub op string
+    pub value string
+}
+
+pub fn meta_filter(key string, op string, value string) MetaFilter {
+    << MetaFilter{key: key, op: op, value: value}
 }
 
 pub struct ParentChildDoc {
@@ -40,7 +56,26 @@ pub struct ParentChildDoc {
 }
 
 pub fn new_store(dim int) MemoryStore {
-    << MemoryStore{dim: dim, chunks: []Chunk{}}
+    << MemoryStore{
+        dim: dim,
+        chunks: []Chunk{},
+        flat_vecs: []f32{},
+        bm25_doc_lens: []int{},
+        bm25_doc_tfs: []map[string]int{},
+        bm25_df: map[string]int{},
+        bm25_total_len: 0,
+        bm25_dirty: true
+    }
+}
+
+fn utf8_floor(s &string, idx int) int {
+    $k := idx
+    if k < 0 { << 0 }
+    if k > s.len { k = s.len }
+    while k > 0 && k < s.len && (((*s)[k] & 255) & 192) == 128 {
+        k -= 1
+    }
+    << k
 }
 
 pub fn (s &MemoryStore) len() int {
@@ -56,14 +91,16 @@ pub fn chunk_text(text string, chunk_size int, overlap int) []string {
     if ov < 0 { ov = 0 }
     if ov >= cs { ov = cs - 1 }
     if ov < 0 { ov = 0 }
-    step := cs - ov
     $pos := 0
     while pos < text.len {
-        $end := pos + cs
+        $end := utf8_floor(&text, pos + cs)
+        if end <= pos { end = pos + 1 }
         if end > text.len { end = text.len }
         out.push(text[pos:end])
         if end >= text.len { <- }
-        pos += step
+        $next_pos := utf8_floor(&text, end - ov)
+        if next_pos <= pos { next_pos = end }
+        pos = next_pos
     }
     << out
 }
@@ -85,6 +122,23 @@ fn find_last_sep(text &string, start int, end int, sep string) int {
     << -1
 }
 
+fn find_last_sep_start(text &string, start int, end int, sep string) int {
+    if sep.len == 0 || end - start < sep.len { << -1 }
+    $i := end - sep.len
+    while i >= start {
+        $ok := true
+        for j in 0:sep.len {
+            if ((*text)[i + j] & 255) != (sep[j] & 255) {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i }
+        i -= 1
+    }
+    << -1
+}
+
 pub fn chunk_recursive(text string, max_chars int, overlap int) []string {
     $out := []string{}
     if text.len == 0 { << out }
@@ -101,15 +155,17 @@ pub fn chunk_recursive(text string, max_chars int, overlap int) []string {
             if piece.len > 0 { out.push(piece) }
             <-
         }
-        limit := pos + mc
+        limit := utf8_floor(&text, pos + mc)
         $cut := find_last_sep(&text, pos + 1, limit, "\n\n")
         if cut < 0 { cut = find_last_sep(&text, pos + 1, limit, "\n") }
         if cut < 0 { cut = find_last_sep(&text, pos + 1, limit, ". ") }
         if cut < 0 { cut = find_last_sep(&text, pos + 1, limit, " ") }
         if cut <= pos { cut = limit }
+        if cut <= pos { cut = pos + 1 }
+        cut = utf8_floor(&text, cut)
         piece := strings.trim_space(&text[pos:cut])
         if piece.len > 0 { out.push(piece) }
-        $next_pos := cut - ov
+        $next_pos := utf8_floor(&text, cut - ov)
         if next_pos <= pos { next_pos = cut }
         pos = next_pos
     }
@@ -136,6 +192,56 @@ fn copy_chunk(c &Chunk) Chunk {
     }
 }
 
+pub fn (s $&MemoryStore) rebuild_indices() {
+    s.flat_vecs = []f32{}
+    s.bm25_doc_lens = []int{}
+    s.bm25_doc_tfs = []map[string]int{}
+    s.bm25_df = map[string]int{}
+    s.bm25_total_len = 0
+    if s.dim > 0 {
+        s.flat_vecs.reserve(s.chunks.len * s.dim)
+    }
+    s.bm25_doc_lens.reserve(s.chunks.len)
+    for i in 0:s.chunks.len {
+        c := &s.chunks[i]
+        if s.dim > 0 && c.embedding.len == s.dim {
+            for j in 0:s.dim { s.flat_vecs.push(c.embedding[j]) }
+        }
+        terms := tokenize_terms(&c.text)
+        s.bm25_doc_lens.push(terms.len)
+        s.bm25_total_len += terms.len
+        $tf := map[string]int{}
+        $d_seen := map[string]bool{}
+        for j in 0:terms.len {
+            t := terms[j]
+            tf[t] = tf.get_or(t, 0) + 1
+            if !d_seen.get_or(t, false) {
+                d_seen[t] = true
+                s.bm25_df[t] = s.bm25_df.get_or(t, 0) + 1
+            }
+        }
+        s.bm25_doc_tfs.push(~tf)
+    }
+    s.bm25_dirty = false
+}
+
+fn append_bm25_doc(s $&MemoryStore, text &string) {
+    terms := tokenize_terms(text)
+    s.bm25_doc_lens.push(terms.len)
+    s.bm25_total_len += terms.len
+    $tf := map[string]int{}
+    $d_seen := map[string]bool{}
+    for j in 0:terms.len {
+        t := terms[j]
+        tf[t] = tf.get_or(t, 0) + 1
+        if !d_seen.get_or(t, false) {
+            d_seen[t] = true
+            s.bm25_df[t] = s.bm25_df.get_or(t, 0) + 1
+        }
+    }
+    s.bm25_doc_tfs.push(~tf)
+}
+
 pub fn (s $&MemoryStore) add_chunk(id string, doc_id string, text string, source string,
                                    metadata_json string, embedding &[]f64) int {
     if s.dim <= 0 {
@@ -147,10 +253,13 @@ pub fn (s $&MemoryStore) add_chunk(id string, doc_id string, text string, source
     $vec := []f32{}
     vec.reserve(s.dim)
     for i in 0:s.dim {
-        vec.push(f32(embedding[i]))
+        fv := f32(embedding[i])
+        vec.push(fv)
+        s.flat_vecs.push(fv)
     }
     $meta := metadata_json + ""
     if meta.len == 0 { meta = "{}" }
+    txt_copy := text + ""
     s.chunks.push(Chunk{
         id: id,
         doc_id: doc_id,
@@ -159,20 +268,166 @@ pub fn (s $&MemoryStore) add_chunk(id string, doc_id string, text string, source
         metadata_json: meta,
         embedding: ~vec
     })
+    if s.bm25_dirty || s.bm25_doc_lens.len != s.chunks.len - 1 {
+        s.rebuild_indices()
+    } else {
+        append_bm25_doc(s, &txt_copy)
+    }
     << s.chunks.len - 1
 }
 
-pub fn (s &MemoryStore) search(query_emb &[]f64, top_k int, filter_doc_id string) []SearchHit {
+pub fn (s $&MemoryStore) upsert_chunk(id string, doc_id string, text string, source string,
+                                      metadata_json string, embedding &[]f64) int {
+    if s.dim <= 0 {
+        >> errors.new("rag: store dimension must be positive")
+    }
+    if embedding.len != s.dim {
+        >> errors.new("rag: embedding dimension mismatch")
+    }
+    $vec := []f32{}
+    vec.reserve(s.dim)
+    for i in 0:s.dim { vec.push(f32(embedding[i])) }
+    $meta := metadata_json + ""
+    if meta.len == 0 { meta = "{}" }
+    for i in 0:s.chunks.len {
+        if s.chunks[i].id == id {
+            s.chunks[i].doc_id = doc_id
+            s.chunks[i].text = text
+            s.chunks[i].source = source
+            s.chunks[i].metadata_json = meta
+            s.chunks[i].embedding = ~vec
+            s.rebuild_indices()
+            << i
+        }
+    }
+    << s.add_chunk(id, doc_id, text, source, meta, embedding) >>>
+}
+
+fn meta_parse_f64_or(s &string, ok $&bool) f64 {
+    *ok = true
+    << strconv.parse_float(s) >>> (_) {
+        *ok = false
+        << 0.0
+    }
+}
+
+fn rag_node_str_or(doc &json.Doc, n int, def string) string {
+    << doc.as_string(n) >>> (_) { << def }
+}
+
+fn rag_node_f64_or(doc &json.Doc, n int, def f64) f64 {
+    << doc.as_f64(n) >>> (_) { << def }
+}
+
+fn rag_node_bool_or(doc &json.Doc, n int, def bool) bool {
+    << doc.as_bool(n) >>> (_) { << def }
+}
+
+fn chunk_matches_filters(c &Chunk, filters &[]MetaFilter) bool {
+    if filters.len == 0 { << true }
+    doc := json.parse(&c.metadata_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    root := doc.root()
+    for fi in 0:filters.len {
+        flt := &filters[fi]
+        $has_key := doc.has(root, flt.key + "")
+        if flt.op == "ne" {
+            if !has_key { -> }
+        } else if !has_key {
+            << false
+        }
+        node := rag_doc_get_or(&doc, root, flt.key + "")
+        if node < 0 {
+            if flt.op == "ne" { -> }
+            << false
+        }
+        $val_str := ""
+        $val_num := 0.0
+        $is_num := false
+        if doc.is_string(node) {
+            val_str = rag_node_str_or(&doc, node, "")
+        } else if doc.is_number(node) {
+            val_num = rag_node_f64_or(&doc, node, 0.0)
+            is_num = true
+            val_str = json_encode_or(&doc, node, "")
+        } else if doc.is_bool(node) {
+            bv := rag_node_bool_or(&doc, node, false)
+            if bv { val_str = "true" } else { val_str = "false" }
+        } else {
+            val_str = json_encode_or(&doc, node, "")
+        }
+        if flt.op == "eq" {
+            if val_str != flt.value { << false }
+        } else if flt.op == "ne" {
+            if val_str == flt.value { << false }
+        } else if flt.op == "contains" {
+            if !strings.contains(&val_str, flt.value + "") { << false }
+        } else if flt.op == "in" {
+            allowed := strings.split(&flt.value, ",")
+            $hit := false
+            for ai in 0:allowed.len {
+                if strings.trim_space(&allowed[ai]) == val_str {
+                    hit = true
+                    <-
+                }
+            }
+            if !hit { << false }
+        } else if flt.op == "gt" || flt.op == "lt" || flt.op == "gte" || flt.op == "lte" {
+            $ok_t := false
+            target_num := meta_parse_f64_or(&flt.value, $&ok_t)
+            if !ok_t { << false }
+            if !is_num {
+                $ok_v := false
+                val_num = meta_parse_f64_or(&val_str, $&ok_v)
+                if !ok_v { << false }
+            }
+            if flt.op == "gt" && !(val_num > target_num) { << false }
+            if flt.op == "lt" && !(val_num < target_num) { << false }
+            if flt.op == "gte" && !(val_num >= target_num) { << false }
+            if flt.op == "lte" && !(val_num <= target_num) { << false }
+        } else {
+            if val_str != flt.value { << false }
+        }
+    }
+    << true
+}
+
+fn search_impl(s &MemoryStore, query_emb &[]f64, top_k int, filter_doc_id &string, filters &[]MetaFilter) []SearchHit {
     $hits := []SearchHit{}
     if s.dim <= 0 || top_k <= 0 || s.chunks.len == 0 { << hits }
     if query_emb.len != s.dim {
         >> errors.new("rag: query embedding dimension mismatch")
     }
+    $q_f32 := []f32{}
+    q_f32.reserve(s.dim)
+    for j in 0:s.dim {
+        q_f32.push(f32(query_emb[j]))
+    }
+    // Fast zero-copy path when unfiltered and flat_vecs is synchronized
+    if filter_doc_id.len == 0 && filters.len == 0 && s.flat_vecs.len == s.chunks.len * s.dim {
+        $k := top_k
+        if k > s.chunks.len { k = s.chunks.len }
+        $out_idx := []int{}
+        $out_scores := []f32{}
+        for _ in 0:k {
+            out_idx.push(0)
+            out_scores.push(f32(0))
+        }
+        picked := tensor.topk_cosine_f32(&q_f32, &s.flat_vecs, s.chunks.len, s.dim, k, $&out_idx, $&out_scores)
+        for r in 0:picked {
+            orig := out_idx[r]
+            if orig >= 0 && orig < s.chunks.len {
+                hits.push(SearchHit{chunk: copy_chunk(&s.chunks[orig]), score: f64(out_scores[r])})
+            }
+        }
+        << hits
+    }
     $matched := []int{}
     $corpus := []f32{}
     for i in 0:s.chunks.len {
         c := &s.chunks[i]
-        if filter_doc_id.len > 0 && c.doc_id != filter_doc_id { -> }
+        if filter_doc_id.len > 0 && c.doc_id != *filter_doc_id { -> }
+        if !chunk_matches_filters(c, filters) { -> }
         if c.embedding.len != s.dim { -> }
         matched.push(i)
         for j in 0:s.dim {
@@ -180,11 +435,6 @@ pub fn (s &MemoryStore) search(query_emb &[]f64, top_k int, filter_doc_id string
         }
     }
     if matched.len == 0 { << hits }
-    $q_f32 := []f32{}
-    q_f32.reserve(s.dim)
-    for j in 0:s.dim {
-        q_f32.push(f32(query_emb[j]))
-    }
     $k := top_k
     if k > matched.len { k = matched.len }
     $out_idx := []int{}
@@ -205,6 +455,15 @@ pub fn (s &MemoryStore) search(query_emb &[]f64, top_k int, filter_doc_id string
         }
     }
     << hits
+}
+
+pub fn (s &MemoryStore) search(query_emb &[]f64, top_k int, filter_doc_id string) []SearchHit {
+    no_filters := []MetaFilter{}
+    << search_impl(s, query_emb, top_k, &filter_doc_id, &no_filters) >>>
+}
+
+pub fn (s &MemoryStore) search_by_filters(query_emb &[]f64, top_k int, filters &[]MetaFilter) []SearchHit {
+    << search_impl(s, query_emb, top_k, &"", filters) >>>
 }
 
 fn fmt_f32_or(v f32) string {
@@ -437,62 +696,65 @@ pub fn chunk_markdown(doc_id string, source string, markdown string, max_chars i
     << out
 }
 
-fn is_term_byte(b int) bool {
-    << (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b >= 128
+fn is_ascii_term_byte(b int) bool {
+    << (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
 }
 
 fn tokenize_terms(text &string) []string {
     $out := []string{}
     $cur := ""
-    for i in 0:text.len {
-        $b := (*text)[i]
-        if is_term_byte(b) {
-            if b >= 65 && b <= 90 { b += 32 }
-            cur.push_str(string_from_byte(b))
-        } else if cur.len > 0 {
-            out.push(cur)
-            cur = ""
+    $prev_cjk := ""
+    $i := 0
+    while i < text.len {
+        $b := (*text)[i] & 255
+        if b < 128 {
+            if is_ascii_term_byte(b) {
+                if b >= 65 && b <= 90 { b += 32 }
+                cur.push_str(string_from_byte(b))
+            } else {
+                if cur.len > 0 {
+                    out.push(cur)
+                    cur = ""
+                }
+                if b != 32 && b != 9 && b != 10 && b != 13 {
+                    prev_cjk = ""
+                }
+            }
+            i += 1
+        } else {
+            if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            $clen := 2
+            if b >= 240 { clen = 4 }
+            else if b >= 224 { clen = 3 }
+            if i + clen > text.len { clen = text.len - i }
+            ch_str := (*text)[i:(i + clen)]
+            is_cjk_punct := ch_str == "。" || ch_str == "，" || ch_str == "、" || ch_str == "；" ||
+                            ch_str == "：" || ch_str == "？" || ch_str == "！" || ch_str == "（" ||
+                            ch_str == "）" || ch_str == "《" || ch_str == "》" || ch_str == "　"
+            if is_cjk_punct {
+                prev_cjk = ""
+            } else {
+                out.push(ch_str + "")
+                if prev_cjk.len > 0 {
+                    out.push(prev_cjk + ch_str)
+                }
+                prev_cjk = ch_str
+            }
+            i += clen
         }
     }
     if cur.len > 0 { out.push(cur) }
     << out
 }
 
-fn bm25_scored_indices_filtered(s &MemoryStore, query &string, filter_doc_id &string,
-                                 out_idx $&[]int, out_scores $&[]f64) {
+fn bm25_scored_from_stats(s &MemoryStore, q_terms &[]string, filter_doc_id &string, filters &[]MetaFilter,
+                          doc_lens &[]int, doc_tfs &[]map[string]int, df &map[string]int, total_len int,
+                          out_idx $&[]int, out_scores $&[]f64) {
     n_docs := s.chunks.len
-    if n_docs == 0 { << }
-    q_terms_raw := tokenize_terms(query)
-    if q_terms_raw.len == 0 { << }
-    $q_terms := []string{}
-    $q_seen := map[string]bool{}
-    for i in 0:q_terms_raw.len {
-        qt := q_terms_raw[i]
-        if !q_seen.get_or(qt, false) {
-            q_seen[qt] = true
-            q_terms.push(qt)
-        }
-    }
-    $doc_lens := []int{}
-    $doc_tfs := []map[string]int{}
-    $df := map[string]int{}
-    $total_len := 0
-    for i in 0:n_docs {
-        terms := tokenize_terms(&s.chunks[i].text)
-        doc_lens.push(terms.len)
-        total_len += terms.len
-        $tf := map[string]int{}
-        $d_seen := map[string]bool{}
-        for j in 0:terms.len {
-            t := terms[j]
-            tf[t] = tf.get_or(t, 0) + 1
-            if !d_seen.get_or(t, false) {
-                d_seen[t] = true
-                df[t] = df.get_or(t, 0) + 1
-            }
-        }
-        doc_tfs.push(~tf)
-    }
+    if n_docs == 0 || doc_lens.len != n_docs { << }
     avgdl := f64(total_len) / f64(n_docs)
     if avgdl <= 0.0 { << }
     k1 := 1.5
@@ -500,7 +762,9 @@ fn bm25_scored_indices_filtered(s &MemoryStore, query &string, filter_doc_id &st
     $raw_idx := []int{}
     $raw_sc := []f32{}
     for i in 0:n_docs {
-        if filter_doc_id.len > 0 && s.chunks[i].doc_id != *filter_doc_id { -> }
+        c := &s.chunks[i]
+        if filter_doc_id.len > 0 && c.doc_id != *filter_doc_id { -> }
+        if !chunk_matches_filters(c, filters) { -> }
         $score := 0.0
         dl := f64(doc_lens[i])
         tf_map := &doc_tfs[i]
@@ -532,6 +796,58 @@ fn bm25_scored_indices_filtered(s &MemoryStore, query &string, filter_doc_id &st
         out_idx.push(raw_idx[ri])
         out_scores.push(f64(t_val[r]))
     }
+}
+
+fn bm25_scored_indices_ex(s &MemoryStore, query &string, filter_doc_id &string, filters &[]MetaFilter,
+                          out_idx $&[]int, out_scores $&[]f64) {
+    n_docs := s.chunks.len
+    if n_docs == 0 { << }
+    q_terms_raw := tokenize_terms(query)
+    if q_terms_raw.len == 0 { << }
+    $q_terms := []string{}
+    $q_seen := map[string]bool{}
+    for i in 0:q_terms_raw.len {
+        qt := q_terms_raw[i]
+        if !q_seen.get_or(qt, false) {
+            q_seen[qt] = true
+            q_terms.push(qt)
+        }
+    }
+    if !s.bm25_dirty && s.bm25_doc_lens.len == n_docs {
+        bm25_scored_from_stats(s, &q_terms, filter_doc_id, filters,
+                               &s.bm25_doc_lens, &s.bm25_doc_tfs, &s.bm25_df, s.bm25_total_len,
+                               out_idx, out_scores)
+        <<
+    }
+    $doc_lens := []int{}
+    $doc_tfs := []map[string]int{}
+    $df := map[string]int{}
+    $total_len := 0
+    for i in 0:n_docs {
+        terms := tokenize_terms(&s.chunks[i].text)
+        doc_lens.push(terms.len)
+        total_len += terms.len
+        $tf := map[string]int{}
+        $d_seen := map[string]bool{}
+        for j in 0:terms.len {
+            t := terms[j]
+            tf[t] = tf.get_or(t, 0) + 1
+            if !d_seen.get_or(t, false) {
+                d_seen[t] = true
+                df[t] = df.get_or(t, 0) + 1
+            }
+        }
+        doc_tfs.push(~tf)
+    }
+    bm25_scored_from_stats(s, &q_terms, filter_doc_id, filters,
+                           &doc_lens, &doc_tfs, &df, total_len,
+                           out_idx, out_scores)
+}
+
+fn bm25_scored_indices_filtered(s &MemoryStore, query &string, filter_doc_id &string,
+                                 out_idx $&[]int, out_scores $&[]f64) {
+    no_filters := []MetaFilter{}
+    bm25_scored_indices_ex(s, query, filter_doc_id, &no_filters, out_idx, out_scores)
 }
 
 pub fn (s &MemoryStore) search_bm25_filtered(query string, top_k int, filter_doc_id string) []SearchHit {
@@ -598,6 +914,81 @@ pub fn (s &MemoryStore) search_hybrid_filtered(query string, query_emb &[]f64, t
     $b_idx := []int{}
     $b_sc := []f64{}
     bm25_scored_indices_filtered(s, &query, &filter_doc_id, $&b_idx, $&b_sc)
+    for rank in 0:b_idx.len {
+        orig := b_idx[rank]
+        fused[orig] += f32(1.0 / f64(rk + rank + 1))
+    }
+
+    $raw_idx := []int{}
+    $raw_sc := []f32{}
+    for i in 0:n_docs {
+        if f64(fused[i]) > 0.0 {
+            raw_idx.push(i)
+            raw_sc.push(fused[i])
+        }
+    }
+    if raw_idx.len == 0 { << hits }
+    $lim := top_k
+    if lim > raw_idx.len { lim = raw_idx.len }
+    $t_idx := []int{}
+    $t_val := []f32{}
+    for _ in 0:lim {
+        t_idx.push(0)
+        t_val.push(f32(0))
+    }
+    picked := tensor.topk_f32(&raw_sc, raw_sc.len, lim, $&t_idx, $&t_val)
+    for r in 0:picked {
+        ri := t_idx[r]
+        orig := raw_idx[ri]
+        hits.push(SearchHit{chunk: copy_chunk(&s.chunks[orig]), score: f64(t_val[r])})
+    }
+    << hits
+}
+
+pub fn (s &MemoryStore) search_hybrid_by_filters(query string, query_emb &[]f64, top_k int,
+                                                 rrf_k int, filters &[]MetaFilter) []SearchHit {
+    $hits := []SearchHit{}
+    n_docs := s.chunks.len
+    if top_k <= 0 || n_docs == 0 { << hits }
+    $rk := rrf_k
+    if rk <= 0 { rk = 60 }
+    $fused := []f32{}
+    for _ in 0:n_docs { fused.push(f32(0.0)) }
+
+    if s.dim > 0 && query_emb.len == s.dim {
+        $matched := []int{}
+        $corpus := []f32{}
+        for i in 0:n_docs {
+            c := &s.chunks[i]
+            if !chunk_matches_filters(c, filters) { -> }
+            if c.embedding.len != s.dim { -> }
+            matched.push(i)
+            for j in 0:s.dim { corpus.push(c.embedding[j]) }
+        }
+        if matched.len > 0 {
+            $q_f32 := []f32{}
+            q_f32.reserve(s.dim)
+            for j in 0:s.dim { q_f32.push(f32(query_emb[j])) }
+            $d_idx := []int{}
+            $d_sc := []f32{}
+            for _ in 0:matched.len {
+                d_idx.push(0)
+                d_sc.push(f32(0))
+            }
+            picked := tensor.topk_cosine_f32(&q_f32, &corpus, matched.len, s.dim, matched.len, $&d_idx, $&d_sc)
+            for rank in 0:picked {
+                mi := d_idx[rank]
+                if mi >= 0 && mi < matched.len {
+                    orig := matched[mi]
+                    fused[orig] += f32(1.0 / f64(rk + rank + 1))
+                }
+            }
+        }
+    }
+
+    $b_idx := []int{}
+    $b_sc := []f64{}
+    bm25_scored_indices_ex(s, &query, &"", filters, $&b_idx, $&b_sc)
     for rank in 0:b_idx.len {
         orig := b_idx[rank]
         fused[orig] += f32(1.0 / f64(rk + rank + 1))
@@ -1194,20 +1585,22 @@ pub fn chunk_code(code string, max_chars int, overlap int) []string {
             if piece.len > 0 { out.push(piece) }
             <-
         }
-        limit := pos + mc
-        $cut := find_last_sep(&code, pos + 1, limit, "\npub fn ")
-        if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\nfn ") }
-        if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\npub struct ") }
-        if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\nstruct ") }
-        if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\ndef ") }
-        if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\nclass ") }
-        if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\nfunc ") }
+        limit := utf8_floor(&code, pos + mc)
+        $cut := find_last_sep_start(&code, pos + 1, limit, "\npub fn ")
+        if cut < 0 { cut = find_last_sep_start(&code, pos + 1, limit, "\nfn ") }
+        if cut < 0 { cut = find_last_sep_start(&code, pos + 1, limit, "\npub struct ") }
+        if cut < 0 { cut = find_last_sep_start(&code, pos + 1, limit, "\nstruct ") }
+        if cut < 0 { cut = find_last_sep_start(&code, pos + 1, limit, "\ndef ") }
+        if cut < 0 { cut = find_last_sep_start(&code, pos + 1, limit, "\nclass ") }
+        if cut < 0 { cut = find_last_sep_start(&code, pos + 1, limit, "\nfunc ") }
         if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\n\n") }
         if cut < 0 { cut = find_last_sep(&code, pos + 1, limit, "\n") }
         if cut <= pos { cut = limit }
+        if cut <= pos { cut = pos + 1 }
+        cut = utf8_floor(&code, cut)
         piece := strings.trim_space(&code[pos:cut])
         if piece.len > 0 { out.push(piece) }
-        $next_pos := cut - ov
+        $next_pos := utf8_floor(&code, cut - ov)
         if next_pos <= pos { next_pos = cut }
         pos = next_pos
     }
@@ -1805,28 +2198,9 @@ pub fn (s $&SqliteVectorStore) upsert_chunk(c &Chunk) int {
     args := [driver.NamedValue{name: "", ordinal: 1, value: c.id + ""}, driver.NamedValue{name: "", ordinal: 2, value: c.doc_id + ""}, driver.NamedValue{name: "", ordinal: 3, value: c.text + ""}, driver.NamedValue{name: "", ordinal: 4, value: c.source + ""}, driver.NamedValue{name: "", ordinal: 5, value: meta + ""}, driver.NamedValue{name: "", ordinal: 6, value: vec_lit}]
     res := s.conn.exec(sql_txt, args)
     if res.err.len > 0 { >> errors.new("rag sqlite upsert failed: " + res.err) }
-    $replaced := false
-    for i in 0:s.cache.chunks.len {
-        if s.cache.chunks[i].id == c.id {
-            s.cache.chunks[i].doc_id = c.doc_id + ""
-            s.cache.chunks[i].text = c.text + ""
-            s.cache.chunks[i].source = c.source + ""
-            s.cache.chunks[i].metadata_json = meta + ""
-            s.cache.chunks[i].embedding = copy_embedding(&c.embedding)
-            replaced = true
-            <-
-        }
-    }
-    if !replaced {
-        s.cache.chunks.push(Chunk{
-            id: c.id + "",
-            doc_id: c.doc_id + "",
-            text: c.text + "",
-            source: c.source + "",
-            metadata_json: meta + "",
-            embedding: copy_embedding(&c.embedding)
-        })
-    }
+    vec_f64 := f32_to_f64_vec(&c.embedding)
+    mc := $&s.cache
+    _ := mc.upsert_chunk(c.id + "", c.doc_id + "", c.text + "", c.source + "", meta + "", &vec_f64) >>>
     << res.rows_affected
 }
 
@@ -1861,6 +2235,8 @@ pub fn (s $&SqliteVectorStore) delete_doc(doc_id string) int {
         }
     }
     s.cache.chunks = ~kept
+    mc := $&s.cache
+    mc.rebuild_indices()
     << res.rows_affected
 }
 

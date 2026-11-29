@@ -1,27 +1,124 @@
 @"github.com/xulang-org/packages/mysql"
 
+#crypto/rsa
+#crypto/rsa/oaep
 #crypto/sha1
+#crypto/sha256
+#encoding/asn1
 #encoding/hex
+#encoding/pem
+#errors
+#math/big
 #strings
+
+fn xor_bytes(a &string, b &string) string {
+    $out := ""
+    $i := 0
+    while i < a.len && i < b.len {
+        out.push_byte(((*a)[i] & 255) ^ ((*b)[i] & 255))
+        i += 1
+    }
+    << out
+}
 
 fn native_token(password string, scramble string) string {
     if password.len == 0 { << "" }
     a := hex.decode_string(sha1.sum(password)) >>> (err) { << "" }
     b := hex.decode_string(sha1.sum(strings.clone(&a))) >>> (err) { << "" }
     c := hex.decode_string(sha1.sum(scramble + b)) >>> (err) { << "" }
-    $out := ""
-    $i := 0
-    while i < a.len && i < c.len {
-        out.push_byte((a[i] & 255) ^ (c[i] & 255))
-        i += 1
+    << xor_bytes(&a, &c)
+}
+
+fn sha256_token(password string, scramble string) string {
+    if password.len == 0 { << "" }
+    s1 := sha256.sum256_bytes(password + "")
+    s2 := sha256.sum256_bytes(s1 + "")
+    s3 := sha256.sum256_bytes(s2 + scramble)
+    << xor_bytes(&s1, &s3)
+}
+
+fn parse_rsa_public_key_pem(pem_data &string) rsa.PublicKey {
+    blk := pem.decode(pem_data) >>>
+    outer := asn1.unmarshal(&blk.bytes) >>>
+    if outer.tag != asn1.TAG_SEQUENCE { >> errors.new("mysql: invalid RSA public key SEQUENCE") }
+    $d := asn1.new_decoder(&outer.bytes)
+    first := d.next() >>>
+    if blk.typ == "RSA PUBLIC KEY" || first.tag == asn1.TAG_INTEGER {
+        e_val := d.next() >>>
+        e := e_val.as_int() >>>
+        $n := big.new_int(0)
+        n.set_bytes(first.bytes)
+        << rsa.PublicKey{n: n, e: e}
     }
-    << out
+    bs := d.next() >>>
+    bits := bs.as_bit_string() >>>
+    inner := asn1.unmarshal(&bits) >>>
+    if inner.tag != asn1.TAG_SEQUENCE { >> errors.new("mysql: invalid SPKI RSA key") }
+    $id := asn1.new_decoder(&inner.bytes)
+    n_val := id.next() >>>
+    e_val := id.next() >>>
+    e := e_val.as_int() >>>
+    $n := big.new_int(0)
+    n.set_bytes(n_val.bytes)
+    << rsa.PublicKey{n: n, e: e}
+}
+
+fn encrypt_caching_sha2_rsa(password string, scramble string, pub_pem &string) string {
+    plain := password + string_from_byte(0)
+    $xored := ""
+    slen := scramble.len
+    if slen <= 0 {
+        xored = plain
+    } else {
+        safe_slen := slen | 1
+        $sdiv := slen
+        if sdiv <= 0 { sdiv = safe_slen }
+        for i in 0:plain.len {
+            $idx := 0
+            if sdiv > 0 { idx = i % sdiv }
+            xored.push_byte((plain[i] & 255) ^ (scramble[idx] & 255))
+        }
+    }
+    pk := parse_rsa_public_key_pem(pub_pem) >>>
+    << oaep.encrypt_oaep(&pk, rsa.SHA1, &xored, &"") >>>
 }
 
 fn trim_scramble(s string) string {
     $end := s.len
     while end > 0 && (s[end - 1] & 255) == 0 { end -= 1 }
     << s[0:end]
+}
+
+fn finish_caching_sha2_plain(fd int, cfg &Config, scramble string, p Packet) string {
+    if p.payload.len >= 2 && (p.payload[1] & 255) == 3 {
+        p3 := recv_packet(fd)
+        if p3.err.len > 0 { << p3.err }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 0 { << "" }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 255 { << err_text(p3.payload) }
+        << "mysql: unexpected packet after caching_sha2_password fast auth"
+    }
+    if p.payload.len >= 2 && (p.payload[1] & 255) == 4 {
+        e := send_packet(fd, p.seq + 1, string_from_byte(2))
+        if e.len > 0 { << e }
+        pk_pkt := recv_packet(fd)
+        if pk_pkt.err.len > 0 { << pk_pkt.err }
+        if pk_pkt.payload.len > 0 && (pk_pkt.payload[0] & 255) == 255 { << err_text(pk_pkt.payload) }
+        if pk_pkt.payload.len < 2 || (pk_pkt.payload[0] & 255) != 1 {
+            << "mysql: expected RSA public key for caching_sha2_password"
+        }
+        pem_str := pk_pkt.payload[1:pk_pkt.payload.len]
+        enc := encrypt_caching_sha2_rsa(cfg.password, scramble, &pem_str) >>> (err) {
+            << "mysql: caching_sha2_password RSA encryption failed: " + err.msg()
+        }
+        e2 := send_packet(fd, pk_pkt.seq + 1, enc)
+        if e2.len > 0 { << e2 }
+        p3 := recv_packet(fd)
+        if p3.err.len > 0 { << p3.err }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 0 { << "" }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 255 { << err_text(p3.payload) }
+        << "mysql: unexpected packet after caching_sha2_password RSA auth"
+    }
+    << "mysql: unsupported caching_sha2_password status"
 }
 
 fn handshake(fd int, cfg &Config) string {
@@ -65,8 +162,8 @@ fn handshake(fd int, cfg &Config) string {
             if pr.err.len == 0 && pr.data.len > 0 { plugin = pr.data }
         }
     }
-    if plugin != "mysql_native_password" && plugin != "" {
-        << "mysql: authentication plugin " + plugin + " is not supported; use mysql_native_password"
+    if plugin != "mysql_native_password" && plugin != "caching_sha2_password" && plugin != "" {
+        << "mysql: authentication plugin " + plugin + " is not supported"
     }
     if (cap_flags & 512) == 0 || (cap_flags & 32768) == 0 {
         << "mysql: server does not support protocol 4.1 secure authentication"
@@ -74,14 +171,22 @@ fn handshake(fd int, cfg &Config) string {
     $cap := 1 | 8 | 512 | 32768 | 8192 | 131072 | 524288
     // CLIENT_CONNECT_WITH_DB is only valid when a database is present.
     if cfg.database.len == 0 { cap = cap & (0 - 9) }
-    auth := native_token(cfg.password, trim_scramble(scramble1 + scramble2))
+    $cur_scramble := trim_scramble(scramble1 + scramble2)
+    $eff_plugin := plugin + ""
+    if eff_plugin.len == 0 { eff_plugin = "mysql_native_password" }
+    $auth := ""
+    if eff_plugin == "caching_sha2_password" {
+        auth = sha256_token(cfg.password, cur_scramble)
+    } else {
+        auth = native_token(cfg.password, cur_scramble)
+    }
     body := le32(cap) + le32(16777216) + string_from_byte(45)
     $resp := body
     for i in 0:23 { resp = resp + string_from_byte(0) }
     resp = resp + cfg.user + string_from_byte(0)
     resp = resp + string_from_byte(auth.len) + auth
     if cfg.database.len > 0 { resp = resp + cfg.database + string_from_byte(0) }
-    resp = resp + "mysql_native_password" + string_from_byte(0)
+    resp = resp + eff_plugin + string_from_byte(0)
     e := send_packet(fd, 1, resp)
     if e.len > 0 { << e }
     p2 := recv_packet(fd)
@@ -89,20 +194,33 @@ fn handshake(fd int, cfg &Config) string {
     if p2.payload.len == 0 { << "mysql: empty authentication response" }
     if (p2.payload[0] & 255) == 0 { << "" }
     if (p2.payload[0] & 255) == 255 { << err_text(p2.payload) }
+    if (p2.payload[0] & 255) == 1 {
+        << finish_caching_sha2_plain(fd, cfg, cur_scramble, p2)
+    }
     if (p2.payload[0] & 255) == 254 {
         sw := cstring(&p2.payload, 1)
         if sw.err.len > 0 { << sw.err }
-        if sw.data != "mysql_native_password" { << "mysql: authentication plugin " + sw.data + " is not supported" }
+        if sw.data != "mysql_native_password" && sw.data != "caching_sha2_password" {
+            << "mysql: authentication plugin " + sw.data + " is not supported"
+        }
         sstart := 1 + sw.data.len + 1
         $scramble := p2.payload[sstart:p2.payload.len]
         scramble = trim_scramble(scramble)
-        e2 := send_packet(fd, p2.seq + 1, native_token(cfg.password, scramble))
+        $tok := ""
+        if sw.data == "caching_sha2_password" {
+            tok = sha256_token(cfg.password, scramble)
+        } else {
+            tok = native_token(cfg.password, scramble)
+        }
+        e2 := send_packet(fd, p2.seq + 1, tok)
         if e2.len > 0 { << e2 }
         p3 := recv_packet(fd)
         if p3.err.len > 0 { << p3.err }
         if p3.payload.len > 0 && (p3.payload[0] & 255) == 0 { << "" }
         if p3.payload.len > 0 && (p3.payload[0] & 255) == 255 { << err_text(p3.payload) }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 1 {
+            << finish_caching_sha2_plain(fd, cfg, scramble, p3)
+        }
     }
-    if (p2.payload[0] & 255) == 1 { << "mysql: caching_sha2_password is not supported; use mysql_native_password" }
     << "mysql: malformed authentication response"
 }

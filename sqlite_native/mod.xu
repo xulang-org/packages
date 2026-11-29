@@ -15,10 +15,12 @@ const SQLITE_MISMATCH = 20
 const SQLITE_MISUSE = 21
 const SQLITE_ROW = 100
 const SQLITE_DONE = 101
+const SQLITE_OPEN_READONLY = 0x1
 const SQLITE_OPEN_READWRITE = 0x2
 const SQLITE_OPEN_CREATE = 0x4
 const SQLITE_OPEN_URI = 0x40
 const SQLITE_OPEN_FULLMUTEX = 0x10000
+const SQLITE_MUTEX_RECURSIVE = 1
 const MAX_BUFFER = 16777216
 
 const KIND_BUFFER = 1
@@ -41,9 +43,10 @@ const S_LIBRARY = 0
 const S_LOADED = 8
 const S_SEQUENCE = 16
 const S_OBJECTS = 24
-const S_SYMS = 32
-const SYM_COUNT = 32
-const S_SIZE = 288
+const S_MUTEX = 32
+const S_SYMS = 40
+const SYM_COUNT = 40
+const S_SIZE = 360
 
 const SYM_INITIALIZE = 0
 const SYM_OPEN_V2 = 1
@@ -77,6 +80,14 @@ const SYM_CHANGES = 28
 const SYM_MPRINTF = 29
 const SYM_FREE = 30
 const SYM_STRTOD = 31
+const SYM_RESET = 32
+const SYM_CLEAR_BINDINGS = 33
+const SYM_INTERRUPT = 34
+const SYM_EXTENDED_ERRCODE = 35
+const SYM_EXEC = 36
+const SYM_MUTEX_ALLOC = 37
+const SYM_MUTEX_ENTER = 38
+const SYM_MUTEX_LEAVE = 39
 
 extern "C" fn sq_initialize(fn_ptr c_ptr) c_int = dynamic
 extern "C" fn sq_open_v2(fn_ptr c_ptr, path c_ptr, db_out c_ptr, flags c_int, vfs c_ptr) c_int = dynamic
@@ -110,6 +121,14 @@ extern "C" fn sq_changes64(fn_ptr c_ptr, db c_ptr) int = dynamic
 extern "C" fn sq_mprintf(fn_ptr c_ptr, fmt c_ptr, v f64) c_ptr = dynamic
 extern "C" fn sq_free(fn_ptr c_ptr, p c_ptr) = dynamic
 extern "C" fn c_strtod(fn_ptr c_ptr, s c_ptr, end c_ptr) f64 = dynamic
+extern "C" fn sq_reset(fn_ptr c_ptr, stmt c_ptr) c_int = dynamic
+extern "C" fn sq_clear_bindings(fn_ptr c_ptr, stmt c_ptr) c_int = dynamic
+extern "C" fn sq_interrupt(fn_ptr c_ptr, db c_ptr) = dynamic
+extern "C" fn sq_extended_errcode(fn_ptr c_ptr, db c_ptr) c_int = dynamic
+extern "C" fn sq_exec(fn_ptr c_ptr, db c_ptr, sql c_ptr, cb c_ptr, arg c_ptr, errmsg_out c_ptr) c_int = dynamic
+extern "C" fn sq_mutex_alloc(fn_ptr c_ptr, kind c_int) c_ptr = dynamic
+extern "C" fn sq_mutex_enter(fn_ptr c_ptr, m c_ptr) = dynamic
+extern "C" fn sq_mutex_leave(fn_ptr c_ptr, m c_ptr) = dynamic
 
 fn state() c_ptr {
     unsafe {
@@ -156,6 +175,14 @@ fn sym_name(i int) string {
     if i == SYM_MPRINTF { << "sqlite3_mprintf" }
     if i == SYM_FREE { << "sqlite3_free" }
     if i == SYM_STRTOD { << "strtod" }
+    if i == SYM_RESET { << "sqlite3_reset" }
+    if i == SYM_CLEAR_BINDINGS { << "sqlite3_clear_bindings" }
+    if i == SYM_INTERRUPT { << "sqlite3_interrupt" }
+    if i == SYM_EXTENDED_ERRCODE { << "sqlite3_extended_errcode" }
+    if i == SYM_EXEC { << "sqlite3_exec" }
+    if i == SYM_MUTEX_ALLOC { << "sqlite3_mutex_alloc" }
+    if i == SYM_MUTEX_ENTER { << "sqlite3_mutex_enter" }
+    if i == SYM_MUTEX_LEAVE { << "sqlite3_mutex_leave" }
     << ""
 }
 
@@ -164,6 +191,30 @@ fn sym(i int) c_ptr {
         p := state()
         if ffi.is_null(p) || i < 0 || i >= SYM_COUNT { << ffi.null() }
         << ffi.read_ptr(p, S_SYMS + i * 8)
+    }
+}
+
+fn lock_registry() {
+    unsafe {
+        p := state()
+        if ffi.is_null(p) { << }
+        m := ffi.read_ptr(p, S_MUTEX)
+        enter_fn := ffi.read_ptr(p, S_SYMS + SYM_MUTEX_ENTER * 8)
+        if !ffi.is_null(m) && !ffi.is_null(enter_fn) {
+            sq_mutex_enter(enter_fn, m)
+        }
+    }
+}
+
+fn unlock_registry() {
+    unsafe {
+        p := state()
+        if ffi.is_null(p) { << }
+        m := ffi.read_ptr(p, S_MUTEX)
+        leave_fn := ffi.read_ptr(p, S_SYMS + SYM_MUTEX_LEAVE * 8)
+        if !ffi.is_null(m) && !ffi.is_null(leave_fn) {
+            sq_mutex_leave(leave_fn, m)
+        }
     }
 }
 
@@ -212,7 +263,7 @@ fn load_lib() bool {
             } else {
                 f = ffi.dlsym(lib, &name)
             }
-            if ffi.is_null(f) {
+            if ffi.is_null(f) && i < SYM_MUTEX_ALLOC {
                 ffi.dlclose(lib)
                 << false
             }
@@ -221,6 +272,13 @@ fn load_lib() bool {
         if int(sq_initialize(sym(SYM_INITIALIZE))) != SQLITE_OK {
             ffi.dlclose(lib)
             << false
+        }
+        alloc_fn := ffi.read_ptr(p, S_SYMS + SYM_MUTEX_ALLOC * 8)
+        enter_fn := ffi.read_ptr(p, S_SYMS + SYM_MUTEX_ENTER * 8)
+        leave_fn := ffi.read_ptr(p, S_SYMS + SYM_MUTEX_LEAVE * 8)
+        if !ffi.is_null(alloc_fn) && !ffi.is_null(enter_fn) && !ffi.is_null(leave_fn) {
+            mtx := sq_mutex_alloc(alloc_fn, i32(SQLITE_MUTEX_RECURSIVE))
+            ffi.write_ptr(p, S_MUTEX, mtx)
         }
         ffi.write_ptr(p, S_LIBRARY, lib)
         ffi.write_i64(p, S_LOADED, 1)
@@ -300,14 +358,98 @@ fn copy_buffer(data c_ptr, length int) int {
         if ffi.is_null(data) && length != 0 { << 0 }
         bytes := ffi.calloc(length + 1)
         if ffi.is_null(bytes) { << 0 }
-        for i in 0:length { ffi.write_u8(bytes, i, ffi.read_u8(data, i)) }
+        if length > 0 { ffi.memcpy(bytes, data, length) }
+        lock_registry()
         o := make(KIND_BUFFER, bytes)
         if ffi.is_null(o) {
+            unlock_registry()
             ffi.free(bytes)
             << 0
         }
         ffi.write_i64(o, O_LENGTH, length)
-        << ffi.read_i64(o, O_ID)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_from_string(s &string) int {
+    if !load_lib() { << 0 }
+    unsafe {
+        if s.len < 0 || s.len > MAX_BUFFER { << 0 }
+        bytes := ffi.calloc(s.len + 1)
+        if ffi.is_null(bytes) { << 0 }
+        if s.len > 0 { ffi.memcpy(bytes, ffi.str_ptr(s), s.len) }
+        lock_registry()
+        o := make(KIND_BUFFER, bytes)
+        if ffi.is_null(o) {
+            unlock_registry()
+            ffi.free(bytes)
+            << 0
+        }
+        ffi.write_i64(o, O_LENGTH, s.len)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_from_bytes(b &[]u8) int {
+    if !load_lib() { << 0 }
+    unsafe {
+        if b.len < 0 || b.len > MAX_BUFFER { << 0 }
+        bytes := ffi.calloc(b.len + 1)
+        if ffi.is_null(bytes) { << 0 }
+        if b.len > 0 { ffi.copy_in(bytes, b) }
+        lock_registry()
+        o := make(KIND_BUFFER, bytes)
+        if ffi.is_null(o) {
+            unlock_registry()
+            ffi.free(bytes)
+            << 0
+        }
+        ffi.write_i64(o, O_LENGTH, b.len)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_take_string(id int) string {
+    if id == 0 || !load_lib() { << "" }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << ""
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
+        length := ffi.read_i64(o, O_LENGTH)
+        remove_object(o)
+        unlock_registry()
+        out := ffi.string_n(ptr, length)
+        ffi.free(ptr)
+        << out
+    }
+}
+
+pub fn buffer_take_bytes(id int) []u8 {
+    if id == 0 || !load_lib() { << []u8{} }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << []u8{}
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
+        length := ffi.read_i64(o, O_LENGTH)
+        remove_object(o)
+        unlock_registry()
+        out := ffi.bytes(ptr, length)
+        ffi.free(ptr)
+        << out
     }
 }
 
@@ -355,26 +497,33 @@ pub fn buffer_new(length int) int {
         if length < 0 || length > MAX_BUFFER { << 0 }
         bytes := ffi.calloc(length + 1)
         if ffi.is_null(bytes) { << 0 }
+        lock_registry()
         o := make(KIND_BUFFER, bytes)
         if ffi.is_null(o) {
+            unlock_registry()
             ffi.free(bytes)
             << 0
         }
         ffi.write_i64(o, O_LENGTH, length)
-        << ffi.read_i64(o, O_ID)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
     }
 }
 
 pub fn buffer_put(id int, offset int, word int, count int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_BUFFER)
         $length := 0
         if !ffi.is_null(o) { length = ffi.read_i64(o, O_LENGTH) }
         if ffi.is_null(o) || offset < 0 || count < 0 || count > 8 || offset > length || count > length - offset {
+            unlock_registry()
             << SQLITE_MISUSE
         }
         ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
         bits := word
         for i in 0:count {
             ffi.write_u8(ptr, offset + i, u8((bits >> (8 * i)) & 255))
@@ -386,11 +535,19 @@ pub fn buffer_put(id int, offset int, word int, count int) int {
 pub fn buffer_get(id int, offset int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_BUFFER)
-        if ffi.is_null(o) || offset < 0 { << 0 }
+        if ffi.is_null(o) || offset < 0 {
+            unlock_registry()
+            << 0
+        }
         length := ffi.read_i64(o, O_LENGTH)
-        if offset >= length { << 0 }
+        if offset >= length {
+            unlock_registry()
+            << 0
+        }
         ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
         $bits := 0
         $count := length - offset
         if count > 8 { count = 8 }
@@ -404,67 +561,135 @@ pub fn buffer_get(id int, offset int) int {
 pub fn buffer_len(id int) int {
     if !load_lib() { << -1 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_BUFFER)
-        if ffi.is_null(o) { << -1 }
-        << ffi.read_i64(o, O_LENGTH)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << -1
+        }
+        n := ffi.read_i64(o, O_LENGTH)
+        unlock_registry()
+        << n
     }
 }
 
 pub fn buffer_free(id int) {
-    if !load_lib() { << }
+    if id == 0 || !load_lib() { << }
     unsafe {
+        lock_registry()
         o := find(id, KIND_BUFFER)
-        if ffi.is_null(o) { << }
-        ffi.free(ffi.read_ptr(o, O_PTR))
+        if ffi.is_null(o) {
+            unlock_registry()
+            <<
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
         remove_object(o)
+        unlock_registry()
+        ffi.free(ptr)
     }
 }
 
-pub fn open(path int) int {
+pub fn open_flags(path int, flags int, busy_timeout_ms int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         b := find(path, KIND_BUFFER)
-        if !cstring_ok(b) { << 0 }
+        if !cstring_ok(b) {
+            unlock_registry()
+            << 0
+        }
+        path_ptr := ffi.read_ptr(b, O_PTR)
+        unlock_registry()
         out := ffi.calloc(8)
         if ffi.is_null(out) { << 0 }
-        flags := i32(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX)
-        rc := int(sq_open_v2(sym(SYM_OPEN_V2), ffi.read_ptr(b, O_PTR), out, flags, ffi.null()))
+        rc := int(sq_open_v2(sym(SYM_OPEN_V2), path_ptr, out, i32(flags), ffi.null()))
         db := ffi.read_ptr(out, 0)
         ffi.free(out)
         if ffi.is_null(db) { << 0 }
+        $bt := busy_timeout_ms
+        if bt <= 0 { bt = 5000 }
+        _ := sq_busy_timeout(sym(SYM_BUSY_TIMEOUT), db, i32(bt))
+        lock_registry()
         o := make(KIND_DATABASE, db)
         if ffi.is_null(o) {
+            unlock_registry()
             _ := sq_close_v2(sym(SYM_CLOSE_V2), db)
             << 0
         }
         ffi.write_i64(o, O_STATUS, rc)
-        _ := sq_busy_timeout(sym(SYM_BUSY_TIMEOUT), db, i32(5000))
-        << ffi.read_i64(o, O_ID)
+        db_id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << db_id
     }
+}
+
+pub fn open(path int) int {
+    << open_flags(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX, 5000)
 }
 
 pub fn status(id int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_DATABASE)
-        if ffi.is_null(o) { << SQLITE_MISUSE }
-        << ffi.read_i64(o, O_STATUS)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        st := ffi.read_i64(o, O_STATUS)
+        unlock_registry()
+        << st
+    }
+}
+
+pub fn extended_errcode(id int) int {
+    if !load_lib() { << SQLITE_MISUSE }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_DATABASE)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        db := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << int(sq_extended_errcode(sym(SYM_EXTENDED_ERRCODE), db))
+    }
+}
+
+pub fn interrupt(id int) int {
+    if !load_lib() { << SQLITE_MISUSE }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_DATABASE)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        db := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        sq_interrupt(sym(SYM_INTERRUPT), db)
+        << SQLITE_OK
     }
 }
 
 pub fn error(id int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_DATABASE)
         $msg := "invalid native database handle"
         if !ffi.is_null(o) {
             db := ffi.read_ptr(o, O_PTR)
             st := ffi.read_i64(o, O_STATUS)
+            unlock_registry()
             $s := ffi.string_from(sq_errmsg(sym(SYM_ERRMSG), db))
             if st != SQLITE_OK && st != SQLITE_ROW && st != SQLITE_DONE && int(sq_errcode(sym(SYM_ERRCODE), db)) == SQLITE_OK {
                 s = ffi.string_from(sq_errstr(sym(SYM_ERRSTR), i32(st)))
             }
             msg = s
+        } else {
+            unlock_registry()
         }
         // copy_buffer needs C bytes
         c := ffi.cstring(&msg)
@@ -478,8 +703,12 @@ pub fn error(id int) int {
 pub fn close(id int) int {
     if !load_lib() { << SQLITE_OK }
     unsafe {
+        lock_registry()
         db := find(id, KIND_DATABASE)
-        if ffi.is_null(db) { << SQLITE_OK }
+        if ffi.is_null(db) {
+            unlock_registry()
+            << SQLITE_OK
+        }
         $o := objects_head()
         while !ffi.is_null(o) {
             next := ffi.read_ptr(o, O_NEXT)
@@ -489,8 +718,33 @@ pub fn close(id int) int {
             }
             o = next
         }
-        rc := int(sq_close_v2(sym(SYM_CLOSE_V2), ffi.read_ptr(db, O_PTR)))
+        db_ptr := ffi.read_ptr(db, O_PTR)
+        rc := int(sq_close_v2(sym(SYM_CLOSE_V2), db_ptr))
         if rc == SQLITE_OK { remove_object(db) }
+        unlock_registry()
+        << rc
+    }
+}
+
+pub fn exec_script(id int, sql int) int {
+    if !load_lib() { << SQLITE_MISUSE }
+    unsafe {
+        lock_registry()
+        db := find(id, KIND_DATABASE)
+        text := find(sql, KIND_BUFFER)
+        if ffi.is_null(db) || !cstring_ok(text) {
+            if !ffi.is_null(db) { ffi.write_i64(db, O_STATUS, SQLITE_MISUSE) }
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        db_ptr := ffi.read_ptr(db, O_PTR)
+        sql_ptr := ffi.read_ptr(text, O_PTR)
+        unlock_registry()
+        rc := int(sq_exec(sym(SYM_EXEC), db_ptr, sql_ptr, ffi.null(), ffi.null(), ffi.null()))
+        lock_registry()
+        db2 := find(id, KIND_DATABASE)
+        if !ffi.is_null(db2) { ffi.write_i64(db2, O_STATUS, rc) }
+        unlock_registry()
         << rc
     }
 }
@@ -498,12 +752,18 @@ pub fn close(id int) int {
 pub fn prepare(id int, sql int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         db := find(id, KIND_DATABASE)
         text := find(sql, KIND_BUFFER)
         if ffi.is_null(db) || !cstring_ok(text) {
             if !ffi.is_null(db) { ffi.write_i64(db, O_STATUS, SQLITE_MISUSE) }
+            unlock_registry()
             << 0
         }
+        db_ptr := ffi.read_ptr(db, O_PTR)
+        text_ptr := ffi.read_ptr(text, O_PTR)
+        nbyte := i32(ffi.read_i64(text, O_LENGTH) + 1)
+        unlock_registry()
         stmt_out := ffi.calloc(8)
         tail_out := ffi.calloc(8)
         if ffi.is_null(stmt_out) || ffi.is_null(tail_out) {
@@ -511,8 +771,7 @@ pub fn prepare(id int, sql int) int {
             ffi.free(tail_out)
             << 0
         }
-        nbyte := i32(ffi.read_i64(text, O_LENGTH) + 1)
-        $rc := int(sq_prepare_v2(sym(SYM_PREPARE_V2), ffi.read_ptr(db, O_PTR), ffi.read_ptr(text, O_PTR), nbyte, stmt_out, tail_out))
+        $rc := int(sq_prepare_v2(sym(SYM_PREPARE_V2), db_ptr, text_ptr, nbyte, stmt_out, tail_out))
         $tail := ffi.read_ptr(tail_out, 0)
         while rc == SQLITE_OK && !ffi.is_null(tail) && ffi.read_u8(tail, 0) != u8(0) {
             extra_out := ffi.calloc(8)
@@ -522,7 +781,7 @@ pub fn prepare(id int, sql int) int {
                 ffi.free(next_out)
                 <-
             }
-            rc = int(sq_prepare_v2(sym(SYM_PREPARE_V2), ffi.read_ptr(db, O_PTR), tail, i32(-1), extra_out, next_out))
+            rc = int(sq_prepare_v2(sym(SYM_PREPARE_V2), db_ptr, tail, i32(-1), extra_out, next_out))
             extra := ffi.read_ptr(extra_out, 0)
             next := ffi.read_ptr(next_out, 0)
             if !ffi.is_null(extra) {
@@ -534,43 +793,105 @@ pub fn prepare(id int, sql int) int {
             if ffi.is_null(next) || int(next) <= int(tail) { <- }
             tail = next
         }
-        ffi.write_i64(db, O_STATUS, rc)
         stmt := ffi.read_ptr(stmt_out, 0)
         ffi.free(stmt_out)
         ffi.free(tail_out)
+        lock_registry()
+        db2 := find(id, KIND_DATABASE)
+        if !ffi.is_null(db2) { ffi.write_i64(db2, O_STATUS, rc) }
         if rc != SQLITE_OK {
+            unlock_registry()
             if !ffi.is_null(stmt) { _ := sq_finalize(sym(SYM_FINALIZE), stmt) }
             << 0
         }
-        if ffi.is_null(stmt) { << 0 }
+        if ffi.is_null(stmt) {
+            unlock_registry()
+            << 0
+        }
         o := make(KIND_STATEMENT, stmt)
         if ffi.is_null(o) {
+            if !ffi.is_null(db2) { ffi.write_i64(db2, O_STATUS, SQLITE_NOMEM) }
+            unlock_registry()
             _ := sq_finalize(sym(SYM_FINALIZE), stmt)
-            ffi.write_i64(db, O_STATUS, SQLITE_NOMEM)
             << 0
         }
         ffi.write_i64(o, O_OWNER, id)
-        << ffi.read_i64(o, O_ID)
+        stmt_id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << stmt_id
+    }
+}
+
+pub fn reset(id int) int {
+    if !load_lib() { << SQLITE_MISUSE }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_STATEMENT)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        ffi.write_i64(o, O_ROW, 0)
+        unlock_registry()
+        rc := int(sq_reset(sym(SYM_RESET), stmt_ptr))
+        lock_registry()
+        o2 := find(id, KIND_STATEMENT)
+        rc2 := record(o2, rc)
+        unlock_registry()
+        << rc2
+    }
+}
+
+pub fn clear_bindings(id int) int {
+    if !load_lib() { << SQLITE_MISUSE }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_STATEMENT)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        rc := int(sq_clear_bindings(sym(SYM_CLEAR_BINDINGS), stmt_ptr))
+        lock_registry()
+        o2 := find(id, KIND_STATEMENT)
+        rc2 := record(o2, rc)
+        unlock_registry()
+        << rc2
     }
 }
 
 pub fn parameter_count(id int) int {
     if !load_lib() { << -1 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) { << -1 }
-        << int(sq_bind_parameter_count(sym(SYM_BIND_PARAM_COUNT), ffi.read_ptr(o, O_PTR)))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << -1
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << int(sq_bind_parameter_count(sym(SYM_BIND_PARAM_COUNT), stmt_ptr))
     }
 }
 
 pub fn parameter_name(id int, index int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) || index < 1 { << 0 }
-        n := int(sq_bind_parameter_count(sym(SYM_BIND_PARAM_COUNT), ffi.read_ptr(o, O_PTR)))
+        if ffi.is_null(o) || index < 1 {
+            unlock_registry()
+            << 0
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        n := int(sq_bind_parameter_count(sym(SYM_BIND_PARAM_COUNT), stmt_ptr))
         if index > n { << 0 }
-        s := sq_bind_parameter_name(sym(SYM_BIND_PARAM_NAME), ffi.read_ptr(o, O_PTR), i32(index))
+        s := sq_bind_parameter_name(sym(SYM_BIND_PARAM_NAME), stmt_ptr, i32(index))
         if ffi.is_null(s) { << 0 }
         << copy_buffer(s, ffi.strlen(s))
     }
@@ -579,95 +900,172 @@ pub fn parameter_name(id int, index int) int {
 pub fn bind_null(id int, index int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) { << SQLITE_MISUSE }
-        << record(o, int(sq_bind_null(sym(SYM_BIND_NULL), ffi.read_ptr(o, O_PTR), i32(index))))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        rc := int(sq_bind_null(sym(SYM_BIND_NULL), stmt_ptr, i32(index)))
+        lock_registry()
+        rc2 := record(find(id, KIND_STATEMENT), rc)
+        unlock_registry()
+        << rc2
     }
 }
 
 pub fn bind_int(id int, index int, value int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) { << SQLITE_MISUSE }
-        << record(o, int(sq_bind_int64(sym(SYM_BIND_INT64), ffi.read_ptr(o, O_PTR), i32(index), value)))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        rc := int(sq_bind_int64(sym(SYM_BIND_INT64), stmt_ptr, i32(index), value))
+        lock_registry()
+        rc2 := record(find(id, KIND_STATEMENT), rc)
+        unlock_registry()
+        << rc2
     }
 }
 
 pub fn bind_float(id int, index int, buffer int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
         b := find(buffer, KIND_BUFFER)
-        if ffi.is_null(o) || !cstring_ok(b) { << SQLITE_MISUSE }
-        end := ffi.calloc(8)
-        if ffi.is_null(end) { << record(o, SQLITE_NOMEM) }
-        value := c_strtod(sym(SYM_STRTOD), ffi.read_ptr(b, O_PTR), end)
-        endp := ffi.read_ptr(end, 0)
+        if ffi.is_null(o) || !cstring_ok(b) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
         start := ffi.read_ptr(b, O_PTR)
         length := ffi.read_i64(b, O_LENGTH)
+        unlock_registry()
+        end := ffi.calloc(8)
+        if ffi.is_null(end) {
+            lock_registry()
+            rcm := record(find(id, KIND_STATEMENT), SQLITE_NOMEM)
+            unlock_registry()
+            << rcm
+        }
+        value := c_strtod(sym(SYM_STRTOD), start, end)
+        endp := ffi.read_ptr(end, 0)
         ffi.free(end)
         if endp == start || int(endp) != int(start) + length {
-            << record(o, SQLITE_MISMATCH)
+            lock_registry()
+            rc_mm := record(find(id, KIND_STATEMENT), SQLITE_MISMATCH)
+            unlock_registry()
+            << rc_mm
         }
-        << record(o, int(sq_bind_double(sym(SYM_BIND_DOUBLE), ffi.read_ptr(o, O_PTR), i32(index), value)))
+        rc := int(sq_bind_double(sym(SYM_BIND_DOUBLE), stmt_ptr, i32(index), value))
+        lock_registry()
+        rc2 := record(find(id, KIND_STATEMENT), rc)
+        unlock_registry()
+        << rc2
     }
 }
 
 pub fn bind_buffer(id int, index int, buffer int, blob int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
         b := find(buffer, KIND_BUFFER)
-        if ffi.is_null(o) || ffi.is_null(b) { << SQLITE_MISUSE }
+        if ffi.is_null(o) || ffi.is_null(b) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
         ptr := ffi.read_ptr(b, O_PTR)
         n := i32(ffi.read_i64(b, O_LENGTH))
+        unlock_registry()
         $rc := 0
         if blob != 0 {
-            rc = int(sq_bind_blob(sym(SYM_BIND_BLOB), ffi.read_ptr(o, O_PTR), i32(index), ptr, n, transient()))
+            rc = int(sq_bind_blob(sym(SYM_BIND_BLOB), stmt_ptr, i32(index), ptr, n, transient()))
         } else {
-            rc = int(sq_bind_text(sym(SYM_BIND_TEXT), ffi.read_ptr(o, O_PTR), i32(index), ptr, n, transient()))
+            rc = int(sq_bind_text(sym(SYM_BIND_TEXT), stmt_ptr, i32(index), ptr, n, transient()))
         }
-        << record(o, rc)
+        lock_registry()
+        rc2 := record(find(id, KIND_STATEMENT), rc)
+        unlock_registry()
+        << rc2
     }
 }
 
 pub fn step(id int) int {
     if !load_lib() { << SQLITE_MISUSE }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) { << SQLITE_MISUSE }
-        rc := record(o, int(sq_step(sym(SYM_STEP), ffi.read_ptr(o, O_PTR))))
-        if rc == SQLITE_ROW { ffi.write_i64(o, O_ROW, 1) } else { ffi.write_i64(o, O_ROW, 0) }
+        if ffi.is_null(o) {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        rc_raw := int(sq_step(sym(SYM_STEP), stmt_ptr))
+        lock_registry()
+        o2 := find(id, KIND_STATEMENT)
+        rc := record(o2, rc_raw)
+        if !ffi.is_null(o2) {
+            if rc == SQLITE_ROW { ffi.write_i64(o2, O_ROW, 1) } else { ffi.write_i64(o2, O_ROW, 0) }
+        }
+        unlock_registry()
         << rc
     }
 }
 
 pub fn finalize(id int) {
-    if !load_lib() { << }
+    if id == 0 || !load_lib() { << }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) { << }
-        _ := sq_finalize(sym(SYM_FINALIZE), ffi.read_ptr(o, O_PTR))
+        if ffi.is_null(o) {
+            unlock_registry()
+            <<
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
         remove_object(o)
+        unlock_registry()
+        _ := sq_finalize(sym(SYM_FINALIZE), stmt_ptr)
     }
 }
 
 pub fn column_count(id int) int {
     if !load_lib() { << -1 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if ffi.is_null(o) { << -1 }
-        << int(sq_column_count(sym(SYM_COLUMN_COUNT), ffi.read_ptr(o, O_PTR)))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << -1
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << int(sq_column_count(sym(SYM_COLUMN_COUNT), stmt_ptr))
     }
 }
 
 pub fn column_name(id int, column int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if !column_ok(o, column, 0) { << 0 }
-        s := sq_column_name(sym(SYM_COLUMN_NAME), ffi.read_ptr(o, O_PTR), i32(column))
+        if !column_ok(o, column, 0) {
+            unlock_registry()
+            << 0
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        s := sq_column_name(sym(SYM_COLUMN_NAME), stmt_ptr, i32(column))
         if ffi.is_null(s) { << 0 }
         << copy_buffer(s, ffi.strlen(s))
     }
@@ -676,30 +1074,48 @@ pub fn column_name(id int, column int) int {
 pub fn column_type(id int, column int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if !column_ok(o, column, 1) { << 0 }
-        << int(sq_column_type(sym(SYM_COLUMN_TYPE), ffi.read_ptr(o, O_PTR), i32(column)))
+        if !column_ok(o, column, 1) {
+            unlock_registry()
+            << 0
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << int(sq_column_type(sym(SYM_COLUMN_TYPE), stmt_ptr, i32(column)))
     }
 }
 
 pub fn column_int(id int, column int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if !column_ok(o, column, 1) { << 0 }
-        << sq_column_int64(sym(SYM_COLUMN_INT64), ffi.read_ptr(o, O_PTR), i32(column))
+        if !column_ok(o, column, 1) {
+            unlock_registry()
+            << 0
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << sq_column_int64(sym(SYM_COLUMN_INT64), stmt_ptr, i32(column))
     }
 }
 
 pub fn column_float(id int, column int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if !column_ok(o, column, 1) { << 0 }
+        if !column_ok(o, column, 1) {
+            unlock_registry()
+            << 0
+        }
+        stmt_ptr := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
         // Avoid variadic sqlite3_mprintf through the dynamic caller; match the
         // bridge's 17-digit text transfer with Xu formatting.
         // Conn methods must not throw: handle format_float's rare verb error.
-        v := sq_column_double(sym(SYM_COLUMN_DOUBLE), ffi.read_ptr(o, O_PTR), i32(column))
+        v := sq_column_double(sym(SYM_COLUMN_DOUBLE), stmt_ptr, i32(column))
         text := strconv.format_float(v, 103, 17) >>> (err) {
             _ := err
             << 0
@@ -715,9 +1131,14 @@ pub fn column_float(id int, column int) int {
 pub fn column_buffer(id int, column int, blob int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_STATEMENT)
-        if !column_ok(o, column, 1) { << 0 }
+        if !column_ok(o, column, 1) {
+            unlock_registry()
+            << 0
+        }
         stmt := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
         $data := ffi.null()
         if blob != 0 {
             data = sq_column_blob(sym(SYM_COLUMN_BLOB), stmt, i32(column))
@@ -736,26 +1157,44 @@ pub fn column_buffer(id int, column int, blob int) int {
 pub fn last_id(id int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_DATABASE)
-        if ffi.is_null(o) { << 0 }
-        << sq_last_insert_rowid(sym(SYM_LAST_INSERT), ffi.read_ptr(o, O_PTR))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << 0
+        }
+        db := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << sq_last_insert_rowid(sym(SYM_LAST_INSERT), db)
     }
 }
 
 pub fn total_changes(id int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_DATABASE)
-        if ffi.is_null(o) { << 0 }
-        << sq_total_changes64(sym(SYM_TOTAL_CHANGES), ffi.read_ptr(o, O_PTR))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << 0
+        }
+        db := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << sq_total_changes64(sym(SYM_TOTAL_CHANGES), db)
     }
 }
 
 pub fn changes(id int) int {
     if !load_lib() { << 0 }
     unsafe {
+        lock_registry()
         o := find(id, KIND_DATABASE)
-        if ffi.is_null(o) { << 0 }
-        << sq_changes64(sym(SYM_CHANGES), ffi.read_ptr(o, O_PTR))
+        if ffi.is_null(o) {
+            unlock_registry()
+            << 0
+        }
+        db := ffi.read_ptr(o, O_PTR)
+        unlock_registry()
+        << sq_changes64(sym(SYM_CHANGES), db)
     }
 }

@@ -3,7 +3,9 @@
 #net
 #net/http
 #crypto/tls
+#encoding/json
 #errors
+#strconv
 #strings
 transport #github.com/xulang-org/packages/transport
 
@@ -19,6 +21,21 @@ pub struct Client {
     pub secure bool
     pub tenant string
     pub database string
+    pub api_version string
+    pub auth_token string
+}
+
+pub struct CollectionInfo {
+    pub id string
+    pub name string
+    pub metadata_json string
+}
+
+pub struct QueryResult {
+    pub ids [][]string
+    pub distances [][]string
+    pub documents [][]string
+    pub raw_json string
 }
 
 fn parse_int_def(s string, def int) int {
@@ -42,9 +59,9 @@ fn safe_close(fd int) {
 pub fn new_client(endpoint string) Client {
     if strings.has_prefix(&endpoint, "https://") {
         ep := transport.parse_endpoint(endpoint, 8000) >>> (err) {
-            << Client{host: "127.0.0.1", port: 8000, secure: true, tenant: "default_tenant", database: "default_database"}
+            << Client{host: "127.0.0.1", port: 8000, secure: true, tenant: "default_tenant", database: "default_database", api_version: "v1", auth_token: ""}
         }
-        << Client{host: ep.host, port: ep.port, secure: true, tenant: "default_tenant", database: "default_database"}
+        << Client{host: ep.host, port: ep.port, secure: true, tenant: "default_tenant", database: "default_database", api_version: "v1", auth_token: ""}
     }
     $ep := endpoint
     prefix_http := "http://"
@@ -76,14 +93,36 @@ pub fn new_client(endpoint string) Client {
         port: port,
         secure: false,
         tenant: "default_tenant",
-        database: "default_database"
+        database: "default_database",
+        api_version: "v1",
+        auth_token: ""
     }
+}
+
+pub fn new_client_v2(endpoint string, tenant string, database string, auth_token string) Client {
+    $c := new_client(endpoint)
+    c.api_version = "v2"
+    if tenant.len > 0 { c.tenant = tenant + "" }
+    if database.len > 0 { c.database = database + "" }
+    c.auth_token = auth_token + ""
+    << c
+}
+
+fn (c &Client) api_base() string {
+    if c.api_version == "v2" {
+        << "/api/v2/tenants/" + c.tenant + "/databases/" + c.database
+    }
+    << "/api/v1"
 }
 
 pub fn (c Client) request(method string, path string, body string) Response {
     if c.secure {
         $req := method + " " + path + " HTTP/1.1\r\n"
         req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        if c.auth_token.len > 0 {
+            req = req + "Authorization: Bearer " + c.auth_token + "\r\n"
+            req = req + "X-Chroma-Token: " + c.auth_token + "\r\n"
+        }
         req = req + "Content-Type: application/json\r\n"
         req = req + "Content-Length: " + str(body.len) + "\r\n"
         req = req + "Connection: close\r\n\r\n"
@@ -107,6 +146,10 @@ pub fn (c Client) request(method string, path string, body string) Response {
 fn (c Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
     $req := method + " " + path + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    if c.auth_token.len > 0 {
+        req = req + "Authorization: Bearer " + c.auth_token + "\r\n"
+        req = req + "X-Chroma-Token: " + c.auth_token + "\r\n"
+    }
     req = req + "Content-Type: application/json\r\n"
     req = req + "Content-Length: " + str(body.len) + "\r\n"
     req = req + "Connection: keep-alive\r\n\r\n"
@@ -149,8 +192,23 @@ pub fn (c Client) heartbeat() bool {
 }
 
 fn (c Client) heartbeat_at(fd int, reusable $&bool) bool {
-    resp := c.request_at(fd, "GET", "/api/v1/heartbeat", "", reusable) >>>
+    $hb_path := "/api/v1/heartbeat"
+    if c.api_version == "v2" { hb_path = "/api/v2/heartbeat" }
+    resp := c.request_at(fd, "GET", hb_path, "", reusable) >>>
     << resp.status_code == 200
+}
+
+fn parse_collection_info_node(d &json.Doc, node int) CollectionInfo {
+    $cid := ""
+    idn := d.get(node, "id")
+    if idn >= 0 && d.is_string(idn) { cid = d.as_string(idn) >>> (_) { << CollectionInfo{id: "", name: "", metadata_json: ""} } }
+    $cnm := ""
+    nmn := d.get(node, "name")
+    if nmn >= 0 && d.is_string(nmn) { cnm = d.as_string(nmn) >>> (_) { << CollectionInfo{id: cid, name: "", metadata_json: ""} } }
+    $meta := ""
+    mn := d.get(node, "metadata")
+    if mn >= 0 && !d.is_null(mn) { meta = d.encode(mn) >>> (_) { << CollectionInfo{id: cid, name: cnm, metadata_json: ""} } }
+    << CollectionInfo{id: cid, name: cnm, metadata_json: meta}
 }
 
 pub fn (c Client) create_collection(name string) string {
@@ -159,35 +217,16 @@ pub fn (c Client) create_collection(name string) string {
 }
 
 fn (c Client) create_collection_at(fd int, name string, reusable $&bool) string {
-    body := "{\"name\":\"" + name + "\"}"
-    resp := c.request_at(fd, "POST", "/api/v1/collections", body, reusable) >>>
+    body := "{\"name\":" + json.quote(&name) + "}"
+    resp := c.request_at(fd, "POST", c.api_base() + "/collections", body, reusable) >>>
     if resp.status_code != 200 && resp.status_code != 201 {
         >> errors.new("chroma: create_collection failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    // Extract "id" from {"name":"...","id":"uuid",...}
-    needle := "\"id\":\""
-    $id_pos := -1
-    $i := 0
-    while i + needle.len <= resp.body.len {
-        if resp.body[i:(i + needle.len)] == needle {
-            id_pos = i + needle.len
-            <-
-        }
-        i = i + 1
-    }
-    if id_pos >= 0 {
-        $end_pos := -1
-        $j := id_pos
-        while j < resp.body.len {
-            if (resp.body[j] & 255) == 34 { // quote
-                end_pos = j
-                <-
-            }
-            j = j + 1
-        }
-        if end_pos > id_pos {
-            << resp.body[id_pos:end_pos]
-        }
+    raw := resp.body
+    d := json.parse(&raw)
+    if d.ok() && d.is_dict(d.root()) {
+        idn := d.get(d.root(), "id")
+        if idn >= 0 && d.is_string(idn) { << d.as_string(idn) >>> }
     }
     << resp.body
 }
@@ -204,7 +243,7 @@ fn (c Client) add_at(fd int, col_id string, ids_json string, embeddings_json str
         body = body + ",\"documents\":" + documents_json
     }
     body = body + "}"
-    path := "/api/v1/collections/" + col_id + "/add"
+    path := c.api_base() + "/collections/" + col_id + "/add"
     resp := c.request_at(fd, "POST", path, body, reusable) >>>
     << resp.status_code == 200 || resp.status_code == 201
 }
@@ -216,7 +255,7 @@ pub fn (c Client) query(col_id string, query_embeddings_json string, n_results i
 
 fn (c Client) query_at(fd int, col_id string, query_embeddings_json string, n_results int, reusable $&bool) string {
     body := "{\"query_embeddings\":" + query_embeddings_json + ",\"n_results\":" + str(n_results) + "}"
-    path := "/api/v1/collections/" + col_id + "/query"
+    path := c.api_base() + "/collections/" + col_id + "/query"
     resp := c.request_at(fd, "POST", path, body, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("chroma: query failed (" + str(resp.status_code) + "): " + resp.body)
@@ -231,7 +270,179 @@ pub fn (c Client) delete_collection(name string) bool {
 }
 
 fn (c Client) delete_collection_at(fd int, name string, reusable $&bool) bool {
-    path := "/api/v1/collections/" + name
+    path := c.api_base() + "/collections/" + name
     resp := c.request_at(fd, "DELETE", path, "", reusable) >>>
     << resp.status_code == 200
+}
+
+pub fn (c Client) list_collections() []CollectionInfo {
+    $reusable := false
+    << c.list_collections_at(-1, $&reusable) >>>
+}
+
+fn (c Client) list_collections_at(fd int, reusable $&bool) []CollectionInfo {
+    resp := c.request_at(fd, "GET", c.api_base() + "/collections", "", reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("chroma: list_collections failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() || !d.is_list(d.root()) { >> errors.new("chroma: invalid collections list JSON") }
+    $out := []CollectionInfo{}
+    for i in 0:d.count(d.root()) {
+        item := d.at(d.root(), i)
+        if d.is_dict(item) { out.push(parse_collection_info_node(&d, item)) }
+    }
+    << out
+}
+
+pub fn (c Client) get_collection(name string) CollectionInfo {
+    resp := c.request("GET", c.api_base() + "/collections/" + name, "") >>>
+    if resp.status_code != 200 {
+        >> errors.new("chroma: get_collection failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() || !d.is_dict(d.root()) { >> errors.new("chroma: invalid collection JSON") }
+    << parse_collection_info_node(&d, d.root())
+}
+
+pub fn (c Client) count(col_id string) int {
+    $reusable := false
+    << c.count_at(-1, col_id, $&reusable) >>>
+}
+
+fn (c Client) count_at(fd int, col_id string, reusable $&bool) int {
+    resp := c.request_at(fd, "GET", c.api_base() + "/collections/" + col_id + "/count", "", reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("chroma: count failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    trimmed := strings.trim_space(&resp.body)
+    << strconv.atoi(&trimmed) >>>
+}
+
+fn build_chroma_write_body(ids_json string, embeddings_json string, documents_json string, metadatas_json string) string {
+    $body := "{\"ids\":" + ids_json
+    if embeddings_json.len > 0 { body = body + ",\"embeddings\":" + embeddings_json }
+    if documents_json.len > 0 { body = body + ",\"documents\":" + documents_json }
+    if metadatas_json.len > 0 { body = body + ",\"metadatas\":" + metadatas_json }
+    << body + "}"
+}
+
+pub fn (c Client) upsert(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
+    $reusable := false
+    << c.upsert_at(-1, col_id, ids_json, embeddings_json, documents_json, metadatas_json, $&reusable) >>>
+}
+
+fn (c Client) upsert_at(fd int, col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string, reusable $&bool) bool {
+    body := build_chroma_write_body(ids_json, embeddings_json, documents_json, metadatas_json)
+    resp := c.request_at(fd, "POST", c.api_base() + "/collections/" + col_id + "/upsert", body, reusable) >>>
+    << resp.status_code == 200 || resp.status_code == 201
+}
+
+pub fn (c Client) update(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
+    body := build_chroma_write_body(ids_json, embeddings_json, documents_json, metadatas_json)
+    resp := c.request("POST", c.api_base() + "/collections/" + col_id + "/update", body) >>> (err) { << false }
+    << resp.status_code == 200
+}
+
+pub fn (c Client) get_items(col_id string, ids_json string, where_json string, where_document_json string, limit int, offset int) string {
+    $body := "{"
+    $need_comma := false
+    if ids_json.len > 0 {
+        body = body + "\"ids\":" + ids_json
+        need_comma = true
+    }
+    if where_json.len > 0 {
+        if need_comma { body = body + "," }
+        body = body + "\"where\":" + where_json
+        need_comma = true
+    }
+    if where_document_json.len > 0 {
+        if need_comma { body = body + "," }
+        body = body + "\"where_document\":" + where_document_json
+        need_comma = true
+    }
+    if limit > 0 {
+        if need_comma { body = body + "," }
+        body = body + "\"limit\":" + str(limit)
+        need_comma = true
+    }
+    if offset > 0 {
+        if need_comma { body = body + "," }
+        body = body + "\"offset\":" + str(offset)
+    }
+    body = body + "}"
+    resp := c.request("POST", c.api_base() + "/collections/" + col_id + "/get", body) >>>
+    if resp.status_code != 200 {
+        >> errors.new("chroma: get_items failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c Client) delete_items(col_id string, ids_json string, where_json string) bool {
+    $reusable := false
+    << c.delete_items_at(-1, col_id, ids_json, where_json, $&reusable) >>>
+}
+
+fn (c Client) delete_items_at(fd int, col_id string, ids_json string, where_json string, reusable $&bool) bool {
+    $body := "{"
+    $need_comma := false
+    if ids_json.len > 0 {
+        body = body + "\"ids\":" + ids_json
+        need_comma = true
+    }
+    if where_json.len > 0 {
+        if need_comma { body = body + "," }
+        body = body + "\"where\":" + where_json
+    }
+    body = body + "}"
+    resp := c.request_at(fd, "POST", c.api_base() + "/collections/" + col_id + "/delete", body, reusable) >>>
+    << resp.status_code == 200
+}
+
+fn parse_nested_str_grid(d &json.Doc, node int) [][]string {
+    $out := [][]string{}
+    if node < 0 || !d.is_list(node) { << out }
+    for i in 0:d.count(node) {
+        row_node := d.at(node, i)
+        $row := []string{}
+        if d.is_list(row_node) {
+            for j in 0:d.count(row_node) {
+                cell := d.at(row_node, j)
+                if d.is_null(cell) { row.push("") }
+                else if d.is_string(cell) { row.push(d.as_string(cell) >>> (_) { << out }) }
+                else { row.push(d.text(cell)) }
+            }
+        }
+        out.push(row)
+    }
+    << out
+}
+
+pub fn (c Client) query_filtered(col_id string, query_embeddings_json string, n_results int, where_json string, where_document_json string, include_json string) QueryResult {
+    $reusable := false
+    << c.query_filtered_at(-1, col_id, query_embeddings_json, n_results, where_json, where_document_json, include_json, $&reusable) >>>
+}
+
+fn (c Client) query_filtered_at(fd int, col_id string, query_embeddings_json string, n_results int, where_json string, where_document_json string, include_json string, reusable $&bool) QueryResult {
+    $n := n_results
+    if n <= 0 { n = 10 }
+    $body := "{\"query_embeddings\":" + query_embeddings_json + ",\"n_results\":" + str(n)
+    if where_json.len > 0 { body = body + ",\"where\":" + where_json }
+    if where_document_json.len > 0 { body = body + ",\"where_document\":" + where_document_json }
+    if include_json.len > 0 { body = body + ",\"include\":" + include_json }
+    body = body + "}"
+    path := c.api_base() + "/collections/" + col_id + "/query"
+    resp := c.request_at(fd, "POST", path, body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("chroma: query_filtered failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() { >> errors.new("chroma: invalid query JSON: " + d.error()) }
+    ids := parse_nested_str_grid(&d, d.get(d.root(), "ids"))
+    distances := parse_nested_str_grid(&d, d.get(d.root(), "distances"))
+    documents := parse_nested_str_grid(&d, d.get(d.root(), "documents"))
+    << QueryResult{ids: ids, distances: distances, documents: documents, raw_json: raw}
 }

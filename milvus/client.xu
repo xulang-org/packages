@@ -81,6 +81,12 @@ pub fn new_client(endpoint string) MilvusClient {
     }
 }
 
+pub fn new_client_auth(endpoint string, token string) MilvusClient {
+    $c := new_client(endpoint)
+    c.token = token + ""
+    << c
+}
+
 pub fn (c MilvusClient) connect() int {
     addr := c.host + ":" + str(c.port)
     fd := net.dial(strings.clone(&addr)) >>> (err) {
@@ -149,39 +155,36 @@ fn (c MilvusClient) request_at(fd int, method string, path string, body string, 
     << c.request_on_fd(fd, method, path, body, reusable) >>>
 }
 
-pub fn (c MilvusClient) create_collection(cfg CollectionConfig) bool {
-    $reusable := false
-    << c.create_collection_at(-1, cfg, $&reusable) >>>
+fn check_milvus_ok(resp &string) bool {
+    trimmed := strings.trim_space(resp)
+    if trimmed == "{}" { << true }
+    d := json.parse(resp)
+    if !d.ok() { << false }
+    code := d.get(d.root(), "code")
+    if code >= 0 && d.is_number(code) && d.text(code) == "0" { << true }
+    << false
 }
 
-fn (c MilvusClient) create_collection_at(fd int, cfg CollectionConfig, reusable $&bool) bool {
-    $m_type := cfg.metric_type
-    if m_type.len == 0 {
-        m_type = "COSINE"
+fn format_str_array_milvus(items &[]string) string {
+    $out := "["
+    for i in 0:items.len {
+        if i > 0 { out = out + "," }
+        s := items[i]
+        out = out + json.quote(&s)
     }
-    body := "{\"collectionName\":\"" + cfg.name + "\",\"dimension\":" + str(cfg.dimension) + ",\"metricType\":\"" + m_type + "\"}"
-    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/create", body, reusable) >>>
-    // Status 0 indicates success in Milvus REST v2
-    << strings.index_of(&resp, "\"code\":0") >= 0 || strings.index_of(&resp, "{}") >= 0
+    << out + "]"
 }
 
-pub fn (c MilvusClient) drop_collection(name string) bool {
-    $reusable := false
-    << c.drop_collection_at(-1, name, $&reusable) >>>
+fn format_int_array_milvus(items &[]int) string {
+    $out := "["
+    for i in 0:items.len {
+        if i > 0 { out = out + "," }
+        out = out + str(items[i])
+    }
+    << out + "]"
 }
 
-fn (c MilvusClient) drop_collection_at(fd int, name string, reusable $&bool) bool {
-    body := "{\"collectionName\":\"" + name + "\"}"
-    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/drop", body, reusable) >>>
-    << strings.index_of(&resp, "\"code\":0") >= 0 || strings.index_of(&resp, "{}") >= 0
-}
-
-pub fn (c MilvusClient) insert(collection string, entities []VectorEntity) bool {
-    $reusable := false
-    << c.insert_at(-1, collection, entities, $&reusable) >>>
-}
-
-fn (c MilvusClient) insert_at(fd int, collection string, entities []VectorEntity, reusable $&bool) bool {
+fn encode_entities_json(entities &[]VectorEntity) string {
     $data_json := "["
     $i := 0
     while i < entities.len {
@@ -189,7 +192,8 @@ fn (c MilvusClient) insert_at(fd int, collection string, entities []VectorEntity
         if i > 0 {
             data_json = data_json + ","
         }
-        data_json = data_json + "{\"id\":" + str(e.id) + ",\"text\":\"" + e.text + "\",\"vector\":["
+        et := e.text + ""
+        data_json = data_json + "{\"id\":" + str(e.id) + ",\"text\":" + json.quote(&et) + ",\"vector\":["
         $j := 0
         while j < e.vector.len {
             if j > 0 {
@@ -202,33 +206,10 @@ fn (c MilvusClient) insert_at(fd int, collection string, entities []VectorEntity
         data_json = data_json + "]}"
         i = i + 1
     }
-    data_json = data_json + "]"
-
-    body := "{\"collectionName\":\"" + collection + "\",\"data\":" + data_json + "}"
-    resp := c.request_at(fd, "POST", "/v2/vectordb/entities/insert", body, reusable) >>>
-    << strings.index_of(&resp, "\"insertCount\"") >= 0 || strings.index_of(&resp, "\"code\":0") >= 0
+    << data_json + "]"
 }
 
-pub fn (c MilvusClient) search(collection string, query_vec []string, limit int) SearchResult {
-    $reusable := false
-    << c.search_at(-1, collection, query_vec, limit, $&reusable) >>>
-}
-
-fn (c MilvusClient) search_at(fd int, collection string, query_vec []string, limit int, reusable $&bool) SearchResult {
-    $vec_str := "["
-    $i := 0
-    while i < query_vec.len {
-        if i > 0 {
-            vec_str = vec_str + ","
-        }
-        vec_str = vec_str + query_vec[i]
-        i = i + 1
-    }
-    vec_str = vec_str + "]"
-
-    body := "{\"collectionName\":\"" + collection + "\",\"data\":[" + vec_str + "],\"limit\":" + str(limit) + ",\"outputFields\":[\"id\",\"text\"]}"
-    resp := c.request_at(fd, "POST", "/v2/vectordb/entities/search", body, reusable) >>>
-
+fn parse_milvus_search_resp(resp string) SearchResult {
     d := json.parse(&resp)
     if !d.ok() { >> errors.new("milvus: invalid JSON: " + d.error()) }
     code := d.get(d.root(), "code")
@@ -251,4 +232,198 @@ fn (c MilvusClient) search_at(fd int, collection string, query_vec []string, lim
         hits.push(SearchHit{id: hid, distance: d.text(distance), text: content})
     }
     << SearchResult{hits: hits}
+}
+
+pub fn (c MilvusClient) create_collection(cfg CollectionConfig) bool {
+    $reusable := false
+    << c.create_collection_at(-1, cfg, $&reusable) >>>
+}
+
+fn (c MilvusClient) create_collection_at(fd int, cfg CollectionConfig, reusable $&bool) bool {
+    $m_type := cfg.metric_type
+    if m_type.len == 0 {
+        m_type = "COSINE"
+    }
+    cn := cfg.name + ""
+    body := "{\"collectionName\":" + json.quote(&cn) + ",\"dimension\":" + str(cfg.dimension) + ",\"metricType\":" + json.quote(&m_type) + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/create", body, reusable) >>>
+    << check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) drop_collection(name string) bool {
+    $reusable := false
+    << c.drop_collection_at(-1, name, $&reusable) >>>
+}
+
+fn (c MilvusClient) drop_collection_at(fd int, name string, reusable $&bool) bool {
+    body := "{\"collectionName\":" + json.quote(&name) + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/drop", body, reusable) >>>
+    << check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) list_collections() []string {
+    $reusable := false
+    << c.list_collections_at(-1, $&reusable) >>>
+}
+
+fn (c MilvusClient) list_collections_at(fd int, reusable $&bool) []string {
+    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/list", "{}", reusable) >>>
+    d := json.parse(&resp)
+    if !d.ok() { >> errors.new("milvus: invalid JSON: " + d.error()) }
+    code := d.get(d.root(), "code")
+    if code < 0 || !d.is_number(code) || d.text(code) != "0" { >> errors.new("milvus: service error: " + resp) }
+    data := d.get(d.root(), "data")
+    if data < 0 || !d.is_list(data) { >> errors.new("milvus: missing collection list data") }
+    $out := []string{}
+    for i in 0:d.count(data) {
+        out.push(d.as_string(d.at(data, i)) >>>)
+    }
+    << out
+}
+
+pub fn (c MilvusClient) has_collection(name string) bool {
+    body := "{\"collectionName\":" + json.quote(&name) + "}"
+    resp := c.do_request("POST", "/v2/vectordb/collections/has", body) >>>
+    d := json.parse(&resp)
+    if !d.ok() { >> errors.new("milvus: invalid JSON: " + d.error()) }
+    data := d.get(d.root(), "data")
+    has_node := d.get(data, "has")
+    if has_node >= 0 && d.is_bool(has_node) { << d.as_bool(has_node) >>> }
+    << false
+}
+
+pub fn (c MilvusClient) describe_collection(name string) string {
+    body := "{\"collectionName\":" + json.quote(&name) + "}"
+    << c.do_request("POST", "/v2/vectordb/collections/describe", body) >>>
+}
+
+pub fn (c MilvusClient) create_partition(collection string, partition_name string) bool {
+    body := "{\"collectionName\":" + json.quote(&collection) + ",\"partitionName\":" + json.quote(&partition_name) + "}"
+    resp := c.do_request("POST", "/v2/vectordb/partitions/create", body) >>>
+    << check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) drop_partition(collection string, partition_name string) bool {
+    body := "{\"collectionName\":" + json.quote(&collection) + ",\"partitionName\":" + json.quote(&partition_name) + "}"
+    resp := c.do_request("POST", "/v2/vectordb/partitions/drop", body) >>>
+    << check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) list_partitions(collection string) []string {
+    body := "{\"collectionName\":" + json.quote(&collection) + "}"
+    resp := c.do_request("POST", "/v2/vectordb/partitions/list", body) >>>
+    d := json.parse(&resp)
+    if !d.ok() { >> errors.new("milvus: invalid JSON: " + d.error()) }
+    data := d.get(d.root(), "data")
+    if data < 0 || !d.is_list(data) { >> errors.new("milvus: missing partition list") }
+    $out := []string{}
+    for i in 0:d.count(data) {
+        out.push(d.as_string(d.at(data, i)) >>>)
+    }
+    << out
+}
+
+pub fn (c MilvusClient) insert(collection string, entities []VectorEntity) bool {
+    $reusable := false
+    << c.insert_at(-1, collection, entities, $&reusable) >>>
+}
+
+fn (c MilvusClient) insert_at(fd int, collection string, entities []VectorEntity, reusable $&bool) bool {
+    data_json := encode_entities_json(&entities)
+    body := "{\"collectionName\":" + json.quote(&collection) + ",\"data\":" + data_json + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/entities/insert", body, reusable) >>>
+    << strings.index_of(&resp, "\"insertCount\"") >= 0 || check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) upsert(collection string, entities []VectorEntity) bool {
+    $reusable := false
+    << c.upsert_at(-1, collection, entities, $&reusable) >>>
+}
+
+fn (c MilvusClient) upsert_at(fd int, collection string, entities []VectorEntity, reusable $&bool) bool {
+    data_json := encode_entities_json(&entities)
+    body := "{\"collectionName\":" + json.quote(&collection) + ",\"data\":" + data_json + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/entities/upsert", body, reusable) >>>
+    << strings.index_of(&resp, "\"upsertCount\"") >= 0 || check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) delete_by_ids(collection string, ids []int) bool {
+    flt := "id in " + format_int_array_milvus(&ids)
+    << c.delete_by_filter(collection, flt) >>>
+}
+
+pub fn (c MilvusClient) delete_by_filter(collection string, filter string) bool {
+    $reusable := false
+    << c.delete_by_filter_at(-1, collection, filter, $&reusable) >>>
+}
+
+fn (c MilvusClient) delete_by_filter_at(fd int, collection string, filter string, reusable $&bool) bool {
+    body := "{\"collectionName\":" + json.quote(&collection) + ",\"filter\":" + json.quote(&filter) + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/entities/delete", body, reusable) >>>
+    << check_milvus_ok(&resp)
+}
+
+pub fn (c MilvusClient) get_by_ids(collection string, ids []int, output_fields []string) string {
+    $body := "{\"collectionName\":" + json.quote(&collection) + ",\"id\":" + format_int_array_milvus(&ids)
+    if output_fields.len > 0 {
+        body = body + ",\"outputFields\":" + format_str_array_milvus(&output_fields)
+    }
+    body = body + "}"
+    << c.do_request("POST", "/v2/vectordb/entities/get", body) >>>
+}
+
+pub fn (c MilvusClient) query(collection string, filter string, output_fields []string, limit int, offset int) string {
+    $reusable := false
+    << c.query_at(-1, collection, filter, output_fields, limit, offset, $&reusable) >>>
+}
+
+fn (c MilvusClient) query_at(fd int, collection string, filter string, output_fields []string, limit int, offset int, reusable $&bool) string {
+    $body := "{\"collectionName\":" + json.quote(&collection)
+    if filter.len > 0 { body = body + ",\"filter\":" + json.quote(&filter) }
+    if output_fields.len > 0 { body = body + ",\"outputFields\":" + format_str_array_milvus(&output_fields) }
+    if limit > 0 { body = body + ",\"limit\":" + str(limit) }
+    if offset > 0 { body = body + ",\"offset\":" + str(offset) }
+    body = body + "}"
+    << c.request_at(fd, "POST", "/v2/vectordb/entities/query", body, reusable) >>>
+}
+
+pub fn (c MilvusClient) search(collection string, query_vec []string, limit int) SearchResult {
+    $reusable := false
+    << c.search_at(-1, collection, query_vec, limit, $&reusable) >>>
+}
+
+fn (c MilvusClient) search_at(fd int, collection string, query_vec []string, limit int, reusable $&bool) SearchResult {
+    << c.search_filtered_at(fd, collection, query_vec, "", limit, 0, ["id", "text"], reusable) >>>
+}
+
+pub fn (c MilvusClient) search_filtered(collection string, query_vec []string, filter string, limit int, offset int, output_fields []string) SearchResult {
+    $reusable := false
+    << c.search_filtered_at(-1, collection, query_vec, filter, limit, offset, output_fields, $&reusable) >>>
+}
+
+fn (c MilvusClient) search_filtered_at(fd int, collection string, query_vec []string, filter string, limit int, offset int, output_fields []string, reusable $&bool) SearchResult {
+    $vec_str := "["
+    $i := 0
+    while i < query_vec.len {
+        if i > 0 {
+            vec_str = vec_str + ","
+        }
+        vec_str = vec_str + query_vec[i]
+        i = i + 1
+    }
+    vec_str = vec_str + "]"
+
+    $out_fields := "[\"id\",\"text\"]"
+    if output_fields.len > 0 { out_fields = format_str_array_milvus(&output_fields) }
+    $body := "{\"collectionName\":" + json.quote(&collection) + ",\"data\":[" + vec_str + "],\"limit\":" + str(limit) + ",\"outputFields\":" + out_fields
+    if filter.len > 0 { body = body + ",\"filter\":" + json.quote(&filter) }
+    if offset > 0 { body = body + ",\"offset\":" + str(offset) }
+    body = body + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/entities/search", body, reusable) >>>
+    << parse_milvus_search_resp(resp) >>>
+}
+
+pub fn (c MilvusClient) hybrid_search(collection string, raw_body_json string) string {
+    _ := collection
+    << c.do_request("POST", "/v2/vectordb/entities/hybrid_search", raw_body_json) >>>
 }

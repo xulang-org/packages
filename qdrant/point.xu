@@ -17,6 +17,21 @@ pub struct ScoredPoint {
     pub payload_json string
 }
 
+pub struct ScrollResult {
+    pub points []ScoredPoint
+    pub next_page_offset string
+    pub raw_json string
+}
+
+pub fn format_vector_f32(v &[]f32) []string {
+    $out := []string{}
+    for i in 0:v.len {
+        s := strconv.format_float(f64(v[i]), 103, -1) >>> (_) { << out }
+        out.push(s)
+    }
+    << out
+}
+
 fn format_vector_json(vec []string) string {
     $res := "["
     $i := 0
@@ -29,6 +44,31 @@ fn format_vector_json(vec []string) string {
     }
     res = res + "]"
     << res
+}
+
+fn parse_scored_points_list(d &json.Doc, nodes int, require_score bool) []ScoredPoint {
+    $results := []ScoredPoint{}
+    for i in 0:d.count(nodes) {
+        hit := d.at(nodes, i)
+        if !d.is_dict(hit) { >> errors.new("qdrant: invalid scored point") }
+        id := d.get(hit, "id")
+        score := d.get(hit, "score")
+        if id < 0 || !d.is_number(id) { >> errors.new("qdrant: this API requires integer ids") }
+        $score_text := ""
+        if require_score {
+            if score < 0 || !d.is_number(score) { >> errors.new("qdrant: missing score") }
+            score_text = d.text(score)
+        } else if score >= 0 && d.is_number(score) {
+            score_text = d.text(score)
+        }
+        text := d.text(id)
+        value := strconv.atoi(&text) >>>
+        payload := d.get(hit, "payload")
+        $payload_json := ""
+        if payload >= 0 { payload_json = d.encode(payload) >>> }
+        results.push(ScoredPoint{id: value, score: score_text, payload_json: payload_json})
+    }
+    << results
 }
 
 pub fn (c $&Client) upsert_point(collection string, id int, vector []string, payload_json string) bool {
@@ -50,14 +90,59 @@ fn (c $&Client) upsert_point_at(fd int, collection string, id int, vector []stri
     << resp.status_code == 200
 }
 
+pub fn (c $&Client) upsert_points(collection string, points []Point) bool {
+    $reusable := false
+    << c.upsert_points_at(-1, collection, points, $&reusable)
+}
+
+fn (c $&Client) upsert_points_at(fd int, collection string, points []Point, reusable $&bool) bool {
+    $pts := "["
+    for i in 0:points.len {
+        if i > 0 { pts = pts + "," }
+        p := &points[i]
+        $vcopy := []string{}
+        for j in 0:p.vector.len { vcopy.push(p.vector[j] + "") }
+        pts = pts + "{\"id\":" + str(p.id) + ",\"vector\":" + format_vector_json(vcopy)
+        if p.payload_json.len > 0 { pts = pts + ",\"payload\":" + p.payload_json }
+        pts = pts + "}"
+    }
+    pts = pts + "]"
+    body := "{\"points\":" + pts + "}"
+    resp := c.request_at(fd, "PUT", "/collections/" + collection + "/points?wait=true", body, reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) upsert_points_raw(collection string, points_body_json string) bool {
+    resp := c.request("PUT", "/collections/" + collection + "/points?wait=true", points_body_json) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
 pub fn (c $&Client) search(collection string, vector []string, limit int) []ScoredPoint {
     $reusable := false
     << c.search_at(-1, collection, vector, limit, $&reusable) >>>
 }
 
 fn (c $&Client) search_at(fd int, collection string, vector []string, limit int, reusable $&bool) []ScoredPoint {
+    << c.search_filtered_at(fd, collection, vector, "", limit, "", true, reusable) >>>
+}
+
+pub fn (c $&Client) search_filtered(collection string, vector []string, filter_json string, limit int, score_threshold string, with_payload bool) []ScoredPoint {
+    $reusable := false
+    << c.search_filtered_at(-1, collection, vector, filter_json, limit, score_threshold, with_payload, $&reusable) >>>
+}
+
+fn (c $&Client) search_filtered_at(fd int, collection string, vector []string, filter_json string, limit int, score_threshold string, with_payload bool, reusable $&bool) []ScoredPoint {
     vec_json := format_vector_json(vector)
-    body := "{\"vector\":" + vec_json + ",\"limit\":" + str(limit) + ",\"with_payload\":true}"
+    $wp := "false"
+    if with_payload { wp = "true" }
+    $body := "{\"vector\":" + vec_json + ",\"limit\":" + str(limit) + ",\"with_payload\":" + wp
+    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
+    if score_threshold.len > 0 { body = body + ",\"score_threshold\":" + score_threshold }
+    body = body + "}"
 
     resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/search", body, reusable) >>>
     if resp.status_code != 200 {
@@ -69,20 +154,141 @@ fn (c $&Client) search_at(fd int, collection string, vector []string, limit int,
     if !d.ok() { >> errors.new("qdrant: invalid JSON: " + d.error()) }
     nodes := d.get(d.root(), "result")
     if nodes < 0 || !d.is_list(nodes) { >> errors.new("qdrant: missing result array") }
-    $results := []ScoredPoint{}
-    for i in 0:d.count(nodes) {
-        hit := d.at(nodes, i)
-        if !d.is_dict(hit) { >> errors.new("qdrant: invalid scored point") }
-        id := d.get(hit, "id")
-        score := d.get(hit, "score")
-        if id < 0 || !d.is_number(id) { >> errors.new("qdrant: this API requires integer ids") }
-        if score < 0 || !d.is_number(score) { >> errors.new("qdrant: missing score") }
-        text := d.text(id)
-        value := strconv.atoi(&text) >>>
-        payload := d.get(hit, "payload")
-        $payload_json := ""
-        if payload >= 0 { payload_json = d.encode(payload) >>> }
-        results.push(ScoredPoint{id: value, score: d.text(score), payload_json: payload_json})
+    << parse_scored_points_list(&d, nodes, true) >>>
+}
+
+pub fn (c $&Client) search_batch(collection string, searches_json string) string {
+    resp := c.request("POST", "/collections/" + collection + "/points/search/batch", searches_json) >>>
+    if resp.status_code != 200 {
+        >> errors.new("qdrant: search_batch failed (status " + str(resp.status_code) + "): " + resp.body)
     }
-    << results
+    << resp.body
+}
+
+pub fn (c $&Client) scroll(collection string, filter_json string, limit int, offset_json string, with_payload bool) ScrollResult {
+    $reusable := false
+    << c.scroll_at(-1, collection, filter_json, limit, offset_json, with_payload, $&reusable) >>>
+}
+
+fn (c $&Client) scroll_at(fd int, collection string, filter_json string, limit int, offset_json string, with_payload bool, reusable $&bool) ScrollResult {
+    $wp := "false"
+    if with_payload { wp = "true" }
+    $lim := limit
+    if lim <= 0 { lim = 10 }
+    $body := "{\"limit\":" + str(lim) + ",\"with_payload\":" + wp
+    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
+    if offset_json.len > 0 { body = body + ",\"offset\":" + offset_json }
+    body = body + "}"
+    resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/scroll", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("qdrant: scroll failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() { >> errors.new("qdrant: invalid scroll JSON: " + d.error()) }
+    res := d.get(d.root(), "result")
+    if res < 0 || !d.is_dict(res) { >> errors.new("qdrant: missing scroll result object") }
+    pts_node := d.get(res, "points")
+    if pts_node < 0 || !d.is_list(pts_node) { >> errors.new("qdrant: missing result.points array") }
+    pts := parse_scored_points_list(&d, pts_node, false) >>>
+    $next_off := ""
+    off_node := d.get(res, "next_page_offset")
+    if off_node >= 0 && !d.is_null(off_node) {
+        if d.is_string(off_node) { next_off = json.quote(&(d.as_string(off_node) >>>)) }
+        else { next_off = d.text(off_node) }
+    }
+    << ScrollResult{points: pts, next_page_offset: next_off, raw_json: raw}
+}
+
+pub fn (c $&Client) get_points(collection string, ids_json string, with_payload bool, with_vector bool) string {
+    $wp := "false"
+    if with_payload { wp = "true" }
+    $wv := "false"
+    if with_vector { wv = "true" }
+    body := "{\"ids\":" + ids_json + ",\"with_payload\":" + wp + ",\"with_vector\":" + wv + "}"
+    resp := c.request("POST", "/collections/" + collection + "/points", body) >>>
+    if resp.status_code != 200 {
+        >> errors.new("qdrant: get_points failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) delete_points(collection string, ids_json string) bool {
+    $reusable := false
+    << c.delete_points_at(-1, collection, ids_json, $&reusable)
+}
+
+fn (c $&Client) delete_points_at(fd int, collection string, ids_json string, reusable $&bool) bool {
+    body := "{\"points\":" + ids_json + "}"
+    resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/delete?wait=true", body, reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) delete_points_by_filter(collection string, filter_json string) bool {
+    body := "{\"filter\":" + filter_json + "}"
+    resp := c.request("POST", "/collections/" + collection + "/points/delete?wait=true", body) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) set_payload(collection string, payload_json string, points_or_filter_json string) bool {
+    $body := "{\"payload\":" + payload_json
+    trimmed := strings.trim_space(&points_or_filter_json)
+    if trimmed.len > 0 && (trimmed[0] & 255) == 91 {
+        body = body + ",\"points\":" + trimmed
+    } else if trimmed.len > 0 {
+        body = body + ",\"filter\":" + trimmed
+    }
+    body = body + "}"
+    resp := c.request("POST", "/collections/" + collection + "/points/payload?wait=true", body) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+pub fn (c $&Client) count_points(collection string, filter_json string, exact bool) int {
+    $reusable := false
+    << c.count_points_at(-1, collection, filter_json, exact, $&reusable) >>>
+}
+
+fn (c $&Client) count_points_at(fd int, collection string, filter_json string, exact bool, reusable $&bool) int {
+    $ex := "false"
+    if exact { ex = "true" }
+    $body := "{\"exact\":" + ex
+    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
+    body = body + "}"
+    resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/count", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("qdrant: count_points failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() { >> errors.new("qdrant: invalid count JSON: " + d.error()) }
+    res := d.get(d.root(), "result")
+    cn := d.get(res, "count")
+    if cn < 0 || !d.is_number(cn) { >> errors.new("qdrant: missing result.count") }
+    ct := d.text(cn)
+    << strconv.atoi(&ct) >>>
+}
+
+pub fn (c $&Client) recommend(collection string, positive_ids_json string, negative_ids_json string, filter_json string, limit int) []ScoredPoint {
+    $lim := limit
+    if lim <= 0 { lim = 10 }
+    $body := "{\"positive\":" + positive_ids_json + ",\"limit\":" + str(lim) + ",\"with_payload\":true"
+    if negative_ids_json.len > 0 { body = body + ",\"negative\":" + negative_ids_json }
+    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
+    body = body + "}"
+    resp := c.request("POST", "/collections/" + collection + "/points/recommend", body) >>>
+    if resp.status_code != 200 {
+        >> errors.new("qdrant: recommend failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() { >> errors.new("qdrant: invalid JSON: " + d.error()) }
+    nodes := d.get(d.root(), "result")
+    if nodes < 0 || !d.is_list(nodes) { >> errors.new("qdrant: missing result array") }
+    << parse_scored_points_list(&d, nodes, true) >>>
 }

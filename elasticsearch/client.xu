@@ -3,6 +3,7 @@
 #net
 #net/http
 #crypto/tls
+#encoding/base64
 #errors
 #strings
 transport #github.com/xulang-org/packages/transport
@@ -16,6 +17,7 @@ pub struct Client {
     pub host string
     pub port int
     pub secure bool
+    pub auth_header string
 }
 
 fn parse_int_def(s string, def int) int {
@@ -31,9 +33,9 @@ fn parse_int_def(s string, def int) int {
 fn parse_endpoint(raw string) Client {
     if strings.has_prefix(&raw, "https://") {
         ep := transport.parse_endpoint(raw, 9200) >>> (err) {
-            << Client{host: "127.0.0.1", port: 9200, secure: true}
+            << Client{host: "127.0.0.1", port: 9200, secure: true, auth_header: ""}
         }
-        << Client{host: ep.host, port: ep.port, secure: true}
+        << Client{host: ep.host, port: ep.port, secure: true, auth_header: ""}
     }
     $ep := raw
     prefix_http := "http://"
@@ -60,11 +62,28 @@ fn parse_endpoint(raw string) Client {
             host = ep
         }
     }
-    << Client{host: host, port: port, secure: false}
+    << Client{host: host, port: port, secure: false, auth_header: ""}
 }
 
 pub fn new_client(endpoint string) Client {
     << parse_endpoint(endpoint)
+}
+
+pub fn new_client_basic(endpoint string, username string, password string) Client {
+    $c := parse_endpoint(endpoint)
+    raw := username + ":" + password
+    c.auth_header = "Basic " + base64.encode_to_string(raw)
+    << c
+}
+
+pub fn new_client_api_key(endpoint string, api_key string) Client {
+    $c := parse_endpoint(endpoint)
+    c.auth_header = "ApiKey " + api_key
+    << c
+}
+
+pub fn (c $&Client) set_auth_header(header_val string) {
+    c.auth_header = header_val + ""
 }
 
 fn safe_close(fd int) {
@@ -75,15 +94,18 @@ fn safe_close(fd int) {
     }
 }
 
-pub fn (c $&Client) request(method string, path string, body string) Response {
+pub fn (c $&Client) request_ct(method string, path string, body string, content_type string) Response {
+    $ct := content_type
+    if ct.len == 0 { ct = "application/json" }
     if c.secure {
         $p := path
         if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
         $req := method + " " + p + " HTTP/1.1\r\n"
         req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
         req = req + "User-Agent: xu-elasticsearch/1.0\r\n"
+        if c.auth_header.len > 0 { req = req + "Authorization: " + c.auth_header + "\r\n" }
         req = req + "Accept: application/json\r\n"
-        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Type: " + ct + "\r\n"
         req = req + "Connection: close\r\n"
         if body.len > 0 { req = req + "Content-Length: " + str(body.len) + "\r\n" }
         req = req + "\r\n"
@@ -98,7 +120,7 @@ pub fn (c $&Client) request(method string, path string, body string) Response {
         >> errors.new("elasticsearch: dial failed: " + err.msg())
     }
     $reusable := false
-    result := c.request_on_fd(fd, method, path, body, $&reusable) >>> (err) {
+    result := c.request_on_fd_ct(fd, method, path, body, ct, $&reusable) >>> (err) {
         safe_close(fd)
         >> err
     }
@@ -106,17 +128,27 @@ pub fn (c $&Client) request(method string, path string, body string) Response {
     << result
 }
 
-fn (c $&Client) request_at(fd int, method string, path string, body string, reusable $&bool) Response {
-    if c.secure {
-        *reusable = false
-        << c.request(method, path, body) >>>
-    }
-    if fd < 0 { << c.request(method, path, body) >>> }
-    << c.request_on_fd(fd, method, path, body, reusable) >>>
+pub fn (c $&Client) request(method string, path string, body string) Response {
+    << c.request_ct(method, path, body, "application/json") >>>
 }
 
-fn (c $&Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
+fn (c $&Client) request_at_ct(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request_ct(method, path, body, content_type) >>>
+    }
+    if fd < 0 { << c.request_ct(method, path, body, content_type) >>> }
+    << c.request_on_fd_ct(fd, method, path, body, content_type, reusable) >>>
+}
+
+fn (c $&Client) request_at(fd int, method string, path string, body string, reusable $&bool) Response {
+    << c.request_at_ct(fd, method, path, body, "application/json", reusable) >>>
+}
+
+fn (c $&Client) request_on_fd_ct(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
     *reusable = false
+    $ct := content_type
+    if ct.len == 0 { ct = "application/json" }
 
     $p := path
     if p.len == 0 || (p[0] & 255) != 47 {
@@ -126,8 +158,11 @@ fn (c $&Client) request_on_fd(fd int, method string, path string, body string, r
     $req := method + " " + p + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
     req = req + "User-Agent: xu-elasticsearch/1.0\r\n"
+    if c.auth_header.len > 0 {
+        req = req + "Authorization: " + c.auth_header + "\r\n"
+    }
     req = req + "Accept: application/json\r\n"
-    req = req + "Content-Type: application/json\r\n"
+    req = req + "Content-Type: " + ct + "\r\n"
     req = req + "Connection: keep-alive\r\n"
     if body.len > 0 {
         req = req + "Content-Length: " + str(body.len) + "\r\n"
@@ -157,6 +192,10 @@ fn (c $&Client) request_on_fd(fd int, method string, path string, body string, r
     << Response{status_code: resp.status_code, body: resp.body}
 }
 
+fn (c $&Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
+    << c.request_on_fd_ct(fd, method, path, body, "application/json", reusable) >>>
+}
+
 pub fn (c $&Client) ping() bool {
     $reusable := false
     << c.ping_at(-1, $&reusable)
@@ -177,5 +216,16 @@ pub fn (c $&Client) info() string {
 fn (c $&Client) info_at(fd int, reusable $&bool) string {
     resp := c.request_at(fd, "GET", "/", "", reusable) >>>
     if resp.status_code != 200 { >> errors.new("elasticsearch: info failed with status " + str(resp.status_code) + ": " + resp.body) }
+    << resp.body
+}
+
+pub fn (c $&Client) cluster_health() string {
+    $reusable := false
+    << c.cluster_health_at(-1, $&reusable) >>>
+}
+
+fn (c $&Client) cluster_health_at(fd int, reusable $&bool) string {
+    resp := c.request_at(fd, "GET", "/_cluster/health", "", reusable) >>>
+    if resp.status_code != 200 { >> errors.new("elasticsearch: cluster_health failed with status " + str(resp.status_code) + ": " + resp.body) }
     << resp.body
 }

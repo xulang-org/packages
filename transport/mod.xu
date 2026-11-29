@@ -4,7 +4,10 @@
 #errors
 #net
 #net/http
+#os
+#strconv
 #strings
+#time
 
 // Shared client transport for external drivers.
 //
@@ -15,6 +18,7 @@
 pub const DEFAULT_TIMEOUT_NS = 30000000000
 pub const MAX_HEADER_BYTES = 1048576
 pub const MAX_MESSAGE_BYTES = 10485760
+pub const MAX_LARGE_MESSAGE_BYTES = 67108864
 
 pub struct Endpoint {
     pub scheme string
@@ -31,6 +35,27 @@ pub struct Conn {
     pub closed bool
     pub eof bool
     pub buf string
+}
+
+pub struct HttpStream {
+    pub conn Conn
+    pub status_code int
+    pub status string
+    pub headers string
+    pub chunked bool
+    pub content_length int
+    pub body_read int
+    pub chunk_rem int
+    pub chunk_need_crlf bool
+    pub eof bool
+    pub line_buf string
+    pub closed bool
+    pub timeout_ns int
+}
+
+pub struct StreamLine {
+    pub line string
+    pub ok bool
 }
 
 fn starts(s string, prefix string) bool {
@@ -183,21 +208,42 @@ pub fn (c $&Conn) close() int {
     << 0
 }
 
+fn set_conn_timeouts(c $&Conn, timeout_ns int) {
+    if timeout_ns <= 0 { << }
+    if c.secure {
+        tc := $&c.tls_conn
+        _ := tc.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+        <<
+    }
+    if c.fd >= 0 {
+        _ := os.set_sock_timeout(c.fd, timeout_ns) >>> (_) { << }
+    }
+}
+
 // request_raw performs one HTTP request on a fresh connection. It is used by
 // drivers while their legacy plaintext fd pools are being migrated to Conn
 // pools; the TLS handshake and certificate verification still happen here.
-pub fn request_raw(ep Endpoint, cfg tls.Config, request string, method string) http.Response {
-    $c := dial(ep, cfg, DEFAULT_TIMEOUT_NS) >>>
+pub fn request_raw_with_limit(ep Endpoint, cfg tls.Config, request string, method string, timeout_ns int, max_bytes int) http.Response {
+    $c := dial(ep, cfg, timeout_ns) >>>
+    set_conn_timeouts($&c, timeout_ns)
     c.write_all(request) >>> (err) {
         c.close()
         >> err
     }
-    resp := read_response($&c, method + "") >>> (err) {
+    resp := read_response_limit($&c, method + "", max_bytes) >>> (err) {
         c.close()
         >> err
     }
     c.close()
     << resp
+}
+
+pub fn request_raw_timeout(ep Endpoint, cfg tls.Config, request string, method string, timeout_ns int) http.Response {
+    << request_raw_with_limit(ep, cfg, request, method, timeout_ns, MAX_MESSAGE_BYTES) >>>
+}
+
+pub fn request_raw(ep Endpoint, cfg tls.Config, request string, method string) http.Response {
+    << request_raw_timeout(ep, cfg, request, method, DEFAULT_TIMEOUT_NS) >>>
 }
 
 fn find_header_end(s &string) int {
@@ -220,33 +266,47 @@ fn find_crlf(s &string, start int) int {
     << -1
 }
 
-fn read_more(c $&Conn) int {
+fn read_more_limit(c $&Conn, max_bytes int) int {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
     chunk := raw_read(c, 4096) >>>
     if chunk.len == 0 { << 0 }
     c.buf = c.buf + chunk
-    if c.buf.len > MAX_MESSAGE_BYTES { >> errors.new("transport: HTTP response too large") }
+    if c.buf.len > lim { >> errors.new("transport: HTTP response too large") }
     << chunk.len
 }
 
-fn decimal(s string) int {
+fn read_more(c $&Conn) int {
+    << read_more_limit(c, MAX_MESSAGE_BYTES) >>>
+}
+
+fn decimal_limit(s string, max_bytes int) int {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
     if s.len == 0 { >> errors.new("transport: empty Content-Length") }
     $n := 0
     for i in 0:s.len {
         d := (s[i] & 255) - 48
         if d < 0 || d > 9 { >> errors.new("transport: invalid Content-Length") }
-        if n > (MAX_MESSAGE_BYTES - d) / 10 { >> errors.new("transport: Content-Length too large") }
+        if n > (lim - d) / 10 { >> errors.new("transport: Content-Length too large") }
         n = n * 10 + d
     }
     << n
 }
 
-fn take_chunked(c $&Conn, start int) string {
+fn decimal(s string) int {
+    << decimal_limit(s, MAX_MESSAGE_BYTES) >>>
+}
+
+fn take_chunked_limit(c $&Conn, start int, max_bytes int) string {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
     $pos := start
     $out := ""
     while true {
         $end := find_crlf(&c.buf, pos)
         while end < 0 {
-            n := read_more(c) >>>
+            n := read_more_limit(c, lim) >>>
             if n == 0 { >> errors.new("transport: incomplete chunk size") }
             end = find_crlf(&c.buf, pos)
         }
@@ -254,12 +314,12 @@ fn take_chunked(c $&Conn, start int) string {
         semi := strings.index_of(&line, ";")
         $size_text := line + ""
         if semi >= 0 { size_text = line[0:semi] }
-        size := parse_hex(size_text) >>>
+        size := parse_hex_limit(size_text, lim) >>>
         pos = end + 2
         if size == 0 {
             $trailer := find_header_end(&c.buf[pos:c.buf.len])
             while trailer < 0 {
-                n := read_more(c) >>>
+                n := read_more_limit(c, lim) >>>
                 if n == 0 { >> errors.new("transport: incomplete chunk trailers") }
                 trailer = find_header_end(&c.buf[pos:c.buf.len])
             }
@@ -273,10 +333,10 @@ fn take_chunked(c $&Conn, start int) string {
             c.buf = c.buf[pos:c.buf.len]
             << out
         }
-        if out.len + size > MAX_MESSAGE_BYTES { >> errors.new("transport: chunked body too large") }
+        if out.len + size > lim { >> errors.new("transport: chunked body too large") }
         need := pos + size + 2
         while c.buf.len < need {
-            n := read_more(c) >>>
+            n := read_more_limit(c, lim) >>>
             if n == 0 { >> errors.new("transport: incomplete chunk body") }
         }
         out = out + c.buf[pos:pos + size]
@@ -286,7 +346,9 @@ fn take_chunked(c $&Conn, start int) string {
     << out
 }
 
-fn parse_hex(s string) int {
+fn parse_hex_limit(s string, max_bytes int) int {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
     if s.len == 0 { >> errors.new("transport: empty chunk size") }
     $n := 0
     for i in 0:s.len {
@@ -296,21 +358,27 @@ fn parse_hex(s string) int {
         else if c >= 65 && c <= 70 { d = c - 55 }
         else if c >= 97 && c <= 102 { d = c - 87 }
         else { >> errors.new("transport: invalid chunk size") }
-        if n > (MAX_MESSAGE_BYTES - d) / 16 { >> errors.new("transport: chunk size too large") }
+        if n > (lim - d) / 16 { >> errors.new("transport: chunk size too large") }
         n = n * 16 + d
     }
     << n
 }
 
+fn parse_hex(s string) int {
+    << parse_hex_limit(s, MAX_MESSAGE_BYTES) >>>
+}
+
 // read_response reads one HTTP/1.x response while retaining bytes belonging
 // to the next response in Conn.buf. It works for both TCP and TLS sessions.
-pub fn read_response(c $&Conn, method string) http.Response {
+pub fn read_response_limit(c $&Conn, method string, max_bytes int) http.Response {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
     $interim := 0
     while interim < 16 {
         $end := find_header_end(&c.buf)
         while end < 0 {
             if c.buf.len > MAX_HEADER_BYTES { >> errors.new("transport: HTTP headers too large") }
-            n := read_more(c) >>>
+            n := read_more_limit(c, lim) >>>
             if n == 0 { >> errors.new("transport: incomplete HTTP headers") }
             end = find_header_end(&c.buf)
         }
@@ -318,7 +386,7 @@ pub fn read_response(c $&Conn, method string) http.Response {
         lines := strings.split(&head, "\r\n")
         status := lines[0] + ""
         if status.len < 12 || (status[0:9] != "HTTP/1.1 " && status[0:9] != "HTTP/1.0 ") { >> errors.new("transport: invalid HTTP status") }
-        code := decimal(status[9:12]) >>>
+        code := decimal_limit(status[9:12], lim) >>>
         $length := -1
         $chunked := false
         $transfer_seen := false
@@ -329,7 +397,7 @@ pub fn read_response(c $&Conn, method string) http.Response {
             name := strings.to_lower(&line[0:colon])
             value := strings.trim_space(&line[colon + 1:line.len])
             if name == "content-length" {
-                n := decimal(value) >>>
+                n := decimal_limit(value, lim) >>>
                 if length >= 0 && length != n { >> errors.new("transport: conflicting Content-Length") }
                 length = n
             }
@@ -352,11 +420,11 @@ pub fn read_response(c $&Conn, method string) http.Response {
         if method == "HEAD" || code == 204 || code == 304 {
             c.buf = c.buf[end + 4:c.buf.len]
         } else if chunked {
-            body = take_chunked(c, end + 4) >>>
+            body = take_chunked_limit(c, end + 4, lim) >>>
         } else if length >= 0 {
             need := end + 4 + length
             while c.buf.len < need {
-                n := read_more(c) >>>
+                n := read_more_limit(c, lim) >>>
                 if n == 0 { >> errors.new("transport: incomplete HTTP body") }
             }
             body = c.buf[end + 4:need]
@@ -364,7 +432,7 @@ pub fn read_response(c $&Conn, method string) http.Response {
         } else {
             // EOF-delimited bodies cannot be reused safely.
             while true {
-                n := read_more(c) >>>
+                n := read_more_limit(c, lim) >>>
                 if n == 0 { <- }
             }
             body = c.buf[end + 4:c.buf.len]
@@ -374,4 +442,316 @@ pub fn read_response(c $&Conn, method string) http.Response {
         << http.Response{status_code: code, status: status, headers: head, body: body, sticky: ""}
     }
     >> errors.new("transport: too many informational responses")
+}
+
+pub fn read_response(c $&Conn, method string) http.Response {
+    << read_response_limit(c, method, MAX_MESSAGE_BYTES) >>>
+}
+
+pub fn header_value(headers &string, name_lower string) string {
+    if headers.len == 0 || name_lower.len == 0 { << "" }
+    lines := strings.split(headers, "\r\n")
+    for i in 0:lines.len {
+        line := &lines[i]
+        colon := strings.index_of(line, ":")
+        if colon < 1 { -> }
+        k := strings.to_lower(&(*line)[0:colon])
+        if k == name_lower {
+            << strings.trim_space(&(*line)[colon + 1:line.len])
+        }
+    }
+    << ""
+}
+
+pub fn parse_retry_after_ns(headers &string) int {
+    val := header_value(headers, "retry-after")
+    if val.len == 0 { << 0 }
+    $secs := strconv.atoi(&val) >>> (_) { << 0 }
+    if secs <= 0 { << 0 }
+    if secs > 60 { secs = 60 }
+    << secs * 1000000000
+}
+
+pub fn retry_backoff_ns(attempt int, headers &string) int {
+    ra := parse_retry_after_ns(headers)
+    if ra > 0 { << ra }
+    $shift := attempt
+    if shift < 0 { shift = 0 }
+    if shift > 6 { shift = 6 }
+    $ms := 25 << shift
+    if ms > 2000 { ms = 2000 }
+    jitter_ns := time.now() & 67108863
+    << ms * 1000000 + jitter_ns
+}
+
+pub fn open_http_stream(ep Endpoint, cfg tls.Config, request string, timeout_ns int) HttpStream {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    $c := dial(ep, cfg, wait) >>>
+    set_conn_timeouts($&c, wait)
+    c.write_all(request) >>> (err) {
+        c.close()
+        >> err
+    }
+    $interim := 0
+    while interim < 16 {
+        $end := find_header_end(&c.buf)
+        while end < 0 {
+            if c.buf.len > MAX_HEADER_BYTES {
+                c.close()
+                >> errors.new("transport: HTTP headers too large")
+            }
+            n := read_more_limit($&c, MAX_HEADER_BYTES) >>> (err) {
+                c.close()
+                >> err
+            }
+            if n == 0 {
+                c.close()
+                >> errors.new("transport: incomplete HTTP headers")
+            }
+            end = find_header_end(&c.buf)
+        }
+        head := c.buf[0:end]
+        lines := strings.split(&head, "\r\n")
+        status := lines[0] + ""
+        if status.len < 12 || (status[0:9] != "HTTP/1.1 " && status[0:9] != "HTTP/1.0 ") {
+            c.close()
+            >> errors.new("transport: invalid HTTP status")
+        }
+        code := decimal_limit(status[9:12], MAX_MESSAGE_BYTES) >>> (err) {
+            c.close()
+            >> err
+        }
+        $length := -1
+        $chunked := false
+        for i in 1:lines.len {
+            line := lines[i] + ""
+            colon := strings.index_of(&line, ":")
+            if colon < 1 { -> }
+            name := strings.to_lower(&line[0:colon])
+            value := strings.trim_space(&line[colon + 1:line.len])
+            if name == "content-length" {
+                length = decimal_limit(value, MAX_LARGE_MESSAGE_BYTES) >>> (err) {
+                    c.close()
+                    >> err
+                }
+            } else if name == "transfer-encoding" {
+                low := strings.to_lower(&value)
+                if strings.contains(&low, "chunked") {
+                    chunked = true
+                }
+            }
+        }
+        c.buf = c.buf[end + 4:c.buf.len]
+        if code >= 100 && code < 200 {
+            if code == 101 {
+                c.close()
+                >> errors.new("transport: protocol upgrade is unsupported")
+            }
+            interim = interim + 1
+            ->
+        }
+        << HttpStream{
+            conn: c,
+            status_code: code,
+            status: status,
+            headers: head,
+            chunked: chunked,
+            content_length: length,
+            body_read: 0,
+            chunk_rem: 0,
+            chunk_need_crlf: false,
+            eof: false,
+            line_buf: "",
+            closed: false,
+            timeout_ns: wait
+        }
+    }
+    c.close()
+    >> errors.new("transport: too many informational responses")
+}
+
+pub fn (s $&HttpStream) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    s.eof = true
+    c := $&s.conn
+    << c.close()
+}
+
+fn stream_fill_conn(s $&HttpStream, min_bytes int) int {
+    c := $&s.conn
+    while c.buf.len < min_bytes {
+        if s.timeout_ns > 0 && c.secure {
+            tc := $&c.tls_conn
+            _ := tc.set_deadline(time.now() + s.timeout_ns) >>> (_) { << 0 }
+        }
+        chunk := raw_read(c, 8192) >>>
+        if chunk.len == 0 { << 0 }
+        c.buf = c.buf + chunk
+        if c.buf.len > MAX_LARGE_MESSAGE_BYTES {
+            >> errors.new("transport: stream buffer overflow")
+        }
+    }
+    << 1
+}
+
+fn try_fill_conn(s $&HttpStream, min_bytes int) int {
+    << stream_fill_conn(s, min_bytes) >>> (_) { << 0 }
+}
+
+pub fn (s $&HttpStream) read_body_chunk(max int) string {
+    if s.closed || s.eof { << "" }
+    $want := max
+    if want <= 0 { want = 8192 }
+    c := $&s.conn
+    if !s.chunked {
+        if s.content_length >= 0 {
+            rem := s.content_length - s.body_read
+            if rem <= 0 {
+                s.eof = true
+                << ""
+            }
+            if want > rem { want = rem }
+        }
+        if c.buf.len == 0 {
+            if s.timeout_ns > 0 && c.secure {
+                tc := $&c.tls_conn
+                _ := tc.set_deadline(time.now() + s.timeout_ns) >>> (_) { << "" }
+            }
+            data := c.read(want) >>>
+            if data.len == 0 {
+                s.eof = true
+                << ""
+            }
+            s.body_read += data.len
+            if s.content_length >= 0 && s.body_read >= s.content_length { s.eof = true }
+            << data
+        }
+        $take := want
+        if take > c.buf.len { take = c.buf.len }
+        out := c.buf[0:take]
+        c.buf = c.buf[take:c.buf.len]
+        s.body_read += out.len
+        if s.content_length >= 0 && s.body_read >= s.content_length { s.eof = true }
+        << out
+    }
+    // Chunked Transfer-Encoding incremental decoder
+    for {
+        if s.chunk_need_crlf {
+            if c.buf.len < 2 {
+                got := stream_fill_conn(s, 2) >>>
+                if got == 0 { >> errors.new("transport: incomplete chunk terminator") }
+            }
+            if (c.buf[0] & 255) != 13 || (c.buf[1] & 255) != 10 {
+                >> errors.new("transport: invalid chunk terminator")
+            }
+            c.buf = c.buf[2:c.buf.len]
+            s.chunk_need_crlf = false
+        }
+        if s.chunk_rem == 0 {
+            $end := find_crlf(&c.buf, 0)
+            while end < 0 {
+                got := stream_fill_conn(s, c.buf.len + 1) >>>
+                if got == 0 {
+                    if c.buf.len == 0 {
+                        s.eof = true
+                        << ""
+                    }
+                    >> errors.new("transport: incomplete chunk size")
+                }
+                end = find_crlf(&c.buf, 0)
+            }
+            line := c.buf[0:end]
+            c.buf = c.buf[end + 2:c.buf.len]
+            semi := strings.index_of(&line, ";")
+            $size_text := line + ""
+            if semi >= 0 { size_text = line[0:semi] }
+            size_text = strings.trim_space(&size_text)
+            sz := parse_hex_limit(size_text, MAX_LARGE_MESSAGE_BYTES) >>>
+            if sz == 0 {
+                // Consume optional trailers ending in CRLFCRLF (or immediate CRLF if no trailers)
+                if c.buf.len < 2 {
+                    _ := try_fill_conn(s, 2)
+                }
+                if c.buf.len >= 2 && (c.buf[0] & 255) == 13 && (c.buf[1] & 255) == 10 {
+                    c.buf = c.buf[2:c.buf.len]
+                }
+                s.eof = true
+                << ""
+            }
+            s.chunk_rem = sz
+        }
+        if c.buf.len == 0 {
+            got := stream_fill_conn(s, 1) >>>
+            if got == 0 { >> errors.new("transport: incomplete chunk body") }
+        }
+        $take := want
+        if take > s.chunk_rem { take = s.chunk_rem }
+        if take > c.buf.len { take = c.buf.len }
+        out := c.buf[0:take]
+        c.buf = c.buf[take:c.buf.len]
+        s.chunk_rem -= take
+        s.body_read += take
+        if s.chunk_rem == 0 {
+            s.chunk_need_crlf = true
+        }
+        if out.len > 0 { << out }
+    }
+    << ""
+}
+
+pub fn (s $&HttpStream) next_line() StreamLine {
+    for {
+        $nl := -1
+        for i in 0:s.line_buf.len {
+            if (s.line_buf[i] & 255) == 10 {
+                nl = i
+                <-
+            }
+        }
+        if nl >= 0 {
+            $line := s.line_buf[0:nl]
+            s.line_buf = s.line_buf[nl + 1:s.line_buf.len]
+            if line.len > 0 && (line[line.len - 1] & 255) == 13 {
+                line = line[0:line.len - 1]
+            }
+            << StreamLine{line: line, ok: true}
+        }
+        if s.eof || s.closed {
+            if s.line_buf.len > 0 {
+                $line := s.line_buf
+                s.line_buf = ""
+                if line.len > 0 && (line[line.len - 1] & 255) == 13 {
+                    line = line[0:line.len - 1]
+                }
+                << StreamLine{line: line, ok: true}
+            }
+            << StreamLine{line: "", ok: false}
+        }
+        chunk := s.read_body_chunk(8192) >>>
+        if chunk.len > 0 {
+            s.line_buf = s.line_buf + chunk
+        }
+    }
+    << StreamLine{line: "", ok: false}
+}
+
+pub fn (s $&HttpStream) read_line() string {
+    sl := s.next_line() >>>
+    << sl.line
+}
+
+pub fn (s $&HttpStream) read_all_body() string {
+    $out := ""
+    while !s.eof && !s.closed {
+        c := s.read_body_chunk(8192) >>>
+        if c.len == 0 { <- }
+        out = out + c
+    }
+    << out
+}
+
+pub fn (s $&HttpStream) read_all_body_quiet() string {
+    << s.read_all_body() >>> (_) { << "" }
 }

@@ -342,17 +342,17 @@ fn run_all(base_url string, skills_dir string) int {
     cmsg := [cohere.message("user", "Say hi")]
     cresp := coh.chat("command-a", &cmsg, 64, 0.1) >>>
     if cresp.text != "Cohere v2 ok" || cresp.input_tokens != 11 || cresp.output_tokens != 7 {
-        >>> errors.new("bad cohere chat: " + cresp.text)
+        >> errors.new("bad cohere chat: " + cresp.text)
     }
     emb_texts := ["alpha doc", "beta doc"]
     eresp := coh.embed("embed-v4.0", &emb_texts, "search_document") >>>
     if eresp.embeddings.len != 2 || math.abs(eresp.embeddings[0][2] - 0.75) > 1e-6 {
-        >>> errors.new("bad cohere embed")
+        >> errors.new("bad cohere embed")
     }
     docs := ["doc zero", "doc one"]
     rr := coh.rerank("rerank-v3.5", "query", &docs, 2) >>>
     if rr.len != 2 || rr[0].index != 1 || rr[0].document != "doc one" || math.abs(rr[0].relevance_score - 0.96) > 1e-6 {
-        >>> errors.new("bad cohere rerank")
+        >> errors.new("bad cohere rerank")
     }
 
     // 2. OpenAI new provider presets + Files & Batches API
@@ -362,46 +362,46 @@ fn run_all(base_url string, skills_dir string) int {
     if qw.base_url != "https://dashscope.aliyuncs.com/compatible-mode/v1" ||
        ms.base_url != "https://api.mistral.ai/v1" ||
        mm.base_url != "https://api.minimax.chat/v1" {
-        >>> errors.new("bad openai preset base URLs")
+        >> errors.new("bad openai preset base URLs")
     }
 
     oc := openai.new_client(url_join(&base_url, ""), "oai-key")
     jsonl_payload := "{\"custom_id\":\"r1\",\"method\":\"POST\"}\n"
     fobj := oc.upload_file("jobs.jsonl", "batch", &jsonl_payload) >>>
     if fobj.id != "file-v112-1" || fobj.bytes != jsonl_payload.len {
-        >>> errors.new("bad upload_file")
+        >> errors.new("bad upload_file")
     }
     fgot := oc.get_file(fobj.id + "") >>>
-    if fgot.filename != "jobs.jsonl" { >>> errors.new("bad get_file") }
+    if fgot.filename != "jobs.jsonl" { >> errors.new("bad get_file") }
     flist := oc.list_files("batch") >>>
-    if flist.len != 1 || flist[0].id != fobj.id { >>> errors.new("bad list_files") }
+    if flist.len != 1 || flist[0].id != fobj.id { >> errors.new("bad list_files") }
     fraw := oc.get_file_content(fobj.id + "") >>>
-    if fraw != jsonl_payload { >>> errors.new("bad get_file_content: " + fraw) }
+    if fraw != jsonl_payload { >> errors.new("bad get_file_content: " + fraw) }
 
     bobj := oc.create_batch(fobj.id + "", "/v1/chat/completions", "24h", "{\"env\":\"test\"}") >>>
     if bobj.id != "batch-v112-1" || bobj.status != "validating" || bobj.request_total != 4 {
-        >>> errors.new("bad create_batch")
+        >> errors.new("bad create_batch")
     }
     bgot := oc.get_batch(bobj.id + "") >>>
-    if bgot.output_file_id != "file-out-1" { >>> errors.new("bad get_batch") }
+    if bgot.output_file_id != "file-out-1" { >> errors.new("bad get_batch") }
     blist := oc.list_batches(10) >>>
-    if blist.len != 1 { >>> errors.new("bad list_batches") }
+    if blist.len != 1 { >> errors.new("bad list_batches") }
     bcan := oc.cancel_batch(bobj.id + "") >>>
-    if bcan.status != "cancelling" { >>> errors.new("bad cancel_batch") }
+    if bcan.status != "cancelling" { >> errors.new("bad cancel_batch") }
     deleted := oc.delete_file(fobj.id + "") >>>
-    if !deleted { >>> errors.new("bad delete_file") }
+    if !deleted { >> errors.new("bad delete_file") }
 
     // 3. Agent skills directory discovery + StateGraph engine + OTLP trace export
     found_skills := agent.discover_skills_dir(skills_dir + "") >>>
     if found_skills.len != 2 || found_skills[0].name != "review-helper" || found_skills[1].name != "sql-tuning" {
-        >>> errors.new("bad discover_skills_dir: " + str(found_skills.len))
+        >> errors.new("bad discover_skills_dir: " + str(found_skills.len))
     }
     $ag := agent.new_agent(oc.clone_client(), "gpt-4o-mini")
     loaded_cnt := ag.load_skills_dir(skills_dir + "") >>>
-    if loaded_cnt != 2 { >>> errors.new("bad load_skills_dir count") }
+    if loaded_cnt != 2 { >> errors.new("bad load_skills_dir count") }
     prompt_hit := agent.format_skills_prompt(&found_skills, &"Please check security of auth boundaries")
     if !strings.contains(&prompt_hit, "review-helper") {
-        >>> errors.new("skill prompt injection failed")
+        >> errors.new("skill prompt injection failed")
     }
 
     $g := agent.new_state_graph("draft")
@@ -411,34 +411,34 @@ fn run_all(base_url string, skills_dir string) int {
     g.add_conditional_edge("refine", route_refine)
     gres := g.run("init", 10) >>>
     if !gres.finished || gres.steps.len != 3 || gres.last_node != "refine" || gres.final_state != "init->draft|step|step" {
-        >>> errors.new("bad StateGraph run: " + gres.final_state)
+        >> errors.new("bad StateGraph run: " + gres.final_state)
     }
 
     $bad_g := agent.new_state_graph("missing_entry")
     bad_g.add_node("ok", node_dummy)
-    if !check_bad_graph(&bad_g) { >>> errors.new("missing node should fail") }
+    if !check_bad_graph(&bad_g) { >> errors.new("missing node should fail") }
 
     spans := [agent.TraceSpan{trace_id: "trace-v112", kind: "llm", name: "turn_1", turn: 1, duration_ms: 42, tokens: 120, is_error: false, detail: "ok"}]
     otlp_json := agent.format_trace_otlp_json("xu-test-svc", &spans)
     if !strings.contains(&otlp_json, "resourceSpans") || !strings.contains(&otlp_json, "xu-test-svc") {
-        >>> errors.new("bad OTLP JSON")
+        >> errors.new("bad OTLP JSON")
     }
     otlp_st := agent.export_traces_otlp_http(url_join(&base_url, "/otlp/v1/traces"), "xu-test-svc", &spans) >>>
-    if otlp_st != 200 { >>> errors.new("bad OTLP status: " + str(otlp_st)) }
+    if otlp_st != 200 { >> errors.new("bad OTLP status: " + str(otlp_st)) }
 
     // 4. Eval Anthropic & Gemini judges
     ac := anthropic.new_client_with_base(url_join(&base_url, "/anthropic"), "anth-key")
     aj1 := eval.judge_anthropic(&ac, "claude-3-7", "Capital of France?", "Paris is the capital.", "Mention Paris", 0.7) >>>
     aj2 := eval.judge_anthropic(&ac, "claude-3-7", "Capital of France?", "Lyon.", "Mention Paris", 0.7) >>>
     if !aj1.passed || aj1.score < 0.85 || aj2.passed || aj2.score > 0.4 {
-        >>> errors.new("bad judge_anthropic")
+        >> errors.new("bad judge_anthropic")
     }
 
     gc := gemini.new_client_with_base(url_join(&base_url, "/gemini"), "gem-key")
     gj1 := eval.judge_gemini(&gc, "gemini-2.5-flash", "Capital of France?", "Paris.", "Mention Paris", 0.7) >>>
     gj2 := eval.judge_gemini(&gc, "gemini-2.5-flash", "Capital of France?", "Nice.", "Mention Paris", 0.7) >>>
     if !gj1.passed || gj1.score < 0.85 || gj2.passed || gj2.score > 0.4 {
-        >>> errors.new("bad judge_gemini")
+        >> errors.new("bad judge_gemini")
     }
 
     // 5. RAG PgVectorStore SQL adapter
@@ -455,10 +455,10 @@ fn run_all(base_url string, skills_dir string) int {
        !strings.contains(&qsql, "embedding <=>") ||
        !strings.contains(&qsql, "WHERE doc_id = 'd1'") ||
        !strings.contains(&qsql, "LIMIT 5") {
-        >>> errors.new("bad PgVectorStore SQL")
+        >> errors.new("bad PgVectorStore SQL")
     }
 
-    if !check_bad_pg() { >>> errors.new("expected invalid identifier rejection") }
+    if !check_bad_pg() { >> errors.new("expected invalid identifier rejection") }
 
     println("V112_ECOSYSTEM_OK")
     << 0

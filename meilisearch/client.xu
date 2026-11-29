@@ -7,6 +7,7 @@
 #errors
 #encoding/json
 #strconv
+#time
 transport #github.com/xulang-org/packages/transport
 
 pub struct MeiliClient {
@@ -166,9 +167,9 @@ pub fn (c MeiliClient) create_index(uid string, primary_key string) bool {
 }
 
 fn (c MeiliClient) create_index_at(fd int, uid string, primary_key string, reusable $&bool) bool {
-    $body := "{\"uid\":\"" + uid + "\""
+    $body := "{\"uid\":" + json.quote(&uid)
     if primary_key.len > 0 {
-        body = body + ",\"primaryKey\":\"" + primary_key + "\""
+        body = body + ",\"primaryKey\":" + json.quote(&primary_key)
     }
     body = body + "}"
     resp := c.request_at(fd, "POST", "/indexes", body, reusable) >>>
@@ -233,4 +234,234 @@ fn (c MeiliClient) search_at(fd int, uid string, query string, limit int, reusab
         count = strconv.atoi(&text) >>>
     }
     << SearchResult{query: query, total_hits: count, hits: hits}
+}
+
+fn parse_task_uid(resp string) int {
+    d := json.parse(&resp)
+    if !d.ok() { >> errors.new("meilisearch: invalid task JSON: " + d.error()) }
+    $n := d.get(d.root(), "taskUid")
+    if n < 0 { n = d.get(d.root(), "uid") }
+    if n < 0 || !d.is_number(n) { >> errors.new("meilisearch: missing taskUid in response") }
+    txt := d.text(n)
+    << strconv.atoi(&txt) >>>
+}
+
+fn parse_task_info(raw string) TaskInfo {
+    d := json.parse(&raw)
+    if !d.ok() { >> errors.new("meilisearch: invalid task JSON: " + d.error()) }
+    $un := d.get(d.root(), "uid")
+    if un < 0 { un = d.get(d.root(), "taskUid") }
+    $uid := -1
+    if un >= 0 && d.is_number(un) {
+        ut := d.text(un)
+        uid = strconv.atoi(&ut) >>>
+    }
+    $status := ""
+    sn := d.get(d.root(), "status")
+    if sn >= 0 && d.is_string(sn) { status = d.as_string(sn) >>> }
+    $ttyp := ""
+    tn := d.get(d.root(), "type")
+    if tn >= 0 && d.is_string(tn) { ttyp = d.as_string(tn) >>> }
+    $idx := ""
+    in_n := d.get(d.root(), "indexUid")
+    if in_n >= 0 && d.is_string(in_n) { idx = d.as_string(in_n) >>> }
+    $emsg := ""
+    en := d.get(d.root(), "error")
+    if en >= 0 && d.is_dict(en) {
+        mn := d.get(en, "message")
+        if mn >= 0 && d.is_string(mn) { emsg = d.as_string(mn) >>> }
+    }
+    << TaskInfo{uid: uid, status: status, task_type: ttyp, index_uid: idx, error_msg: emsg, raw_json: raw}
+}
+
+fn format_str_array_json(items &[]string) string {
+    $out := "["
+    for i in 0:items.len {
+        if i > 0 { out = out + "," }
+        s := items[i]
+        out = out + json.quote(&s)
+    }
+    << out + "]"
+}
+
+pub fn (c MeiliClient) create_index_task(uid string, primary_key string) int {
+    $reusable := false
+    << c.create_index_task_at(-1, uid, primary_key, $&reusable) >>>
+}
+
+fn (c MeiliClient) create_index_task_at(fd int, uid string, primary_key string, reusable $&bool) int {
+    $body := "{\"uid\":" + json.quote(&uid)
+    if primary_key.len > 0 { body = body + ",\"primaryKey\":" + json.quote(&primary_key) }
+    body = body + "}"
+    resp := c.request_at(fd, "POST", "/indexes", body, reusable) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) delete_index_task(uid string) int {
+    $reusable := false
+    << c.delete_index_task_at(-1, uid, $&reusable) >>>
+}
+
+fn (c MeiliClient) delete_index_task_at(fd int, uid string, reusable $&bool) int {
+    resp := c.request_at(fd, "DELETE", "/indexes/" + uid, "", reusable) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) add_documents_task(uid string, json_docs string) int {
+    $reusable := false
+    << c.add_documents_task_at(-1, uid, json_docs, $&reusable) >>>
+}
+
+fn (c MeiliClient) add_documents_task_at(fd int, uid string, json_docs string, reusable $&bool) int {
+    resp := c.request_at(fd, "POST", "/indexes/" + uid + "/documents", json_docs, reusable) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) update_documents_task(uid string, json_docs string) int {
+    resp := c.do_request("PUT", "/indexes/" + uid + "/documents", json_docs) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) get_task(task_uid int) TaskInfo {
+    $reusable := false
+    << c.get_task_at(-1, task_uid, $&reusable) >>>
+}
+
+fn (c MeiliClient) get_task_at(fd int, task_uid int, reusable $&bool) TaskInfo {
+    resp := c.request_at(fd, "GET", "/tasks/" + str(task_uid), "", reusable) >>>
+    << parse_task_info(resp) >>>
+}
+
+pub fn (c MeiliClient) wait_for_task(task_uid int, max_polls int, interval_ms int) TaskInfo {
+    $polls := max_polls
+    if polls <= 0 { polls = 50 }
+    for i in 0:polls {
+        info := c.get_task(task_uid) >>>
+        if info.status == "succeeded" || info.status == "failed" || info.status == "canceled" {
+            << info
+        }
+        if interval_ms > 0 { time.sleep(interval_ms * 1000000) }
+    }
+    >> errors.new("meilisearch: wait_for_task timed out for task " + str(task_uid))
+}
+
+pub fn (c MeiliClient) get_document(uid string, doc_id string) string {
+    $reusable := false
+    << c.get_document_at(-1, uid, doc_id, $&reusable) >>>
+}
+
+fn (c MeiliClient) get_document_at(fd int, uid string, doc_id string, reusable $&bool) string {
+    << c.request_at(fd, "GET", "/indexes/" + uid + "/documents/" + doc_id, "", reusable) >>>
+}
+
+pub fn (c MeiliClient) delete_document(uid string, doc_id string) int {
+    $reusable := false
+    << c.delete_document_at(-1, uid, doc_id, $&reusable) >>>
+}
+
+fn (c MeiliClient) delete_document_at(fd int, uid string, doc_id string, reusable $&bool) int {
+    resp := c.request_at(fd, "DELETE", "/indexes/" + uid + "/documents/" + doc_id, "", reusable) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) delete_documents(uid string, ids_json string) int {
+    resp := c.do_request("POST", "/indexes/" + uid + "/documents/delete-batch", ids_json) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) delete_all_documents(uid string) int {
+    resp := c.do_request("DELETE", "/indexes/" + uid + "/documents", "") >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) get_settings(uid string) string {
+    << c.do_request("GET", "/indexes/" + uid + "/settings", "") >>>
+}
+
+pub fn (c MeiliClient) update_settings(uid string, settings_json string) int {
+    $reusable := false
+    << c.update_settings_at(-1, uid, settings_json, $&reusable) >>>
+}
+
+fn (c MeiliClient) update_settings_at(fd int, uid string, settings_json string, reusable $&bool) int {
+    resp := c.request_at(fd, "PATCH", "/indexes/" + uid + "/settings", settings_json, reusable) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) update_filterable_attributes(uid string, attrs []string) int {
+    resp := c.do_request("PUT", "/indexes/" + uid + "/settings/filterable-attributes", format_str_array_json(&attrs)) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) update_sortable_attributes(uid string, attrs []string) int {
+    resp := c.do_request("PUT", "/indexes/" + uid + "/settings/sortable-attributes", format_str_array_json(&attrs)) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) update_searchable_attributes(uid string, attrs []string) int {
+    resp := c.do_request("PUT", "/indexes/" + uid + "/settings/searchable-attributes", format_str_array_json(&attrs)) >>>
+    << parse_task_uid(resp) >>>
+}
+
+pub fn (c MeiliClient) search_with_options(uid string, opts SearchOptions) RichSearchResult {
+    $reusable := false
+    << c.search_with_options_at(-1, uid, opts, $&reusable) >>>
+}
+
+fn (c MeiliClient) search_with_options_at(fd int, uid string, opts SearchOptions, reusable $&bool) RichSearchResult {
+    $body := "{\"q\":" + json.quote(&opts.query)
+    if opts.filter.len > 0 { body = body + ",\"filter\":" + json.quote(&opts.filter) }
+    if opts.sort.len > 0 { body = body + ",\"sort\":" + format_str_array_json(&opts.sort) }
+    if opts.facets.len > 0 { body = body + ",\"facets\":" + format_str_array_json(&opts.facets) }
+    if opts.attributes_to_retrieve.len > 0 { body = body + ",\"attributesToRetrieve\":" + format_str_array_json(&opts.attributes_to_retrieve) }
+    if opts.attributes_to_highlight.len > 0 { body = body + ",\"attributesToHighlight\":" + format_str_array_json(&opts.attributes_to_highlight) }
+    if opts.limit > 0 { body = body + ",\"limit\":" + str(opts.limit) }
+    if opts.offset > 0 { body = body + ",\"offset\":" + str(opts.offset) }
+    if opts.page > 0 { body = body + ",\"page\":" + str(opts.page) }
+    if opts.hits_per_page > 0 { body = body + ",\"hitsPerPage\":" + str(opts.hits_per_page) }
+    body = body + "}"
+
+    resp := c.request_at(fd, "POST", "/indexes/" + uid + "/search", body, reusable) >>>
+    d := json.parse(&resp)
+    if !d.ok() { >> errors.new("meilisearch: invalid JSON: " + d.error()) }
+    nodes := d.get(d.root(), "hits")
+    if nodes < 0 || !d.is_list(nodes) { >> errors.new("meilisearch: missing hits array") }
+    $hits_json := []string{}
+    for i in 0:d.count(nodes) {
+        hit := d.at(nodes, i)
+        hits_json.push(d.encode(hit) >>>)
+    }
+    $total := d.get(d.root(), "totalHits")
+    if total < 0 { total = d.get(d.root(), "estimatedTotalHits") }
+    $total_cnt := -1
+    if total >= 0 && d.is_number(total) {
+        tt := d.text(total)
+        total_cnt = strconv.atoi(&tt) >>>
+    }
+    $proc_ms := 0
+    pn := d.get(d.root(), "processingTimeMs")
+    if pn >= 0 && d.is_number(pn) {
+        pt := d.text(pn)
+        proc_ms = strconv.atoi(&pt) >>>
+    }
+    $facet_json := ""
+    fn_node := d.get(d.root(), "facetDistribution")
+    if fn_node >= 0 { facet_json = d.encode(fn_node) >>> }
+    << RichSearchResult{
+        query: opts.query + "",
+        total_hits: total_cnt,
+        processing_time_ms: proc_ms,
+        hits_json: hits_json,
+        facet_distribution_json: facet_json,
+        raw_json: resp
+    }
+}
+
+pub fn (c MeiliClient) multi_search(queries_json string) string {
+    $reusable := false
+    << c.multi_search_at(-1, queries_json, $&reusable) >>>
+}
+
+fn (c MeiliClient) multi_search_at(fd int, queries_json string, reusable $&bool) string {
+    << c.request_at(fd, "POST", "/multi-search", queries_json, reusable) >>>
 }

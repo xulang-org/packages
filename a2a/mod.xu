@@ -69,6 +69,7 @@ pub struct Server {
     has_stream_handler bool
     tasks []Task
     next_id int
+    max_tasks int
     sqlite_path string
     api_key string
     auth_hook fn(&string, &string) bool
@@ -78,6 +79,9 @@ pub struct Server {
 pub struct Client {
     pub base_url string
     pub auth_token string
+    pub timeout_ns int
+    pub max_retries int
+    extra_headers []string
 }
 
 pub fn new_agent_card(name string, description string, url string, version string) AgentCard {
@@ -170,6 +174,7 @@ pub fn new_server(card AgentCard, handler fn(&string, &string) string) Server {
         has_stream_handler: false,
         tasks: []Task{},
         next_id: 1,
+        max_tasks: 0,
         sqlite_path: "",
         api_key: "",
         auth_hook: default_auth_hook,
@@ -180,6 +185,12 @@ pub fn new_server(card AgentCard, handler fn(&string, &string) string) Server {
 pub fn (s $&Server) set_stream_handler(handler fn(&string, &string, chan StreamChunk) string) {
     s.stream_handler = handler
     s.has_stream_handler = true
+}
+
+pub fn (s $&Server) set_max_tasks(limit int) {
+    $lim := limit
+    if lim < 0 { lim = 0 }
+    s.max_tasks = lim
 }
 
 pub fn (s $&Server) set_api_key(token string) {
@@ -448,10 +459,18 @@ pub fn (s $&Server) handle_rpc(body &string) string {
             s.tasks[found] = copy_task(&t)
         } else {
             s.tasks.push(copy_task(&t))
+            if s.max_tasks > 0 && s.tasks.len > s.max_tasks {
+                s.tasks = trim_tasks_tail(&s.tasks, s.max_tasks)
+            }
         }
         a2a_persist_task(&s.sqlite_path, &t)
         tjson := task_to_json(&t)
         << rpc_ok(&id_json, &tjson)
+    }
+
+    if method == "tasks/list" {
+        ljson := tasks_list_json(&s.tasks)
+        << rpc_ok(&id_json, &ljson)
     }
 
     if method == "tasks/get" || method == "tasks/cancel" {
@@ -539,9 +558,33 @@ fn copy_tasks_slice(src &[]Task) []Task {
     << out
 }
 
+fn trim_tasks_tail(src &[]Task, max_tasks int) []Task {
+    if max_tasks <= 0 || src.len <= max_tasks {
+        << copy_tasks_slice(src)
+    }
+    start := src.len - max_tasks
+    $out := []Task{}
+    out.reserve(max_tasks)
+    for i in start:src.len {
+        out.push(copy_task(&src[i]))
+    }
+    << out
+}
+
+fn tasks_list_json(tasks &[]Task) string {
+    $arr := "["
+    for i in 0:tasks.len {
+        if i > 0 { arr = arr + "," }
+        arr = arr + task_to_json(&tasks[i])
+    }
+    arr = arr + "]"
+    << "{\"tasks\":" + arr + "}"
+}
+
 struct StoreState {
     tasks []Task
     next_id int
+    max_tasks int
     sqlite_path string
 }
 
@@ -569,9 +612,19 @@ fn store_upsert(store_ch chan StoreState, t Task) {
         st.tasks[found] = copy_task(&t)
     } else {
         st.tasks.push(copy_task(&t))
+        if st.max_tasks > 0 && st.tasks.len > st.max_tasks {
+            st.tasks = trim_tasks_tail(&st.tasks, st.max_tasks)
+        }
     }
     a2a_persist_task(&st.sqlite_path, &t)
     store_ch <- st
+}
+
+fn store_list_json(store_ch chan StoreState) string {
+    st := <-store_ch
+    out := tasks_list_json(&st.tasks)
+    store_ch <- st
+    << out
 }
 
 fn store_get_task(store_ch chan StoreState, tid &string, found_out $&bool) Task {
@@ -690,6 +743,11 @@ fn handle_rpc_concurrent(body &string, handler fn(&string, &string) string, stor
         }
         tjson := task_to_json(&tf)
         << rpc_ok(&id_json, &tjson)
+    }
+
+    if method == "tasks/list" {
+        ljson := store_list_json(store_ch)
+        << rpc_ok(&id_json, &ljson)
     }
 
     << rpc_err(&id_json, -32601, "method not found: " + method)
@@ -822,7 +880,7 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
         >> errors.new("a2a: HTTP server is not listening")
     }
     store_ch := chan StoreState{cap: 1}
-    store_ch <- StoreState{tasks: copy_tasks_slice(&s.tasks), next_id: s.next_id, sqlite_path: s.sqlite_path + ""}
+    store_ch <- StoreState{tasks: copy_tasks_slice(&s.tasks), next_id: s.next_id, max_tasks: s.max_tasks, sqlite_path: s.sqlite_path + ""}
     for {
         fd := accept_fd_or(srv.lfd)
         if fd < 0 { <- }
@@ -835,11 +893,47 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
 pub fn new_client(base_url string) Client {
     $u := base_url + ""
     if u.len > 0 && u[u.len - 1] == 47 { u = u[0:u.len - 1] }
-    << Client{base_url: u, auth_token: ""}
+    << Client{base_url: u, auth_token: "", timeout_ns: transport.DEFAULT_TIMEOUT_NS, max_retries: 0, extra_headers: []string{}}
 }
 
 pub fn (c $&Client) set_auth_token(token string) {
     c.auth_token = token + ""
+}
+
+pub fn (c $&Client) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+fn a2a_has_ctl(s &string) bool {
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 10 || b == 13 || b == 0 { << true }
+    }
+    << false
+}
+
+pub fn (c $&Client) add_header(name string, value string) {
+    if name.len == 0 || a2a_has_ctl(&name) || a2a_has_ctl(&value) { << }
+    c.extra_headers.push(name + ": " + value)
+}
+
+pub fn (c &Client) clone_client() Client {
+    $hdrs := []string{}
+    hdrs.reserve(c.extra_headers.len)
+    for i in 0:c.extra_headers.len { hdrs.push(c.extra_headers[i] + "") }
+    << Client{
+        base_url: c.base_url + "",
+        auth_token: c.auth_token + "",
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        extra_headers: ~hdrs
+    }
 }
 
 fn default_port_for(raw &string) int {
@@ -855,6 +949,23 @@ fn join_path(base_path string, suffix string) string {
     << base_path + suffix
 }
 
+fn try_req_raw(ep &transport.Endpoint, raw_req &string, method &string, timeout_ns int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := tls.new_config(ep_copy.host + "")
+    resp := transport.request_raw_timeout(ep_copy, cfg, *raw_req + "", *method + "", timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << resp
+}
+
 fn a2a_http_call(c &Client, method string, suffix string, body &string) http.Response {
     bu := c.base_url + ""
     def_port := default_port_for(&bu)
@@ -865,17 +976,37 @@ fn a2a_http_call(c &Client, method string, suffix string, body &string) http.Res
     if c.auth_token.len > 0 {
         raw = raw + "Authorization: Bearer " + c.auth_token + "\r\n"
     }
+    for i in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[i] + "\r\n"
+    }
     if method == "POST" {
         raw = raw + "Content-Type: application/json\r\nContent-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + *body
     } else {
         raw = raw + "Connection: close\r\n\r\n"
     }
-    cfg := tls.new_config(ep.host + "")
-    resp := transport.request_raw(ep, cfg, raw, method) >>>
-    if resp.status_code < 200 || resp.status_code >= 300 {
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := try_req_raw(&ep, &raw, &method, wait, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp
+        }
+        retriable := err_msg.len > 0 || resp.status_code == 429 || resp.status_code >= 500
+        if retriable && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 {
+            >> errors.new(err_msg)
+        }
         >> errors.code(resp.status_code, "a2a: HTTP " + str(resp.status_code))
     }
-    << resp
+    >> errors.new("a2a: request failed")
 }
 
 pub fn (c &Client) discover() AgentCard {
@@ -922,36 +1053,48 @@ pub fn (c &Client) cancel_task(id string) Task {
     << client_rpc_task(c, "tasks/cancel", &params) >>>
 }
 
-fn a2a_find_crlf2(s &string) int {
-    if s.len < 4 { << -1 }
-    for i in 0:(s.len - 3) {
-        if (*s)[i] == 13 && (*s)[i + 1] == 10 && (*s)[i + 2] == 13 && (*s)[i + 3] == 10 {
-            << i
+pub fn (c &Client) list_tasks() []Task {
+    rpc := "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tasks/list\",\"params\":{}}"
+    resp := a2a_http_call(c, "POST", "/", &rpc) >>>
+    doc := json.parse(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("a2a: invalid JSON-RPC response")
+    }
+    root := doc.root()
+    if doc.has(root, "error") {
+        en := doc_get_or(&doc, root, "error")
+        if en >= 0 && doc.is_dict(en) {
+            emsg := json_str_or(&doc, en, "message", "a2a RPC error")
+            >> errors.new(emsg)
         }
     }
-    << -1
-}
-
-fn a2a_parse_status(head &string) int {
-    $sp := -1
-    for i in 0:head.len {
-        if (*head)[i] == 32 {
-            sp = i
-            <-
+    res := doc_get_or(&doc, root, "result")
+    if res < 0 || !doc.is_dict(res) {
+        >> errors.new("a2a: missing JSON-RPC result")
+    }
+    $out := []Task{}
+    if doc.has(res, "tasks") {
+        tarr := doc_get_or(&doc, res, "tasks")
+        if tarr >= 0 && doc.is_list(tarr) {
+            cnt := doc.count(tarr)
+            for i in 0:cnt {
+                tn := doc_at_or(&doc, tarr, i)
+                if tn >= 0 && doc.is_dict(tn) {
+                    out.push(parse_task_json(&doc, tn))
+                }
+            }
         }
     }
-    if sp < 0 || sp + 4 > head.len { << 0 }
-    code_s := (*head)[sp + 1:sp + 4]
-    << parse_int(code_s) >>> (_) { << 0 }
+    << out
 }
 
-fn a2a_close_conn(conn $&transport.Conn) int {
-    _ := conn.close() >>> (_) { << 0 }
+fn a2a_close_stream(s $&transport.HttpStream) int {
+    _ := s.close() >>> (_) { << 0 }
     << 0
 }
 
-fn a2a_conn_read_or(conn $&transport.Conn, n int) string {
-    << conn.read(n) >>> (_) { << "" }
+fn a2a_next_line_or(s $&transport.HttpStream) transport.StreamLine {
+    << s.next_line() >>> (_) { << transport.StreamLine{line: "", ok: false} }
 }
 
 fn a2a_send_stream_impl(c &Client, id string, text string, use_cb bool, on_event fn(Task) bool,
@@ -968,92 +1111,55 @@ fn a2a_send_stream_impl(c &Client, id string, text string, use_cb bool, on_event
     if c.auth_token.len > 0 {
         raw = raw + "Authorization: Bearer " + c.auth_token + "\r\n"
     }
+    for i in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[i] + "\r\n"
+    }
     raw = raw + "Content-Type: application/json\r\nContent-Length: " + str(rpc.len) + "\r\nConnection: close\r\n\r\n" + rpc
     cfg := tls.new_config(ep.host + "")
-    $conn := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
-    _ := conn.write_all(raw) >>> (err) {
-        _ := a2a_close_conn($&conn)
-        >> err
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    $hs := transport.open_http_stream(ep, cfg, raw, wait) >>>
+    if hs.status_code < 200 || hs.status_code >= 300 {
+        sc := hs.status_code
+        _ := a2a_close_stream($&hs)
+        >> errors.code(sc, "a2a: HTTP " + str(sc))
     }
 
-    $hdr_buf := ""
-    $hdr_end := -1
-    while hdr_end < 0 {
-        chunk := conn.read(4096) >>> (err) {
-            _ := a2a_close_conn($&conn)
-            >> err
-        }
-        if chunk.len == 0 { <- }
-        hdr_buf = hdr_buf + chunk
-        hdr_end = a2a_find_crlf2(&hdr_buf)
-    }
-    if hdr_end < 0 {
-        _ := a2a_close_conn($&conn)
-        >> errors.new("a2a: incomplete HTTP headers in stream response")
-    }
-    head := hdr_buf[0:hdr_end]
-    status := a2a_parse_status(&head)
-    if status < 200 || status >= 300 {
-        _ := a2a_close_conn($&conn)
-        >> errors.code(status, "a2a: HTTP " + str(status))
-    }
-
-    $line_buf := hdr_buf[(hdr_end + 4):hdr_buf.len]
     $events := []Task{}
     $stopped := false
     for {
-        $processed := 0
-        for {
-            $nl := -1
-            for i in processed:line_buf.len {
-                if line_buf[i] == 10 {
-                    nl = i
-                    <-
-                }
-            }
-            if nl < 0 { <- }
-            $line := line_buf[processed:nl]
-            processed = nl + 1
-            ln := strings.trim_space(&line)
-            if strings.has_prefix(&ln, "data:") {
-                payload := strings.trim_space(&ln[5:ln.len])
-                if payload == "[DONE]" {
-                    stopped = true
-                    <-
-                }
-                if payload.len > 0 {
-                    doc := json.parse(&payload)
-                    if doc.ok() && doc.is_dict(doc.root()) {
-                        root := doc.root()
-                        $tnode := root
-                        if doc.has(root, "result") {
-                            r := doc_get_or(&doc, root, "result")
-                            if r >= 0 && doc.is_dict(r) { tnode = r }
-                        }
-                        tk := parse_task_json(&doc, tnode)
-                        events.push(copy_task(&tk))
-                        if has_ch {
-                            ch <- copy_task(&tk)
-                        }
-                        if use_cb {
-                            if !on_event(copy_task(&tk)) {
-                                stopped = true
-                                <-
-                            }
+        sl := a2a_next_line_or($&hs)
+        if !sl.ok { <- }
+        ln := strings.trim_space(&sl.line)
+        if strings.has_prefix(&ln, "data:") {
+            payload := strings.trim_space(&ln[5:ln.len])
+            if payload == "[DONE]" {
+                stopped = true
+            } else if payload.len > 0 {
+                doc := json.parse(&payload)
+                if doc.ok() && doc.is_dict(doc.root()) {
+                    root := doc.root()
+                    $tnode := root
+                    if doc.has(root, "result") {
+                        r := doc_get_or(&doc, root, "result")
+                        if r >= 0 && doc.is_dict(r) { tnode = r }
+                    }
+                    tk := parse_task_json(&doc, tnode)
+                    events.push(copy_task(&tk))
+                    if has_ch {
+                        ch <- copy_task(&tk)
+                    }
+                    if use_cb {
+                        if !on_event(copy_task(&tk)) {
+                            stopped = true
                         }
                     }
                 }
             }
         }
         if stopped { <- }
-        if processed > 0 {
-            line_buf = line_buf[processed:line_buf.len]
-        }
-        chunk := a2a_conn_read_or($&conn, 4096)
-        if chunk.len == 0 { <- }
-        line_buf = line_buf + chunk
     }
-    _ := a2a_close_conn($&conn)
+    _ := a2a_close_stream($&hs)
     << events
 }
 

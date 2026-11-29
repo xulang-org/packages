@@ -3,6 +3,8 @@
 #net
 #strings
 #encoding/base64
+#encoding/hex
+#crypto/rand
 #errors
 
 pub struct Message {
@@ -10,6 +12,40 @@ pub struct Message {
     pub to string
     pub subject string
     pub body string
+}
+
+pub struct Attachment {
+    pub filename string
+    pub content_type string
+    pub data string
+}
+
+pub struct RichMessage {
+    pub from string
+    pub to []string
+    pub cc []string
+    pub bcc []string
+    pub reply_to string
+    pub subject string
+    pub text_body string
+    pub html_body string
+    pub headers map[string]string
+    pub attachments []Attachment
+}
+
+pub fn default_rich_message(from string, to []string, subject string, text_body string) RichMessage {
+    << RichMessage{
+        from: from,
+        to: to,
+        cc: []string{},
+        bcc: []string{},
+        reply_to: "",
+        subject: subject,
+        text_body: text_body,
+        html_body: "",
+        headers: map[string]string{},
+        attachments: []Attachment{}
+    }
 }
 
 pub struct SmtpClient {
@@ -140,6 +176,151 @@ pub fn new_client(endpoint string) SmtpClient {
     }
 }
 
+pub fn new_client_auth(endpoint string, username string, password string) SmtpClient {
+    $c := new_client(endpoint)
+    c.username = username
+    c.password = password
+    << c
+}
+
+fn validate_header_val(s &string) int {
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b == 13 || b == 10 || b == 0 {
+            >> errors.new("smtp: invalid CR/LF/NUL control character in header or address")
+        }
+    }
+    << 0
+}
+
+pub fn dot_stuff(body &string) string {
+    $out := ""
+    $line_start := true
+    $i := 0
+    while i < body.len {
+        b := body[i] & 255
+        if b == 13 {
+            if i + 1 < body.len && (body[i + 1] & 255) == 10 {
+                out = out + "\r\n"
+                i = i + 2
+            } else {
+                out = out + "\r\n"
+                i = i + 1
+            }
+            line_start = true
+            ->
+        }
+        if b == 10 {
+            out = out + "\r\n"
+            line_start = true
+            i = i + 1
+            ->
+        }
+        if line_start && b == 46 {
+            out.push_byte(46)
+        }
+        out.push_byte(b)
+        line_start = false
+        i = i + 1
+    }
+    << out
+}
+
+fn join_addr_list(addrs &[]string) string {
+    $out := ""
+    for i in 0:addrs.len {
+        if i > 0 { out = out + ", " }
+        out = out + addrs[i]
+    }
+    << out
+}
+
+fn gen_mime_boundary(prefix string) string {
+    raw := rand.read(8) >>> (_) { << "xu_boundary_" + prefix }
+    << "xu_" + prefix + "_" + hex.encode_to_string(raw)
+}
+
+pub fn build_mime_payload(msg &RichMessage) string {
+    _ := validate_header_val(&msg.from) >>>
+    _ := validate_header_val(&msg.subject) >>>
+    if msg.reply_to.len > 0 { _ := validate_header_val(&msg.reply_to) >>> }
+    for i in 0:msg.to.len { _ := validate_header_val(&msg.to[i]) >>> }
+    for i in 0:msg.cc.len { _ := validate_header_val(&msg.cc[i]) >>> }
+    for i in 0:msg.bcc.len { _ := validate_header_val(&msg.bcc[i]) >>> }
+    for k, v in msg.headers {
+        _ := validate_header_val(&k) >>>
+        _ := validate_header_val(&v) >>>
+    }
+
+    $hdr := "From: " + msg.from + "\r\n"
+    if msg.to.len > 0 { hdr = hdr + "To: " + join_addr_list(&msg.to) + "\r\n" }
+    if msg.cc.len > 0 { hdr = hdr + "Cc: " + join_addr_list(&msg.cc) + "\r\n" }
+    if msg.reply_to.len > 0 { hdr = hdr + "Reply-To: " + msg.reply_to + "\r\n" }
+    hdr = hdr + "Subject: " + msg.subject + "\r\n"
+    hdr = hdr + "MIME-Version: 1.0\r\n"
+    for k, v in msg.headers {
+        hdr = hdr + k + ": " + v + "\r\n"
+    }
+
+    has_text := msg.text_body.len > 0 || (msg.html_body.len == 0 && msg.attachments.len == 0)
+    has_html := msg.html_body.len > 0
+    has_atts := msg.attachments.len > 0
+
+    $body_section := ""
+    if has_atts {
+        mb := gen_mime_boundary("mix")
+        hdr = hdr + "Content-Type: multipart/mixed; boundary=\"" + mb + "\"\r\n\r\n"
+        if has_text && has_html {
+            ab := gen_mime_boundary("alt")
+            body_section = body_section + "--" + mb + "\r\nContent-Type: multipart/alternative; boundary=\"" + ab + "\"\r\n\r\n"
+            body_section = body_section + "--" + ab + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + msg.text_body + "\r\n"
+            body_section = body_section + "--" + ab + "\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" + msg.html_body + "\r\n"
+            body_section = body_section + "--" + ab + "--\r\n"
+        } else if has_html {
+            body_section = body_section + "--" + mb + "\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" + msg.html_body + "\r\n"
+        } else {
+            body_section = body_section + "--" + mb + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + msg.text_body + "\r\n"
+        }
+        for i in 0:msg.attachments.len {
+            att := &msg.attachments[i]
+            _ := validate_header_val(&att.filename) >>>
+            $ctype := att.content_type
+            if ctype.len == 0 { ctype = "application/octet-stream" }
+            _ := validate_header_val(&ctype) >>>
+            body_section = body_section + "--" + mb + "\r\n"
+            body_section = body_section + "Content-Type: " + ctype + "; name=\"" + att.filename + "\"\r\n"
+            body_section = body_section + "Content-Transfer-Encoding: base64\r\n"
+            body_section = body_section + "Content-Disposition: attachment; filename=\"" + att.filename + "\"\r\n\r\n"
+            body_section = body_section + base64.encode_to_string(att.data + "") + "\r\n"
+        }
+        body_section = body_section + "--" + mb + "--"
+    } else if has_text && has_html {
+        ab := gen_mime_boundary("alt")
+        hdr = hdr + "Content-Type: multipart/alternative; boundary=\"" + ab + "\"\r\n\r\n"
+        body_section = "--" + ab + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + msg.text_body + "\r\n"
+        body_section = body_section + "--" + ab + "\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n" + msg.html_body + "\r\n"
+        body_section = body_section + "--" + ab + "--"
+    } else if has_html {
+        hdr = hdr + "Content-Type: text/html; charset=UTF-8\r\n\r\n"
+        body_section = msg.html_body + ""
+    } else {
+        hdr = hdr + "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+        body_section = msg.text_body + ""
+    }
+    << hdr + dot_stuff(&body_section) + "\r\n.\r\n"
+}
+
+pub fn (c SmtpClient) auth_plain_on_fd(fd int, username string, password string) bool {
+    raw := string_from_byte(0) + username + string_from_byte(0) + password
+    b64 := base64.encode_to_string(raw)
+    write_cmd(fd, "AUTH PLAIN " + b64) >>>
+    resp := read_response(fd) >>>
+    if resp.code != 235 {
+        >> errors.new("smtp AUTH PLAIN failed: " + str(resp.code))
+    }
+    << true
+}
+
 pub fn (c SmtpClient) connect() int {
     addr := c.host + ":" + str(c.port)
     fd := net.dial(strings.clone(&addr)) >>> (err) {
@@ -170,8 +351,16 @@ pub fn (c SmtpClient) connect() int {
         >> errors.new("smtp EHLO rejected: " + str(ehlo_resp.code))
     }
 
-    // 3. Optional AUTH LOGIN
+    // 3. Optional AUTH PLAIN / AUTH LOGIN
     if c.username.len > 0 {
+        ehlo_low := strings.to_lower(&ehlo_resp.text)
+        if strings.contains(&ehlo_low, "plain") && !strings.contains(&ehlo_low, "login") {
+            _ := c.auth_plain_on_fd(fd, c.username + "", c.password + "") >>> (err) {
+                safe_close(fd)
+                >> err
+            }
+            << fd
+        }
         write_cmd(fd, "AUTH LOGIN") >>> (err) {
             safe_close(fd)
             >> err
@@ -218,6 +407,10 @@ pub fn (c SmtpClient) connect() int {
 }
 
 pub fn (c SmtpClient) send_mail_on_fd(fd int, msg Message) bool {
+    _ := validate_header_val(&msg.from) >>>
+    _ := validate_header_val(&msg.to) >>>
+    _ := validate_header_val(&msg.subject) >>>
+
     // 1. MAIL FROM:<from>
     from_cmd := "MAIL FROM:<" + msg.from + ">"
     write_cmd(fd, from_cmd) >>>
@@ -247,7 +440,7 @@ pub fn (c SmtpClient) send_mail_on_fd(fd int, msg Message) bool {
     content = content + "Subject: " + msg.subject + "\r\n"
     content = content + "MIME-Version: 1.0\r\n"
     content = content + "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
-    content = content + msg.body + "\r\n.\r\n"
+    content = content + dot_stuff(&msg.body) + "\r\n.\r\n"
 
     write_all(fd, content) >>>
     r4 := read_response(fd) >>>
@@ -256,6 +449,72 @@ pub fn (c SmtpClient) send_mail_on_fd(fd int, msg Message) bool {
     }
 
     << true
+}
+
+pub fn (c SmtpClient) noop_on_fd(fd int) bool {
+    write_cmd(fd, "NOOP") >>>
+    r := read_response(fd) >>>
+    if r.code != 250 { >> errors.new("smtp NOOP rejected: " + str(r.code)) }
+    << true
+}
+
+pub fn (c SmtpClient) rset_on_fd(fd int) bool {
+    write_cmd(fd, "RSET") >>>
+    r := read_response(fd) >>>
+    if r.code != 250 { >> errors.new("smtp RSET rejected: " + str(r.code)) }
+    << true
+}
+
+pub fn (c SmtpClient) send_mail(msg Message) bool {
+    fd := c.connect() >>>
+    ok := c.send_mail_on_fd(fd, msg) >>> (err) {
+        c.close_conn(fd)
+        >> err
+    }
+    c.close_conn(fd)
+    << ok
+}
+
+pub fn (c SmtpClient) send_rich_mail_on_fd(fd int, msg RichMessage) bool {
+    payload := build_mime_payload(&msg) >>>
+    write_cmd(fd, "MAIL FROM:<" + msg.from + ">") >>>
+    r1 := read_response(fd) >>>
+    if r1.code != 250 { >> errors.new("smtp MAIL FROM rejected: " + str(r1.code)) }
+
+    for i in 0:msg.to.len {
+        write_cmd(fd, "RCPT TO:<" + msg.to[i] + ">") >>>
+        rr := read_response(fd) >>>
+        if rr.code != 250 && rr.code != 251 { >> errors.new("smtp RCPT TO rejected: " + str(rr.code)) }
+    }
+    for i in 0:msg.cc.len {
+        write_cmd(fd, "RCPT TO:<" + msg.cc[i] + ">") >>>
+        rr := read_response(fd) >>>
+        if rr.code != 250 && rr.code != 251 { >> errors.new("smtp RCPT TO rejected: " + str(rr.code)) }
+    }
+    for i in 0:msg.bcc.len {
+        write_cmd(fd, "RCPT TO:<" + msg.bcc[i] + ">") >>>
+        rr := read_response(fd) >>>
+        if rr.code != 250 && rr.code != 251 { >> errors.new("smtp RCPT TO rejected: " + str(rr.code)) }
+    }
+
+    write_cmd(fd, "DATA") >>>
+    r3 := read_response(fd) >>>
+    if r3.code != 354 { >> errors.new("smtp DATA rejected: " + str(r3.code)) }
+
+    write_all(fd, payload) >>>
+    r4 := read_response(fd) >>>
+    if r4.code != 250 { >> errors.new("smtp delivery rejected: " + str(r4.code)) }
+    << true
+}
+
+pub fn (c SmtpClient) send_rich_mail(msg RichMessage) bool {
+    fd := c.connect() >>>
+    ok := c.send_rich_mail_on_fd(fd, msg) >>> (err) {
+        c.close_conn(fd)
+        >> err
+    }
+    c.close_conn(fd)
+    << ok
 }
 
 pub fn (c SmtpClient) close_conn(fd int) {

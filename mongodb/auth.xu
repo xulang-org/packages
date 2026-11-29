@@ -1,0 +1,135 @@
+@"github.com/xulang-org/packages/mongodb"
+
+#crypto/hmac
+#crypto/rand
+#crypto/sha256
+#crypto/subtle
+#encoding/base64
+#encoding/hex
+#errors
+#net
+#strconv
+#strings
+
+fn raw_hash_hex(hexs string) string {
+    raw := hex.decode_string(hexs) >>> (err) { << "" }
+    << raw
+}
+
+fn hmac_raw(key string, data string) string {
+    << raw_hash_hex(hmac.sum256(&key, &data))
+}
+
+fn xor_raw(a string, b string) string {
+    r := subtle.xor_bytes(&a, &b) >>> (err) { << "" }
+    << r
+}
+
+fn pbkdf2_sha256(password string, salt string, rounds int) string {
+    $msg := salt + string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(1)
+    $u := hmac_raw(password + "", msg)
+    $out := u + ""
+    $i := 1
+    while i < rounds {
+        u = hmac_raw(password + "", u)
+        out = xor_raw(out, u)
+        i += 1
+    }
+    << out
+}
+
+fn scram_attr(msg &string, key string) string {
+    parts := strings.split(msg, ",")
+    prefix := key + "="
+    for i in 0:parts.len {
+        p := parts[i] + ""
+        if strings.has_prefix(&p, prefix) { << p[prefix.len:p.len] + "" }
+    }
+    << ""
+}
+
+fn hi_salted_password(password string, salt string, rounds int) string {
+    << pbkdf2_sha256(password, salt, rounds)
+}
+
+pub fn (c $&Client) authenticate_scram_sha256(user string, password string, auth_db string) bool {
+    $db := auth_db
+    if db.len == 0 { db = "admin" }
+    nonce_raw := rand.read(18) >>> (err) {
+        >> errors.new("mongodb: rand failed: " + err.msg())
+    }
+    nonce := base64.encode_raw(nonce_raw)
+    $bare := "n=" + strings.replace_all(&user, "=", "=3D")
+    bare = strings.replace_all(&bare, ",", "=2C") + ",r=" + nonce
+    first := "n,," + bare
+
+    start_cmd := bson_int32("saslStart", 1) +
+        bson_string("mechanism", "SCRAM-SHA-256") +
+        bson_binary("payload", 0, first) +
+        bson_int32("autoAuthorize", 1)
+    res1 := c.run_command(db + "", start_cmd) >>>
+    conv_id := find_bson_int32(res1 + "", "conversationId")
+    $server_first := find_bson_binary(res1 + "", "payload")
+    if server_first.len == 0 {
+        server_first = find_bson_string(res1 + "", "payload")
+    }
+    if server_first.len == 0 {
+        >> errors.new("mongodb: empty SCRAM challenge payload")
+    }
+
+    snonce := scram_attr(&server_first, "r")
+    salt64 := scram_attr(&server_first, "s")
+    rounds_s := scram_attr(&server_first, "i")
+    if !strings.has_prefix(&snonce, nonce) || salt64.len == 0 || rounds_s.len == 0 {
+        >> errors.new("mongodb: invalid SCRAM challenge")
+    }
+    rounds := strconv.atoi(&rounds_s) >>> (err) {
+        >> errors.new("mongodb: invalid SCRAM iteration count")
+    }
+    if rounds < 1 || rounds > 1000000 {
+        >> errors.new("mongodb: invalid SCRAM iteration count")
+    }
+    salt := base64.decode_raw(salt64) >>>
+    salted := hi_salted_password(password, salt, rounds)
+    client_key := hmac_raw(salted + "", "Client Key")
+    stored_key := raw_hash_hex(sha256.sum256(client_key + ""))
+    final_without := "c=biws,r=" + snonce
+    auth_message := bare + "," + server_first + "," + final_without
+    sig := hmac_raw(stored_key, auth_message + "")
+    proof := xor_raw(client_key + "", sig + "")
+    client_final := final_without + ",p=" + base64.encode_to_string(proof)
+
+    cont1_cmd := bson_int32("saslContinue", 1) +
+        bson_int32("conversationId", conv_id) +
+        bson_binary("payload", 0, client_final)
+    res2 := c.run_command(db + "", cont1_cmd) >>>
+    $server_final := find_bson_binary(res2 + "", "payload")
+    if server_final.len == 0 {
+        server_final = find_bson_string(res2 + "", "payload")
+    }
+    verifier := scram_attr(&server_final, "v")
+    server_key := hmac_raw(salted, "Server Key")
+    expected := base64.encode_to_string(hmac_raw(server_key, auth_message))
+    if verifier.len == 0 || verifier != expected {
+        >> errors.new("mongodb: SCRAM server signature mismatch")
+    }
+    if !find_bson_bool(res2 + "", "done") {
+        cont2_cmd := bson_int32("saslContinue", 1) +
+            bson_int32("conversationId", conv_id) +
+            bson_binary("payload", 0, "")
+        res3 := c.run_command(db + "", cont2_cmd) >>>
+        if !find_bson_bool(res3 + "", "done") {
+            >> errors.new("mongodb: SCRAM conversation did not complete")
+        }
+    }
+    << true
+}
+
+pub fn connect_auth(addr string, user string, password string, auth_db string) Client {
+    $c := connect(addr) >>>
+    _ := c.authenticate_scram_sha256(user, password, auth_db) >>> (err) {
+        c.close()
+        >> err
+    }
+    << c
+}

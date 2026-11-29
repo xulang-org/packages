@@ -1,6 +1,38 @@
 @"github.com/xulang-org/packages/s3"
 
+#crypto/md5
+#encoding/base64
+#encoding/hex
 #errors
+#strings
+
+pub struct ObjectInfo {
+    pub key string
+    pub size int
+    pub etag string
+    pub last_modified string
+    pub content_type string
+}
+
+pub struct ListObjectsResult {
+    pub objects []ObjectInfo
+    pub is_truncated bool
+    pub next_continuation_token string
+    pub common_prefixes []string
+}
+
+pub struct CompletedPart {
+    pub part_number int
+    pub etag string
+}
+
+fn clean_key(key string) string {
+    $k := key + ""
+    while k.len > 0 && (k[0] & 255) == 47 {
+        k = k[1:k.len]
+    }
+    << k
+}
 
 pub fn (c $&Client) put_object(bucket string, key string, data string, content_type string) int {
     $reusable := false
@@ -8,11 +40,7 @@ pub fn (c $&Client) put_object(bucket string, key string, data string, content_t
 }
 
 fn (c $&Client) put_object_at(fd int, bucket string, key string, data string, content_type string, reusable $&bool) int {
-    $k := key
-    if k.len > 0 && (k[0] & 255) == 47 {
-        k = k[1:k.len]
-    }
-    path := "/" + bucket + "/" + k
+    path := "/" + bucket + "/" + clean_key(key)
     $ct := content_type
     if ct.len == 0 {
         ct = "application/octet-stream"
@@ -30,16 +58,50 @@ pub fn (c $&Client) get_object(bucket string, key string) string {
 }
 
 fn (c $&Client) get_object_at(fd int, bucket string, key string, reusable $&bool) string {
-    $k := key
-    if k.len > 0 && (k[0] & 255) == 47 {
-        k = k[1:k.len]
-    }
-    path := "/" + bucket + "/" + k
+    path := "/" + bucket + "/" + clean_key(key)
     resp := c.request_at(fd, "GET", path, "", "", reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("s3: get_object failed with status " + str(resp.status_code) + ": " + resp.body)
     }
     << resp.body
+}
+
+pub fn (c $&Client) get_object_range(bucket string, key string, start int, end int) string {
+    $reusable := false
+    << c.get_object_range_at(-1, bucket, key, start, end, $&reusable) >>>
+}
+
+fn (c $&Client) get_object_range_at(fd int, bucket string, key string, start int, end int, reusable $&bool) string {
+    path := "/" + bucket + "/" + clean_key(key)
+    $rng := "bytes=" + str(start) + "-"
+    if end >= start { rng = rng + str(end) }
+    resp := c.request_ex_at(fd, "GET", path, "", "", "", ["Range"], [rng], reusable) >>>
+    if resp.status_code != 200 && resp.status_code != 206 {
+        >> errors.new("s3: get_object_range failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) head_object(bucket string, key string) ObjectInfo {
+    $reusable := false
+    << c.head_object_at(-1, bucket, key, $&reusable) >>>
+}
+
+fn (c $&Client) head_object_at(fd int, bucket string, key string, reusable $&bool) ObjectInfo {
+    k := clean_key(key)
+    path := "/" + bucket + "/" + k + ""
+    resp := c.request_ex_at(fd, "HEAD", path, "", "", "", []string{}, []string{}, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: head_object failed with status " + str(resp.status_code))
+    }
+    clen := parse_int_def(header_value_ci(&resp.headers, "content-length"), 0)
+    << ObjectInfo{
+        key: k,
+        size: clen,
+        etag: header_value_ci(&resp.headers, "etag"),
+        last_modified: header_value_ci(&resp.headers, "last-modified"),
+        content_type: header_value_ci(&resp.headers, "content-type")
+    }
 }
 
 pub fn (c $&Client) remove_object(bucket string, key string) int {
@@ -48,11 +110,7 @@ pub fn (c $&Client) remove_object(bucket string, key string) int {
 }
 
 fn (c $&Client) remove_object_at(fd int, bucket string, key string, reusable $&bool) int {
-    $k := key
-    if k.len > 0 && (k[0] & 255) == 47 {
-        k = k[1:k.len]
-    }
-    path := "/" + bucket + "/" + k
+    path := "/" + bucket + "/" + clean_key(key)
     resp := c.request_at(fd, "DELETE", path, "", "", reusable) >>>
     if resp.status_code != 200 && resp.status_code != 204 {
         >> errors.new("s3: remove_object failed with status " + str(resp.status_code) + ": " + resp.body)
@@ -66,13 +124,170 @@ pub fn (c $&Client) object_exists(bucket string, key string) bool {
 }
 
 fn (c $&Client) object_exists_at(fd int, bucket string, key string, reusable $&bool) bool {
-    $k := key
-    if k.len > 0 && (k[0] & 255) == 47 {
-        k = k[1:k.len]
-    }
-    path := "/" + bucket + "/" + k
+    path := "/" + bucket + "/" + clean_key(key)
     resp := c.request_at(fd, "HEAD", path, "", "", reusable) >>> (err) {
         << false
     }
     << resp.status_code == 200
+}
+
+pub fn (c $&Client) list_objects_v2(bucket string, prefix string, delimiter string, continuation_token string, max_keys int) ListObjectsResult {
+    $reusable := false
+    << c.list_objects_v2_at(-1, bucket, prefix, delimiter, continuation_token, max_keys, $&reusable) >>>
+}
+
+fn (c $&Client) list_objects_v2_at(fd int, bucket string, prefix string, delimiter string, continuation_token string, max_keys int, reusable $&bool) ListObjectsResult {
+    $q := "list-type=2"
+    if prefix.len > 0 { q = q + "&prefix=" + uri_encode(prefix, true) }
+    if delimiter.len > 0 { q = q + "&delimiter=" + uri_encode(delimiter, true) }
+    if continuation_token.len > 0 { q = q + "&continuation-token=" + uri_encode(continuation_token, true) }
+    if max_keys > 0 { q = q + "&max-keys=" + str(max_keys) }
+    resp := c.request_ex_at(fd, "GET", "/" + bucket, q, "", "", []string{}, []string{}, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: list_objects_v2 failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    $objs := []ObjectInfo{}
+    cblocks := xml_all_blocks(&resp.body, "Contents")
+    for i in 0:cblocks.len {
+        b := &cblocks[i]
+        objs.push(ObjectInfo{
+            key: xml_tag_value(b, "Key"),
+            size: parse_int_def(xml_tag_value(b, "Size"), 0),
+            etag: xml_tag_value(b, "ETag"),
+            last_modified: xml_tag_value(b, "LastModified"),
+            content_type: ""
+        })
+    }
+    $prefixes := []string{}
+    pblocks := xml_all_blocks(&resp.body, "CommonPrefixes")
+    for i in 0:pblocks.len {
+        pv := xml_tag_value(&pblocks[i], "Prefix")
+        if pv.len > 0 { prefixes.push(pv) }
+    }
+    trunc_raw := xml_tag_value(&resp.body, "IsTruncated")
+    trunc_str := strings.to_lower(&trunc_raw)
+    << ListObjectsResult{
+        objects: ~objs,
+        is_truncated: trunc_str == "true",
+        next_continuation_token: xml_tag_value(&resp.body, "NextContinuationToken"),
+        common_prefixes: ~prefixes
+    }
+}
+
+pub fn (c $&Client) copy_object(src_bucket string, src_key string, dst_bucket string, dst_key string) string {
+    $reusable := false
+    << c.copy_object_at(-1, src_bucket, src_key, dst_bucket, dst_key, $&reusable) >>>
+}
+
+fn (c $&Client) copy_object_at(fd int, src_bucket string, src_key string, dst_bucket string, dst_key string, reusable $&bool) string {
+    src := "/" + src_bucket + "/" + uri_encode(clean_key(src_key), false)
+    path := "/" + dst_bucket + "/" + clean_key(dst_key)
+    resp := c.request_ex_at(fd, "PUT", path, "", "", "", ["x-amz-copy-source"], [src], reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: copy_object failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    et := xml_tag_value(&resp.body, "ETag")
+    if et.len > 0 { << et }
+    << header_value_ci(&resp.headers, "etag")
+}
+
+pub fn (c $&Client) delete_objects(bucket string, keys []string) int {
+    $reusable := false
+    << c.delete_objects_at(-1, bucket, keys, $&reusable) >>>
+}
+
+fn (c $&Client) delete_objects_at(fd int, bucket string, keys []string, reusable $&bool) int {
+    if keys.len == 0 { << 0 }
+    $body := "<Delete><Quiet>true</Quiet>"
+    for i in 0:keys.len {
+        k := clean_key(keys[i])
+        body.push_str("<Object><Key>" + xml_escape(&k) + "</Key></Object>")
+    }
+    body.push_str("</Delete>")
+    md5_hex := md5.sum(body + "")
+    md5_raw := hex.decode_string(md5_hex) >>> (err) { >> errors.new("s3: md5 decode failed") }
+    md5_b64 := base64.encode_to_string(md5_raw)
+    resp := c.request_ex_at(fd, "POST", "/" + bucket, "delete", body, "application/xml", ["Content-MD5"], [md5_b64], reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: delete_objects failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << keys.len
+}
+
+pub fn (c $&Client) create_multipart_upload(bucket string, key string, content_type string) string {
+    path := "/" + bucket + "/" + clean_key(key)
+    $ct := content_type
+    if ct.len == 0 { ct = "application/octet-stream" }
+    resp := c.request_ex("POST", path, "uploads", "", ct, []string{}, []string{}) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: create_multipart_upload failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    uid := xml_tag_value(&resp.body, "UploadId")
+    if uid.len == 0 { >> errors.new("s3: missing UploadId in create_multipart_upload response") }
+    << uid
+}
+
+pub fn (c $&Client) upload_part(bucket string, key string, upload_id string, part_number int, data string) string {
+    path := "/" + bucket + "/" + clean_key(key)
+    q := "partNumber=" + str(part_number) + "&uploadId=" + uri_encode(upload_id, true)
+    resp := c.request_ex("PUT", path, q, data, "application/octet-stream", []string{}, []string{}) >>>
+    if resp.status_code != 200 && resp.status_code != 204 {
+        >> errors.new("s3: upload_part failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << header_value_ci(&resp.headers, "etag")
+}
+
+pub fn (c $&Client) complete_multipart_upload(bucket string, key string, upload_id string, parts []CompletedPart) string {
+    path := "/" + bucket + "/" + clean_key(key)
+    q := "uploadId=" + uri_encode(upload_id, true)
+    $body := "<CompleteMultipartUpload>"
+    for i in 0:parts.len {
+        body.push_str("<Part><PartNumber>" + str(parts[i].part_number) + "</PartNumber><ETag>" + xml_escape(&parts[i].etag) + "</ETag></Part>")
+    }
+    body.push_str("</CompleteMultipartUpload>")
+    resp := c.request_ex("POST", path, q, body, "application/xml", []string{}, []string{}) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: complete_multipart_upload failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    et := xml_tag_value(&resp.body, "ETag")
+    if et.len > 0 { << et }
+    << header_value_ci(&resp.headers, "etag")
+}
+
+pub fn (c $&Client) abort_multipart_upload(bucket string, key string, upload_id string) int {
+    path := "/" + bucket + "/" + clean_key(key)
+    q := "uploadId=" + uri_encode(upload_id, true)
+    resp := c.request_ex("DELETE", path, q, "", "", []string{}, []string{}) >>>
+    if resp.status_code != 200 && resp.status_code != 204 {
+        >> errors.new("s3: abort_multipart_upload failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << 0
+}
+
+pub fn (c &Client) presign_get_url(bucket string, key string, expires_sec int) string {
+    dates := get_amz_dates()
+    $scheme := "http"
+    if c.secure { scheme = "https" }
+    ck := clean_key(key)
+    $eff_host := c.host + ""
+    $path := "/" + bucket + "/" + ck + ""
+    if c.virtual_host && bucket.len > 0 {
+        eff_host = bucket + "." + c.host
+        path = "/" + ck
+    }
+    << presign_url("GET", scheme, eff_host, c.port, path, "", c.access_key + "", c.secret_key + "", c.session_token + "", c.region + "", dates[0], dates[1], expires_sec)
+}
+
+pub fn (c &Client) presign_put_url(bucket string, key string, expires_sec int) string {
+    dates := get_amz_dates()
+    $scheme := "http"
+    if c.secure { scheme = "https" }
+    ck := clean_key(key)
+    $eff_host := c.host + ""
+    $path := "/" + bucket + "/" + ck + ""
+    if c.virtual_host && bucket.len > 0 {
+        eff_host = bucket + "." + c.host
+        path = "/" + ck
+    }
+    << presign_url("PUT", scheme, eff_host, c.port, path, "", c.access_key + "", c.secret_key + "", c.session_token + "", c.region + "", dates[0], dates[1], expires_sec)
 }

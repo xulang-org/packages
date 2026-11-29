@@ -665,7 +665,7 @@ pub fn (b $&CudaBuffer) close() int {
     << 0
 }
 
-pub fn compile_ptx(src string, name string, arch_opt string) string {
+pub fn compile_ptx_opts(src string, name string, opts &[]string) string {
     if !has_nvrtc() { >> errors.new("cuda_native: libnvrtc unavailable") }
     unsafe {
         prog_box := ffi.calloc(8)
@@ -688,16 +688,24 @@ pub fn compile_ptx(src string, name string, arch_opt string) string {
         prog := ffi.read_ptr(prog_box, 0)
 
         $opts_arr := ffi.null()
-        $opt_c := ffi.null()
+        $opt_ptrs := []c_ptr{}
         $n_opts := 0
-        if arch_opt.len > 0 {
-            opt_c = ffi.cstring(&arch_opt)
-            opts_arr = ffi.calloc(8)
-            ffi.write_ptr(opts_arr, 0, opt_c)
-            n_opts = 1
+        for i in 0:opts.len {
+            if opts[i].len > 0 {
+                opt_ptrs.push(ffi.cstring(&opts[i]))
+            }
+        }
+        n_opts = opt_ptrs.len
+        if n_opts > 0 {
+            opts_arr = ffi.calloc(n_opts * 8)
+            for i in 0:n_opts {
+                ffi.write_ptr(opts_arr, i * 8, opt_ptrs[i])
+            }
         }
         rc2 := int(xc_nvrtc_compile_program(sym(SYM_NVRTC_COMPILE_PROGRAM), prog, i32(n_opts), opts_arr))
-        if !ffi.is_null(opt_c) { ffi.free(opt_c) }
+        for i in 0:opt_ptrs.len {
+            if !ffi.is_null(opt_ptrs[i]) { ffi.free(opt_ptrs[i]) }
+        }
         if !ffi.is_null(opts_arr) { ffi.free(opts_arr) }
         if rc2 != 0 {
             $log_msg := ""
@@ -735,6 +743,12 @@ pub fn compile_ptx(src string, name string, arch_opt string) string {
         if rc4 != 0 { _ := cu_err("nvrtcGetPTX", rc4) >>> }
         << ptx
     }
+}
+
+pub fn compile_ptx(src string, name string, arch_opt string) string {
+    $opts := []string{}
+    if arch_opt.len > 0 { opts.push(arch_opt + "") }
+    << compile_ptx_opts(src, name, &opts) >>>
 }
 
 pub fn (d &CudaDevice) load_module_ptx(ptx string) CudaModule {
@@ -817,7 +831,7 @@ pub fn (d $&CudaDevice) ensure_llm_kernels() int {
     }
 }
 
-fn (d &CudaDevice) launch_raw(hf c_ptr, gx int, gy int, gz int, bx int, by int, bz int, kinds &[]int, vals &[]int) int {
+fn (d &CudaDevice) launch_raw(hf c_ptr, gx int, gy int, gz int, bx int, by int, bz int, shared_bytes int, kinds &[]int, vals &[]int) int {
     unsafe {
         d.make_current() >>>
         n := vals.len
@@ -842,7 +856,7 @@ fn (d &CudaDevice) launch_raw(hf c_ptr, gx int, gy int, gz int, bx int, by int, 
             hf,
             u32(gx), u32(gy), u32(gz),
             u32(bx), u32(by), u32(bz),
-            u32(0),
+            u32(shared_bytes),
             d.stream,
             ptrs,
             ffi.null()
@@ -852,6 +866,15 @@ fn (d &CudaDevice) launch_raw(hf c_ptr, gx int, gy int, gz int, bx int, by int, 
         if rc != 0 { _ := cu_err("cuLaunchKernel", rc) >>> }
         << d.sync() >>>
     }
+}
+
+pub fn (d &CudaDevice) launch_kernel(f &CudaFunction, gx int, gy int, gz int, bx int, by int, bz int, shared_bytes int, kinds &[]int, vals &[]int) int {
+    if d.closed { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        if ffi.is_null(f.handle) { >> errors.new("cuda_native: null function handle") }
+    }
+    if kinds.len != vals.len { >> errors.new("cuda_native: kinds/vals length mismatch") }
+    << d.launch_raw(f.handle, gx, gy, gz, bx, by, bz, shared_bytes, kinds, vals) >>>
 }
 
 fn ceil_div(a int, b int) int {
@@ -864,7 +887,7 @@ pub fn (d $&CudaDevice) add_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, 
     if n == 0 { << 0 }
     kinds := [0, 0, 0, 1]
     vals := [int(a.dptr), int(b.dptr), int(dst.dptr), n]
-    << d.launch_raw(d.fn_add_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_add_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) mul_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, n int) int {
@@ -872,7 +895,7 @@ pub fn (d $&CudaDevice) mul_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, 
     if n == 0 { << 0 }
     kinds := [0, 0, 0, 1]
     vals := [int(a.dptr), int(b.dptr), int(dst.dptr), n]
-    << d.launch_raw(d.fn_mul_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_mul_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) scale_f32(dst $&CudaBuffer, x &CudaBuffer, n int, alpha f64) int {
@@ -880,7 +903,7 @@ pub fn (d $&CudaDevice) scale_f32(dst $&CudaBuffer, x &CudaBuffer, n int, alpha 
     if n == 0 { << 0 }
     kinds := [0, 0, 1, 1]
     vals := [int(x.dptr), int(dst.dptr), n, math.float32_bits(alpha)]
-    << d.launch_raw(d.fn_scale_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_scale_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) rmsnorm_f32(dst $&CudaBuffer, x &CudaBuffer, weight &CudaBuffer, rows int, cols int, eps f64) int {
@@ -888,7 +911,7 @@ pub fn (d $&CudaDevice) rmsnorm_f32(dst $&CudaBuffer, x &CudaBuffer, weight &Cud
     if rows == 0 || cols == 0 { << 0 }
     kinds := [0, 0, 0, 1, 1, 1]
     vals := [int(x.dptr), int(weight.dptr), int(dst.dptr), rows, cols, math.float32_bits(eps)]
-    << d.launch_raw(d.fn_rmsnorm_f32, rows, 1, 1, 128, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_rmsnorm_f32, rows, 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) softmax_f32(dst $&CudaBuffer, x &CudaBuffer, rows int, cols int) int {
@@ -896,7 +919,7 @@ pub fn (d $&CudaDevice) softmax_f32(dst $&CudaBuffer, x &CudaBuffer, rows int, c
     if rows == 0 || cols == 0 { << 0 }
     kinds := [0, 0, 1, 1]
     vals := [int(x.dptr), int(dst.dptr), rows, cols]
-    << d.launch_raw(d.fn_softmax_f32, rows, 1, 1, 1, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_softmax_f32, rows, 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) swiglu_f32(dst $&CudaBuffer, gate &CudaBuffer, up &CudaBuffer, n int) int {
@@ -904,7 +927,7 @@ pub fn (d $&CudaDevice) swiglu_f32(dst $&CudaBuffer, gate &CudaBuffer, up &CudaB
     if n == 0 { << 0 }
     kinds := [0, 0, 0, 1]
     vals := [int(gate.dptr), int(up.dptr), int(dst.dptr), n]
-    << d.launch_raw(d.fn_swiglu_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_swiglu_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) rope_f32(dst $&CudaBuffer, x &CudaBuffer, seq_len int, n_heads int, head_dim int, pos_off int, theta f64) int {
@@ -913,7 +936,7 @@ pub fn (d $&CudaDevice) rope_f32(dst $&CudaBuffer, x &CudaBuffer, seq_len int, n
     if seq_len == 0 || n_heads == 0 || half_d == 0 { << 0 }
     kinds := [0, 0, 1, 1, 1, 1, 1]
     vals := [int(x.dptr), int(dst.dptr), seq_len, n_heads, head_dim, pos_off, math.float32_bits(math.log(theta))]
-    << d.launch_raw(d.fn_rope_f32, ceil_div(half_d, 64), n_heads, seq_len, 64, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_rope_f32, ceil_div(half_d, 64), n_heads, seq_len, 64, 1, 1, 0, &kinds, &vals) >>>
 }
 
 fn (d $&CudaDevice) cublas_gemm_raw(op_b int, op_a int, m int, n int, k int, b_dptr u64, ldb int, a_dptr u64, lda int, c_dptr u64, ldc int) int {
@@ -957,7 +980,7 @@ pub fn (d $&CudaDevice) gemm_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer,
     d.ensure_llm_kernels() >>>
     kinds := [0, 0, 0, 1, 1, 1]
     vals := [int(a.dptr), int(b.dptr), int(dst.dptr), m, n, k]
-    << d.launch_raw(d.fn_gemm_f32, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_gemm_f32, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) gemm_f32_nt(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, m int, n int, k int) int {
@@ -971,7 +994,7 @@ pub fn (d $&CudaDevice) gemm_f32_nt(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuff
     d.ensure_llm_kernels() >>>
     kinds := [0, 0, 0, 1, 1, 1]
     vals := [int(a.dptr), int(b.dptr), int(dst.dptr), m, n, k]
-    << d.launch_raw(d.fn_gemm_f32_nt, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_gemm_f32_nt, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) gemm_f32_tn(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, m int, n int, k int) int {
@@ -988,14 +1011,14 @@ pub fn (d $&CudaDevice) gemm_f32_tn(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuff
     d.ensure_llm_kernels() >>>
     kinds := [0, 0, 0, 1, 1, 1]
     vals := [int(a.dptr), int(b.dptr), int(dst.dptr), m, n, k]
-    << d.launch_raw(d.fn_gemm_f32_tn, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, &kinds, &vals) >>>
+    << d.launch_raw(d.fn_gemm_f32_tn, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, 0, &kinds, &vals) >>>
 }
 
 fn (d $&CudaDevice) gemv_quant(hf c_ptr, dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {
     if rows == 0 || cols == 0 || m_cnt == 0 { << 0 }
     kinds := [0, 0, 0, 1, 1, 1]
     vals := [int(x.dptr), int(w.dptr), int(dst.dptr), rows, cols, m_cnt]
-    << d.launch_raw(hf, ceil_div(rows, 128), m_cnt, 1, 128, 1, 1, &kinds, &vals) >>>
+    << d.launch_raw(hf, ceil_div(rows, 128), m_cnt, 1, 128, 1, 1, 0, &kinds, &vals) >>>
 }
 
 pub fn (d $&CudaDevice) gemv_q4_0_f32(dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {

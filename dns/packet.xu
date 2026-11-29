@@ -7,8 +7,18 @@ pub const TYPE_A = 1
 pub const TYPE_NS = 2
 pub const TYPE_CNAME = 5
 pub const TYPE_SOA = 6
+pub const TYPE_PTR = 12
+pub const TYPE_MX = 15
 pub const TYPE_TXT = 16
+pub const TYPE_AAAA = 28
+pub const TYPE_SRV = 33
 pub const CLASS_IN = 1
+
+pub const RCODE_NOERROR = 0
+pub const RCODE_FORMERR = 1
+pub const RCODE_SERVFAIL = 2
+pub const RCODE_NXDOMAIN = 3
+pub const RCODE_REFUSED = 5
 
 // Encodes "www.example.com" -> "\x03www\x07example\x03com\x00"
 pub fn encode_domain(domain string) string {
@@ -56,21 +66,59 @@ pub fn build_query_packet(tx_id int, domain string, qtype int) string {
     << hdr + q
 }
 
-// Skips a name (supports uncompressed labels and compression pointers)
-fn skip_name(pkt &string, pos int) int {
-    $p := pos
-    while p < pkt.len {
-        b := pkt[p] & 255
+// Decodes a domain name (supports uncompressed labels and compression pointers with loop guard)
+pub struct NameRes {
+    pub name string
+    pub next int
+}
+
+pub fn decode_name(pkt &string, pos int) NameRes {
+    $labels := []string{}
+    $cur := pos
+    $orig_next := -1
+    $jumps := 0
+    while cur < pkt.len {
+        b := pkt[cur] & 255
         if b == 0 {
-            << p + 1
+            if orig_next < 0 { orig_next = cur + 1 }
+            <-
         }
         if (b & 0xc0) == 0xc0 {
-            // 2-byte compression pointer
-            << p + 2
+            if cur + 1 >= pkt.len {
+                if orig_next < 0 { orig_next = pkt.len }
+                <-
+            }
+            if orig_next < 0 { orig_next = cur + 2 }
+            ptr := ((b & 0x3f) << 8) | (pkt[cur + 1] & 255)
+            jumps = jumps + 1
+            if jumps > 16 || ptr >= pkt.len { <- }
+            cur = ptr
+        } else if (b & 0xc0) == 0 {
+            start := cur + 1
+            end := start + b
+            if end > pkt.len {
+                if orig_next < 0 { orig_next = pkt.len }
+                <-
+            }
+            labels.push(pkt[start:end] + "")
+            cur = end
+        } else {
+            if orig_next < 0 { orig_next = cur + 1 }
+            <-
         }
-        p = p + 1 + b
     }
-    << p
+    if orig_next < 0 { orig_next = cur }
+    $out := ""
+    for i in 0:labels.len {
+        if i > 0 { out = out + "." }
+        out = out + labels[i]
+    }
+    << NameRes{name: out, next: orig_next}
+}
+
+fn skip_name(pkt &string, pos int) int {
+    res := decode_name(pkt, pos)
+    << res.next
 }
 
 pub struct DnsAnswer {
@@ -81,49 +129,248 @@ pub struct DnsAnswer {
     pub data string
 }
 
-// Parses DNS response and extracts IPv4 addresses (Type A)
-pub fn parse_a_records(pkt string) []string {
-    $ips := []string{}
-    if pkt.len < 12 {
-        << ips
-    }
+pub struct MxRecord {
+    pub priority int
+    pub host string
+    pub ttl int
+}
 
-    ancount := ((pkt[6] & 255) << 8) | (pkt[7] & 255)
-    qdcount := ((pkt[4] & 255) << 8) | (pkt[5] & 255)
+pub struct SrvRecord {
+    pub priority int
+    pub weight int
+    pub port int
+    pub target string
+    pub ttl int
+}
+
+pub struct DnsResponse {
+    pub tx_id int
+    pub rcode int
+    pub truncated bool
+    pub authoritative bool
+    pub answers []DnsAnswer
+    pub authorities []DnsAnswer
+    pub additionals []DnsAnswer
+}
+
+fn u16_be(s &string, off int) int {
+    if off + 2 > s.len { << 0 }
+    << ((s[off] & 255) << 8) | (s[off + 1] & 255)
+}
+
+fn u32_be(s &string, off int) int {
+    if off + 4 > s.len { << 0 }
+    << ((s[off] & 255) << 24) | ((s[off + 1] & 255) << 16) | ((s[off + 2] & 255) << 8) | (s[off + 3] & 255)
+}
+
+fn hex_nibble(n int) string {
+    digits := "0123456789abcdef"
+    idx := n & 15
+    << digits[idx:(idx + 1)] + ""
+}
+
+fn hex_u16(v int) string {
+    << hex_nibble(v >> 12) + hex_nibble(v >> 8) + hex_nibble(v >> 4) + hex_nibble(v)
+}
+
+pub fn format_ipv6(pkt &string, off int) string {
+    if off + 16 > pkt.len { << "" }
+    $out := ""
+    for i in 0:8 {
+        if i > 0 { out = out + ":" }
+        g := u16_be(pkt, off + (i * 2))
+        out = out + hex_u16(g)
+    }
+    << out
+}
+
+fn decode_rr_data(pkt &string, rtype int, rdata_pos int, rdlength int) string {
+    end := rdata_pos + rdlength
+    if end > pkt.len { << "" }
+    if rtype == TYPE_A && rdlength == 4 {
+        << str(pkt[rdata_pos] & 255) + "." + str(pkt[rdata_pos + 1] & 255) + "." + str(pkt[rdata_pos + 2] & 255) + "." + str(pkt[rdata_pos + 3] & 255)
+    }
+    if rtype == TYPE_AAAA && rdlength == 16 {
+        << format_ipv6(pkt, rdata_pos)
+    }
+    if rtype == TYPE_CNAME || rtype == TYPE_NS || rtype == TYPE_PTR {
+        nr := decode_name(pkt, rdata_pos)
+        << nr.name
+    }
+    if rtype == TYPE_TXT {
+        $txt := ""
+        $p := rdata_pos
+        while p < end {
+            slen := pkt[p] & 255
+            p = p + 1
+            if p + slen > end { <- }
+            if slen > 0 { txt = txt + pkt[p:(p + slen)] + "" }
+            p = p + slen
+        }
+        << txt
+    }
+    if rtype == TYPE_MX && rdlength >= 3 {
+        prio := u16_be(pkt, rdata_pos)
+        nr := decode_name(pkt, rdata_pos + 2)
+        << str(prio) + " " + nr.name
+    }
+    if rtype == TYPE_SRV && rdlength >= 7 {
+        prio := u16_be(pkt, rdata_pos)
+        weight := u16_be(pkt, rdata_pos + 2)
+        port := u16_be(pkt, rdata_pos + 4)
+        nr := decode_name(pkt, rdata_pos + 6)
+        << str(prio) + " " + str(weight) + " " + str(port) + " " + nr.name
+    }
+    if rtype == TYPE_SOA {
+        mn := decode_name(pkt, rdata_pos)
+        rn := decode_name(pkt, mn.next)
+        if rn.next + 20 <= end {
+            s0 := u32_be(pkt, rn.next)
+            s1 := u32_be(pkt, rn.next + 4)
+            s2 := u32_be(pkt, rn.next + 8)
+            s3 := u32_be(pkt, rn.next + 12)
+            s4 := u32_be(pkt, rn.next + 16)
+            << mn.name + " " + rn.name + " " + str(s0) + " " + str(s1) + " " + str(s2) + " " + str(s3) + " " + str(s4)
+        }
+        << mn.name + " " + rn.name
+    }
+    << ""
+}
+
+fn parse_rr_section(pkt &string, start_pos int, count int, out $&[]DnsAnswer) int {
+    $p := start_pos
+    $i := 0
+    while i < count && p < pkt.len {
+        nres := decode_name(pkt, p)
+        p = nres.next
+        if p + 10 > pkt.len { <- }
+        rtype := u16_be(pkt, p)
+        rclass := u16_be(pkt, p + 2)
+        ttl := u32_be(pkt, p + 4)
+        rdlength := u16_be(pkt, p + 8)
+        p = p + 10
+        if p + rdlength > pkt.len { <- }
+        data := decode_rr_data(pkt, rtype, p, rdlength)
+        out.push(DnsAnswer{name: nres.name, rtype: rtype, rclass: rclass, ttl: ttl, data: data})
+        p = p + rdlength
+        i = i + 1
+    }
+    << p
+}
+
+pub fn parse_response(pkt string) DnsResponse {
+    if pkt.len < 12 { >> errors.new("dns: packet shorter than 12-byte header") }
+    tx_id := u16_be(&pkt, 0)
+    flags := u16_be(&pkt, 2)
+    qdcount := u16_be(&pkt, 4)
+    ancount := u16_be(&pkt, 6)
+    nscount := u16_be(&pkt, 8)
+    arcount := u16_be(&pkt, 10)
+    rcode := flags & 0x0f
+    truncated := (flags & 0x0200) != 0
+    authoritative := (flags & 0x0400) != 0
 
     $p := 12
-    // Skip questions
     $q := 0
     while q < qdcount && p < pkt.len {
         p = skip_name(&pkt, p)
-        p = p + 4 // QTYPE (2) + QCLASS (2)
+        p = p + 4
         q = q + 1
     }
-
-    // Parse Answers
-    $ans := 0
-    while ans < ancount && p + 10 <= pkt.len {
-        p = skip_name(&pkt, p)
-        if p + 10 > pkt.len {
-            <-
-        }
-        rtype := ((pkt[p] & 255) << 8) | (pkt[p + 1] & 255)
-        // rclass := ((pkt[p + 2] & 255) << 8) | (pkt[p + 3] & 255)
-        // ttl := ((pkt[p + 4] & 255) << 24) | ...
-        rdlength := ((pkt[p + 8] & 255) << 8) | (pkt[p + 9] & 255)
-        p = p + 10
-
-        if rtype == TYPE_A && rdlength == 4 && p + 4 <= pkt.len {
-            ip0 := pkt[p] & 255
-            ip1 := pkt[p + 1] & 255
-            ip2 := pkt[p + 2] & 255
-            ip3 := pkt[p + 3] & 255
-            ip_str := str(ip0) + "." + str(ip1) + "." + str(ip2) + "." + str(ip3)
-            ips.push(ip_str)
-        }
-        p = p + rdlength
-        ans = ans + 1
+    $answers := []DnsAnswer{}
+    $authorities := []DnsAnswer{}
+    $additionals := []DnsAnswer{}
+    p = parse_rr_section(&pkt, p, ancount, $&answers)
+    p = parse_rr_section(&pkt, p, nscount, $&authorities)
+    _ := parse_rr_section(&pkt, p, arcount, $&additionals)
+    << DnsResponse{
+        tx_id: tx_id,
+        rcode: rcode,
+        truncated: truncated,
+        authoritative: authoritative,
+        answers: answers,
+        authorities: authorities,
+        additionals: additionals
     }
+}
 
-    << ips
+pub fn extract_records_by_type(resp &DnsResponse, rtype int) []string {
+    $out := []string{}
+    for i in 0:resp.answers.len {
+        if resp.answers[i].rtype == rtype && resp.answers[i].data.len > 0 {
+            out.push(resp.answers[i].data + "")
+        }
+    }
+    << out
+}
+
+pub fn extract_mx_records(resp &DnsResponse) []MxRecord {
+    $out := []MxRecord{}
+    for i in 0:resp.answers.len {
+        if resp.answers[i].rtype == TYPE_MX {
+            parts := strings.split(&resp.answers[i].data, " ")
+            if parts.len >= 2 {
+                prio := parse_int(parts[0]) >>> (_) { << out }
+                out.push(MxRecord{priority: prio, host: parts[1] + "", ttl: resp.answers[i].ttl})
+            }
+        }
+    }
+    << out
+}
+
+pub fn extract_srv_records(resp &DnsResponse) []SrvRecord {
+    $out := []SrvRecord{}
+    for i in 0:resp.answers.len {
+        if resp.answers[i].rtype == TYPE_SRV {
+            parts := strings.split(&resp.answers[i].data, " ")
+            if parts.len >= 4 {
+                prio := parse_int(parts[0]) >>> (_) { << out }
+                w := parse_int(parts[1]) >>> (_) { << out }
+                port := parse_int(parts[2]) >>> (_) { << out }
+                out.push(SrvRecord{priority: prio, weight: w, port: port, target: parts[3] + "", ttl: resp.answers[i].ttl})
+            }
+        }
+    }
+    << out
+}
+
+// Parses DNS response and extracts IPv4 addresses (Type A)
+pub fn parse_a_records(pkt string) []string {
+    resp := parse_response(pkt) >>> (_) { << []string{} }
+    << extract_records_by_type(&resp, TYPE_A)
+}
+
+pub fn parse_aaaa_records(pkt string) []string {
+    resp := parse_response(pkt) >>> (_) { << []string{} }
+    << extract_records_by_type(&resp, TYPE_AAAA)
+}
+
+pub fn parse_cname_records(pkt string) []string {
+    resp := parse_response(pkt) >>> (_) { << []string{} }
+    << extract_records_by_type(&resp, TYPE_CNAME)
+}
+
+pub fn parse_ns_records(pkt string) []string {
+    resp := parse_response(pkt) >>> (_) { << []string{} }
+    << extract_records_by_type(&resp, TYPE_NS)
+}
+
+pub fn parse_ptr_records(pkt string) []string {
+    resp := parse_response(pkt) >>> (_) { << []string{} }
+    << extract_records_by_type(&resp, TYPE_PTR)
+}
+
+pub fn parse_txt_records(pkt string) []string {
+    resp := parse_response(pkt) >>> (_) { << []string{} }
+    << extract_records_by_type(&resp, TYPE_TXT)
+}
+
+pub fn parse_mx_records(pkt string) []MxRecord {
+    resp := parse_response(pkt) >>> (_) { << []MxRecord{} }
+    << extract_mx_records(&resp)
+}
+
+pub fn parse_srv_records(pkt string) []SrvRecord {
+    resp := parse_response(pkt) >>> (_) { << []SrvRecord{} }
+    << extract_srv_records(&resp)
 }

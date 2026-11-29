@@ -29,6 +29,7 @@ pub struct Part {
     pub args_json string
     pub response_json string
     pub thought bool
+    pub thought_signature string
 }
 
 pub struct Content {
@@ -70,6 +71,7 @@ pub struct Usage {
     pub candidates_token_count int
     pub total_token_count int
     pub thoughts_token_count int
+    pub cached_content_tokens int
 }
 
 pub struct GenerateResponse {
@@ -139,14 +141,14 @@ pub fn (c &Client) clone_client() Client {
 pub fn text_part(text string) Part {
     << Part{
         kind: "text", text: text, mime_type: "", data: "",
-        name: "", args_json: "", response_json: "", thought: false
+        name: "", args_json: "", response_json: "", thought: false, thought_signature: ""
     }
 }
 
 pub fn inline_data_part(mime_type string, data_base64 string) Part {
     << Part{
         kind: "inline_data", text: "", mime_type: mime_type, data: data_base64,
-        name: "", args_json: "", response_json: "", thought: false
+        name: "", args_json: "", response_json: "", thought: false, thought_signature: ""
     }
 }
 
@@ -155,7 +157,7 @@ pub fn function_call_part(name string, args_json string) Part {
     if aj.len == 0 { aj = "{}" }
     << Part{
         kind: "function_call", text: "", mime_type: "", data: "",
-        name: name, args_json: aj, response_json: "", thought: false
+        name: name, args_json: aj, response_json: "", thought: false, thought_signature: ""
     }
 }
 
@@ -164,7 +166,7 @@ pub fn function_response_part(name string, response_json string) Part {
     if rj.len == 0 { rj = "{}" }
     << Part{
         kind: "function_response", text: "", mime_type: "", data: "",
-        name: name, args_json: "", response_json: rj, thought: false
+        name: name, args_json: "", response_json: rj, thought: false, thought_signature: ""
     }
 }
 
@@ -245,18 +247,22 @@ fn build_http_req(ep &transport.Endpoint, c &Client, suffix string, body &string
 }
 
 fn encode_part(p &Part) string {
+    $sig := ""
+    if p.thought_signature.len > 0 {
+        sig = ",\"thoughtSignature\":" + json.quote(&p.thought_signature)
+    }
     if p.kind == "inline_data" {
-        << "{\"inlineData\":{\"mimeType\":" + json.quote(&p.mime_type) + ",\"data\":" + json.quote(&p.data) + "}}"
+        << "{\"inlineData\":{\"mimeType\":" + json.quote(&p.mime_type) + ",\"data\":" + json.quote(&p.data) + "}" + sig + "}"
     } else if p.kind == "function_call" {
         $aj := p.args_json + ""
         if aj.len == 0 { aj = "{}" }
-        << "{\"functionCall\":{\"name\":" + json.quote(&p.name) + ",\"args\":" + aj + "}}"
+        << "{\"functionCall\":{\"name\":" + json.quote(&p.name) + ",\"args\":" + aj + "}" + sig + "}"
     } else if p.kind == "function_response" {
         $rj := p.response_json + ""
         if rj.len == 0 { rj = "{}" }
-        << "{\"functionResponse\":{\"name\":" + json.quote(&p.name) + ",\"response\":" + rj + "}}"
+        << "{\"functionResponse\":{\"name\":" + json.quote(&p.name) + ",\"response\":" + rj + "}" + sig + "}"
     }
-    << "{\"text\":" + json.quote(&p.text) + "}"
+    << "{\"text\":" + json.quote(&p.text) + sig + "}"
 }
 
 fn encode_generate_body(req &GenerateRequest) string {
@@ -398,14 +404,14 @@ fn extract_error_msg(status int, body &string) string {
         if doc.has(root, "error") {
             en := doc.get(root, "error") >>> (_) { << msg }
             emsg := json_str_or(&doc, en, "message", "")
-            if emsg.len > 0 { msg = emsg }
+            if emsg.len > 0 { msg = emsg + " (HTTP " + str(status) + ")" }
         }
     }
     << msg
 }
 
 fn parse_usage(doc &json.Doc, root int) Usage {
-    $u := Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0}
+    $u := Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0, cached_content_tokens: 0}
     if !doc.is_dict(root) || !doc.has(root, "usageMetadata") { << u }
     un := doc.get(root, "usageMetadata") >>> (_) { << u }
     if doc.is_dict(un) {
@@ -413,6 +419,7 @@ fn parse_usage(doc &json.Doc, root int) Usage {
         u.candidates_token_count = json_int_or(doc, un, "candidatesTokenCount", 0)
         u.total_token_count = json_int_or(doc, un, "totalTokenCount", 0)
         u.thoughts_token_count = json_int_or(doc, un, "thoughtsTokenCount", 0)
+        u.cached_content_tokens = json_int_or(doc, un, "cachedContentTokenCount", 0)
     }
     << u
 }
@@ -468,7 +475,7 @@ fn parse_response_payload(doc &json.Doc, root int, text_out $&string, thoughts_o
     }
 }
 
-fn try_request_raw(ep &transport.Endpoint, raw_req &string, err_out $&string) http.Response {
+fn try_request_raw(ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
     *err_out = ""
     ep_copy := transport.Endpoint{
         scheme: ep.scheme + "",
@@ -478,7 +485,7 @@ fn try_request_raw(ep &transport.Endpoint, raw_req &string, err_out $&string) ht
         secure: ep.secure
     }
     cfg := tls.new_config(ep_copy.host + "")
-    resp := transport.request_raw(ep_copy, cfg, *raw_req + "", "POST") >>> (err) {
+    resp := transport.request_raw_timeout(ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
         *err_out = err.msg()
         << http.new_response()
     }
@@ -495,17 +502,18 @@ fn request_retry(c &Client, suffix string, body &string) http.Response {
     $attempt := 0
     for {
         $err_msg := ""
-        resp := try_request_raw(&ep, &raw_req, $&err_msg)
+        resp := try_request_raw(&ep, &raw_req, c.timeout_ns, $&err_msg)
         if err_msg.len > 0 {
             if attempt < max_r {
-                sleep_retry_backoff(attempt)
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
                 attempt += 1
                 ->
             }
             >> errors.new(err_msg)
         }
         if is_retriable_status(resp.status_code) && attempt < max_r {
-            sleep_retry_backoff(attempt)
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
             attempt += 1
             ->
         }
@@ -626,119 +634,7 @@ pub fn (c &Client) batch_embed(model string, texts &[]string) [][]f64 {
     << out
 }
 
-fn find_substr_from(s &string, pat &string, start int) int {
-    if pat.len <= 0 || start < 0 || start + pat.len > s.len { << -1 }
-    limit := s.len - pat.len + 1
-    for i in start:limit {
-        $eq := true
-        for j in 0:pat.len {
-            if (*s)[i + j] != (*pat)[j] {
-                eq = false
-                <-
-            }
-        }
-        if eq { << i }
-    }
-    << -1
-}
-
-fn parse_status_line(head &string) int {
-    $sp := -1
-    for i in 0:head.len {
-        if (*head)[i] == 32 {
-            sp = i
-            <-
-        }
-        if (*head)[i] == 10 { <- }
-    }
-    if sp < 0 || sp + 4 > head.len { << 0 }
-    $end := sp + 1
-    while end < head.len && (*head)[end] >= 48 && (*head)[end] <= 57 {
-        end += 1
-    }
-    if end == sp + 1 { << 0 }
-    code_s := (*head)[sp + 1:end]
-    << strconv.atoi(&code_s) >>> (_) { << 0 }
-}
-
-fn close_conn(conn $&transport.Conn) int {
-    _ := conn.close() >>> (_) { << 0 }
-    << 0
-}
-
-fn conn_read_or(conn $&transport.Conn, max int) string {
-    << conn.read(max) >>> (_) { << "" }
-}
-
-fn open_stream_attempt(ep &transport.Endpoint, raw_req &string, timeout_ns int,
-                       ok_out $&bool, retriable_out $&bool, err_code_out $&int,
-                       err_msg_out $&string, rest_out $&string) transport.Conn {
-    *ok_out = false
-    *retriable_out = false
-    *err_code_out = 0
-    *err_msg_out = ""
-    *rest_out = ""
-    ep_copy := transport.Endpoint{
-        scheme: ep.scheme + "",
-        host: ep.host + "",
-        port: ep.port,
-        path: ep.path + "",
-        secure: ep.secure
-    }
-    cfg := tls.new_config(ep_copy.host + "")
-    $conn := transport.dial(ep_copy, cfg, timeout_ns) >>> (err) {
-        *retriable_out = true
-        *err_msg_out = err.msg()
-        << transport.closed_conn()
-    }
-    _ := conn.write_all(*raw_req + "") >>> (err) {
-        _ := close_conn($&conn)
-        *retriable_out = true
-        *err_msg_out = err.msg()
-        << transport.closed_conn()
-    }
-    $buf := ""
-    crlf2 := "\r\n\r\n"
-    $hdr_end := -1
-    while hdr_end < 0 {
-        chunk := conn.read(8192) >>> (err) {
-            _ := close_conn($&conn)
-            *retriable_out = true
-            *err_msg_out = err.msg()
-            << transport.closed_conn()
-        }
-        if chunk.len == 0 { <- }
-        buf = buf + chunk
-        hdr_end = find_substr_from(&buf, &crlf2, 0)
-    }
-    if hdr_end < 0 {
-        _ := close_conn($&conn)
-        *retriable_out = true
-        *err_msg_out = "gemini: incomplete HTTP headers"
-        << transport.closed_conn()
-    }
-    head := buf[0:hdr_end]
-    status := parse_status_line(&head)
-    $rest := buf[(hdr_end + 4):buf.len]
-    if status < 200 || status >= 300 {
-        for {
-            chunk := conn.read(8192) >>> (_) { <- }
-            if chunk.len == 0 { <- }
-            rest = rest + chunk
-        }
-        _ := close_conn($&conn)
-        *err_code_out = status
-        *err_msg_out = extract_error_msg(status, &rest)
-        *retriable_out = is_retriable_status(status)
-        << transport.closed_conn()
-    }
-    *ok_out = true
-    *err_code_out = status
-    *rest_out = rest
-    << conn
-}
-
-fn open_stream_retry(c &Client, req &GenerateRequest, rest_out $&string) transport.Conn {
+fn open_stream_retry(c &Client, req &GenerateRequest) transport.HttpStream {
     bu := c.base_url + ""
     def_port := default_port_for(&bu)
     ep := transport.parse_endpoint(bu + "", def_port) >>>
@@ -750,24 +646,45 @@ fn open_stream_retry(c &Client, req &GenerateRequest, rest_out $&string) transpo
     if max_r < 0 { max_r = 0 }
     $attempt := 0
     for {
-        $ok := false
-        $retriable := false
-        $err_code := 0
-        $err_msg := ""
-        $rest := ""
-        $conn := open_stream_attempt(&ep, &raw_req, c.timeout_ns, $&ok, $&retriable, $&err_code, $&err_msg, $&rest)
-        if ok {
-            *rest_out = rest
-            << conn
+        ep_copy := transport.Endpoint{
+            scheme: ep.scheme + "",
+            host: ep.host + "",
+            port: ep.port,
+            path: ep.path + "",
+            secure: ep.secure
         }
-        _ := close_conn($&conn)
-        if retriable && attempt < max_r {
-            sleep_retry_backoff(attempt)
+        cfg := tls.new_config(ep_copy.host + "")
+        $dial_err := ""
+        $hs := transport.open_http_stream(ep_copy, cfg, raw_req + "", c.timeout_ns) >>> (err) {
+            dial_err = err.msg()
+            << transport.HttpStream{
+                conn: transport.closed_conn(), status_code: 0, status: "", headers: "",
+                chunked: false, content_length: -1, body_read: 0, chunk_rem: 0,
+                chunk_need_crlf: false, eof: true, line_buf: "", closed: true, timeout_ns: c.timeout_ns
+            }
+        }
+        if dial_err.len > 0 {
+            if attempt < max_r {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        err_body := hs.read_all_body_quiet()
+        _ := hs.close()
+        err_msg := extract_error_msg(hs.status_code, &err_body)
+        if is_retriable_status(hs.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
             attempt += 1
             ->
         }
-        if err_code != 0 {
-            >> errors.code(err_code, err_msg)
+        if hs.status_code != 0 {
+            >> errors.code(hs.status_code, err_msg)
         }
         >> errors.new(err_msg)
     }
@@ -799,67 +716,50 @@ fn emit_chunk(sc StreamChunk, use_cb bool, on_chunk fn(StreamChunk) bool,
 
 fn generate_stream_impl(c &Client, req &GenerateRequest, use_cb bool, on_chunk fn(StreamChunk) bool,
                         has_ch bool, ch chan StreamChunk) GenerateResponse {
-    $line_buf := ""
-    $conn := open_stream_retry(c, req, $&line_buf) >>>
+    $hs := open_stream_retry(c, req) >>>
     $out := GenerateResponse{
         text: "", thoughts: "", function_calls: []FunctionCall{},
         finish_reason: "",
-        usage: Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0}
+        usage: Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0, cached_content_tokens: 0}
     }
     $stopped := false
-    for {
-        $processed := 0
-        for {
-            $nl := -1
-            for i in processed:line_buf.len {
-                if line_buf[i] == 10 {
-                    nl = i
-                    <-
-                }
-            }
-            if nl < 0 { <- }
-            $line := line_buf[processed:nl]
-            processed = nl + 1
-            line = strings.trim_space(&line)
-            if line.len == 0 || !strings.has_prefix(&line, "data:") { -> }
-            $payload := line[5:line.len]
-            payload = strings.trim_space(&payload)
-            if payload.len == 0 { -> }
-            if payload == "[DONE]" {
-                stopped = true
-                <-
-            }
-            doc := json.parse(&payload)
-            if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-            root := doc.root()
-            $dt := ""
-            $dth := ""
-            $dfr := ""
-            $dfcs := []FunctionCall{}
-            parse_response_payload(&doc, root, $&dt, $&dth, $&dfcs, $&dfr)
-            u := parse_usage(&doc, root)
-            if dt.len > 0 { out.text = out.text + dt }
-            if dth.len > 0 { out.thoughts = out.thoughts + dth }
-            for fi in 0:dfcs.len {
-                out.function_calls.push(FunctionCall{name: dfcs[fi].name + "", args_json: dfcs[fi].args_json + ""})
-            }
-            if dfr.len > 0 { out.finish_reason = dfr }
-            if u.total_token_count > 0 || u.prompt_token_count > 0 { out.usage = u }
-            emit_chunk(StreamChunk{
-                text_delta: dt, thought_delta: dth, function_calls: ~dfcs,
-                finish_reason: dfr, usage: u, done: false
-            }, use_cb, on_chunk, has_ch, ch, $&stopped)
-            if stopped { <- }
+    while !stopped {
+        sl := hs.next_line() >>> (err) {
+            _ := hs.close()
+            >> err
         }
-        if processed > 0 {
-            line_buf = line_buf[processed:line_buf.len]
+        if !sl.ok { <- }
+        $line := strings.trim_space(&sl.line)
+        if line.len == 0 || !strings.has_prefix(&line, "data:") { -> }
+        $payload := line[5:line.len]
+        payload = strings.trim_space(&payload)
+        if payload.len == 0 { -> }
+        if payload == "[DONE]" {
+            stopped = true
+            <-
         }
-        if stopped { <- }
-        chunk := conn_read_or($&conn, 8192)
-        if chunk.len == 0 { <- }
-        line_buf = line_buf + chunk
+        doc := json.parse(&payload)
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        root := doc.root()
+        $dt := ""
+        $dth := ""
+        $dfr := ""
+        $dfcs := []FunctionCall{}
+        parse_response_payload(&doc, root, $&dt, $&dth, $&dfcs, $&dfr)
+        u := parse_usage(&doc, root)
+        if dt.len > 0 { out.text = out.text + dt }
+        if dth.len > 0 { out.thoughts = out.thoughts + dth }
+        for fi in 0:dfcs.len {
+            out.function_calls.push(FunctionCall{name: dfcs[fi].name + "", args_json: dfcs[fi].args_json + ""})
+        }
+        if dfr.len > 0 { out.finish_reason = dfr }
+        if u.total_token_count > 0 || u.prompt_token_count > 0 { out.usage = u }
+        emit_chunk(StreamChunk{
+            text_delta: dt, thought_delta: dth, function_calls: ~dfcs,
+            finish_reason: dfr, usage: u, done: false
+        }, use_cb, on_chunk, has_ch, ch, $&stopped)
     }
-    _ := close_conn($&conn)
+    _ := hs.close()
     emit_chunk(StreamChunk{
         text_delta: "", thought_delta: "", function_calls: []FunctionCall{},
         finish_reason: out.finish_reason + "", usage: out.usage, done: true

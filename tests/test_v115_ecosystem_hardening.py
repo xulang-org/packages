@@ -588,10 +588,10 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     _ := pgc.upsert_chunk(&c_pg) >>>
     pghits := pgc.search(&[1.0, 0.0, 0.0], 2, "doc1") >>>
     if pghits.len != 1 || pghits[0].chunk.id != "pg1" || pghits[0].score < 0.87 || pghits[0].score > 0.88 {
-        >>> errors.new("bad PgVectorClient search")
+        >> errors.new("bad PgVectorClient search")
     }
     del_pg := pgc.delete_doc("doc1") >>>
-    if del_pg != 2 { >>> errors.new("bad PgVectorClient delete_doc") }
+    if del_pg != 2 { >> errors.new("bad PgVectorClient delete_doc") }
     _ := pgc.close() >>>
 
     // 2. Real persistent SqliteVectorStore on disk + reopen
@@ -599,38 +599,38 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     $sql_s := rag.open_sqlite_store(sqlite_path + "", "chunks_v15", 3) >>>
     _ := sql_s.add_chunk("s1", "d1", "Xu paged KV attention kernels", "kv.md", "{}", &[1.0, 0.0, 0.0]) >>>
     _ := sql_s.add_chunk("s2", "d2", "GraphRAG triple extraction", "kg.md", "{}", &[0.0, 1.0, 0.0]) >>>
-    if sql_s.count() != 2 { >>> errors.new("bad sqlite vector count") }
+    if sql_s.count() != 2 { >> errors.new("bad sqlite vector count") }
     _ := sql_s.close() >>>
     $sql_reopen := rag.open_sqlite_store(sqlite_path + "", "chunks_v15", 3) >>>
     shits := sql_reopen.search(&[1.0, 0.0, 0.0], 1, "") >>>
     hyb_hits := sql_reopen.search_hybrid("GraphRAG", &[0.0, 1.0, 0.0], 1, 60, "")
     if shits.len != 1 || shits[0].chunk.id != "s1" || hyb_hits.len != 1 || hyb_hits[0].chunk.id != "s2" {
-        >>> errors.new("bad sqlite vector reopen search")
+        >> errors.new("bad sqlite vector reopen search")
     }
     _ := sql_reopen.delete_doc("d1") >>>
-    if sql_reopen.count() != 1 { >>> errors.new("bad sqlite delete_doc") }
+    if sql_reopen.count() != 1 { >> errors.new("bad sqlite delete_doc") }
     _ := sql_reopen.close() >>>
 
     // 3. Live QdrantVectorStore
     $qd := rag.new_qdrant_store(base + "", "qk", "docs_v15", 3)
-    if !qd.ensure_collection("Cosine") { >>> errors.new("bad qdrant ensure_collection") }
-    if !qd.upsert_chunk(101, &c_pg) { >>> errors.new("bad qdrant upsert_chunk") }
+    if !qd.ensure_collection("Cosine") { >> errors.new("bad qdrant ensure_collection") }
+    if !qd.upsert_chunk(101, &c_pg) { >> errors.new("bad qdrant upsert_chunk") }
     qhits := qd.search(&[1.0, 0.0, 0.0], 2) >>>
     if qhits.len != 1 || qhits[0].chunk.id != "pg1" || qhits[0].chunk.text != "pgvector live query hit" {
-        >>> errors.new("bad qdrant search")
+        >> errors.new("bad qdrant search")
     }
 
     // 4. Automated KnowledgeGraph extraction + auto-seed Hybrid GraphRAG
     $kg := rag.new_knowledge_graph()
     added_kg := kg.ingest_text_openai(&oc, "gpt-4o-mini", "XuEngine uses MetalGPU for FlashAttention.", "arch.md") >>>
     if added_kg != 2 || kg.len() != 2 {
-        >>> errors.new("bad KG ingest_text_openai dedup")
+        >> errors.new("bad KG ingest_text_openai dedup")
     }
     $mem_s := rag.new_store(3)
     _ := mem_s.add_chunk("m1", "arch", "MetalGPU FlashAttention doc", "arch.md", "{}", &[1.0, 0.0, 0.0]) >>>
     auto_gr := rag.hybrid_graph_vector_search_auto(&mem_s, &kg, "How does XuEngine scale?", &[1.0, 0.0, 0.0], 1, 2)
     if auto_gr.hits.len != 1 || auto_gr.graph_triples.len != 2 {
-        >>> errors.new("bad hybrid_graph_vector_search_auto")
+        >> errors.new("bad hybrid_graph_vector_search_auto")
     }
 
     // 5. Concurrent A2A Server + Real Incremental SSE Streaming
@@ -641,7 +641,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     evs_live := ac.send_task_stream_chan("live-1", "bench-a2a", live_ch) >>>
     conc_res := <-conc_ch
     if !strings.contains(&conc_res, "xu-a2a-v15:") {
-        >>> errors.new("concurrent A2A discover/get failed: " + conc_res)
+        >> errors.new("concurrent A2A discover/get failed: " + conc_res)
     }
     $chunk_cnt := 0
     for _ in 0:evs_live.len {
@@ -651,14 +651,14 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
         }
     }
     if evs_live.len != 6 || chunk_cnt != 3 || evs_live[evs_live.len - 1].output != "streamed[live-1]:bench-a2a" {
-        >>> errors.new("bad A2A live incremental stream")
+        >> errors.new("bad A2A live incremental stream")
     }
     // Early callback cancel (stop on first chunk artifact)
     evs_early := ac.send_task_stream_live("live-early", "cancel-me", fn(tk a2a.Task) bool {
         if tk.artifacts.len > 0 && tk.artifacts[0].name == "chunk" { << false }
         << true
     }) >>>
-    if evs_early.len != 3 { >>> errors.new("bad A2A early stream cancel") }
+    if evs_early.len != 3 { >> errors.new("bad A2A early stream cancel") }
 
     // 6. Cross-Provider Gateway (OpenAI fail -> Anthropic + Gemini) Sync & SSE Failover
     $gw := gateway.new_gateway()
@@ -669,7 +669,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     gw_req := openai.chat_request("", [openai.message("user", "hello cross-provider")])
     sync_r := gw.chat_with_fallback(&gw_req) >>>
     if !strings.contains(&sync_r.content, "anth-ok") || !strings.contains(&sync_r.reasoning_content, "checked") {
-        >>> errors.new("bad cross-provider chat_with_fallback to Anthropic")
+        >> errors.new("bad cross-provider chat_with_fallback to Anthropic")
     }
     d_ch1 := chan openai.StreamDelta{cap: 32}
     st_r := gw.chat_stream_chan_with_fallback(&gw_req, d_ch1) >>>
@@ -682,7 +682,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
         if d.done { <- }
     }
     if stream_buf != "anth-stream" || stream_th != "plan" || st_r.content != "anth-stream" {
-        >>> errors.new("bad cross-provider chat_stream_with_fallback")
+        >> errors.new("bad cross-provider chat_stream_with_fallback")
     }
     // Weighted SSE across Gemini (weight=2) + fail OpenAI
     $gw_gem := gateway.new_gateway()
@@ -697,7 +697,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
         if d.done { <- }
     }
     if gbuf != "gem-stream" || st_g.content != "gem-stream" {
-        >>> errors.new("bad cross-provider chat_stream_weighted to Gemini")
+        >> errors.new("bad cross-provider chat_stream_weighted to Gemini")
     }
 
     // 7. AnthropicAgent, GeminiAgent, ResponsesAgent parity (Skills, Guardrails, Budget, Trace, Approval)
@@ -714,10 +714,10 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     aa.add_tool("big_tool", "returns long output", "{}", big_tool_handler)
     aa.add_tool("danger_tool", "denied tool", "{}", big_tool_handler)
     aa.set_trace_hook(on_parity_trace)
-    if !block_injection_probe(&aa) { >>> errors.new("AnthropicAgent should block prompt injection") }
+    if !block_injection_probe(&aa) { >> errors.new("AnthropicAgent should block prompt injection") }
     ares := aa.run("progressive_parity check alice@secret.com") >>>
     if !strings.contains(&ares.content, "[REDACTED:EMAIL]") || ares.steps.len != 3 || !strings.contains(&ares.steps[0].output, "SECRET_HNSW_RULE") || !ares.steps[1].is_error || !strings.contains(&ares.steps[2].output, "...[truncated]") {
-        >>> errors.new("AnthropicAgent parity check failed")
+        >> errors.new("AnthropicAgent parity check failed")
     }
 
     // GeminiAgent
@@ -734,7 +734,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     ga.set_trace_hook(on_parity_trace)
     gres := ga.run("progressive_parity check") >>>
     if !strings.contains(&gres.content, "[REDACTED:EMAIL]") || gres.steps.len != 3 || !strings.contains(&gres.steps[0].output, "SECRET_HNSW_RULE") || !gres.steps[1].is_error || !strings.contains(&gres.steps[2].output, "...[truncated]") {
-        >>> errors.new("GeminiAgent parity check failed")
+        >> errors.new("GeminiAgent parity check failed")
     }
 
     // ResponsesAgent
@@ -751,7 +751,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     ra.set_trace_hook(on_parity_trace)
     rres := ra.run("progressive_parity check") >>>
     if !strings.contains(&rres.content, "[REDACTED:EMAIL]") || rres.steps.len != 3 || !strings.contains(&rres.steps[0].output, "SECRET_HNSW_RULE") || !rres.steps[1].is_error || !strings.contains(&rres.steps[2].output, "...[truncated]") {
-        >>> errors.new("ResponsesAgent parity check failed")
+        >> errors.new("ResponsesAgent parity check failed")
     }
 
     // 8. Tool-capable AgentSwarm
@@ -766,7 +766,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     swarm.add_member("coder", "Implements and lints code using run_lint", ag_cod)
     sw_res := swarm.run("Design paged KV cache", 3) >>>
     if sw_res.final_agent != "coder" || sw_res.handoffs != 1 || sw_res.steps.len != 3 || !strings.contains(&sw_res.content, "[REDACTED:EMAIL]") {
-        >>> errors.new("bad AgentSwarm execution")
+        >> errors.new("bad AgentSwarm execution")
     }
 
     // 9. StateGraph Parallel Fan-Out / Fan-In + JSON State + Checkpoint HITL Resume
@@ -779,7 +779,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     init_state := agent.graph_state_set(&"{}", "q", "flash")
     r_int := sg.run(init_state, 10) >>>
     if !r_int.interrupted || r_int.next_node != "approve" || agent.graph_state_get(&r_int.final_state, "merged", "") != "bm25:flash|dense:flash" {
-        >>> errors.new("bad StateGraph parallel fanout")
+        >> errors.new("bad StateGraph parallel fanout")
     }
     ckpt := agent.checkpoint_from_result(&r_int)
     ckpt_path := work_dir + "/sg_v15_ckpt.json"
@@ -787,7 +787,7 @@ fn main_run(base string, a2a_url string, pg_endpoint string, work_dir string) in
     loaded_ck := agent.load_graph_checkpoint(ckpt_path + "") >>>
     r_fin := sg.resume(&loaded_ck, "", 10) >>>
     if !r_fin.finished || agent.graph_state_get(&r_fin.final_state, "approved", "") != "true" {
-        >>> errors.new("bad StateGraph resume after fanout")
+        >> errors.new("bad StateGraph resume after fanout")
     }
 
     println("V115_HARDENING_OK")

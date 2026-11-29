@@ -360,12 +360,12 @@ fn run_all(base_url string, redis_addr string) int {
 
     r_req := make_req("hello")
     res1 := ga_cb.chat_with_fallback(&r_req) >>>
-    if res1.content != "ANTHROPIC_OK" { >>> errors.new("cb fallback 1 failed") }
+    if res1.content != "ANTHROPIC_OK" { >> errors.new("cb fallback 1 failed") }
     res2 := ga_cb.chat_with_fallback(&r_req) >>>
-    if res2.content != "ANTHROPIC_OK" { >>> errors.new("cb fallback 2 failed") }
+    if res2.content != "ANTHROPIC_OK" { >> errors.new("cb fallback 2 failed") }
     // Replica B must observe open circuit from Redis and skip primary completely
     res3 := gb_cb.chat_with_fallback(&r_req) >>>
-    if res3.content != "ANTHROPIC_OK" { >>> errors.new("cb replica B fallback failed") }
+    if res3.content != "ANTHROPIC_OK" { >> errors.new("cb replica B fallback failed") }
     ga_cb.reset_circuits()
     ga_cb.close_redis()
     gb_cb.close_redis()
@@ -381,10 +381,10 @@ fn run_all(base_url string, redis_addr string) int {
     gb_rpm.set_rate_limit(3)
     gb_rpm.add_route("ok", openai.new_client(base_url + "/v1", "k1"), "gpt-4o", 1.0, 2.0)
 
-    if !try_chat_ok($&ga_rpm, &r_req) { >>> errors.new("rpm 1 failed") }
-    if !try_chat_ok($&ga_rpm, &r_req) { >>> errors.new("rpm 2 failed") }
-    if !try_chat_ok($&gb_rpm, &r_req) { >>> errors.new("rpm 3 failed") }
-    if try_chat_ok($&gb_rpm, &r_req) { >>> errors.new("shared cluster RPM limit did not block 4th request") }
+    if !try_chat_ok($&ga_rpm, &r_req) { >> errors.new("rpm 1 failed") }
+    if !try_chat_ok($&ga_rpm, &r_req) { >> errors.new("rpm 2 failed") }
+    if !try_chat_ok($&gb_rpm, &r_req) { >> errors.new("rpm 3 failed") }
+    if try_chat_ok($&gb_rpm, &r_req) { >> errors.new("shared cluster RPM limit did not block 4th request") }
     ga_rpm.close_redis()
     gb_rpm.close_redis()
 
@@ -404,23 +404,23 @@ fn run_all(base_url string, redis_addr string) int {
     emb1 := [f32(1.0), f32(0.0), f32(0.0)]
     emb2 := [f32(0.995), f32(0.05), f32(0.0)]
     sc1 := ga_sc.chat_cached(&r_req, &emb1) >>>
-    if sc1.id == "cache_hit" || sc1.content != "OPENAI_OK" { >>> errors.new("replica A initial miss failed") }
+    if sc1.id == "cache_hit" || sc1.content != "OPENAI_OK" { >> errors.new("replica A initial miss failed") }
     sc2 := gb_sc.chat_cached(&r_req, &emb2) >>>
-    if sc2.id != "cache_hit" || sc2.content != "OPENAI_OK" { >>> errors.new("replica B semantic cache hit failed") }
+    if sc2.id != "cache_hit" || sc2.content != "OPENAI_OK" { >> errors.new("replica B semantic cache hit failed") }
 
     st := gb_sc.get_stats()
     if st.total_requests != 2 || st.cache_hits != 1 || st.total_prompt_tokens != 10 || st.total_completion_tokens != 5 {
-        >>> errors.new("cluster stats mismatch: req=" + str(st.total_requests) + " hits=" + str(st.cache_hits) + " pt=" + str(st.total_prompt_tokens))
+        >> errors.new("cluster stats mismatch: req=" + str(st.total_requests) + " hits=" + str(st.cache_hits) + " pt=" + str(st.total_prompt_tokens))
     }
     prom := ga_sc.format_metrics_prometheus()
     if !strings.contains(&prom, "xu_gateway_requests_total 2") || !strings.contains(&prom, "xu_gateway_cache_hits_total 1") {
-        >>> errors.new("prometheus metrics mismatch: " + prom)
+        >> errors.new("prometheus metrics mismatch: " + prom)
     }
 
     // Wait > 1s for TTL expiry -> Replica B must miss and hit OpenAI again
     time.sleep(1250 * time.millisecond())
     sc3 := gb_sc.chat_cached(&r_req, &emb1) >>>
-    if sc3.id == "cache_hit" { >>> errors.new("expected expired cache entry to miss after TTL") }
+    if sc3.id == "cache_hit" { >> errors.new("expected expired cache entry to miss after TTL") }
     ga_sc.close_redis()
     gb_sc.close_redis()
 
@@ -434,10 +434,10 @@ fn run_all(base_url string, redis_addr string) int {
     pt_anth.anthropic_cache_control = "ephemeral"
     pt_anth.anthropic_thinking_budget = 2048
     pt_anth.anthropic_extra_body_json = "{\\"metadata\\":{\\"user_id\\":\\"u-42\\"}}"
-    if !g_pt.set_route_passthrough("anth", pt_anth) { >>> errors.new("set_route_passthrough anth failed") }
+    if !g_pt.set_route_passthrough("anth", pt_anth) { >> errors.new("set_route_passthrough anth failed") }
 
     res_a := g_pt.chat_with_fallback(&r_req) >>>
-    if res_a.content != "ANTHROPIC_OK" { >>> errors.new("anth passthrough resp failed") }
+    if res_a.content != "ANTHROPIC_OK" { >> errors.new("anth passthrough resp failed") }
 
     // Disable anth route so gem route runs with request-level extra_body_json passthrough
     $g_gem := gateway.new_gateway()
@@ -445,7 +445,7 @@ fn run_all(base_url string, redis_addr string) int {
     $gem_req := make_req("gemini prompt")
     gem_req.extra_body_json = "{\\"gemini\\":{\\"safetySettings\\":[{\\"category\\":\\"HARM_CATEGORY_HATE_SPEECH\\",\\"threshold\\":\\"BLOCK_ONLY_HIGH\\"}],\\"thinkingBudget\\":512,\\"extra_body\\":{\\"cachedContent\\":\\"cachedContents/abc\\"}}}"
     res_g := g_gem.chat_with_fallback(&gem_req) >>>
-    if res_g.content != "GEMINI_OK" { >>> errors.new("gemini passthrough resp failed") }
+    if res_g.content != "GEMINI_OK" { >> errors.new("gemini passthrough resp failed") }
 
     << 0
 }

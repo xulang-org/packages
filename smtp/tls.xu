@@ -2,6 +2,9 @@
 
 #crypto/tls
 #errors
+#net
+#strings
+#encoding/base64
 transport #github.com/xulang-org/packages/transport
 
 pub struct TlsClient {
@@ -69,4 +72,208 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
     $tc := $&c.conn
     $tls_c := $&tc.tls_conn
     << tls_c.set_write_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) write_cmd(cmd string) bool {
+    c.write_all(cmd + "\r\n") >>>
+    << true
+}
+
+pub fn (c $&TlsClient) read_line() string {
+    $buf := ""
+    while true {
+        chunk := c.read(1) >>>
+        if chunk.len == 0 { >> errors.new("smtp tls: unexpected EOF") }
+        buf = buf + chunk
+        if buf.len >= 2 && (buf[buf.len - 2] & 255) == 13 && (buf[buf.len - 1] & 255) == 10 {
+            <-
+        }
+    }
+    << buf
+}
+
+pub fn (c $&TlsClient) read_response() SmtpResponse {
+    $lines := ""
+    $last_code := 0
+    while true {
+        line := c.read_line() >>>
+        lines = lines + line
+        if line.len >= 3 {
+            last_code = parse_int(line[0:3]) >>> (_) { << SmtpResponse{code: 0, text: lines} }
+        }
+        if !(line.len >= 4 && (line[3] & 255) == 45) { <- }
+    }
+    << SmtpResponse{code: last_code, text: lines}
+}
+
+pub fn (c $&TlsClient) ehlo_and_auth(ehlo_domain string, username string, password string) bool {
+    $dom := ehlo_domain
+    if dom.len == 0 { dom = "xu.local" }
+    c.write_cmd("EHLO " + dom) >>>
+    ehlo := c.read_response() >>>
+    if ehlo.code != 250 { >> errors.new("smtp tls EHLO rejected: " + str(ehlo.code)) }
+    if username.len > 0 {
+        low := strings.to_lower(&ehlo.text)
+        if strings.contains(&low, "plain") && !strings.contains(&low, "login") {
+            raw := string_from_byte(0) + username + string_from_byte(0) + password
+            c.write_cmd("AUTH PLAIN " + base64.encode_to_string(raw)) >>>
+            r := c.read_response() >>>
+            if r.code != 235 { >> errors.new("smtp tls AUTH PLAIN rejected: " + str(r.code)) }
+        } else {
+            c.write_cmd("AUTH LOGIN") >>>
+            ar := c.read_response() >>>
+            if ar.code != 334 { >> errors.new("smtp tls AUTH LOGIN rejected: " + str(ar.code)) }
+            c.write_cmd(base64.encode_to_string(username + "")) >>>
+            ur := c.read_response() >>>
+            if ur.code != 334 { >> errors.new("smtp tls username rejected: " + str(ur.code)) }
+            c.write_cmd(base64.encode_to_string(password + "")) >>>
+            pr := c.read_response() >>>
+            if pr.code != 235 { >> errors.new("smtp tls auth failed: " + str(pr.code)) }
+        }
+    }
+    << true
+}
+
+pub fn (c $&TlsClient) handshake(ehlo_domain string, username string, password string) bool {
+    greet := c.read_response() >>>
+    if greet.code != 220 { >> errors.new("smtp tls invalid greeting: " + str(greet.code)) }
+    << c.ehlo_and_auth(ehlo_domain, username, password) >>>
+}
+
+pub fn connect_starttls(endpoint string, ehlo_domain string, username string, password string, cfg tls.Config) TlsClient {
+    ep := transport.parse_endpoint(endpoint + "", 587) >>>
+    host := ep.host + ""
+    port := ep.port
+    addr := host + ":" + str(port)
+    fd := net.dial(strings.clone(&addr)) >>> (err) {
+        >> errors.new("smtp starttls dial failed: " + err.msg())
+    }
+    greet := read_response(fd) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    if greet.code != 220 {
+        safe_close(fd)
+        >> errors.new("smtp starttls invalid greeting: " + str(greet.code))
+    }
+    $dom := ehlo_domain
+    if dom.len == 0 { dom = "xu.local" }
+    write_cmd(fd, "EHLO " + dom) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    ehlo := read_response(fd) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    ehlo_low := strings.to_lower(&ehlo.text)
+    if ehlo.code != 250 || !strings.contains(&ehlo_low, "starttls") {
+        safe_close(fd)
+        >> errors.new("smtp server does not advertise STARTTLS")
+    }
+    write_cmd(fd, "STARTTLS") >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    st := read_response(fd) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    if st.code != 220 {
+        safe_close(fd)
+        >> errors.new("smtp STARTTLS rejected: " + str(st.code))
+    }
+
+    nc := net.file_conn(fd) >>> (err) {
+        safe_close(fd)
+        >> errors.new("smtp starttls file_conn failed: " + err.msg())
+    }
+    $tcfg := cfg
+    if tcfg.server_name.len == 0 { tcfg.server_name = host + "" }
+    tc := tls.client(nc, &tcfg) >>> (err) {
+        safe_close(fd)
+        >> errors.new("smtp starttls tls upgrade failed: " + err.msg())
+    }
+    $out := TlsClient{
+        conn: transport.Conn{fd: -1, tls_conn: tc, secure: true, closed: false, eof: false, buf: ""},
+        host: host,
+        port: port
+    }
+    _ := out.ehlo_and_auth(dom, username, password) >>> (err) {
+        close_tls_silent($&out)
+        >> err
+    }
+    << out
+}
+
+fn close_tls_silent(c $&TlsClient) int {
+    _ := c.close() >>> (_) { << 0 }
+    << 0
+}
+
+pub fn (c $&TlsClient) send_mail(msg Message) bool {
+    _ := validate_header_val(&msg.from) >>>
+    _ := validate_header_val(&msg.to) >>>
+    _ := validate_header_val(&msg.subject) >>>
+    c.write_cmd("MAIL FROM:<" + msg.from + ">") >>>
+    r1 := c.read_response() >>>
+    if r1.code != 250 { >> errors.new("smtp tls MAIL FROM rejected: " + str(r1.code)) }
+    c.write_cmd("RCPT TO:<" + msg.to + ">") >>>
+    r2 := c.read_response() >>>
+    if r2.code != 250 { >> errors.new("smtp tls RCPT TO rejected: " + str(r2.code)) }
+    c.write_cmd("DATA") >>>
+    r3 := c.read_response() >>>
+    if r3.code != 354 { >> errors.new("smtp tls DATA rejected: " + str(r3.code)) }
+    $content := "From: " + msg.from + "\r\nTo: " + msg.to + "\r\nSubject: " + msg.subject + "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + dot_stuff(&msg.body) + "\r\n.\r\n"
+    c.write_all(content) >>>
+    r4 := c.read_response() >>>
+    if r4.code != 250 { >> errors.new("smtp tls delivery rejected: " + str(r4.code)) }
+    << true
+}
+
+pub fn (c $&TlsClient) send_rich_mail(msg RichMessage) bool {
+    payload := build_mime_payload(&msg) >>>
+    c.write_cmd("MAIL FROM:<" + msg.from + ">") >>>
+    r1 := c.read_response() >>>
+    if r1.code != 250 { >> errors.new("smtp tls MAIL FROM rejected: " + str(r1.code)) }
+    for i in 0:msg.to.len {
+        c.write_cmd("RCPT TO:<" + msg.to[i] + ">") >>>
+        rr := c.read_response() >>>
+        if rr.code != 250 && rr.code != 251 { >> errors.new("smtp tls RCPT TO rejected: " + str(rr.code)) }
+    }
+    for i in 0:msg.cc.len {
+        c.write_cmd("RCPT TO:<" + msg.cc[i] + ">") >>>
+        rr := c.read_response() >>>
+        if rr.code != 250 && rr.code != 251 { >> errors.new("smtp tls RCPT TO rejected: " + str(rr.code)) }
+    }
+    for i in 0:msg.bcc.len {
+        c.write_cmd("RCPT TO:<" + msg.bcc[i] + ">") >>>
+        rr := c.read_response() >>>
+        if rr.code != 250 && rr.code != 251 { >> errors.new("smtp tls RCPT TO rejected: " + str(rr.code)) }
+    }
+    c.write_cmd("DATA") >>>
+    r3 := c.read_response() >>>
+    if r3.code != 354 { >> errors.new("smtp tls DATA rejected: " + str(r3.code)) }
+    c.write_all(payload) >>>
+    r4 := c.read_response() >>>
+    if r4.code != 250 { >> errors.new("smtp tls delivery rejected: " + str(r4.code)) }
+    << true
+}
+
+pub fn (c $&TlsClient) noop() bool {
+    c.write_cmd("NOOP") >>>
+    r := c.read_response() >>>
+    << r.code == 250
+}
+
+pub fn (c $&TlsClient) rset() bool {
+    c.write_cmd("RSET") >>>
+    r := c.read_response() >>>
+    << r.code == 250
+}
+
+pub fn (c $&TlsClient) quit() int {
+    _ := c.write_cmd("QUIT") >>> (_) { << 0 }
+    _ := c.read_response() >>> (_) { << 0 }
+    << c.close() >>> (_) { << 0 }
 }

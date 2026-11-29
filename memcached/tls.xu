@@ -8,6 +8,7 @@ pub struct TlsClient {
     pub conn transport.Conn
     pub host string
     pub port int
+    pub buf string
 }
 
 pub fn tls_connect(endpoint string, default_port int) TlsClient {
@@ -24,7 +25,7 @@ pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) Tls
     host := ep.host + ""
     port := ep.port
     tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
-    << TlsClient{conn: tc, host: host, port: port}
+    << TlsClient{conn: tc, host: host, port: port, buf: ""}
 }
 
 pub fn (c $&TlsClient) write_all(data string) int {
@@ -69,4 +70,147 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
     $tc := $&c.conn
     $tls_c := $&tc.tls_conn
     << tls_c.set_write_deadline(t_ns) >>>
+}
+
+fn (c $&TlsClient) fill() int {
+    chunk := c.read(4096) >>> (err) {
+        >> errors.new("memcached: TLS read error: " + err.msg())
+    }
+    if chunk.len == 0 {
+        >> errors.new("memcached: TLS connection closed")
+    }
+    if c.buf.len + chunk.len > 16777216 {
+        >> errors.new("memcached: response size limit exceeded")
+    }
+    c.buf = c.buf + chunk
+    << chunk.len
+}
+
+pub fn (c $&TlsClient) read_line() string {
+    while true {
+        idx := find_crlf(&c.buf)
+        if idx >= 0 {
+            line := c.buf[0:idx]
+            if idx + 2 < c.buf.len {
+                c.buf = c.buf[(idx + 2):c.buf.len]
+            } else {
+                c.buf = ""
+            }
+            << line
+        }
+        c.fill() >>>
+    }
+    << ""
+}
+
+pub fn (c $&TlsClient) read_bytes(n int) string {
+    if n <= 0 { << "" }
+    while c.buf.len < n {
+        c.fill() >>>
+    }
+    res := c.buf[0:n]
+    if n < c.buf.len {
+        c.buf = c.buf[n:c.buf.len]
+    } else {
+        c.buf = ""
+    }
+    << res
+}
+
+fn (c $&TlsClient) read_items_loop() []Item {
+    $items := []Item{}
+    while true {
+        line := c.read_line() >>>
+        check_error_line(&line) >>>
+        if line == "END" { <- }
+        tokens := split_space_tokens(&line)
+        if tokens.len >= 4 && tokens[0] == "VALUE" {
+            bytes_count := parse_int_or(tokens[3], 0)
+            if bytes_count < 0 || bytes_count > 16777216 {
+                >> errors.new("memcached: invalid value byte length")
+            }
+            data := c.read_bytes(bytes_count) >>>
+            tail := c.read_bytes(2) >>>
+            if tail != "\r\n" { >> errors.new("memcached: bad value CRLF") }
+            flags := parse_int_or(tokens[2], 0)
+            $cas_tok := 0
+            if tokens.len >= 5 { cas_tok = parse_int_or(tokens[4], 0) }
+            items.push(Item{key: tokens[1] + "", value: data, flags: flags, cas: cas_tok})
+        }
+    }
+    << items
+}
+
+pub fn (c $&TlsClient) set(key string, val string, flags int, exptime int) bool {
+    validate_key(&key) >>>
+    wire := "set " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + "\r\n" + val + "\r\n"
+    c.write_all(wire) >>>
+    line := c.read_line() >>>
+    check_error_line(&line) >>>
+    << line == "STORED"
+}
+
+pub fn (c $&TlsClient) get(key string) string {
+    validate_key(&key) >>>
+    c.write_all("get " + key + "\r\n") >>>
+    items := c.read_items_loop() >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i].value }
+    }
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&TlsClient) gets(key string) Item {
+    validate_key(&key) >>>
+    c.write_all("gets " + key + "\r\n") >>>
+    items := c.read_items_loop() >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i] }
+    }
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&TlsClient) cas(key string, val string, flags int, exptime int, cas_token int) string {
+    validate_key(&key) >>>
+    wire := "cas " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + " " + str(cas_token) + "\r\n" + val + "\r\n"
+    c.write_all(wire) >>>
+    line := c.read_line() >>>
+    check_error_line(&line) >>>
+    << line
+}
+
+pub fn (c $&TlsClient) delete(key string) bool {
+    validate_key(&key) >>>
+    c.write_all("delete " + key + "\r\n") >>>
+    line := c.read_line() >>>
+    check_error_line(&line) >>>
+    << line == "DELETED"
+}
+
+pub fn (c $&TlsClient) incr(key string, delta int) int {
+    validate_key(&key) >>>
+    c.write_all("incr " + key + " " + str(delta) + "\r\n") >>>
+    line := c.read_line() >>>
+    check_error_line(&line) >>>
+    if line == "NOT_FOUND" { >> errors.new("memcached: key not found for incr: " + key) }
+    << parse_int(line) >>>
+}
+
+pub fn (c $&TlsClient) decr(key string, delta int) int {
+    validate_key(&key) >>>
+    c.write_all("decr " + key + " " + str(delta) + "\r\n") >>>
+    line := c.read_line() >>>
+    check_error_line(&line) >>>
+    if line == "NOT_FOUND" { >> errors.new("memcached: key not found for decr: " + key) }
+    << parse_int(line) >>>
+}
+
+pub fn (c $&TlsClient) version() string {
+    c.write_all("version\r\n") >>>
+    line := c.read_line() >>>
+    prefix := "VERSION "
+    if line.len >= prefix.len && line[0:prefix.len] == prefix {
+        << line[prefix.len:line.len]
+    }
+    << line
 }
