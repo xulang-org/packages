@@ -15,70 +15,19 @@ struct QueryReply {
 }
 
 fn native_buffer(text &string) int {
-    handle := sqlite_native.buffer_new(text.len)
-    if handle == 0 { << 0 }
-    $off := 0
-    while off < text.len {
-        $word := 0
-        $count := 0
-        while count < 8 && off + count < text.len {
-            word = word | ((text[off + count] & 255) << (count * 8))
-            count += 1
-        }
-        if sqlite_native.buffer_put(handle, off, word, count) != 0 {
-            sqlite_native.buffer_free(handle)
-            << 0
-        }
-        off += count
-    }
-    << handle
+    << sqlite_native.buffer_from_string(text)
 }
 
 fn native_blob(bytes &[]u8) int {
-    handle := sqlite_native.buffer_new(bytes.len)
-    if handle == 0 { << 0 }
-    $off := 0
-    while off < bytes.len {
-        $word := 0
-        $count := 0
-        while count < 8 && off + count < bytes.len {
-            word = word | (int(bytes[off + count]) << (count * 8))
-            count += 1
-        }
-        if sqlite_native.buffer_put(handle, off, word, count) != 0 {
-            sqlite_native.buffer_free(handle)
-            << 0
-        }
-        off += count
-    }
-    << handle
+    << sqlite_native.buffer_from_bytes(bytes)
 }
 
 fn native_bytes(handle int) []u8 {
-    if handle == 0 { << []u8{} }
-    length := sqlite_native.buffer_len(handle)
-    if length < 0 { sqlite_native.buffer_free(handle)
-        << []u8{} }
-    $bytes := []u8{}
-    $off := 0
-    while off < length {
-        word := sqlite_native.buffer_get(handle, off)
-        $count := 0
-        while count < 8 && off + count < length {
-            bytes.push(u8((word >> (count * 8)) & 255))
-            count += 1
-        }
-        off += count
-    }
-    sqlite_native.buffer_free(handle)
-    << bytes
+    << sqlite_native.buffer_take_bytes(handle)
 }
 
 fn native_text(handle int) string {
-    bytes := native_bytes(handle)
-    $ints := []int{}
-    for i in 0:bytes.len { ints.push(int(bytes[i])) }
-    << string_from_bytes(ints)
+    << sqlite_native.buffer_take_string(handle)
 }
 
 fn db_error_text(handle int) string {
@@ -95,18 +44,37 @@ fn stop_session(st $&SqliteState) string {
     << ""
 }
 
-fn start_session(path string) SqliteState {
-    $st := SqliteState{path: path + "", closed: 0, tx: 0, tx_seq: 0, tx_err: "", read_only: false, open_err: "", handle: 0}
+fn start_session_opts(path string, opts OpenOptions) SqliteState {
+    $bt := opts.busy_timeout_ms
+    if bt <= 0 { bt = 5000 }
+    $st := SqliteState{
+        path: path + "", closed: 0, tx: 0, tx_seq: 0, tx_err: "",
+        read_only: opts.read_only, open_err: "", handle: 0, tx_mode: opts.tx_mode + ""
+    }
     buffer := native_buffer(&path)
     if buffer == 0 { st.open_err = "sqlite: path allocation failed or exceeds 16 MiB"
         st.closed = 1
         << st }
-    st.handle = sqlite_native.open(buffer)
+    $flags := 0x2 | 0x4 | 0x40 | 0x10000
+    if opts.read_only { flags = 0x1 | 0x40 | 0x10000 }
+    st.handle = sqlite_native.open_flags(buffer, flags, bt)
     sqlite_native.buffer_free(buffer)
     if st.handle == 0 { st.open_err = "sqlite: open failed: invalid path or allocation failure" }
     else if sqlite_native.status(st.handle) != 0 { st.open_err = db_error_text(st.handle) }
+    if st.open_err.len == 0 && opts.wal_mode && !opts.read_only {
+        e := session_command($&st, "PRAGMA journal_mode=WAL")
+        if e.len > 0 { st.open_err = e }
+    }
+    if st.open_err.len == 0 && opts.foreign_keys {
+        e := session_command($&st, "PRAGMA foreign_keys=ON")
+        if e.len > 0 { st.open_err = e }
+    }
     if st.open_err.len > 0 { stop_session($&st) }
     << st
+}
+
+fn start_session(path string) SqliteState {
+    << start_session_opts(path, default_options())
 }
 
 // A driver temp is consumed by `as`. Decode each argument once, even when
@@ -224,6 +192,32 @@ fn column_value(stmt int, column int) string {
         << driver.encode_value(value)
     }
     if kind == 5 { << "n:" }
+    << ""
+}
+
+struct PrepareReply {
+    pub stmt int
+    pub err string
+}
+
+fn session_prepare(st $&SqliteState, query string) PrepareReply {
+    buffer := native_buffer(&query)
+    if buffer == 0 { << PrepareReply{stmt: 0, err: "sqlite: SQL allocation failed or exceeds 16 MiB"} }
+    stmt := sqlite_native.prepare(st.handle, buffer)
+    sqlite_native.buffer_free(buffer)
+    if stmt == 0 {
+        if sqlite_native.status(st.handle) != 0 { << PrepareReply{stmt: 0, err: db_error_text(st.handle)} }
+        << PrepareReply{stmt: 0, err: ""}
+    }
+    << PrepareReply{stmt: stmt, err: ""}
+}
+
+fn session_exec_script(st $&SqliteState, sql string) string {
+    buffer := native_buffer(&sql)
+    if buffer == 0 { << "sqlite: SQL allocation failed or exceeds 16 MiB" }
+    rc := sqlite_native.exec_script(st.handle, buffer)
+    sqlite_native.buffer_free(buffer)
+    if rc != 0 { << db_error_text(st.handle) }
     << ""
 }
 

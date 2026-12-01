@@ -2,6 +2,7 @@
 
 #crypto/tls
 #errors
+#strings
 transport #github.com/xulang-org/packages/transport
 
 pub struct TlsClient {
@@ -69,4 +70,147 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
     $tc := $&c.conn
     $tls_c := $&tc.tls_conn
     << tls_c.set_write_deadline(t_ns) >>>
+}
+
+pub struct TlsNatsClient {
+    pub tls TlsClient
+    pub buf string
+    pub next_sid int
+    pub server_info string
+}
+
+fn (c $&TlsNatsClient) fill() int {
+    $t := $&c.tls
+    chunk := t.read(4096) >>> (err) { >> errors.new("nats tls read error: " + err.msg()) }
+    if chunk.len == 0 { >> errors.new("nats: TLS connection closed") }
+    c.buf = c.buf + chunk
+    << chunk.len
+}
+
+pub fn (c $&TlsNatsClient) read_line() string {
+    while true {
+        idx := find_crlf(&c.buf)
+        if idx >= 0 {
+            line := c.buf[0:idx]
+            if idx + 2 < c.buf.len { c.buf = c.buf[(idx + 2):c.buf.len] } else { c.buf = "" }
+            << line
+        }
+        c.fill() >>>
+    }
+    << ""
+}
+
+pub fn (c $&TlsNatsClient) read_bytes(n int) string {
+    if n <= 0 { << "" }
+    while c.buf.len < n { c.fill() >>> }
+    res := c.buf[0:n]
+    if n < c.buf.len { c.buf = c.buf[n:c.buf.len] } else { c.buf = "" }
+    << res
+}
+
+pub fn tls_connect_nats(endpoint string, opts ConnectOptions, cfg tls.Config) TlsNatsClient {
+    tc := tls_connect_config(endpoint, 4222, cfg) >>>
+    $nc := TlsNatsClient{tls: tc, buf: "", next_sid: 0, server_info: ""}
+    info_line := nc.read_line() >>>
+    nc.server_info = info_line
+    $t := $&nc.tls
+    t.write_all(build_nats_connect_cmd(&opts)) >>>
+    t.write_all("PING\r\n") >>>
+    pong := nc.read_line() >>>
+    if pong != "PONG" { >> errors.new("nats tls: unexpected handshake response: " + pong) }
+    << nc
+}
+
+pub fn (c $&TlsNatsClient) ping() bool {
+    $t := $&c.tls
+    t.write_all("PING\r\n") >>> (err) { << false }
+    line := c.read_line() >>> (err) { << false }
+    << line == "PONG"
+}
+
+pub fn (c $&TlsNatsClient) publish(subject string, data string) int {
+    $t := $&c.tls
+    wire := "PUB " + subject + " " + str(data.len) + "\r\n" + data + "\r\n"
+    t.write_all(wire) >>>
+    << 0
+}
+
+pub fn (c $&TlsNatsClient) publish_headers(subject string, reply_to string, headers map[string]string, data string) int {
+    $t := $&c.tls
+    hdr_blob := format_nats_headers_blob(&headers)
+    total_len := hdr_blob.len + data.len
+    $wire := "HPUB " + subject + " "
+    if reply_to.len > 0 { wire = wire + reply_to + " " }
+    wire = wire + str(hdr_blob.len) + " " + str(total_len) + "\r\n" + hdr_blob + data + "\r\n"
+    t.write_all(wire) >>>
+    << 0
+}
+
+pub fn (c $&TlsNatsClient) subscribe(subject string) Subscription {
+    $t := $&c.tls
+    c.next_sid = c.next_sid + 1
+    sid := str(c.next_sid)
+    t.write_all("SUB " + subject + " " + sid + "\r\n") >>>
+    << new_sub(sid, subject, "")
+}
+
+pub fn (c $&TlsNatsClient) next_header_msg() HeaderMessage {
+    $t := $&c.tls
+    while true {
+        line := c.read_line() >>>
+        if line == "PING" {
+            t.write_all("PONG\r\n") >>>
+            ->
+        }
+        if line == "+OK" || line == "PONG" { -> }
+        tokens := split_space_tokens(&line)
+        if tokens.len >= 4 && tokens[0] == "MSG" {
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $bcnt := 0
+            if tokens.len >= 5 {
+                reply_to = tokens[3]
+                bcnt = parse_int_or(tokens[4], 0)
+            } else {
+                bcnt = parse_int_or(tokens[3], 0)
+            }
+            body := c.read_bytes(bcnt) >>>
+            _ := c.read_bytes(2) >>>
+            << HeaderMessage{subject: subj, sid: sid, reply_to: reply_to, headers: map[string]string{}, status_code: "", status_desc: "", data: body}
+        }
+        if tokens.len >= 5 && tokens[0] == "HMSG" {
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $hlen := 0
+            $tlen := 0
+            if tokens.len >= 6 {
+                reply_to = tokens[3]
+                hlen = parse_int_or(tokens[4], 0)
+                tlen = parse_int_or(tokens[5], 0)
+            } else {
+                hlen = parse_int_or(tokens[3], 0)
+                tlen = parse_int_or(tokens[4], 0)
+            }
+            raw := c.read_bytes(tlen) >>>
+            _ := c.read_bytes(2) >>>
+            $hl := hlen
+            if hl > raw.len { hl = raw.len }
+            hdr_part := raw[0:hl] + ""
+            $payload := ""
+            if hl < raw.len { payload = raw[hl:raw.len] + "" }
+            parsed := parse_nats_headers_blob(&hdr_part)
+            << HeaderMessage{subject: subj, sid: sid, reply_to: reply_to, headers: clone_nats_headers(&parsed.headers), status_code: parsed.status_code + "", status_desc: parsed.status_desc + "", data: payload}
+        }
+        if line.len >= 4 && line[0:4] == "-ERR" {
+            >> errors.new("nats tls error: " + line)
+        }
+    }
+    << HeaderMessage{subject: "", sid: "", reply_to: "", headers: map[string]string{}, status_code: "", status_desc: "", data: ""}
+}
+
+pub fn (c $&TlsNatsClient) close() int {
+    $t := $&c.tls
+    << t.close() >>>
 }

@@ -63,21 +63,34 @@ pub struct PromptInfo {
 pub struct ContentItem {
     pub kind string
     pub text string
+    pub mime_type string
+    pub data string
 }
 
 pub struct ToolResult {
     pub content []ContentItem
     pub is_error bool
+    pub structured_content_json string
 }
 
 pub fn text_result(text string) ToolResult {
-    items := [ContentItem{kind: "text", text: text}]
-    << ToolResult{content: ~items, is_error: false}
+    items := [ContentItem{kind: "text", text: text, mime_type: "", data: ""}]
+    << ToolResult{content: ~items, is_error: false, structured_content_json: ""}
 }
 
 pub fn error_result(text string) ToolResult {
-    items := [ContentItem{kind: "text", text: text}]
-    << ToolResult{content: ~items, is_error: true}
+    items := [ContentItem{kind: "text", text: text, mime_type: "", data: ""}]
+    << ToolResult{content: ~items, is_error: true, structured_content_json: ""}
+}
+
+pub fn image_content(data string, mime_type string) ContentItem {
+    $mt := mime_type + ""
+    if mt.len == 0 { mt = "image/png" }
+    << ContentItem{kind: "image", text: "", mime_type: mt, data: data}
+}
+
+pub fn structured_result(content []ContentItem, structured_json string, is_error bool) ToolResult {
+    << ToolResult{content: content, is_error: is_error, structured_content_json: structured_json}
 }
 
 fn default_completion_handler(ref_json &string, arg_name &string, arg_value &string) []string {
@@ -88,6 +101,7 @@ pub struct Server {
     pub name string
     pub version string
     pub log_level string
+    allowed_origins []string
     tools []ToolInfo
     tool_handlers []fn(&string) ToolResult
     resources []ResourceInfo
@@ -109,6 +123,7 @@ pub fn new_server(name string, version string) Server {
         name: name,
         version: version,
         log_level: "info",
+        allowed_origins: []string{},
         tools: []ToolInfo{},
         tool_handlers: []fn(&string) ToolResult{},
         resources: []ResourceInfo{},
@@ -120,6 +135,10 @@ pub fn new_server(name string, version string) Server {
         prompt_handlers: []fn(&string) string{},
         completion_handler: default_completion_handler
     }
+}
+
+pub fn (s $&Server) set_allowed_origins(origins []string) {
+    s.allowed_origins = origins
 }
 
 fn add_tool_impl(s $&Server, name string, description string, input_schema_json string,
@@ -270,9 +289,18 @@ fn encode_tool_result(res &ToolResult) string {
         c := &res.content[i]
         $k := c.kind + ""
         if k.len == 0 { k = "text" }
-        s = s + "{\"type\":" + json.quote(&k) + ",\"text\":" + json.quote(&c.text) + "}"
+        if k == "image" || c.data.len > 0 {
+            $mt := c.mime_type + ""
+            if mt.len == 0 { mt = "application/octet-stream" }
+            s = s + "{\"type\":" + json.quote(&k) + ",\"data\":" + json.quote(&c.data) + ",\"mimeType\":" + json.quote(&mt) + "}"
+        } else {
+            s = s + "{\"type\":" + json.quote(&k) + ",\"text\":" + json.quote(&c.text) + "}"
+        }
     }
     s = s + "]"
+    if res.structured_content_json.len > 0 {
+        s = s + ",\"structuredContent\":" + res.structured_content_json
+    }
     if res.is_error {
         s = s + ",\"isError\":true"
     }
@@ -520,6 +548,26 @@ fn is_valid_log_level(lvl &string) bool {
        *lvl == "error" || *lvl == "critical" || *lvl == "alert" || *lvl == "emergency"
 }
 
+fn log_level_rank(lvl &string) int {
+    if *lvl == "emergency" { << 0 }
+    if *lvl == "alert" { << 1 }
+    if *lvl == "critical" { << 2 }
+    if *lvl == "error" { << 3 }
+    if *lvl == "warning" { << 4 }
+    if *lvl == "notice" { << 5 }
+    if *lvl == "info" { << 6 }
+    if *lvl == "debug" { << 7 }
+    << -1
+}
+
+pub fn (s &Server) should_log(lvl string) bool {
+    msg_rank := log_level_rank(&lvl)
+    if msg_rank < 0 { << false }
+    cur_rank := log_level_rank(&s.log_level)
+    if cur_rank < 0 { << msg_rank <= 6 }
+    << msg_rank <= cur_rank
+}
+
 fn match_uri_template(tmpl &string, uri &string, vars_json $&string) bool {
     $ti := 0
     $ui := 0
@@ -661,6 +709,23 @@ fn is_initialize_body(body &string) bool {
     << json_str_or(&doc, doc.root(), "method", "") == "initialize"
 }
 
+fn is_origin_allowed(allowed &[]string, origin &string) bool {
+    if allowed.len == 0 || origin.len == 0 { << true }
+    for i in 0:allowed.len {
+        a := &allowed[i]
+        if *a == "*" || *a == *origin { << true }
+    }
+    << false
+}
+
+fn has_session(sessions &[]string, sid &string) bool {
+    if sid.len == 0 { << false }
+    for i in 0:sessions.len {
+        if sessions[i] == *sid { << true }
+    }
+    << false
+}
+
 // serve_http_server runs the Streamable HTTP MCP accept loop on a pre-bound
 // http.Server (so callers can bind 127.0.0.1:0 and inspect srv.addr() first).
 pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
@@ -668,6 +733,7 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
         >> errors.new("mcp: HTTP server is not listening")
     }
     $session_seq := 0
+    $active_sessions := []string{}
     for {
         fd := accept_fd_or(srv.lfd)
         if fd < 0 { <- }
@@ -676,8 +742,19 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
             _ := conn_close_quiet(fd)
             ->
         }
+        origin := hreq.header("Origin")
+        if !is_origin_allowed(&s.allowed_origins, &origin) {
+            msg := "{\"error\":\"forbidden origin\"}"
+            _ := write_http_raw(fd, "HTTP/1.1 403 Forbidden", "", "application/json", &msg)
+            _ := conn_close_quiet(fd)
+            ->
+        }
+        $allow_origin := "*"
+        if s.allowed_origins.len > 0 && origin.len > 0 {
+            allow_origin = origin
+        }
         method := hreq.method()
-        cors := "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, Authorization\r\n"
+        cors := "Access-Control-Allow-Origin: " + allow_origin + "\r\nAccess-Control-Allow-Methods: POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, Authorization\r\n"
         if method == "OPTIONS" {
             empty := ""
             _ := write_http_raw(fd, "HTTP/1.1 204 No Content", cors, "", &empty)
@@ -685,6 +762,25 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
             ->
         }
         if method == "DELETE" {
+            req_sid := hreq.header("Mcp-Session-Id")
+            if req_sid.len > 0 {
+                $removed := false
+                $kept := []string{}
+                for i in 0:active_sessions.len {
+                    if active_sessions[i] == req_sid {
+                        removed = true
+                    } else {
+                        kept.push(active_sessions[i] + "")
+                    }
+                }
+                active_sessions = ~kept
+                if !removed {
+                    msg := "{\"error\":\"session not found\"}"
+                    _ := write_http_raw(fd, "HTTP/1.1 404 Not Found", cors, "application/json", &msg)
+                    _ := conn_close_quiet(fd)
+                    ->
+                }
+            }
             empty := ""
             _ := write_http_raw(fd, "HTTP/1.1 200 OK", cors, "", &empty)
             _ := conn_close_quiet(fd)
@@ -697,6 +793,14 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
             ->
         }
         body := hreq.body()
+        is_init := is_initialize_body(&body)
+        req_sid := hreq.header("Mcp-Session-Id")
+        if !is_init && req_sid.len > 0 && !has_session(&active_sessions, &req_sid) {
+            msg := "{\"error\":\"session not found\"}"
+            _ := write_http_raw(fd, "HTTP/1.1 404 Not Found", cors, "application/json", &msg)
+            _ := conn_close_quiet(fd)
+            ->
+        }
         resp := s.handle_json_line(&body)
         if resp.len == 0 {
             empty := ""
@@ -705,9 +809,11 @@ pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
             ->
         }
         $extra := cors + ""
-        if is_initialize_body(&body) {
+        if is_init {
             session_seq += 1
-            extra = extra + "Mcp-Session-Id: xu-mcp-" + str(session_seq) + "\r\n"
+            new_sid := "xu-mcp-" + str(session_seq)
+            extra = extra + "Mcp-Session-Id: " + new_sid + "\r\n"
+            active_sessions.push(new_sid)
         }
         accept_hdr := hreq.header("Accept")
         want_sse := strings.contains(&accept_hdr, "text/event-stream") && !strings.contains(&accept_hdr, "application/json")
@@ -931,6 +1037,11 @@ fn encode_complete_params(ref_type &string, ref_id &string, arg_name &string, ar
     << "{\"ref\":" + ref_obj + ",\"argument\":{\"name\":" + json.quote(arg_name) + ",\"value\":" + json.quote(arg_value) + "}}"
 }
 
+fn doc_encode_node_or(doc &json.Doc, node int) string {
+    if node < 0 { << "" }
+    << doc.encode(node) >>> (_) { << "" }
+}
+
 fn parse_tool_call_result(doc &json.Doc, res int) ToolResult {
     $items := []ContentItem{}
     if doc.is_dict(res) && doc.has(res, "content") {
@@ -941,10 +1052,17 @@ fn parse_tool_call_result(doc &json.Doc, res int) ToolResult {
                 item := doc.at(arr, i) >>>
                 items.push(ContentItem{
                     kind: json_str_or(doc, item, "type", "text"),
-                    text: json_str_or(doc, item, "text", "")
+                    text: json_str_or(doc, item, "text", ""),
+                    mime_type: json_str_or(doc, item, "mimeType", ""),
+                    data: json_str_or(doc, item, "data", "")
                 })
             }
         }
+    }
+    $sc_json := ""
+    if doc.is_dict(res) && doc.has(res, "structuredContent") {
+        scn := doc_get_or(doc, res, "structuredContent")
+        sc_json = doc_encode_node_or(doc, scn)
     }
     $is_err := false
     if doc.is_dict(res) && doc.has(res, "isError") {
@@ -953,7 +1071,7 @@ fn parse_tool_call_result(doc &json.Doc, res int) ToolResult {
             is_err = doc_bool_or(doc, en, false)
         }
     }
-    << ToolResult{content: ~items, is_error: is_err}
+    << ToolResult{content: ~items, is_error: is_err, structured_content_json: sc_json}
 }
 
 fn parse_resources_result(doc &json.Doc, res int) []ResourceInfo {
@@ -1264,6 +1382,20 @@ fn (c $&StdioClient) read_line_nonempty() string {
     << ""
 }
 
+fn should_skip_stdio_message(payload &string, expected_id int) bool {
+    doc := json.parse(payload)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    root := doc.root()
+    if doc.has(root, "method") && (!doc.has(root, "id") || (!doc.has(root, "result") && !doc.has(root, "error"))) {
+        << true
+    }
+    idp := extract_id_json(&doc, root)
+    if idp.has_id && idp.id_json != str(expected_id) {
+        << true
+    }
+    << false
+}
+
 fn (c $&StdioClient) rpc_call(method string, params_json string, is_notif bool) RpcResult {
     if c.closed {
         >> errors.new("mcp: stdio client is closed")
@@ -1281,8 +1413,12 @@ fn (c $&StdioClient) rpc_call(method string, params_json string, is_notif bool) 
         rt := doc.root()
         << RpcResult{doc: ~doc, node: rt}
     }
-    resp_line := c.read_line_nonempty() >>>
-    << parse_rpc_response_json(&resp_line) >>>
+    for _ in 0:64 {
+        resp_line := c.read_line_nonempty() >>>
+        if should_skip_stdio_message(&resp_line, id) { -> }
+        << parse_rpc_response_json(&resp_line) >>>
+    }
+    >> errors.new("mcp: timed out waiting for matching stdio RPC response")
 }
 
 pub fn (c $&StdioClient) initialize() int {

@@ -1,35 +1,59 @@
 @"github.com/xulang-org/packages/etcd"
 
 #encoding/base64
+#encoding/json
 #errors
+#strings
 
-fn extract_json_value(json_str string, key_field string) string {
-    target := "\"" + key_field + "\":\""
-    $pos := -1
-    $i := 0
-    while i + target.len <= json_str.len {
-        if json_str[i:(i + target.len)] == target {
-            pos = i + target.len
-            <-
+pub struct KeyValue {
+    pub key string
+    pub value string
+    pub create_revision int
+    pub mod_revision int
+    pub version int
+    pub lease int
+}
+
+pub struct RangeResult {
+    pub kvs []KeyValue
+    pub count int
+    pub more bool
+    pub revision int
+}
+
+fn etcd_json_int(d &json.Doc, obj int, key string) int {
+    n := d.get(obj, key)
+    if n < 0 { << 0 }
+    if d.is_number(n) { << d.as_int(n) >>> (_) { << 0 } }
+    if d.is_string(n) {
+        s := d.as_string(n) >>> (_) { << 0 }
+        << parse_int_def(s, 0)
+    }
+    << 0
+}
+
+fn etcd_json_b64(d &json.Doc, obj int, key string) string {
+    n := d.get(obj, key)
+    if n < 0 || !d.is_string(n) { << "" }
+    raw_b64 := d.as_string(n) >>> (_) { << "" }
+    if raw_b64.len == 0 { << "" }
+    << base64.decode_string(raw_b64) >>> (_) { << "" }
+}
+
+pub fn prefix_range_end(prefix string) string {
+    if prefix.len == 0 { << string_from_byte(0) }
+    $last := prefix.len - 1
+    while last >= 0 {
+        b := prefix[last] & 255
+        if b < 255 {
+            $out := ""
+            if last > 0 { out = prefix[0:last] + "" }
+            out.push_byte(b + 1)
+            << out
         }
-        i = i + 1
+        last = last - 1
     }
-    if pos < 0 {
-        << ""
-    }
-    $end_pos := -1
-    $j := pos
-    while j < json_str.len {
-        if (json_str[j] & 255) == 34 { // double quote '"'
-            end_pos = j
-            <-
-        }
-        j = j + 1
-    }
-    if end_pos < 0 {
-        << ""
-    }
-    << json_str[pos:end_pos]
+    << string_from_byte(0)
 }
 
 pub fn (c $&Client) put(key string, value string) int {
@@ -65,13 +89,9 @@ fn (c $&Client) put_with_lease_at(fd int, key string, value string, lease_id int
 }
 
 fn contains_kvs(body string) bool {
-    target := "\"kvs\":"
-    $i := 0
-    while i + target.len <= body.len {
-        if body[i:(i + target.len)] == target {
-            << true
-        }
-        i = i + 1
+    d := json.parse(&body)
+    if d.ok() && d.is_dict(d.root()) {
+        << d.get(d.root(), "kvs") >= 0
     }
     << false
 }
@@ -88,17 +108,151 @@ fn (c $&Client) get_at(fd int, key string, reusable $&bool) string {
     if resp.status_code != 200 {
         >> errors.new("etcd: get failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    if !contains_kvs(resp.body) {
+    d := json.parse(&resp.body)
+    if !d.ok() || !d.is_dict(d.root()) {
+        >> errors.new("etcd: invalid range JSON")
+    }
+    kn := d.get(d.root(), "kvs")
+    if kn < 0 || !d.is_list(kn) || d.count(kn) == 0 {
         >> errors.new("etcd: key not found")
     }
-    v_b64 := extract_json_value(resp.body, "value")
-    if v_b64.len == 0 {
-        << ""
-    }
+    item := d.at(kn, 0)
+    vn := d.get(item, "value")
+    if vn < 0 || !d.is_string(vn) { << "" }
+    v_b64 := d.as_string(vn) >>> (_) { << "" }
+    if v_b64.len == 0 { << "" }
     raw := base64.decode_string(v_b64) >>> (err) {
         >> errors.new("etcd: base64 decode failed: " + err.msg())
     }
     << raw
+}
+
+pub fn (c $&Client) get_range(key string, range_end string, limit int) RangeResult {
+    $reusable := false
+    << c.get_range_at(-1, key, range_end, limit, $&reusable) >>>
+}
+
+fn (c $&Client) get_range_at(fd int, key string, range_end string, limit int, reusable $&bool) RangeResult {
+    $body := "{\"key\":\"" + base64.encode_to_string(key) + "\""
+    if range_end.len > 0 { body = body + ",\"range_end\":\"" + base64.encode_to_string(range_end) + "\"" }
+    if limit > 0 { body = body + ",\"limit\":\"" + str(limit) + "\"" }
+    body = body + "}"
+    resp := c.request_at(fd, "/v3/kv/range", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: get_range failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    d := json.parse(&resp.body)
+    if !d.ok() || !d.is_dict(d.root()) {
+        >> errors.new("etcd: invalid get_range JSON")
+    }
+    $kvs := []KeyValue{}
+    kn := d.get(d.root(), "kvs")
+    if kn >= 0 && d.is_list(kn) {
+        for i in 0:d.count(kn) {
+            item := d.at(kn, i)
+            if d.is_dict(item) {
+                kvs.push(KeyValue{
+                    key: etcd_json_b64(&d, item, "key"),
+                    value: etcd_json_b64(&d, item, "value"),
+                    create_revision: etcd_json_int(&d, item, "create_revision"),
+                    mod_revision: etcd_json_int(&d, item, "mod_revision"),
+                    version: etcd_json_int(&d, item, "version"),
+                    lease: etcd_json_int(&d, item, "lease")
+                })
+            }
+        }
+    }
+    cnt := etcd_json_int(&d, d.root(), "count")
+    $more := false
+    mn := d.get(d.root(), "more")
+    if mn >= 0 && d.is_bool(mn) { more = d.as_bool(mn) >>> (_) { << RangeResult{kvs: kvs, count: cnt, more: false, revision: 0} } }
+    $rev := 0
+    hn := d.get(d.root(), "header")
+    if hn >= 0 && d.is_dict(hn) { rev = etcd_json_int(&d, hn, "revision") }
+    << RangeResult{kvs: kvs, count: cnt, more: more, revision: rev}
+}
+
+pub fn (c $&Client) get_prefix(prefix string, limit int) RangeResult {
+    $reusable := false
+    << c.get_prefix_at(-1, prefix, limit, $&reusable) >>>
+}
+
+fn (c $&Client) get_prefix_at(fd int, prefix string, limit int, reusable $&bool) RangeResult {
+    p1 := strings.clone(&prefix)
+    pend := prefix_range_end(strings.clone(&prefix))
+    << c.get_range_at(fd, p1, pend, limit, reusable) >>>
+}
+
+pub fn (c $&Client) delete_prefix(prefix string) int {
+    $reusable := false
+    << c.delete_prefix_at(-1, prefix, $&reusable) >>>
+}
+
+fn (c $&Client) delete_prefix_at(fd int, prefix string, reusable $&bool) int {
+    p1 := strings.clone(&prefix)
+    pend := prefix_range_end(strings.clone(&prefix))
+    body := "{\"key\":\"" + base64.encode_to_string(p1) + "\",\"range_end\":\"" + base64.encode_to_string(pend) + "\"}"
+    resp := c.request_at(fd, "/v3/kv/deleterange", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: delete_prefix failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    d := json.parse(&resp.body)
+    if d.ok() && d.is_dict(d.root()) {
+        << etcd_json_int(&d, d.root(), "deleted")
+    }
+    << 0
+}
+
+fn parse_txn_succeeded(raw &string) bool {
+    d := json.parse(raw)
+    if !d.ok() || !d.is_dict(d.root()) { >> errors.new("etcd: invalid txn JSON") }
+    sn := d.get(d.root(), "succeeded")
+    if sn >= 0 && d.is_bool(sn) { << d.as_bool(sn) >>> (_) { << false } }
+    << false
+}
+
+pub fn (c $&Client) txn_raw(txn_body_json string) string {
+    resp := c.request("/v3/kv/txn", txn_body_json) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: txn failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) compare_and_swap(key string, expected_value string, new_value string) bool {
+    $reusable := false
+    << c.compare_and_swap_at(-1, key, expected_value, new_value, $&reusable) >>>
+}
+
+fn (c $&Client) compare_and_swap_at(fd int, key string, expected_value string, new_value string, reusable $&bool) bool {
+    kb := base64.encode_to_string(key)
+    eb := base64.encode_to_string(expected_value)
+    nb := base64.encode_to_string(new_value)
+    body := "{\"compare\":[{\"result\":\"EQUAL\",\"target\":\"VALUE\",\"key\":\"" + kb + "\",\"value\":\"" + eb + "\"}],\"success\":[{\"requestPut\":{\"key\":\"" + kb + "\",\"value\":\"" + nb + "\"}}],\"failure\":[]}"
+    resp := c.request_at(fd, "/v3/kv/txn", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: compare_and_swap failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << parse_txn_succeeded(&resp.body)
+}
+
+pub fn (c $&Client) put_if_absent(key string, value string, lease_id int) bool {
+    $reusable := false
+    << c.put_if_absent_at(-1, key, value, lease_id, $&reusable) >>>
+}
+
+fn (c $&Client) put_if_absent_at(fd int, key string, value string, lease_id int, reusable $&bool) bool {
+    kb := base64.encode_to_string(key)
+    vb := base64.encode_to_string(value)
+    $put_req := "{\"key\":\"" + kb + "\",\"value\":\"" + vb + "\""
+    if lease_id > 0 { put_req = put_req + ",\"lease\":\"" + str(lease_id) + "\"" }
+    put_req = put_req + "}"
+    body := "{\"compare\":[{\"result\":\"EQUAL\",\"target\":\"CREATE\",\"key\":\"" + kb + "\",\"create_revision\":\"0\"}],\"success\":[{\"requestPut\":" + put_req + "}],\"failure\":[]}"
+    resp := c.request_at(fd, "/v3/kv/txn", body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: put_if_absent failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << parse_txn_succeeded(&resp.body)
 }
 
 pub fn (c $&Client) exists(key string) bool {

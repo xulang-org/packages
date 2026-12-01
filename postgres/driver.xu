@@ -3,6 +3,7 @@
 #database/sql/driver
 #context
 #encoding/hex
+#errors
 #net
 #strconv
 #strings
@@ -16,6 +17,12 @@ pub struct PostgresDriver {
     pub dsn string
 }
 
+pub struct Notification {
+    pub pid int
+    pub channel string
+    pub payload string
+}
+
 struct PgState {
     pub fd int
     pub secure int
@@ -23,19 +30,32 @@ struct PgState {
     pub closed int
     pub open_err string
     pub tx int
+    pub next_stmt_id int
+    pub notifications []Notification
 }
 
-struct PgConn {
+pub struct PgConn {
     pub st chan PgState
+}
+
+struct PgStmtState {
+    pub name string
+    pub q string
+    pub num_params int
+    pub col_names []string
+    pub col_oids []int
+    pub closed int
+    pub prep_err string
 }
 
 struct PgStmt {
     pub st chan PgState
-    pub q string
+    pub sst chan PgStmtState
 }
 
 struct PgTx {
     pub st chan PgState
+    pub err string
 }
 
 fn oid_cell(oid int, payload string) string {
@@ -51,9 +71,53 @@ fn oid_cell(oid int, payload string) string {
     }
     if oid == 17 && strings.has_prefix(&payload, "\\x") {
         raw := hex.decode_string(payload[2:payload.len]) >>> (err) { << "s:" + payload }
-        << driver.encode_value(raw)
+        $bs := []u8{}
+        for k in 0:raw.len { bs.push(u8(raw[k] & 255)) }
+        << driver.encode_value(bs)
     }
     << "s:" + payload
+}
+
+pub fn parse_pg_array(s &string) []string {
+    $out := []string{}
+    trimmed := strings.trim_space(s)
+    if trimmed.len < 2 || (trimmed[0] & 255) != 123 || (trimmed[trimmed.len - 1] & 255) != 125 {
+        << out
+    }
+    inner := trimmed[1:(trimmed.len - 1)] + ""
+    if inner.len == 0 { << out }
+    $i := 0
+    while i < inner.len {
+        ch := inner[i] & 255
+        if ch == 34 {
+            i += 1
+            $elem := ""
+            while i < inner.len {
+                c := inner[i] & 255
+                if c == 92 && i + 1 < inner.len {
+                    elem.push_byte(inner[i + 1] & 255)
+                    i += 2
+                    ->
+                }
+                if c == 34 {
+                    i += 1
+                    <-
+                }
+                elem.push_byte(c)
+                i += 1
+            }
+            out.push(elem)
+            while i < inner.len && (inner[i] & 255) != 44 { i += 1 }
+            if i < inner.len && (inner[i] & 255) == 44 { i += 1 }
+        } else {
+            $start := i
+            while i < inner.len && (inner[i] & 255) != 44 { i += 1 }
+            tok := inner[start:i] + ""
+            if tok == "NULL" { out.push("") } else { out.push(tok) }
+            if i < inner.len && (inner[i] & 255) == 44 { i += 1 }
+        }
+    }
+    << out
 }
 
 fn parse_row_description(body string) QueryResult {
@@ -112,14 +176,86 @@ fn command_rows(tag string) int {
     << n
 }
 
-fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryResult {
+fn parse_row_oids(body &string, ncols int) []int {
+    $types := []int{}
+    $off := 2
+    for i in 0:ncols {
+        r := cstring(body, off)
+        if r.err.len > 0 { << types }
+        off += r.data.len + 1
+        if off + 18 > body.len { << types }
+        types.push(be32_at(body, off + 6))
+        off += 18
+    }
+    << types
+}
+
+fn parse_notification(body &string) Notification {
+    if body.len < 6 { << Notification{pid: 0, channel: "", payload: ""} }
+    pid := be_i32_at(body, 0)
+    ch := cstring(body, 4)
+    if ch.err.len > 0 { << Notification{pid: pid, channel: "", payload: ""} }
+    pl_off := 4 + ch.data.len + 1
+    pl := cstring(body, pl_off)
+    if pl.err.len > 0 { << Notification{pid: pid, channel: ch.data, payload: ""} }
+    << Notification{pid: pid, channel: ch.data, payload: pl.data}
+}
+
+fn record_notification(s $&PgState, body &string) {
+    s.notifications.push(parse_notification(body))
+}
+
+fn send_state(s $&PgState, typ int, body string) string {
+    if s.secure != 0 {
+        $tc := <-s.tc_chan
+        e := send_packet_tls($&tc, typ, body)
+        s.tc_chan <- tc
+        << e
+    }
+    << send_packet(s.fd, typ, body)
+}
+
+fn recv_state(s $&PgState) Packet {
+    if s.secure != 0 {
+        $tc := <-s.tc_chan
+        p := recv_packet_tls($&tc)
+        s.tc_chan <- tc
+        << p
+    }
+    << recv_packet(s.fd)
+}
+
+fn copy_ints(src &[]int) []int {
+    $out := []int{}
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn drain_to_ready(s $&PgState) string {
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            if err_msg.len == 0 { err_msg = p.err }
+            << err_msg
+        }
+        if p.typ == 65 { record_notification(s, &p.body) }
+        else if p.typ == 69 { err_msg = error_text(p.body) }
+        else if p.typ == 90 { done = 1 }
+    }
+    << err_msg
+}
+
+fn query_state(s $&PgState, q string, args []driver.NamedValue, want_rows int) QueryResult {
+    _ := want_rows
     $qr := empty_query()
     $types := []int{}
     $e := ""
     n_args := args.len
     pargs := pg_args(args)
     if n_args == 0 {
-        e = send_packet(fd, 81, q + string_from_byte(0))
+        e = send_state(s, 81, q + string_from_byte(0))
         if e.len > 0 {
             qr.err = e
             << qr
@@ -127,27 +263,27 @@ fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryRe
     } else {
         // Parse + Bind + Describe + Execute + Sync. Values are sent in text
         // format, letting PostgreSQL perform the normal input conversion.
-        e = send_packet(fd, 80, string_from_byte(0) + q + string_from_byte(0) + be16(0))
+        e = send_state(s, 80, string_from_byte(0) + q + string_from_byte(0) + be16(0))
         if e.len > 0 {
             qr.err = e
             << qr
         }
-        e = send_packet(fd, 66, string_from_byte(0) + string_from_byte(0) + be16(0) + be16(n_args) + pargs + be16(0))
+        e = send_state(s, 66, string_from_byte(0) + string_from_byte(0) + be16(0) + be16(n_args) + pargs + be16(0))
         if e.len > 0 {
             qr.err = e
             << qr
         }
-        e = send_packet(fd, 68, string_from_byte(80) + string_from_byte(0))
+        e = send_state(s, 68, string_from_byte(80) + string_from_byte(0))
         if e.len > 0 {
             qr.err = e
             << qr
         }
-        e = send_packet(fd, 69, string_from_byte(0) + be32(0))
+        e = send_state(s, 69, string_from_byte(0) + be32(0))
         if e.len > 0 {
             qr.err = e
             << qr
         }
-        e = send_packet(fd, 83, "")
+        e = send_state(s, 83, "")
         if e.len > 0 {
             qr.err = e
             << qr
@@ -155,7 +291,7 @@ fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryRe
     }
     $done := 0
     while done == 0 {
-        p := recv_packet(fd)
+        p := recv_state(s)
         if p.err.len > 0 {
             qr.err = p.err
             << qr
@@ -168,14 +304,7 @@ fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryRe
             }
             qr.columns = copy_strings(&desc.columns)
             qr.ncols = desc.ncols
-            // Re-read OIDs from the description for typed cell conversion.
-            $off := 2
-            for i in 0:qr.ncols {
-                r := cstring(&p.body, off)
-                off += r.data.len + 1
-                types.push(be32_at(&p.body, off + 6))
-                off += 18
-            }
+            types = parse_row_oids(&p.body, qr.ncols)
         } else if p.typ == 68 {
             e2 := append_data_row($&qr, p.body, &types)
             if e2.len > 0 {
@@ -185,6 +314,8 @@ fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryRe
         } else if p.typ == 67 {
             tag := cstring(&p.body, 0)
             if tag.err.len == 0 { qr.rows_affected = command_rows(tag.data) }
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
         } else if p.typ == 69 {
             qr.err = error_text(p.body)
         } else if p.typ == 90 {
@@ -194,87 +325,9 @@ fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryRe
     << qr
 }
 
-
-fn query_wire_tls(tc $&transport.Conn, q string, args []driver.NamedValue, want_rows int) QueryResult {
-    $qr := empty_query()
-    $types := []int{}
-    $e := ""
-    n_args := args.len
-    pargs := pg_args(args)
-    if n_args == 0 {
-        e = send_packet_tls(tc, 81, q + string_from_byte(0))
-        if e.len > 0 {
-            qr.err = e
-            << qr
-        }
-    } else {
-        // Parse + Bind + Describe + Execute + Sync. Values are sent in text
-        // format, letting PostgreSQL perform the normal input conversion.
-        e = send_packet_tls(tc, 80, string_from_byte(0) + q + string_from_byte(0) + be16(0))
-        if e.len > 0 {
-            qr.err = e
-            << qr
-        }
-        e = send_packet_tls(tc, 66, string_from_byte(0) + string_from_byte(0) + be16(0) + be16(n_args) + pargs + be16(0))
-        if e.len > 0 {
-            qr.err = e
-            << qr
-        }
-        e = send_packet_tls(tc, 68, string_from_byte(80) + string_from_byte(0))
-        if e.len > 0 {
-            qr.err = e
-            << qr
-        }
-        e = send_packet_tls(tc, 69, string_from_byte(0) + be32(0))
-        if e.len > 0 {
-            qr.err = e
-            << qr
-        }
-        e = send_packet_tls(tc, 83, "")
-        if e.len > 0 {
-            qr.err = e
-            << qr
-        }
-    }
-    $done := 0
-    while done == 0 {
-        p := recv_packet_tls(tc)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if p.typ == 84 {
-            desc := parse_row_description(p.body + "")
-            if desc.err.len > 0 {
-                qr.err = desc.err
-                << qr
-            }
-            qr.columns = copy_strings(&desc.columns)
-            qr.ncols = desc.ncols
-            // Re-read OIDs from the description for typed cell conversion.
-            $off := 2
-            for i in 0:qr.ncols {
-                r := cstring(&p.body, off)
-                off += r.data.len + 1
-                types.push(be32_at(&p.body, off + 6))
-                off += 18
-            }
-        } else if p.typ == 68 {
-            e2 := append_data_row($&qr, p.body, &types)
-            if e2.len > 0 {
-                qr.err = e2
-                << qr
-            }
-        } else if p.typ == 67 {
-            tag := cstring(&p.body, 0)
-            if tag.err.len == 0 { qr.rows_affected = command_rows(tag.data) }
-        } else if p.typ == 69 {
-            qr.err = error_text(p.body)
-        } else if p.typ == 90 {
-            done = 1
-        }
-    }
-    << qr
+fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryResult {
+    $s := PgState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0, next_stmt_id: 0, notifications: []Notification{}}
+    << query_state($&s, q, args, want_rows)
 }
 
 fn pg_text(s string) string {
@@ -330,14 +383,9 @@ fn pg_args(args []driver.NamedValue) string {
 fn take_st(c &PgConn) PgState { << <- c.st }
 fn put_st(c &PgConn, s PgState) { c.st <- s }
 
-fn query_state(s $&PgState, q string, args []driver.NamedValue, want_rows int) QueryResult {
-    if s.secure != 0 {
-        $tc := <-s.tc_chan
-        qr := query_wire_tls($&tc, q, args, want_rows)
-        s.tc_chan <- tc
-        << qr
-    }
-    << query_wire(s.fd, q, args, want_rows)
+fn pg_ctx_err(ctx &context.Context) string {
+    _ := context.err(ctx) >>> (err) { << err.msg() }
+    << ""
 }
 
 fn close_fd(fd int) {
@@ -358,81 +406,110 @@ fn closed_tc_chan() chan transport.Conn {
     << ch
 }
 
-fn failed_conn(msg string) driver.Conn {
+fn failed_conn_raw(msg string) PgConn {
     ch := chan PgState{cap: 1}
-    ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: msg, tx: 0}
-    << driver.Conn(PgConn{st: ch})
+    ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: msg, tx: 0, next_stmt_id: 0, notifications: []Notification{}}
+    << PgConn{st: ch}
 }
 
-fn new_conn_tls(cfg Config) driver.Conn {
+fn failed_conn(msg string) driver.Conn {
+    << driver.Conn(failed_conn_raw(msg))
+}
+
+fn new_conn_tls_raw(cfg Config) PgConn {
     port_text := str(cfg.port)
     addr := net.join_host_port(&cfg.host, &port_text)
-    $raw := net.dial_to("tcp", addr) >>> (err) { << failed_conn(err.msg()) }
+    $raw := net.dial_to("tcp", addr) >>> (err) { << failed_conn_raw(err.msg()) }
     ssl_request := be32(8) + be32(80877103)
     raw.write(&ssl_request) >>> (err) {
-        raw.close() >>> (close_err) { << failed_conn(err.msg()) }
-        << failed_conn(err.msg())
+        raw.close() >>> (close_err) { << failed_conn_raw(err.msg()) }
+        << failed_conn_raw(err.msg())
     }
     answer := raw.read(1) >>> (err) {
-        raw.close() >>> (close_err) { << failed_conn(err.msg()) }
-        << failed_conn(err.msg())
+        raw.close() >>> (close_err) { << failed_conn_raw(err.msg()) }
+        << failed_conn_raw(err.msg())
     }
     if answer != "S" {
-        raw.close() >>> (close_err) { << failed_conn("postgres: server refused TLS") }
-        << failed_conn("postgres: server refused TLS")
+        raw.close() >>> (close_err) { << failed_conn_raw("postgres: server refused TLS") }
+        << failed_conn_raw("postgres: server refused TLS")
     }
     $tc_cfg := tls.new_config(cfg.host + "")
-    if cfg.root_cert_file.len > 0 {
-        pem := read_file(cfg.root_cert_file) >>> (err) { << failed_conn(err.msg()) }
-        ncert := x509.append_certificates($&tc_cfg.root_cas, &pem) >>> (err) {
-            << failed_conn(err.msg())
-        }
-        if ncert <= 0 { << failed_conn("postgres: no certificates in sslrootcert") }
+    if cfg.ssl_mode == "require" {
+        tc_cfg.insecure_skip_verify = true
     }
-    tls_conn := tls.client(raw, &tc_cfg) >>> (err) { << failed_conn(err.msg()) }
+    if cfg.root_cert_file.len > 0 {
+        pem := read_file(cfg.root_cert_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        ncert := x509.append_certificates($&tc_cfg.root_cas, &pem) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        if ncert <= 0 {
+            raw.close() >>> (_) { << failed_conn_raw("postgres: no certificates in sslrootcert") }
+            << failed_conn_raw("postgres: no certificates in sslrootcert")
+        }
+    }
+    if cfg.client_cert_file.len > 0 {
+        cpem := read_file(cfg.client_cert_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        tc_cfg.cert_pem = cpem
+    }
+    if cfg.client_key_file.len > 0 {
+        kpem := read_file(cfg.client_key_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        tc_cfg.key_pem = kpem
+    }
+    tls_conn := tls.client(raw, &tc_cfg) >>> (err) { << failed_conn_raw(err.msg()) }
     $tr := transport.Conn{fd: -1, tls_conn: tls_conn, secure: true, closed: false, eof: false, buf: ""}
     startup_err := startup_tls($&tr, &cfg)
-    ch := chan PgState{cap: 1}
-    tcch := chan transport.Conn{cap: 1}
-    if startup_err.len > 0 { tr.close() >>> (close_err) { << failed_conn(startup_err) } }
-    tcch <- tr
     if startup_err.len > 0 {
-        ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: startup_err, tx: 0}
-    } else {
-        ch <- PgState{fd: -1, secure: 1, tc_chan: tcch, closed: 0, open_err: "", tx: 0}
+        close_tls_quiet($&tr)
+        << failed_conn_raw(startup_err)
     }
-    << driver.Conn(PgConn{st: ch})
+    tcch := chan transport.Conn{cap: 1}
+    tcch <- tr
+    ch := chan PgState{cap: 1}
+    ch <- PgState{fd: -1, secure: 1, tc_chan: tcch, closed: 0, open_err: "", tx: 0, next_stmt_id: 0, notifications: []Notification{}}
+    << PgConn{st: ch}
+}
+
+fn new_conn_raw(cfg Config) PgConn {
+    if cfg.ssl_mode != "disable" {
+        << new_conn_tls_raw(cfg)
+    }
+    fd := net.dial(cfg.host + ":" + str(cfg.port)) >>> (err) {
+        << failed_conn_raw(err.msg())
+    }
+    err := startup(fd, &cfg)
+    if err.len > 0 {
+        close_fd(fd)
+        << failed_conn_raw(err)
+    }
+    ch := chan PgState{cap: 1}
+    ch <- PgState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0, next_stmt_id: 0, notifications: []Notification{}}
+    << PgConn{st: ch}
 }
 
 fn new_conn(cfg Config) driver.Conn {
-    if cfg.ssl_mode != "disable" {
-        << new_conn_tls(cfg)
-    }
-    fd := net.dial(cfg.host + ":" + str(cfg.port)) >>> (err) {
-        ch := chan PgState{cap: 1}
-        ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: err.msg(), tx: 0}
-        << driver.Conn(PgConn{st: ch})
-    }
-    err := startup(fd, &cfg)
-    ch := chan PgState{cap: 1}
-    if err.len > 0 {
-        close_fd(fd)
-        ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: err, tx: 0}
-    } else { ch <- PgState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0} }
-    << driver.Conn(PgConn{st: ch})
+    << driver.Conn(new_conn_raw(cfg))
 }
 
 fn (d PostgresDriver) open(name string) driver.Conn {
     cfg := parse_dsn(name) >>> (err) {
-        ch := chan PgState{cap: 1}
-        ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: err.msg(), tx: 0}
-        << driver.Conn(PgConn{st: ch})
+        << failed_conn(err.msg())
     }
     << new_conn(cfg)
 }
 
 fn (d PostgresDriver) connect(ctx &context.Context) driver.Conn {
-    _ := ctx
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << failed_conn(cerr) }
     << d.open(d.dsn + "")
 }
 
@@ -491,6 +568,7 @@ fn (c PgConn) close() string {
     s.fd = -1
     if s.secure != 0 {
         $tc := <-s.tc_chan
+        _ := send_packet_tls($&tc, 88, "")
         close_tls_quiet($&tc)
         s.tc_chan <- transport.closed_conn()
     } else if fd >= 0 {
@@ -509,7 +587,8 @@ fn (c PgConn) is_valid() bool {
 }
 
 fn (c PgConn) reset_session(ctx &context.Context) string {
-    _ := ctx
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << cerr }
     $s := take_st(&c)
     if s.closed != 0 {
         put_st(&c, s)
@@ -582,31 +661,139 @@ fn (c PgConn) query(q string, args []driver.NamedValue) driver.RowsResult {
     << driver.RowsResult{columns: cols, cells: cells, ncols: ncols, err: ""}
 }
 
-fn (c PgConn) prepare(q string) driver.Stmt { << driver.Stmt(PgStmt{st: c.st, q: q + ""}) }
+fn failed_stmt(conn_st chan PgState, q string, msg string) driver.Stmt {
+    sst := chan PgStmtState{cap: 1}
+    sst <- PgStmtState{
+        name: "",
+        q: q + "",
+        num_params: count_params(q),
+        col_names: []string{},
+        col_oids: []int{},
+        closed: 1,
+        prep_err: msg
+    }
+    << driver.Stmt(PgStmt{st: conn_st, sst: sst})
+}
+
+fn (c PgConn) prepare(q string) driver.Stmt {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        << failed_stmt(c.st, q, msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << failed_stmt(c.st, q, "sql: connection is closed")
+    }
+    s.next_stmt_id = s.next_stmt_id + 1
+    stmt_name := "xu_stmt_" + str(s.next_stmt_id)
+    $prep_err := ""
+    $e := send_state($&s, 80, stmt_name + string_from_byte(0) + q + string_from_byte(0) + be16(0))
+    if e.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        << failed_stmt(c.st, q, e)
+    }
+    e = send_state($&s, 68, string_from_byte(83) + stmt_name + string_from_byte(0))
+    if e.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        << failed_stmt(c.st, q, e)
+    }
+    e = send_state($&s, 83, "")
+    if e.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        << failed_stmt(c.st, q, e)
+    }
+    $num_params := 0
+    $got_params := 0
+    $col_names := []string{}
+    $col_oids := []int{}
+    $done := 0
+    while done == 0 {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            << failed_stmt(c.st, q, p.err)
+        }
+        if p.typ == 116 {
+            np := be16_at(&p.body, 0)
+            if np >= 0 {
+                num_params = np
+                got_params = 1
+            }
+        } else if p.typ == 84 {
+            desc := parse_row_description(p.body + "")
+            if desc.err.len > 0 {
+                prep_err = desc.err
+            } else {
+                col_names = copy_strings(&desc.columns)
+                col_oids = parse_row_oids(&p.body, desc.ncols)
+            }
+        } else if p.typ == 65 {
+            record_notification($&s, &p.body)
+        } else if p.typ == 69 {
+            prep_err = error_text(p.body)
+        } else if p.typ == 90 {
+            done = 1
+        }
+    }
+    if got_params == 0 { num_params = count_params(q) }
+    $closed_flag := 0
+    if prep_err.len > 0 { closed_flag = 1 }
+    put_st(&c, s)
+    sst := chan PgStmtState{cap: 1}
+    sst <- PgStmtState{
+        name: stmt_name,
+        q: q + "",
+        num_params: num_params,
+        col_names: col_names,
+        col_oids: col_oids,
+        closed: closed_flag,
+        prep_err: prep_err
+    }
+    << driver.Stmt(PgStmt{st: c.st, sst: sst})
+}
+
 fn (c PgConn) prepare_context(ctx &context.Context, q string) driver.Stmt {
-    _ := ctx
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << failed_stmt(c.st, q, cerr) }
     << c.prepare(q)
 }
 
 fn (c PgConn) begin() driver.Tx { << c.begin_tx(0, false) }
 fn (c PgConn) begin_tx(iso int, ro bool) driver.Tx {
     $s := take_st(&c)
-    if s.closed != 0 || s.open_err.len > 0 {
+    if s.open_err.len > 0 {
+        e := s.open_err + ""
         put_st(&c, s)
-        << driver.Tx(PgTx{st: c.st})
+        << driver.Tx(PgTx{st: c.st, err: e})
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: "sql: connection is closed"})
     }
     $q := "BEGIN"
-    if iso == 6 { q = q + " ISOLATION LEVEL SERIALIZABLE" }
-    if iso == 4 { q = q + " ISOLATION LEVEL REPEATABLE READ" }
-    if iso == 2 { q = q + " ISOLATION LEVEL READ COMMITTED" }
+    if iso == 1 { q = q + " ISOLATION LEVEL READ UNCOMMITTED" }
+    else if iso == 2 { q = q + " ISOLATION LEVEL READ COMMITTED" }
+    else if iso == 4 { q = q + " ISOLATION LEVEL REPEATABLE READ" }
+    else if iso == 6 { q = q + " ISOLATION LEVEL SERIALIZABLE" }
+    else if iso != 0 {
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: "postgres: unsupported isolation level"})
+    }
     if ro { q = q + " READ ONLY" }
     qr := query_state($&s, q, []driver.NamedValue{}, 0)
     if qr.err.len == 0 { s.tx = 1 }
     put_st(&c, s)
-    << driver.Tx(PgTx{st: c.st})
+    << driver.Tx(PgTx{st: c.st, err: qr.err})
 }
 
 fn (t PgTx) commit() string {
+    if t.err.len > 0 { << t.err + "" }
     $c := PgConn{st: t.st}
     $s := take_st(&c)
     if s.closed != 0 {
@@ -620,6 +807,7 @@ fn (t PgTx) commit() string {
 }
 
 fn (t PgTx) rollback() string {
+    if t.err.len > 0 { << t.err + "" }
     $c := PgConn{st: t.st}
     $s := take_st(&c)
     if s.closed != 0 {
@@ -650,13 +838,417 @@ fn count_params(q string) int {
     << maxn
 }
 
-fn (s PgStmt) num_input() int { << count_params(s.q) }
-fn (s PgStmt) exec(args []driver.NamedValue) driver.ExecResult {
-    c := PgConn{st: s.st}
-    << c.exec(s.q, args)
+fn exec_named_stmt(s $&PgState, stmt_name string, col_names &[]string, col_oids &[]int, args []driver.NamedValue) QueryResult {
+    $qr := empty_query()
+    qr.columns = copy_strings(col_names)
+    qr.ncols = col_names.len
+    $types := copy_ints(col_oids)
+    n_args := args.len
+    pargs := pg_args(args)
+    $e := send_state(s, 66, string_from_byte(0) + stmt_name + string_from_byte(0) + be16(0) + be16(n_args) + pargs + be16(0))
+    if e.len > 0 {
+        qr.err = e
+        << qr
+    }
+    e = send_state(s, 69, string_from_byte(0) + be32(0))
+    if e.len > 0 {
+        qr.err = e
+        << qr
+    }
+    e = send_state(s, 83, "")
+    if e.len > 0 {
+        qr.err = e
+        << qr
+    }
+    $done := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if p.typ == 84 {
+            desc := parse_row_description(p.body + "")
+            if desc.err.len > 0 {
+                qr.err = desc.err
+                << qr
+            }
+            qr.columns = copy_strings(&desc.columns)
+            qr.ncols = desc.ncols
+            types = parse_row_oids(&p.body, qr.ncols)
+        } else if p.typ == 68 {
+            e2 := append_data_row($&qr, p.body, &types)
+            if e2.len > 0 {
+                qr.err = e2
+                << qr
+            }
+        } else if p.typ == 67 {
+            tag := cstring(&p.body, 0)
+            if tag.err.len == 0 { qr.rows_affected = command_rows(tag.data) }
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            qr.err = error_text(p.body)
+        } else if p.typ == 90 {
+            done = 1
+        }
+    }
+    << qr
 }
-fn (s PgStmt) query(args []driver.NamedValue) driver.RowsResult {
-    c := PgConn{st: s.st}
-    << c.query(s.q, args)
+
+fn (st PgStmt) num_input() int {
+    ss := <-st.sst
+    n := ss.num_params
+    st.sst <- ss
+    << n
 }
-fn (s PgStmt) close() string { << "" }
+
+fn (st PgStmt) exec(args []driver.NamedValue) driver.ExecResult {
+    ss := <-st.sst
+    if ss.prep_err.len > 0 {
+        msg := ss.prep_err + ""
+        st.sst <- ss
+        << fail_exec(msg)
+    }
+    if ss.closed != 0 {
+        st.sst <- ss
+        << fail_exec("sql: statement is closed")
+    }
+    name := ss.name + ""
+    cnames := copy_strings(&ss.col_names)
+    coids := copy_ints(&ss.col_oids)
+    st.sst <- ss
+
+    c := PgConn{st: st.st}
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        << fail_exec(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << fail_exec("sql: connection is closed")
+    }
+    qr := exec_named_stmt($&s, name, &cnames, &coids, args)
+    if qr.err.len > 0 {
+        if strings.contains(&qr.err, "connection") {
+            s.closed = 1
+            put_st(&c, s)
+            << fail_exec(driver.err_bad_conn())
+        }
+        put_st(&c, s)
+        << fail_exec(qr.err)
+    }
+    put_st(&c, s)
+    << driver.exec_ok(qr.last_id, qr.rows_affected)
+}
+
+fn (st PgStmt) query(args []driver.NamedValue) driver.RowsResult {
+    ss := <-st.sst
+    if ss.prep_err.len > 0 {
+        msg := ss.prep_err + ""
+        st.sst <- ss
+        << fail_rows(msg)
+    }
+    if ss.closed != 0 {
+        st.sst <- ss
+        << fail_rows("sql: statement is closed")
+    }
+    name := ss.name + ""
+    cnames := copy_strings(&ss.col_names)
+    coids := copy_ints(&ss.col_oids)
+    st.sst <- ss
+
+    c := PgConn{st: st.st}
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        << fail_rows(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << fail_rows("sql: connection is closed")
+    }
+    qr := exec_named_stmt($&s, name, &cnames, &coids, args)
+    if qr.err.len > 0 {
+        if strings.contains(&qr.err, "connection") {
+            s.closed = 1
+            put_st(&c, s)
+            << fail_rows(driver.err_bad_conn())
+        }
+        put_st(&c, s)
+        << fail_rows(qr.err)
+    }
+    cols := copy_strings(&qr.columns)
+    cells := copy_strings(&qr.cells)
+    ncols := qr.ncols
+    put_st(&c, s)
+    << driver.RowsResult{columns: cols, cells: cells, ncols: ncols, err: ""}
+}
+
+fn (st PgStmt) close() string {
+    $ss := <-st.sst
+    if ss.closed != 0 {
+        st.sst <- ss
+        << ""
+    }
+    name := ss.name + ""
+    ss.closed = 1
+    st.sst <- ss
+    if name.len == 0 { << "" }
+    c := PgConn{st: st.st}
+    $s := take_st(&c)
+    if s.closed != 0 {
+        put_st(&c, s)
+        << ""
+    }
+    e := send_state($&s, 67, string_from_byte(83) + name + string_from_byte(0))
+    if e.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        << e
+    }
+    e2 := send_state($&s, 83, "")
+    if e2.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        << e2
+    }
+    derr := drain_to_ready($&s)
+    put_st(&c, s)
+    << derr
+}
+
+pub fn (c PgConn) conn() driver.Conn {
+    << driver.Conn(PgConn{st: c.st})
+}
+
+pub fn (c PgConn) copy_from(copy_sql string, rows []string) int {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    e := send_state($&s, 81, copy_sql + string_from_byte(0))
+    if e.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        >> errors.new(e)
+    }
+    $in_copy := 0
+    while in_copy == 0 {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 71 {
+            in_copy = 1
+        } else if p.typ == 65 {
+            record_notification($&s, &p.body)
+        } else if p.typ == 69 {
+            msg := error_text(p.body)
+            _ := drain_to_ready($&s)
+            put_st(&c, s)
+            >> errors.new(msg)
+        } else if p.typ == 90 {
+            put_st(&c, s)
+            >> errors.new("postgres: query did not enter COPY IN mode")
+        }
+    }
+    for i in 0:rows.len {
+        we := send_state($&s, 100, rows[i] + "")
+        if we.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            >> errors.new(we)
+        }
+    }
+    de := send_state($&s, 99, "")
+    if de.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        >> errors.new(de)
+    }
+    $affected := 0
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 67 {
+            tag := cstring(&p.body, 0)
+            if tag.err.len == 0 { affected = command_rows(tag.data) }
+        } else if p.typ == 65 {
+            record_notification($&s, &p.body)
+        } else if p.typ == 69 {
+            err_msg = error_text(p.body)
+        } else if p.typ == 90 {
+            done = 1
+        }
+    }
+    put_st(&c, s)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << affected
+}
+
+pub fn (c PgConn) copy_to(copy_sql string) []string {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    e := send_state($&s, 81, copy_sql + string_from_byte(0))
+    if e.len > 0 {
+        s.closed = 1
+        put_st(&c, s)
+        >> errors.new(e)
+    }
+    $in_copy := 0
+    while in_copy == 0 {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 72 {
+            in_copy = 1
+        } else if p.typ == 65 {
+            record_notification($&s, &p.body)
+        } else if p.typ == 69 {
+            msg := error_text(p.body)
+            _ := drain_to_ready($&s)
+            put_st(&c, s)
+            >> errors.new(msg)
+        } else if p.typ == 90 {
+            put_st(&c, s)
+            >> errors.new("postgres: query did not enter COPY OUT mode")
+        }
+    }
+    $chunks := []string{}
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 100 {
+            chunks.push(p.body + "")
+        } else if p.typ == 65 {
+            record_notification($&s, &p.body)
+        } else if p.typ == 69 {
+            err_msg = error_text(p.body)
+        } else if p.typ == 90 {
+            done = 1
+        }
+    }
+    put_st(&c, s)
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << chunks
+}
+
+pub fn (c PgConn) listen(channel string) int {
+    if !is_valid_pg_ident(&channel) {
+        >> errors.new("postgres: invalid LISTEN channel identifier")
+    }
+    res := c.exec("LISTEN " + channel, []driver.NamedValue{})
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << 0
+}
+
+pub fn (c PgConn) unlisten(channel string) int {
+    if channel != "*" && !is_valid_pg_ident(&channel) {
+        >> errors.new("postgres: invalid UNLISTEN channel identifier")
+    }
+    res := c.exec("UNLISTEN " + channel, []driver.NamedValue{})
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << 0
+}
+
+pub fn (c PgConn) notify(channel string, payload string) int {
+    args := [
+        driver.NamedValue{name: "", ordinal: 1, value: channel},
+        driver.NamedValue{name: "", ordinal: 2, value: payload}
+    ]
+    res := c.exec("SELECT pg_notify($$1, $$2)", args)
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << 0
+}
+
+pub fn (c PgConn) drain_notifications() []Notification {
+    $s := take_st(&c)
+    $out := []Notification{}
+    for i in 0:s.notifications.len {
+        n := s.notifications[i]
+        out.push(Notification{pid: n.pid, channel: n.channel + "", payload: n.payload + ""})
+    }
+    s.notifications = []Notification{}
+    put_st(&c, s)
+    << out
+}
+
+pub fn (c PgConn) wait_notification() Notification {
+    $s := take_st(&c)
+    if s.notifications.len > 0 {
+        first := s.notifications[0]
+        res := Notification{pid: first.pid, channel: first.channel + "", payload: first.payload + ""}
+        $rest := []Notification{}
+        for i in 1:s.notifications.len {
+            n := s.notifications[i]
+            rest.push(Notification{pid: n.pid, channel: n.channel + "", payload: n.payload + ""})
+        }
+        s.notifications = rest
+        put_st(&c, s)
+        << res
+    }
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    while true {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            s.closed = 1
+            put_st(&c, s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 65 {
+            n := parse_notification(&p.body)
+            put_st(&c, s)
+            << n
+        }
+        if p.typ == 69 {
+            msg := error_text(p.body)
+            put_st(&c, s)
+            >> errors.new(msg)
+        }
+    }
+    put_st(&c, s)
+    >> errors.new("postgres: notification wait ended unexpectedly")
+}

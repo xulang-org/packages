@@ -40,26 +40,109 @@ pub fn (p &MeiliPool) dup() MeiliPool {
     << MeiliPool{client: c, state: p.state, max_idle: p.max_idle}
 }
 
+fn sp_close_fd(fd int) {
+    if fd >= 0 { net.conn_close(fd) >>> (_) { << } }
+}
+
+fn sp_idle_has(idle &[]int, fd int) bool {
+    for i in 0:idle.len {
+        if idle[i] == fd { << true }
+    }
+    << false
+}
+
+fn sp_take(state chan pool.State) int {
+    $st := <-state
+    if st.closed != 0 {
+        state <- st
+        << -2
+    }
+    if st.idle.len == 0 {
+        state <- st
+        << -1
+    }
+    fd := st.idle[st.idle.len - 1]
+    $kept := []int{}
+    for i in 0:(st.idle.len - 1) {
+        kept.push(st.idle[i])
+    }
+    st.idle = kept
+    st.borrowed[fd] = true
+    state <- st
+    << fd
+}
+
+fn sp_adopt(state chan pool.State, fd int) bool {
+    if fd < 0 { << false }
+    $st := <-state
+    if st.closed != 0 {
+        state <- st
+        sp_close_fd(fd)
+        << false
+    }
+    st.borrowed[fd] = true
+    state <- st
+    << true
+}
+
+fn sp_release(state chan pool.State, max_idle int, fd int, reusable bool) {
+    if fd < 0 { << }
+    $st := <-state
+    found := st.borrowed.get_or(fd, false)
+    $to_close := -1
+    if found {
+        b := $&st.borrowed
+        b.delete(fd)
+        if st.closed == 0 && reusable && st.idle.len < max_idle {
+            st.idle.push(fd)
+        } else {
+            to_close = fd
+        }
+    } else if !sp_idle_has(&st.idle, fd) {
+        to_close = fd
+    }
+    state <- st
+    if to_close >= 0 {
+        sp_close_fd(to_close)
+    }
+}
+
+fn sp_close(state chan pool.State) {
+    $st := <-state
+    if st.closed != 0 {
+        state <- st
+        <<
+    }
+    st.closed = 1
+    $idle_to_close := []int{}
+    for i in 0:st.idle.len {
+        idle_to_close.push(st.idle[i])
+    }
+    st.idle = []int{}
+    state <- st
+    for i in 0:idle_to_close.len {
+        sp_close_fd(idle_to_close[i])
+    }
+}
+
 pub fn (p &MeiliPool) get_conn() int {
     if p.client.secure { << -1 }
-    sockets := pool.SocketPool{state: p.state, max_idle: p.max_idle}
-    cached := sockets.take()
+    cached := sp_take(p.state)
     if cached == -2 { << -1 }
     if cached >= 0 { << cached }
     fd := p.client.connect() >>> (err) { << -1 }
-    if !sockets.adopt(fd) { << -1 }
+    if !sp_adopt(p.state, fd) { << -1 }
     << fd
 }
 
 pub fn (p &MeiliPool) put_conn(fd int) {
-    sockets := pool.SocketPool{state: p.state, max_idle: p.max_idle}
-    sockets.release(fd, true)
+    if p.client.secure { << }
+    sp_release(p.state, p.max_idle, fd, true)
 }
 
 pub fn (p &MeiliPool) discard_conn(fd int) {
     if p.client.secure { << }
-    sockets := pool.SocketPool{state: p.state, max_idle: p.max_idle}
-    sockets.release(fd, false)
+    sp_release(p.state, p.max_idle, fd, false)
 }
 
 pub fn (p &MeiliPool) health() bool {
@@ -82,8 +165,7 @@ pub fn (p &MeiliPool) health() bool {
 pub fn (p &MeiliPool) create_index(uid string, primary_key string) bool {
     if p.client.secure {
         c := client_copy(p)
-        result := c.create_index(uid, primary_key) >>> (err) { << false }
-        << result
+        << c.create_index(uid, primary_key) >>>
     }
     fd := p.get_conn()
     if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
@@ -99,8 +181,7 @@ pub fn (p &MeiliPool) create_index(uid string, primary_key string) bool {
 pub fn (p &MeiliPool) delete_index(uid string) bool {
     if p.client.secure {
         c := client_copy(p)
-        result := c.delete_index(uid) >>> (err) { << false }
-        << result
+        << c.delete_index(uid) >>>
     }
     fd := p.get_conn()
     if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
@@ -116,8 +197,7 @@ pub fn (p &MeiliPool) delete_index(uid string) bool {
 pub fn (p &MeiliPool) add_documents(uid string, json_docs string) bool {
     if p.client.secure {
         c := client_copy(p)
-        result := c.add_documents(uid, json_docs) >>> (err) { << false }
-        << result
+        << c.add_documents(uid, json_docs) >>>
     }
     fd := p.get_conn()
     if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
@@ -131,6 +211,10 @@ pub fn (p &MeiliPool) add_documents(uid string, json_docs string) bool {
 }
 
 pub fn (p &MeiliPool) search(uid string, query string, limit int) SearchResult {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.search(uid, query, limit) >>>
+    }
     fd := p.get_conn()
     if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
     $reusable := false
@@ -142,7 +226,102 @@ pub fn (p &MeiliPool) search(uid string, query string, limit int) SearchResult {
     << result
 }
 
+pub fn (p &MeiliPool) get_task(task_uid int) TaskInfo {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.get_task(task_uid) >>>
+    }
+    fd := p.get_conn()
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    result := p.client.get_task_at(fd, task_uid, $&reusable) >>> (err) {
+        p.discard_conn(fd)
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << result
+}
+
+pub fn (p &MeiliPool) search_with_options(uid string, opts SearchOptions) RichSearchResult {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.search_with_options(uid, opts) >>>
+    }
+    fd := p.get_conn()
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    result := p.client.search_with_options_at(fd, uid, opts, $&reusable) >>> (err) {
+        p.discard_conn(fd)
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << result
+}
+
+pub fn (p &MeiliPool) update_settings(uid string, settings_json string) int {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.update_settings(uid, settings_json) >>>
+    }
+    fd := p.get_conn()
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    result := p.client.update_settings_at(fd, uid, settings_json, $&reusable) >>> (err) {
+        p.discard_conn(fd)
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << result
+}
+
+pub fn (p &MeiliPool) delete_document(uid string, doc_id string) int {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.delete_document(uid, doc_id) >>>
+    }
+    fd := p.get_conn()
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    result := p.client.delete_document_at(fd, uid, doc_id, $&reusable) >>> (err) {
+        p.discard_conn(fd)
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << result
+}
+
+pub fn (p &MeiliPool) get_document(uid string, doc_id string) string {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.get_document(uid, doc_id) >>>
+    }
+    fd := p.get_conn()
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    result := p.client.get_document_at(fd, uid, doc_id, $&reusable) >>> (err) {
+        p.discard_conn(fd)
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << result
+}
+
+pub fn (p &MeiliPool) multi_search(queries_json string) string {
+    if p.client.secure {
+        c := client_copy(p)
+        << c.multi_search(queries_json) >>>
+    }
+    fd := p.get_conn()
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    result := p.client.multi_search_at(fd, queries_json, $&reusable) >>> (err) {
+        p.discard_conn(fd)
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << result
+}
+
 pub fn (p &MeiliPool) close() {
-    sockets := pool.SocketPool{state: p.state, max_idle: p.max_idle}
-    sockets.close()
+    sp_close(p.state)
 }

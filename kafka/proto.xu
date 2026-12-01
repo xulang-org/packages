@@ -440,3 +440,472 @@ pub fn parse_fetch_response(resp string) []string {
 
     << messages
 }
+
+pub struct RecordHeader {
+    pub key string
+    pub value string
+}
+
+pub struct ProduceRecord {
+    pub key string
+    pub value string
+    pub headers []RecordHeader
+}
+
+pub struct FetchRecord {
+    pub offset int
+    pub timestamp int
+    pub key string
+    pub value string
+    pub headers []RecordHeader
+}
+
+pub struct BrokerInfo {
+    pub node_id int
+    pub host string
+    pub port int
+}
+
+pub struct PartitionMetadata {
+    pub partition_id int
+    pub leader int
+    pub error_code int
+}
+
+pub struct TopicMetadata {
+    pub name string
+    pub error_code int
+    pub partitions []PartitionMetadata
+}
+
+pub struct ClusterMetadata {
+    pub brokers []BrokerInfo
+    pub topics []TopicMetadata
+}
+
+pub struct CoordinatorInfo {
+    pub node_id int
+    pub host string
+    pub port int
+}
+
+struct ProtoStrRes {
+    pub val string
+    pub next int
+}
+
+fn decode_proto_string(s &string, off int) ProtoStrRes {
+    slen := decode_i16(s, off)
+    if slen <= 0 {
+        << ProtoStrRes{val: "", next: off + 2}
+    }
+    end := off + 2 + slen
+    if end > s.len {
+        << ProtoStrRes{val: "", next: s.len}
+    }
+    << ProtoStrRes{val: s[(off + 2):end] + "", next: end}
+}
+
+pub fn build_record_batch_multi(records &[]ProduceRecord) string {
+    $records_blob := ""
+    $rcount := records.len
+    $i := 0
+    while i < rcount {
+        rec := &records[i]
+        $rec_body := encode_i8(0)
+        rec_body = rec_body + encode_zigzag_i64(0)
+        rec_body = rec_body + encode_zigzag_i32(i)
+        if rec.key.len > 0 {
+            rec_body = rec_body + encode_zigzag_i32(rec.key.len) + rec.key
+        } else {
+            rec_body = rec_body + encode_zigzag_i32(-1)
+        }
+        if rec.value.len > 0 {
+            rec_body = rec_body + encode_zigzag_i32(rec.value.len) + rec.value
+        } else {
+            rec_body = rec_body + encode_zigzag_i32(-1)
+        }
+        rec_body = rec_body + encode_zigzag_i32(rec.headers.len)
+        for hi in 0:rec.headers.len {
+            h := &rec.headers[hi]
+            rec_body = rec_body + encode_zigzag_i32(h.key.len) + h.key
+            rec_body = rec_body + encode_zigzag_i32(h.value.len) + h.value
+        }
+        records_blob = records_blob + encode_zigzag_i32(rec_body.len) + rec_body
+        i = i + 1
+    }
+
+    now_ms := time.now_time().unix_nano() / 1000000
+    $last_delta := rcount - 1
+    if last_delta < 0 {
+        last_delta = 0
+    }
+    $batch_payload := encode_i16(0)
+    batch_payload = batch_payload + encode_i32(last_delta)
+    batch_payload = batch_payload + encode_i64(now_ms)
+    batch_payload = batch_payload + encode_i64(now_ms)
+    batch_payload = batch_payload + encode_i64(-1)
+    batch_payload = batch_payload + encode_i16(-1)
+    batch_payload = batch_payload + encode_i32(-1)
+    batch_payload = batch_payload + encode_i32(rcount)
+    batch_payload = batch_payload + records_blob
+
+    crc := kafka_crc32c(batch_payload + "")
+    $batch_after_magic := encode_i32(crc) + batch_payload
+    $batch_header := encode_i32(-1) + encode_i8(2) + batch_after_magic
+    << encode_i64(0) + encode_i32(batch_header.len) + batch_header
+}
+
+pub fn build_produce_batch_request(correlation_id int, client_id string, topic string, partition int, acks int, timeout_ms int, records &[]ProduceRecord) string {
+    record_batch := build_record_batch_multi(records)
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 5000 }
+    $body := encode_null_string()
+    body = body + encode_i16(acks)
+    body = body + encode_i32(tmo)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i32(record_batch.len)
+    body = body + record_batch
+    << build_request(0, 3, correlation_id, client_id, body)
+}
+
+pub fn parse_fetch_records(resp string) []FetchRecord {
+    $out := []FetchRecord{}
+    if resp.len < 12 { << out }
+    $off := 8 // correlation_id (4) + throttle_time_ms (4)
+    num_topics := decode_i32(&resp, off)
+    off = off + 4
+    if num_topics <= 0 { << out }
+    topic_len := decode_i16(&resp, off)
+    off = off + 2
+    if topic_len > 0 { off = off + topic_len }
+    num_parts := decode_i32(&resp, off)
+    off = off + 4
+    if num_parts <= 0 { << out }
+    _ := decode_i32(&resp, off) // partition
+    off = off + 4
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    if err_code != 0 {
+        >> errors.new("kafka: fetch error code " + str(err_code))
+    }
+    off = off + 16 // high_watermark + last_stable_offset
+    aborted_len := decode_i32(&resp, off)
+    off = off + 4
+    if aborted_len > 0 { off = off + (aborted_len * 16) }
+    rec_size := decode_i32(&resp, off)
+    off = off + 4
+    if rec_size <= 0 || off + rec_size > resp.len { << out }
+
+    end_off := off + rec_size
+    while off + 61 <= end_off {
+        base_offset := decode_i64(&resp, off)
+        batch_len := decode_i32(&resp, off + 8)
+        if batch_len <= 0 || off + 12 + batch_len > end_off { <- }
+        first_ts := decode_i64(&resp, off + 27)
+        records_count := decode_i32(&resp, off + 57)
+        $roff := off + 61
+        $r_idx := 0
+        while r_idx < records_count && roff < off + 12 + batch_len {
+            len_res := decode_zigzag(&resp, roff)
+            roff = roff + len_res.bytes_read
+            rec_len := len_res.value
+            if rec_len <= 0 || roff + rec_len > off + 12 + batch_len { <- }
+            rec_end := roff + rec_len
+            roff = roff + 1 // attributes
+            ts_res := decode_zigzag(&resp, roff)
+            roff = roff + ts_res.bytes_read
+            od_res := decode_zigzag(&resp, roff)
+            roff = roff + od_res.bytes_read
+
+            klen_res := decode_zigzag(&resp, roff)
+            roff = roff + klen_res.bytes_read
+            $rec_key := ""
+            if klen_res.value > 0 && roff + klen_res.value <= rec_end {
+                rec_key = resp[roff:(roff + klen_res.value)] + ""
+                roff = roff + klen_res.value
+            }
+
+            vlen_res := decode_zigzag(&resp, roff)
+            roff = roff + vlen_res.bytes_read
+            $rec_val := ""
+            if vlen_res.value > 0 && roff + vlen_res.value <= rec_end {
+                rec_val = resp[roff:(roff + vlen_res.value)] + ""
+                roff = roff + vlen_res.value
+            }
+
+            $hdrs := []RecordHeader{}
+            if roff < rec_end {
+                hlen_res := decode_zigzag(&resp, roff)
+                roff = roff + hlen_res.bytes_read
+                if hlen_res.value > 0 {
+                    for _hi in 0:hlen_res.value {
+                        if roff >= rec_end { <- }
+                        hk_len := decode_zigzag(&resp, roff)
+                        roff = roff + hk_len.bytes_read
+                        $hk := ""
+                        if hk_len.value > 0 && roff + hk_len.value <= rec_end {
+                            hk = resp[roff:(roff + hk_len.value)] + ""
+                            roff = roff + hk_len.value
+                        }
+                        hv_len := decode_zigzag(&resp, roff)
+                        roff = roff + hv_len.bytes_read
+                        $hv := ""
+                        if hv_len.value > 0 && roff + hv_len.value <= rec_end {
+                            hv = resp[roff:(roff + hv_len.value)] + ""
+                            roff = roff + hv_len.value
+                        }
+                        hdrs.push(RecordHeader{key: hk, value: hv})
+                    }
+                }
+            }
+            out.push(FetchRecord{
+                offset: base_offset + od_res.value,
+                timestamp: first_ts + ts_res.value,
+                key: rec_key,
+                value: rec_val,
+                headers: hdrs
+            })
+            roff = rec_end
+            r_idx = r_idx + 1
+        }
+        off = off + 12 + batch_len
+    }
+    << out
+}
+
+pub fn parse_metadata_response(resp string) ClusterMetadata {
+    if resp.len < 12 { >> errors.new("kafka: metadata response too short") }
+    $off := 4 // correlation_id
+    broker_count := decode_i32(&resp, off)
+    off = off + 4
+    $brokers := []BrokerInfo{}
+    for _bi in 0:broker_count {
+        if off + 6 > resp.len { <- }
+        nid := decode_i32(&resp, off)
+        off = off + 4
+        hres := decode_proto_string(&resp, off)
+        off = hres.next
+        port := decode_i32(&resp, off)
+        off = off + 4
+        brokers.push(BrokerInfo{node_id: nid, host: hres.val, port: port})
+    }
+    topic_count := decode_i32(&resp, off)
+    off = off + 4
+    $topics := []TopicMetadata{}
+    for _ti in 0:topic_count {
+        if off + 2 > resp.len { <- }
+        terr := decode_i16(&resp, off)
+        off = off + 2
+        tres := decode_proto_string(&resp, off)
+        off = tres.next
+        pcount := decode_i32(&resp, off)
+        off = off + 4
+        $parts := []PartitionMetadata{}
+        for _pi in 0:pcount {
+            if off + 10 > resp.len { <- }
+            perr := decode_i16(&resp, off)
+            pid := decode_i32(&resp, off + 2)
+            leader := decode_i32(&resp, off + 6)
+            off = off + 10
+            rcnt := decode_i32(&resp, off)
+            off = off + 4
+            if rcnt > 0 { off = off + (rcnt * 4) }
+            icnt := decode_i32(&resp, off)
+            off = off + 4
+            if icnt > 0 { off = off + (icnt * 4) }
+            parts.push(PartitionMetadata{partition_id: pid, leader: leader, error_code: perr})
+        }
+        topics.push(TopicMetadata{name: tres.val, error_code: terr, partitions: parts})
+    }
+    << ClusterMetadata{brokers: brokers, topics: topics}
+}
+
+pub fn build_list_offsets_request(correlation_id int, client_id string, topic string, partition int, timestamp int) string {
+    $body := encode_i32(-1)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i64(timestamp)
+    << build_request(2, 1, correlation_id, client_id, body)
+}
+
+pub fn parse_list_offsets_response(resp string) int {
+    if resp.len < 16 { >> errors.new("kafka: list_offsets response too short") }
+    $off := 4
+    tcnt := decode_i32(&resp, off)
+    off = off + 4
+    if tcnt <= 0 { >> errors.new("kafka: empty list_offsets response") }
+    tres := decode_proto_string(&resp, off)
+    off = tres.next
+    pcnt := decode_i32(&resp, off)
+    off = off + 4
+    if pcnt <= 0 { >> errors.new("kafka: empty partition list_offsets") }
+    off = off + 4 // partition
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    if err_code != 0 { >> errors.new("kafka: list_offsets error " + str(err_code)) }
+    off = off + 8 // timestamp
+    << decode_i64(&resp, off)
+}
+
+pub fn build_find_coordinator_request(correlation_id int, client_id string, group_id string) string {
+    << build_request(10, 0, correlation_id, client_id, encode_string(group_id))
+}
+
+pub fn parse_find_coordinator_response(resp string) CoordinatorInfo {
+    if resp.len < 12 { >> errors.new("kafka: find_coordinator response too short") }
+    $off := 4
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    if err_code != 0 { >> errors.new("kafka: find_coordinator error " + str(err_code)) }
+    nid := decode_i32(&resp, off)
+    off = off + 4
+    hres := decode_proto_string(&resp, off)
+    off = hres.next
+    port := decode_i32(&resp, off)
+    << CoordinatorInfo{node_id: nid, host: hres.val, port: port}
+}
+
+pub fn build_offset_commit_request(correlation_id int, client_id string, group_id string, topic string, partition int, offset int, metadata string) string {
+    $body := encode_string(group_id)
+    body = body + encode_i32(-1)
+    body = body + encode_string("")
+    body = body + encode_i64(-1)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i64(offset)
+    if metadata.len > 0 { body = body + encode_string(metadata) } else { body = body + encode_null_string() }
+    << build_request(8, 2, correlation_id, client_id, body)
+}
+
+pub fn parse_offset_commit_response(resp string) bool {
+    if resp.len < 16 { >> errors.new("kafka: offset_commit response too short") }
+    $off := 4
+    tcnt := decode_i32(&resp, off)
+    off = off + 4
+    if tcnt <= 0 { << false }
+    tres := decode_proto_string(&resp, off)
+    off = tres.next
+    pcnt := decode_i32(&resp, off)
+    off = off + 4
+    if pcnt <= 0 { << false }
+    off = off + 4 // partition
+    err_code := decode_i16(&resp, off)
+    if err_code != 0 { >> errors.new("kafka: offset_commit error " + str(err_code)) }
+    << true
+}
+
+pub fn build_offset_fetch_request(correlation_id int, client_id string, group_id string, topic string, partition int) string {
+    $body := encode_string(group_id)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    << build_request(9, 1, correlation_id, client_id, body)
+}
+
+pub fn parse_offset_fetch_response(resp string) int {
+    if resp.len < 20 { >> errors.new("kafka: offset_fetch response too short") }
+    $off := 4
+    tcnt := decode_i32(&resp, off)
+    off = off + 4
+    if tcnt <= 0 { >> errors.new("kafka: empty offset_fetch response") }
+    tres := decode_proto_string(&resp, off)
+    off = tres.next
+    pcnt := decode_i32(&resp, off)
+    off = off + 4
+    if pcnt <= 0 { >> errors.new("kafka: empty offset_fetch partition") }
+    off = off + 4 // partition
+    offset := decode_i64(&resp, off)
+    off = off + 8
+    mres := decode_proto_string(&resp, off)
+    off = mres.next
+    err_code := decode_i16(&resp, off)
+    if err_code != 0 { >> errors.new("kafka: offset_fetch error " + str(err_code)) }
+    << offset
+}
+
+pub fn build_create_topics_request(correlation_id int, client_id string, topic string, num_partitions int, replication_factor int, timeout_ms int) string {
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 5000 }
+    $body := encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(num_partitions)
+    body = body + encode_i16(replication_factor)
+    body = body + encode_i32(0)
+    body = body + encode_i32(0)
+    body = body + encode_i32(tmo)
+    << build_request(19, 0, correlation_id, client_id, body)
+}
+
+pub fn parse_topic_errors_response(resp string) bool {
+    if resp.len < 8 { >> errors.new("kafka: topic response too short") }
+    $off := 4
+    cnt := decode_i32(&resp, off)
+    off = off + 4
+    for _i in 0:cnt {
+        tres := decode_proto_string(&resp, off)
+        off = tres.next
+        err_code := decode_i16(&resp, off)
+        off = off + 2
+        if err_code != 0 { >> errors.new("kafka: topic op failed for " + tres.val + " code=" + str(err_code)) }
+    }
+    << cnt > 0
+}
+
+pub fn build_delete_topics_request(correlation_id int, client_id string, topics &[]string, timeout_ms int) string {
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 5000 }
+    $body := encode_i32(topics.len)
+    for i in 0:topics.len {
+        body = body + encode_string(topics[i] + "")
+    }
+    body = body + encode_i32(tmo)
+    << build_request(20, 0, correlation_id, client_id, body)
+}
+
+pub fn build_sasl_handshake_request(correlation_id int, client_id string, mechanism string) string {
+    << build_request(17, 1, correlation_id, client_id, encode_string(mechanism))
+}
+
+pub fn parse_sasl_handshake_response(resp string) []string {
+    if resp.len < 10 { >> errors.new("kafka: sasl_handshake response too short") }
+    $off := 4
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    if err_code != 0 { >> errors.new("kafka: sasl_handshake error " + str(err_code)) }
+    mcnt := decode_i32(&resp, off)
+    off = off + 4
+    $mechs := []string{}
+    for _i in 0:mcnt {
+        mres := decode_proto_string(&resp, off)
+        off = mres.next
+        mechs.push(mres.val)
+    }
+    << mechs
+}
+
+pub fn build_sasl_authenticate_request(correlation_id int, client_id string, auth_bytes string) string {
+    << build_request(36, 0, correlation_id, client_id, encode_bytes(auth_bytes))
+}
+
+pub fn parse_sasl_authenticate_response(resp string) string {
+    if resp.len < 8 { >> errors.new("kafka: sasl_authenticate response too short") }
+    $off := 4
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    mres := decode_proto_string(&resp, off)
+    off = mres.next
+    if err_code != 0 { >> errors.new("kafka: sasl_authenticate error " + str(err_code) + ": " + mres.val) }
+    blen := decode_i32(&resp, off)
+    off = off + 4
+    if blen <= 0 || off + blen > resp.len { << "" }
+    << resp[off:(off + blen)] + ""
+}

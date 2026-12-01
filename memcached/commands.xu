@@ -3,6 +3,13 @@
 #errors
 #strings
 
+pub struct Item {
+    pub key string
+    pub value string
+    pub flags int
+    pub cas int
+}
+
 fn split_space_tokens(s &string) []string {
     $tokens := []string{}
     $cur := ""
@@ -108,65 +115,124 @@ pub fn (c $&Client) prepend(key string, val string) bool {
 
 // ---- Retrieval Commands ----
 
-pub fn (c $&Client) get(key string) string {
-    validate_key(&key) >>>
-    wire := "get " + key + "\r\n"
-    c.write_raw(wire) >>>
-    $result := ""
-    $found := false
+fn (c $&Client) read_items_loop() []Item {
+    $items := []Item{}
     while true {
         line := c.read_line() >>>
         check_error_line(&line) >>>
-        if line == "END" {
-            <-
-        }
+        if line == "END" { <- }
         tokens := split_space_tokens(&line)
         if tokens.len >= 4 && tokens[0] == "VALUE" {
             bytes_count := parse_int_or(tokens[3], 0)
-            data := c.read_bytes(bytes_count) >>>
-            _ := c.read_bytes(2) >>> // read trailing \r\n
-            if tokens[1] == key {
-                result = data
-                found = true
+            if bytes_count < 0 || bytes_count > 16777216 {
+                >> errors.new("memcached: invalid value byte length")
             }
+            data := c.read_bytes(bytes_count) >>>
+            tail := c.read_bytes(2) >>>
+            if tail != "\r\n" { >> errors.new("memcached: bad value CRLF") }
+            flags := parse_int_or(tokens[2], 0)
+            $cas_tok := 0
+            if tokens.len >= 5 { cas_tok = parse_int_or(tokens[4], 0) }
+            items.push(Item{key: tokens[1] + "", value: data, flags: flags, cas: cas_tok})
         }
     }
-    if !found {
-        >> errors.new("memcached: key not found: " + key)
+    << items
+}
+
+pub fn (c $&Client) get_item(key string) Item {
+    validate_key(&key) >>>
+    c.write_raw("get " + key + "\r\n") >>>
+    items := c.read_items_loop() >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i] }
     }
-    << result
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&Client) gets(key string) Item {
+    validate_key(&key) >>>
+    c.write_raw("gets " + key + "\r\n") >>>
+    items := c.read_items_loop() >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i] }
+    }
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&Client) gets_multi(keys []string) []Item {
+    if keys.len == 0 { << []Item{} }
+    $cmd := "gets"
+    for k in 0:keys.len {
+        validate_key(&keys[k]) >>>
+        cmd = cmd + " " + keys[k]
+    }
+    c.write_raw(cmd + "\r\n") >>>
+    << c.read_items_loop() >>>
+}
+
+pub fn (c $&Client) get_multi_items(keys []string) []Item {
+    if keys.len == 0 { << []Item{} }
+    $cmd := "get"
+    for k in 0:keys.len {
+        validate_key(&keys[k]) >>>
+        cmd = cmd + " " + keys[k]
+    }
+    c.write_raw(cmd + "\r\n") >>>
+    << c.read_items_loop() >>>
+}
+
+pub fn (c $&Client) get(key string) string {
+    item := c.get_item(key) >>>
+    << item.value
 }
 
 pub fn (c $&Client) get_multi(keys []string) []string {
-    if keys.len == 0 {
-        << []string{}
-    }
-    $cmd := "get"
-    $k := 0
-    while k < keys.len {
-        validate_key(&keys[k]) >>>
-        cmd = cmd + " " + keys[k]
-        k = k + 1
-    }
-    cmd = cmd + "\r\n"
-    c.write_raw(cmd) >>>
-
+    items := c.get_multi_items(keys) >>>
     $results := []string{}
-    while true {
-        line := c.read_line() >>>
-        check_error_line(&line) >>>
-        if line == "END" {
-            <-
-        }
-        tokens := split_space_tokens(&line)
-        if tokens.len >= 4 && tokens[0] == "VALUE" {
-            bytes_count := parse_int_or(tokens[3], 0)
-            data := c.read_bytes(bytes_count) >>>
-            _ := c.read_bytes(2) >>>
-            results.push(data)
-        }
-    }
+    for i in 0:items.len { results.push(items[i].value + "") }
     << results
+}
+
+pub fn (c $&Client) cas(key string, val string, flags int, exptime int, cas_token int) string {
+    validate_key(&key) >>>
+    wire := "cas " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + " " + str(cas_token) + "\r\n" + val + "\r\n"
+    c.write_raw(wire) >>>
+    line := c.read_line() >>>
+    check_error_line(&line) >>>
+    << line
+}
+
+pub fn (c $&Client) gat(exptime int, key string) Item {
+    validate_key(&key) >>>
+    c.write_raw("gat " + str(exptime) + " " + key + "\r\n") >>>
+    items := c.read_items_loop() >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i] }
+    }
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&Client) gats(exptime int, key string) Item {
+    validate_key(&key) >>>
+    c.write_raw("gats " + str(exptime) + " " + key + "\r\n") >>>
+    items := c.read_items_loop() >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i] }
+    }
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&Client) set_noreply(key string, val string, flags int, exptime int) int {
+    validate_key(&key) >>>
+    wire := "set " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + " noreply\r\n" + val + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) delete_noreply(key string) int {
+    validate_key(&key) >>>
+    c.write_raw("delete " + key + " noreply\r\n") >>>
+    << 0
 }
 
 // ---- Deletion & Arithmetic ----

@@ -231,15 +231,15 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     ac := a2a.new_client(a2a_url + "")
     evs := ac.send_task_stream("t-sse-1", "inspect kernels") >>>
     if evs.len != 3 || evs[0].state != "submitted" || evs[1].state != "working" || evs[2].state != "completed" || evs[2].artifacts.len != 1 || evs[2].artifacts[0].text != "worker[t-sse-1]:inspect kernels" {
-        >>> errors.new("bad A2A SSE stream events")
+        >> errors.new("bad A2A SSE stream events")
     }
     skills_txt := agent.discover_a2a_skills_prompt(a2a_url + "") >>>
     if !strings.contains(&skills_txt, "[review] Code Review") {
-        >>> errors.new("bad discover_a2a_skills_prompt: " + skills_txt)
+        >> errors.new("bad discover_a2a_skills_prompt: " + skills_txt)
     }
     del_out := agent.delegate_to_a2a(a2a_url + "", "", "t-del-1", "audit") >>>
     if del_out != "worker[t-del-1]:audit" {
-        >>> errors.new("bad delegate_to_a2a: " + del_out)
+        >> errors.new("bad delegate_to_a2a: " + del_out)
     }
 
     // 2. Agent Swarm / Handoff orchestration
@@ -248,46 +248,46 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     team.add_agent("coder", "Implement the requested coding task.")
     hres := agent.run_handoff_openai(&team, &oc, "gpt-4o-mini", "Build fast parser", 3) >>>
     if hres.final_agent != "coder" || hres.handoffs != 1 || hres.turns != 2 || hres.route_trace.len != 2 || !strings.contains(&hres.content, "fast parser implemented") {
-        >>> errors.new("bad run_handoff_openai")
+        >> errors.new("bad run_handoff_openai")
     }
 
     // 3. Synth data generation, quality filtering, dedup, DPO/RLVR formatting, and JSONL write
     gen_ex := synth.generate_sft_openai(&oc, "gpt-4o-mini", "Xu language", 2, "Be helpful.") >>>
     if gen_ex.len != 2 || gen_ex[0].instruction != "What is Xu?" {
-        >>> errors.new("bad generate_sft_openai")
+        >> errors.new("bad generate_sft_openai")
     }
     dp := synth.generate_dpo_pair_openai(&oc, "strong-model", "weak-model", "Index tuning?") >>>
     if !strings.contains(&dp.chosen, "HNSW") || !strings.contains(&dp.rejected, "Maybe") {
-        >>> errors.new("bad generate_dpo_pair_openai")
+        >> errors.new("bad generate_dpo_pair_openai")
     }
     d_prompts := ["Summarize VLM support"]
     distilled := synth.distill_dataset_openai(&oc, "teacher-model", &d_prompts, "System") >>>
     if distilled.len != 1 || !strings.contains(&distilled[0].output, "distilled:") {
-        >>> errors.new("bad distill_dataset_openai")
+        >> errors.new("bad distill_dataset_openai")
     }
     raw_items := ["xu inference engine", "xu inference engine", "alpha beta gamma"]
     d1 := synth.dedup_exact(&raw_items)
     d2 := synth.dedup_near_jaccard(&["one two three four", "one two three five", "completely different"], 2, 0.4)
     if d1.len != 2 || d2.len != 2 {
-        >>> errors.new("bad synth dedup")
+        >> errors.new("bad synth dedup")
     }
     $ex_list := [gen_ex[0], synth.SftExample{instruction: "What is Xu?", input: "", output: "Xu is a compiled systems and AI language.", system: "Be helpful."}, synth.SftExample{instruction: "Too short", input: "", output: "no", system: ""}, gen_ex[1]]
     $fstats := synth.FilterStats{total_input: 0, kept: 0, dropped_empty: 0, dropped_duplicate: 0}
     filtered := synth.filter_sft_quality(&ex_list, 5, 0.9, $&fstats)
     if filtered.len != 2 || fstats.dropped_empty != 1 || fstats.dropped_duplicate != 1 {
-        >>> errors.new("bad filter_sft_quality")
+        >> errors.new("bad filter_sft_quality")
     }
     sft_jsonl := synth.format_sft_jsonl(&filtered)
     round_sft := synth.parse_sft_jsonl(&sft_jsonl) >>>
     if round_sft.len != 2 || round_sft[0].instruction != "What is Xu?" {
-        >>> errors.new("bad parse_sft_jsonl")
+        >> errors.new("bad parse_sft_jsonl")
     }
     sft_file := work_dir + "/synth_sft.jsonl"
     n_lines := synth.save_jsonl(sft_file + "", &sft_jsonl) >>>
     dpo_txt := synth.format_dpo_jsonl(&[dp])
     rlvr_txt := synth.format_rlvr_jsonl(&[synth.RlvrTask{id: "r1", prompt: "1+1?", expected: "2", verifier: "exact"}])
     if n_lines != 2 || !strings.contains(&dpo_txt, "\"chosen\":") || !strings.contains(&rlvr_txt, "\"verifier\":\"exact\"") {
-        >>> errors.new("bad save/format jsonl")
+        >> errors.new("bad save/format jsonl")
     }
 
     // 4. Gateway circuit breaker, weighted routing, rate limiting, and Prometheus metrics
@@ -299,7 +299,7 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     r1 := gw.chat_with_fallback(&creq) >>>
     r2 := gw.chat_with_fallback(&creq) >>>
     if r1.content != "gw-ok:m-good" || r2.content != "gw-ok:m-good" {
-        >>> errors.new("bad gateway circuit breaker fallback")
+        >> errors.new("bad gateway circuit breaker fallback")
     }
     $gw_w := gateway.new_gateway()
     gw_w.add_weighted_route("w1", openai.new_client(url_join(&mock_base, "/gw_ok"), "k"), "m-a", 1.0, 2.0, 1)
@@ -308,23 +308,23 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     wb := gw_w.chat_weighted(&creq) >>>
     wc := gw_w.chat_weighted(&creq) >>>
     if wa.model != "m-a" || wb.model != "m-b" || wc.model != "m-b" {
-        >>> errors.new("bad chat_weighted distribution: " + wa.model + "," + wb.model + "," + wc.model)
+        >> errors.new("bad chat_weighted distribution: " + wa.model + "," + wb.model + "," + wc.model)
     }
     gw_w.set_rate_limit(1)
     _ := gw_w.chat_weighted(&creq) >>>
     if !hit_rate_limit($&gw_w, &creq) {
-        >>> errors.new("expected gateway rate limit error")
+        >> errors.new("expected gateway rate limit error")
     }
     gw_prom := gw.format_metrics_prometheus()
     if !strings.contains(&gw_prom, "xu_gateway_requests_total 2") || !strings.contains(&gw_prom, "xu_gateway_fallbacks_total 1") {
-        >>> errors.new("bad gateway Prometheus metrics: " + gw_prom)
+        >> errors.new("bad gateway Prometheus metrics: " + gw_prom)
     }
 
     // 5. RAG Contextual Retrieval + Hybrid GraphRAG search
     raw_c := ["pgvector adds HNSW indexes."]
     ctx_c := rag.contextualize_chunks_openai(&oc, "gpt-4o-mini", "Vector DB", "Postgres guide", &raw_c) >>>
     if ctx_c.len != 1 || !strings.contains(&ctx_c[0], "[Context: Explains HNSW graph indexing") {
-        >>> errors.new("bad contextualize_chunks_openai")
+        >> errors.new("bad contextualize_chunks_openai")
     }
     $store := rag.new_store(3)
     _ := store.add_chunk("c1", "doc1", ctx_c[0] + "", "pg.md", "{}", &[1.0, 0.0, 0.0]) >>>
@@ -334,7 +334,7 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     kg.add_triple("HNSW", "improves", "Recall", "bench.md")
     hgr := rag.hybrid_graph_vector_search(&store, &kg, "HNSW", &[1.0, 0.0, 0.0], &["pgvector"], 1, 2)
     if hgr.hits.len != 1 || hgr.graph_triples.len != 2 || !strings.contains(&hgr.formatted_context, "Knowledge Graph Context:") {
-        >>> errors.new("bad hybrid_graph_vector_search")
+        >> errors.new("bad hybrid_graph_vector_search")
     }
 
     // 6. Eval JSON schema check + ECE + regression gate + Markdown/JSON reporting
@@ -342,11 +342,11 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     sc1 := eval.evaluate_json_schema(&"```json\n{\"name\":\"xu\",\"score\":99}\n```", &rules)
     sc2 := eval.evaluate_json_schema(&"{\"name\":123}", &rules)
     if !sc1.valid || !approx(sc1.pass_rate, 1.0, 1e-9) || sc2.valid || sc2.missing_fields.len != 1 || sc2.type_mismatches.len != 1 {
-        >>> errors.new("bad evaluate_json_schema")
+        >> errors.new("bad evaluate_json_schema")
     }
     ece := eval.expected_calibration_error(&[0.9, 0.1], &[true, false], 2)
     if !approx(ece, 0.1, 1e-9) {
-        >>> errors.new("bad expected_calibration_error")
+        >> errors.new("bad expected_calibration_error")
     }
     base_sum := eval.EvalSummary{total: 10, exact_match_avg: 0.80, token_f1_avg: 0.85, rouge_l_avg: 0.82}
     cand_ok := eval.EvalSummary{total: 10, exact_match_avg: 0.81, token_f1_avg: 0.84, rouge_l_avg: 0.83}
@@ -354,12 +354,12 @@ fn run_all(mock_base string, a2a_url string, work_dir string) int {
     g_ok := eval.compare_summaries(&base_sum, &cand_ok, 0.02)
     g_bad := eval.compare_summaries(&base_sum, &cand_bad, 0.02)
     if !g_ok.passed || g_bad.passed || !strings.contains(&g_bad.summary, "FAIL") {
-        >>> errors.new("bad compare_summaries gate")
+        >> errors.new("bad compare_summaries gate")
     }
     md := eval.format_summary_markdown("v1.14", &cand_ok)
     js := eval.format_summary_json("v1.14", &cand_ok)
     if !strings.contains(&md, "exact_match_avg") || !strings.contains(&js, "\"total\":10") {
-        >>> errors.new("bad eval summary format")
+        >> errors.new("bad eval summary format")
     }
 
     println("V114_ECOSYSTEM_OK")

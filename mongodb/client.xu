@@ -10,6 +10,18 @@ pub struct Client {
     pub next_req_id int
 }
 
+pub struct FindResult {
+    pub docs []string
+    pub cursor_id int
+    pub ns string
+}
+
+pub struct UpdateResult {
+    pub matched int
+    pub modified int
+    pub upserted int
+}
+
 fn safe_close(fd int) {
     if fd >= 0 {
         net.conn_close(fd) >>> (e) {
@@ -127,18 +139,152 @@ pub fn (c $&Client) hello() bool {
     << is_bson_ok(doc)
 }
 
-pub fn (c $&Client) insert_one(db_name string, col_name string, doc_bytes string) int {
-    $target_doc := doc_bytes
-    // Check if doc_bytes is already a full document (len >= 5 and decode_i32 == len)
-    if target_doc.len < 5 || decode_i32(&target_doc, 0) != target_doc.len {
-        target_doc = build_doc(target_doc)
+fn ensure_doc(raw string) string {
+    if raw.len == 0 { << build_doc("") }
+    if raw.len >= 5 && decode_i32(&raw, 0) == raw.len {
+        << raw
     }
+    << build_doc(raw)
+}
+
+fn parse_cursor_result(res_doc string, batch_field string) FindResult {
+    cursor := find_bson_document(res_doc + "", "cursor")
+    if cursor.len == 0 {
+        << FindResult{docs: []string{}, cursor_id: 0, ns: ""}
+    }
+    cid := find_bson_int64(cursor + "", "id")
+    ns := find_bson_string(cursor + "", "ns")
+    batch := find_bson_document(cursor + "", batch_field)
+    docs := bson_array_docs(batch)
+    << FindResult{docs: docs, cursor_id: cid, ns: ns}
+}
+
+pub fn (c $&Client) insert_one(db_name string, col_name string, doc_bytes string) int {
+    target_doc := ensure_doc(doc_bytes)
     $elems := bson_string("insert", col_name)
     arr_elem := bson_doc("0", target_doc)
     arr := build_doc(arr_elem)
     elems = elems + bson_array("documents", arr)
     c.run_command(db_name, elems) >>>
     << 0
+}
+
+pub fn (c $&Client) insert_many(db_name string, col_name string, docs []string) int {
+    if docs.len == 0 { << 0 }
+    arr := bson_array_from_docs(&docs)
+    elems := bson_string("insert", col_name) + bson_array("documents", arr)
+    res_doc := c.run_command(db_name, elems) >>>
+    n := find_bson_int32(res_doc, "n")
+    if n <= 0 { << docs.len }
+    << n
+}
+
+pub fn (c $&Client) find(db_name string, col_name string, filter_doc string, limit int, skip int, batch_size int) FindResult {
+    $elems := bson_string("find", col_name)
+    if filter_doc.len > 0 {
+        elems = elems + bson_doc("filter", ensure_doc(filter_doc))
+    }
+    if limit > 0 { elems = elems + bson_int32("limit", limit) }
+    if skip > 0 { elems = elems + bson_int32("skip", skip) }
+    if batch_size > 0 { elems = elems + bson_int32("batchSize", batch_size) }
+    res_doc := c.run_command(db_name, elems) >>>
+    << parse_cursor_result(res_doc, "firstBatch")
+}
+
+pub fn (c $&Client) find_one(db_name string, col_name string, filter_doc string) string {
+    r := c.find(db_name, col_name, filter_doc, 1, 0, 1) >>>
+    if r.docs.len == 0 { << "" }
+    << r.docs[0] + ""
+}
+
+pub fn (c $&Client) get_more(db_name string, col_name string, cursor_id int, batch_size int) FindResult {
+    $elems := bson_int64("getMore", cursor_id) + bson_string("collection", col_name)
+    if batch_size > 0 { elems = elems + bson_int32("batchSize", batch_size) }
+    res_doc := c.run_command(db_name, elems) >>>
+    << parse_cursor_result(res_doc, "nextBatch")
+}
+
+pub fn (c $&Client) find_all(db_name string, col_name string, filter_doc string, batch_size int) []string {
+    $out := []string{}
+    first := c.find(db_name + "", col_name + "", filter_doc, 0, 0, batch_size) >>>
+    for i in 0:first.docs.len { out.push(first.docs[i] + "") }
+    $cid := first.cursor_id
+    $steps := 0
+    while cid != 0 && steps < 10000 {
+        more := c.get_more(db_name + "", col_name + "", cid, batch_size) >>>
+        for i in 0:more.docs.len { out.push(more.docs[i] + "") }
+        cid = more.cursor_id
+        steps += 1
+    }
+    << out
+}
+
+pub fn (c $&Client) kill_cursors(db_name string, col_name string, cursor_id int) int {
+    id_arr := build_doc(bson_int64("0", cursor_id))
+    elems := bson_string("killCursors", col_name) + bson_array("cursors", id_arr)
+    c.run_command(db_name, elems) >>>
+    << 0
+}
+
+fn (c $&Client) update_internal(db_name string, col_name string, filter_doc string, update_doc string, multi bool, upsert bool) UpdateResult {
+    q_doc := ensure_doc(filter_doc)
+    u_doc := ensure_doc(update_doc)
+    $spec := bson_doc("q", q_doc) + bson_doc("u", u_doc) + bson_bool("multi", multi)
+    if upsert { spec = spec + bson_bool("upsert", true) }
+    updates_arr := build_doc(bson_doc("0", build_doc(spec)))
+    elems := bson_string("update", col_name) + bson_array("updates", updates_arr)
+    res_doc := c.run_command(db_name, elems) >>>
+    matched := find_bson_int32(res_doc + "", "n")
+    modified := find_bson_int32(res_doc + "", "nModified")
+    up_arr := find_bson_document(res_doc + "", "upserted")
+    $upserted := 0
+    if up_arr.len > 5 { upserted = bson_array_docs(up_arr).len }
+    << UpdateResult{matched: matched, modified: modified, upserted: upserted}
+}
+
+pub fn (c $&Client) update_one(db_name string, col_name string, filter_doc string, update_doc string, upsert bool) UpdateResult {
+    << c.update_internal(db_name, col_name, filter_doc, update_doc, false, upsert) >>>
+}
+
+pub fn (c $&Client) update_many(db_name string, col_name string, filter_doc string, update_doc string, upsert bool) UpdateResult {
+    << c.update_internal(db_name, col_name, filter_doc, update_doc, true, upsert) >>>
+}
+
+fn (c $&Client) delete_internal(db_name string, col_name string, filter_doc string, limit int) int {
+    q_doc := ensure_doc(filter_doc)
+    spec := build_doc(bson_doc("q", q_doc) + bson_int32("limit", limit))
+    del_arr := build_doc(bson_doc("0", spec))
+    elems := bson_string("delete", col_name) + bson_array("deletes", del_arr)
+    res_doc := c.run_command(db_name, elems) >>>
+    << find_bson_int32(res_doc, "n")
+}
+
+pub fn (c $&Client) delete_one(db_name string, col_name string, filter_doc string) int {
+    << c.delete_internal(db_name, col_name, filter_doc, 1) >>>
+}
+
+pub fn (c $&Client) delete_many(db_name string, col_name string, filter_doc string) int {
+    << c.delete_internal(db_name, col_name, filter_doc, 0) >>>
+}
+
+pub fn (c $&Client) count_documents(db_name string, col_name string, filter_doc string) int {
+    $elems := bson_string("count", col_name)
+    if filter_doc.len > 0 {
+        elems = elems + bson_doc("query", ensure_doc(filter_doc))
+    }
+    res_doc := c.run_command(db_name, elems) >>>
+    << find_bson_int32(res_doc, "n")
+}
+
+pub fn (c $&Client) aggregate(db_name string, col_name string, pipeline []string, batch_size int) FindResult {
+    p_arr := bson_array_from_docs(&pipeline)
+    $cursor_elems := ""
+    if batch_size > 0 { cursor_elems = bson_int32("batchSize", batch_size) }
+    elems := bson_string("aggregate", col_name) +
+        bson_array("pipeline", p_arr) +
+        bson_doc("cursor", build_doc(cursor_elems))
+    res_doc := c.run_command(db_name, elems) >>>
+    << parse_cursor_result(res_doc, "firstBatch")
 }
 
 pub fn (c $&Client) find_first_string(db_name string, col_name string, target_field string) string {

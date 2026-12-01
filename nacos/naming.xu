@@ -2,6 +2,26 @@
 
 #errors
 #strings
+#net/url
+#encoding/json
+
+pub struct Instance {
+    pub ip string
+    pub port int
+    pub weight string
+    pub healthy bool
+    pub enabled bool
+    pub ephemeral bool
+    pub cluster_name string
+    pub metadata_json string
+}
+
+fn nacos_naming_qs_suffix(ns &string, tok &string) string {
+    $s := ""
+    if ns.len > 0 { s = s + "&namespaceId=" + url.query_escape(ns) }
+    if tok.len > 0 { s = s + "&accessToken=" + url.query_escape(tok) }
+    << s
+}
 
 pub fn (c Client) register_instance(service string, ip string, port int, group string) bool {
     $reusable := false
@@ -13,11 +33,11 @@ fn (c Client) register_instance_at(fd int, service string, ip string, port int, 
     if g.len == 0 {
         g = "DEFAULT_GROUP"
     }
-    $path := "/nacos/v1/ns/instance?serviceName=" + service
-    path = path + "&ip=" + ip
+    $path := "/nacos/v1/ns/instance?serviceName=" + url.query_escape(&service)
+    path = path + "&ip=" + url.query_escape(&ip)
     path = path + "&port=" + str(port)
-    path = path + "&groupName=" + g
-    path = path + "&ephemeral=true"
+    path = path + "&groupName=" + url.query_escape(&g)
+    path = path + "&ephemeral=true" + nacos_naming_qs_suffix(&c.namespace_id, &c.access_token)
     resp := c.request_at(fd, "POST", path, "", reusable) >>> (err) {
         << false
     }
@@ -34,7 +54,7 @@ fn (c Client) get_instances_at(fd int, service string, group string, reusable $&
     if g.len == 0 {
         g = "DEFAULT_GROUP"
     }
-    path := "/nacos/v1/ns/instance/list?serviceName=" + service + "&groupName=" + g
+    path := "/nacos/v1/ns/instance/list?serviceName=" + url.query_escape(&service) + "&groupName=" + url.query_escape(&g) + nacos_naming_qs_suffix(&c.namespace_id, &c.access_token)
     resp := c.request_at(fd, "GET", path, "", reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("nacos: failed to get instances (status " + str(resp.status_code) + ")")
@@ -52,9 +72,108 @@ fn (c Client) deregister_instance_at(fd int, service string, ip string, port int
     if g.len == 0 {
         g = "DEFAULT_GROUP"
     }
-    path := "/nacos/v1/ns/instance?serviceName=" + service + "&ip=" + ip + "&port=" + str(port) + "&groupName=" + g
+    path := "/nacos/v1/ns/instance?serviceName=" + url.query_escape(&service) + "&ip=" + url.query_escape(&ip) + "&port=" + str(port) + "&groupName=" + url.query_escape(&g) + nacos_naming_qs_suffix(&c.namespace_id, &c.access_token)
     resp := c.request_at(fd, "DELETE", path, "", reusable) >>> (err) {
         << false
     }
     << resp.status_code == 200
+}
+
+pub fn (c Client) send_beat(service string, ip string, port int, group string, weight string) bool {
+    $reusable := false
+    << c.send_beat_at(-1, service, ip, port, group, weight, $&reusable)
+}
+
+fn (c Client) send_beat_at(fd int, service string, ip string, port int, group string, weight string, reusable $&bool) bool {
+    $g := group
+    if g.len == 0 { g = "DEFAULT_GROUP" }
+    $w := weight
+    if w.len == 0 { w = "1.0" }
+    beat_json := "{\"serviceName\":" + json.quote(&service) + ",\"ip\":" + json.quote(&ip) + ",\"port\":" + str(port) + ",\"weight\":" + w + "}"
+    path := "/nacos/v1/ns/instance/beat?serviceName=" + url.query_escape(&service) + "&groupName=" + url.query_escape(&g) + "&beat=" + url.query_escape(&beat_json) + nacos_naming_qs_suffix(&c.namespace_id, &c.access_token)
+    resp := c.request_at(fd, "PUT", path, "", reusable) >>> (err) { << false }
+    << resp.status_code == 200
+}
+
+fn nacos_json_str(d &json.Doc, obj int, field string) string {
+    n := d.get(obj, field)
+    if n >= 0 && d.is_string(n) { << d.as_string(n) >>> (_) { << "" } }
+    << ""
+}
+
+fn nacos_json_bool(d &json.Doc, obj int, field string, def bool) bool {
+    n := d.get(obj, field)
+    if n >= 0 && d.is_bool(n) { << d.as_bool(n) >>> (_) { << def } }
+    << def
+}
+
+pub fn (c Client) list_instances(service string, group string, healthy_only bool) []Instance {
+    $reusable := false
+    << c.list_instances_at(-1, service, group, healthy_only, $&reusable) >>>
+}
+
+fn (c Client) list_instances_at(fd int, service string, group string, healthy_only bool, reusable $&bool) []Instance {
+    $g := group
+    if g.len == 0 { g = "DEFAULT_GROUP" }
+    $ho := "false"
+    if healthy_only { ho = "true" }
+    path := "/nacos/v1/ns/instance/list?serviceName=" + url.query_escape(&service) + "&groupName=" + url.query_escape(&g) + "&healthyOnly=" + ho + nacos_naming_qs_suffix(&c.namespace_id, &c.access_token)
+    resp := c.request_at(fd, "GET", path, "", reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("nacos: list_instances failed (" + str(resp.status_code) + ")")
+    }
+    $out := []Instance{}
+    d := json.parse(&resp.body)
+    if !d.ok() || !d.is_dict(d.root()) { << out }
+    hn := d.get(d.root(), "hosts")
+    if hn < 0 || !d.is_list(hn) { << out }
+    for i in 0:d.count(hn) {
+        item := d.at(hn, i)
+        if !d.is_dict(item) { -> }
+        $port := 0
+        pn := d.get(item, "port")
+        if pn >= 0 && d.is_number(pn) { port = d.as_int(pn) >>> (_) { << out } }
+        $w := "1.0"
+        wn := d.get(item, "weight")
+        if wn >= 0 && !d.is_null(wn) { w = d.text(wn) }
+        $meta := ""
+        mn := d.get(item, "metadata")
+        if mn >= 0 && !d.is_null(mn) { meta = d.encode(mn) >>> (_) { << out } }
+        out.push(Instance{
+            ip: nacos_json_str(&d, item, "ip"),
+            port: port,
+            weight: w,
+            healthy: nacos_json_bool(&d, item, "healthy", true),
+            enabled: nacos_json_bool(&d, item, "enabled", true),
+            ephemeral: nacos_json_bool(&d, item, "ephemeral", true),
+            cluster_name: nacos_json_str(&d, item, "clusterName"),
+            metadata_json: meta
+        })
+    }
+    << out
+}
+
+pub fn (c Client) select_healthy_instance(service string, group string) Instance {
+    $reusable := false
+    << c.select_healthy_instance_at(-1, service, group, $&reusable) >>>
+}
+
+fn (c Client) select_healthy_instance_at(fd int, service string, group string, reusable $&bool) Instance {
+    svc := strings.clone(&service)
+    list := c.list_instances_at(fd, service, group, true, reusable) >>>
+    for i in 0:list.len {
+        if list[i].healthy && list[i].enabled {
+            << Instance{
+                ip: list[i].ip + "",
+                port: list[i].port,
+                weight: list[i].weight + "",
+                healthy: list[i].healthy,
+                enabled: list[i].enabled,
+                ephemeral: list[i].ephemeral,
+                cluster_name: list[i].cluster_name + "",
+                metadata_json: list[i].metadata_json + ""
+            }
+        }
+    }
+    >> errors.new("nacos: no healthy instances available for " + svc)
 }

@@ -1,0 +1,135 @@
+@"github.com/xulang-org/packages/otel"
+
+#crypto/tls
+#errors
+#net/http
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub struct OtlpExporter {
+    pub endpoint string
+    pub headers []string
+    pub timeout_ns int
+    pub max_retries int
+}
+
+pub fn new_exporter(endpoint string) OtlpExporter {
+    $ep := endpoint + ""
+    if ep.len > 0 && ep[ep.len - 1] == 47 { ep = ep[0:(ep.len - 1)] }
+    << OtlpExporter{
+        endpoint: ep,
+        headers: []string{},
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 2
+    }
+}
+
+fn otel_has_ctl(s &string) bool {
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 10 || b == 13 || b == 0 { << true }
+    }
+    << false
+}
+
+pub fn (e $&OtlpExporter) add_header(name string, value string) {
+    if name.len == 0 || otel_has_ctl(&name) || otel_has_ctl(&value) { << }
+    e.headers.push(name + ": " + value)
+}
+
+pub fn (e $&OtlpExporter) set_timeout_ns(ns int) {
+    if ns > 0 { e.timeout_ns = ns }
+}
+
+pub fn (e $&OtlpExporter) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    e.max_retries = v
+}
+
+fn otel_join_path(base_path string, suffix string) string {
+    if strings.has_suffix(&base_path, suffix + "") { << base_path }
+    if base_path.len == 0 || base_path == "/" { << suffix }
+    if base_path[base_path.len - 1] == 47 {
+        << base_path[0:(base_path.len - 1)] + suffix
+    }
+    << base_path + suffix
+}
+
+fn otel_try_post(ep &transport.Endpoint, raw &string, timeout_ns int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    tcfg := tls.new_config(ep_copy.host + "")
+    << transport.request_raw_timeout(ep_copy, tcfg, *raw + "", "POST", timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn otel_post_json(e &OtlpExporter, suffix string, payload &string) int {
+    $def_port := 80
+    if strings.has_prefix(&e.endpoint, "https://") { def_port = 443 }
+    ep := transport.parse_endpoint(e.endpoint + "", def_port) >>>
+    full_path := otel_join_path(ep.path, suffix)
+    $raw := "POST " + full_path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    raw = raw + "Accept: application/json\r\n"
+    raw = raw + "Content-Type: application/json\r\n"
+    for i in 0:e.headers.len {
+        raw = raw + e.headers[i] + "\r\n"
+    }
+    raw = raw + "Content-Length: " + str(payload.len) + "\r\nConnection: close\r\n\r\n" + *payload
+    $wait := e.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    $max_r := e.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := otel_try_post(&ep, &raw, wait, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp.status_code
+        }
+        retriable := err_msg.len > 0 || resp.status_code == 429 || resp.status_code >= 500
+        if retriable && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 {
+            >> errors.new(err_msg)
+        }
+        >> errors.code(resp.status_code, "otel: OTLP HTTP " + str(resp.status_code))
+    }
+    >> errors.new("otel: export failed")
+}
+
+pub fn (e &OtlpExporter) export_traces(t $&Tracer) int {
+    spans := t.drain_spans()
+    if spans.len == 0 { << 200 }
+    payload := t.encode_traces_json(&spans)
+    << otel_post_json(e, "/v1/traces", &payload) >>>
+}
+
+pub fn (e &OtlpExporter) export_metrics(m $&Meter) int {
+    if m.pending_count() == 0 { << 200 }
+    payload := m.encode_metrics_json()
+    code := otel_post_json(e, "/v1/metrics", &payload) >>>
+    m.clear()
+    << code
+}
+
+pub fn (e &OtlpExporter) export_logs(l $&Logger) int {
+    if l.pending_count() == 0 { << 200 }
+    payload := l.encode_logs_json()
+    code := otel_post_json(e, "/v1/logs", &payload) >>>
+    l.clear()
+    << code
+}

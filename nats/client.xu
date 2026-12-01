@@ -3,6 +3,7 @@
 #net
 #errors
 #strings
+#encoding/json
 
 pub struct Client {
     pub fd int
@@ -126,10 +127,36 @@ fn safe_close(fd int) {
 }
 
 pub fn connect(addr string) Client {
-    << connect_auth(addr, "", "")
+    << connect_options(addr, default_connect_options()) >>>
 }
 
 pub fn connect_auth(addr string, user string, pass string) Client {
+    $opts := default_connect_options()
+    opts.user = user
+    opts.pass = pass
+    << connect_options(addr, opts) >>>
+}
+
+pub fn connect_token(addr string, token string) Client {
+    $opts := default_connect_options()
+    opts.token = token
+    << connect_options(addr, opts) >>>
+}
+
+fn build_nats_connect_cmd(opts &ConnectOptions) string {
+    $cname := opts.name
+    if cname.len == 0 { cname = "xu-nats" }
+    $cmd := "CONNECT {\"verbose\":false,\"pedantic\":false,\"name\":" + json.quote(&cname)
+    if opts.headers { cmd = cmd + ",\"headers\":true" }
+    if opts.no_echo { cmd = cmd + ",\"echo\":false" }
+    if opts.token.len > 0 { cmd = cmd + ",\"auth_token\":" + json.quote(&opts.token) }
+    if opts.user.len > 0 {
+        cmd = cmd + ",\"user\":" + json.quote(&opts.user) + ",\"pass\":" + json.quote(&opts.pass)
+    }
+    << cmd + "}\r\n"
+}
+
+pub fn connect_options(addr string, opts ConnectOptions) Client {
     fd := net.dial(strings.clone(&addr)) >>> (err) {
         >> errors.new("nats: dial failed: " + err.msg())
     }
@@ -140,21 +167,23 @@ pub fn connect_auth(addr string, user string, pass string) Client {
         next_sid: 0,
         server_info: ""
     }
-    // Read initial INFO line from NATS server
-    info_line := c.read_line() >>>
-    c.server_info = info_line
-
-    // Send CONNECT command
-    $connect_cmd := "CONNECT {\"verbose\":false,\"pedantic\":false,\"name\":\"xu-nats\""
-    if user.len > 0 {
-        connect_cmd = connect_cmd + ",\"user\":\"" + user + "\",\"pass\":\"" + pass + "\""
+    info_line := c.read_line() >>> (err) {
+        safe_close(c.fd)
+        >> err
     }
-    connect_cmd = connect_cmd + "}\r\n"
-    c.write_raw(connect_cmd) >>>
-
-    // Ping to verify handshake
-    c.write_raw("PING\r\n") >>>
-    pong_line := c.read_line() >>>
+    c.server_info = info_line
+    c.write_raw(build_nats_connect_cmd(&opts)) >>> (err) {
+        safe_close(c.fd)
+        >> err
+    }
+    c.write_raw("PING\r\n") >>> (err) {
+        safe_close(c.fd)
+        >> err
+    }
+    pong_line := c.read_line() >>> (err) {
+        safe_close(c.fd)
+        >> err
+    }
     if pong_line != "PONG" {
         safe_close(c.fd)
         >> errors.new("nats: unexpected handshake response: " + pong_line)
@@ -163,9 +192,36 @@ pub fn connect_auth(addr string, user string, pass string) Client {
 }
 
 pub fn (c $&Client) ping() bool {
+    c.write_raw("PING\r\n") >>> (err) { << false }
+    while true {
+        line := c.read_line() >>> (err) { << false }
+        if line == "PONG" { << true }
+        if line == "PING" {
+            c.write_raw("PONG\r\n") >>> (err) { << false }
+            ->
+        }
+        if line == "+OK" { -> }
+        if line.len >= 4 && line[0:4] == "-ERR" { << false }
+        << false
+    }
+    << false
+}
+
+pub fn (c $&Client) flush() bool {
     c.write_raw("PING\r\n") >>>
-    line := c.read_line() >>>
-    << line == "PONG"
+    while true {
+        line := c.read_line() >>>
+        if line == "PONG" { << true }
+        if line == "PING" {
+            c.write_raw("PONG\r\n") >>>
+            ->
+        }
+        if line == "+OK" { -> }
+        if line.len >= 4 && line[0:4] == "-ERR" {
+            >> errors.new("nats error: " + line)
+        }
+    }
+    << false
 }
 
 pub fn (c $&Client) publish(subject string, data string) int {
@@ -202,19 +258,85 @@ pub fn (c $&Client) unsubscribe(sub Subscription) int {
     << 0
 }
 
-pub fn (c $&Client) next_msg() Message {
+pub fn (c $&Client) unsubscribe_after(sub Subscription, max_msgs int) int {
+    wire := "UNSUB " + sub.sid + " " + str(max_msgs) + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+fn format_nats_headers_blob(headers &map[string]string) string {
+    $blob := "NATS/1.0\r\n"
+    for k, v in headers {
+        blob = blob + k + ": " + v + "\r\n"
+    }
+    << blob + "\r\n"
+}
+
+struct ParsedNatsHdr {
+    pub status_code string
+    pub status_desc string
+    pub headers map[string]string
+}
+
+fn parse_nats_headers_blob(raw &string) ParsedNatsHdr {
+    $hdrs := map[string]string{}
+    $scode := ""
+    $sdesc := ""
+    lines := strings.split(raw, "\r\n")
+    for idx in 0:lines.len {
+        ln := strings.trim_space(&lines[idx])
+        if ln.len == 0 { -> }
+        if idx == 0 && strings.has_prefix(&ln, "NATS/1.0") {
+            rest := strings.trim_space(&ln[8:ln.len])
+            if rest.len > 0 {
+                sp := strings.index_byte(&rest, 32)
+                if sp >= 0 {
+                    scode = rest[0:sp] + ""
+                    sdesc = strings.trim_space(&rest[(sp + 1):rest.len])
+                } else {
+                    scode = rest
+                }
+            }
+            ->
+        }
+        col := strings.index_byte(&ln, 58)
+        if col > 0 {
+            k := strings.trim_space(&ln[0:col])
+            v := strings.trim_space(&ln[(col + 1):ln.len])
+            hdrs[k] = v
+        }
+    }
+    << ParsedNatsHdr{status_code: scode, status_desc: sdesc, headers: hdrs}
+}
+
+fn clone_nats_headers(m &map[string]string) map[string]string {
+    $out := map[string]string{}
+    for k, v in m {
+        out[k] = v
+    }
+    << out
+}
+
+pub fn (c $&Client) publish_headers(subject string, reply_to string, headers map[string]string, data string) int {
+    hdr_blob := format_nats_headers_blob(&headers)
+    total_len := hdr_blob.len + data.len
+    $wire := "HPUB " + subject + " "
+    if reply_to.len > 0 { wire = wire + reply_to + " " }
+    wire = wire + str(hdr_blob.len) + " " + str(total_len) + "\r\n" + hdr_blob + data + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) next_header_msg() HeaderMessage {
     while true {
         line := c.read_line() >>>
         if line == "PING" {
             c.write_raw("PONG\r\n") >>>
             ->
         }
-        if line == "+OK" || line == "PONG" {
-            ->
-        }
+        if line == "+OK" || line == "PONG" { -> }
         tokens := split_space_tokens(&line)
-        if tokens.len >= 3 && tokens[0] == "MSG" {
-            // MSG <subject> <sid> [reply-to] <#bytes>
+        if tokens.len >= 4 && tokens[0] == "MSG" {
             subj := tokens[1]
             sid := tokens[2]
             $reply_to := ""
@@ -222,18 +344,63 @@ pub fn (c $&Client) next_msg() Message {
             if tokens.len >= 5 {
                 reply_to = tokens[3]
                 bytes_count = parse_int_or(tokens[4], 0)
-            } else if tokens.len >= 4 {
+            } else {
                 bytes_count = parse_int_or(tokens[3], 0)
             }
             body := c.read_bytes(bytes_count) >>>
-            _ := c.read_bytes(2) >>> // read trailing \r\n
-            << new_msg(subj, sid, reply_to, body)
+            _ := c.read_bytes(2) >>>
+            << HeaderMessage{
+                subject: subj,
+                sid: sid,
+                reply_to: reply_to,
+                headers: map[string]string{},
+                status_code: "",
+                status_desc: "",
+                data: body
+            }
+        }
+        if tokens.len >= 5 && tokens[0] == "HMSG" {
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $hdr_len := 0
+            $total_len := 0
+            if tokens.len >= 6 {
+                reply_to = tokens[3]
+                hdr_len = parse_int_or(tokens[4], 0)
+                total_len = parse_int_or(tokens[5], 0)
+            } else {
+                hdr_len = parse_int_or(tokens[3], 0)
+                total_len = parse_int_or(tokens[4], 0)
+            }
+            raw := c.read_bytes(total_len) >>>
+            _ := c.read_bytes(2) >>>
+            $hlen := hdr_len
+            if hlen > raw.len { hlen = raw.len }
+            hdr_part := raw[0:hlen] + ""
+            $payload := ""
+            if hlen < raw.len { payload = raw[hlen:raw.len] + "" }
+            parsed := parse_nats_headers_blob(&hdr_part)
+            << HeaderMessage{
+                subject: subj,
+                sid: sid,
+                reply_to: reply_to,
+                headers: clone_nats_headers(&parsed.headers),
+                status_code: parsed.status_code + "",
+                status_desc: parsed.status_desc + "",
+                data: payload
+            }
         }
         if line.len >= 4 && line[0:4] == "-ERR" {
             >> errors.new("nats error: " + line)
         }
     }
-    << new_msg("", "", "", "")
+    << HeaderMessage{subject: "", sid: "", reply_to: "", headers: map[string]string{}, status_code: "", status_desc: "", data: ""}
+}
+
+pub fn (c $&Client) next_msg() Message {
+    hm := c.next_header_msg() >>>
+    << new_msg(hm.subject, hm.sid, hm.reply_to, hm.data)
 }
 
 pub fn (c $&Client) request(subject string, data string) Message {
@@ -251,6 +418,117 @@ pub fn (c $&Client) request(subject string, data string) Message {
     }
     c.unsubscribe(sub) >>>
     << target_msg
+}
+
+pub fn (c $&Client) request_headers(subject string, headers map[string]string, data string) HeaderMessage {
+    c.next_sid = c.next_sid + 1
+    inbox := "_INBOX." + str(c.fd) + "." + str(c.next_sid)
+    sub := c.subscribe(inbox + "") >>>
+    c.publish_headers(subject, inbox + "", headers, data) >>>
+    $target := HeaderMessage{subject: "", sid: "", reply_to: "", headers: map[string]string{}, status_code: "", status_desc: "", data: ""}
+    while true {
+        hm := c.next_header_msg() >>>
+        if hm.subject == inbox {
+            target = hm
+            <-
+        }
+    }
+    c.unsubscribe(sub) >>>
+    << target
+}
+
+fn check_js_error(raw &string) int {
+    d := json.parse(raw)
+    if !d.ok() || !d.is_dict(d.root()) { << 0 }
+    en := d.get(d.root(), "error")
+    if en >= 0 && d.is_dict(en) {
+        $desc := "jetstream error"
+        dn := d.get(en, "description")
+        if dn >= 0 && d.is_string(dn) { desc = d.as_string(dn) >>> (_) { << 0 } }
+        >> errors.new("nats js: " + desc)
+    }
+    << 0
+}
+
+pub fn (c $&Client) js_publish(subject string, payload string) JetStreamPubAck {
+    msg := c.request(subject, payload) >>>
+    _ := check_js_error(&msg.data) >>>
+    $stream := ""
+    $seq := 0
+    $dup := false
+    d := json.parse(&msg.data)
+    if d.ok() && d.is_dict(d.root()) {
+        sn := d.get(d.root(), "stream")
+        if sn >= 0 && d.is_string(sn) { stream = d.as_string(sn) >>> (_) { << JetStreamPubAck{stream: "", seq: 0, duplicate: false, raw_json: msg.data} } }
+        qn := d.get(d.root(), "seq")
+        if qn >= 0 && d.is_number(qn) { seq = d.as_int(qn) >>> (_) { << JetStreamPubAck{stream: stream, seq: 0, duplicate: false, raw_json: msg.data} } }
+        dn := d.get(d.root(), "duplicate")
+        if dn >= 0 && d.is_bool(dn) { dup = d.as_bool(dn) >>> (_) { << JetStreamPubAck{stream: stream, seq: seq, duplicate: false, raw_json: msg.data} } }
+    }
+    << JetStreamPubAck{stream: stream, seq: seq, duplicate: dup, raw_json: msg.data}
+}
+
+pub fn (c $&Client) js_create_stream(stream_name string, subjects []string) string {
+    $subjs := "["
+    for i in 0:subjects.len {
+        if i > 0 { subjs = subjs + "," }
+        subjs = subjs + json.quote(&subjects[i])
+    }
+    subjs = subjs + "]"
+    body := "{\"name\":" + json.quote(&stream_name) + ",\"subjects\":" + subjs + "}"
+    msg := c.request("\$JS.API.STREAM.CREATE." + stream_name, body) >>>
+    _ := check_js_error(&msg.data) >>>
+    << msg.data
+}
+
+pub fn (c $&Client) js_stream_info(stream_name string) string {
+    msg := c.request("\$JS.API.STREAM.INFO." + stream_name, "") >>>
+    _ := check_js_error(&msg.data) >>>
+    << msg.data
+}
+
+pub fn (c $&Client) js_delete_stream(stream_name string) bool {
+    msg := c.request("\$JS.API.STREAM.DELETE." + stream_name, "") >>>
+    _ := check_js_error(&msg.data) >>>
+    << true
+}
+
+pub fn (c $&Client) js_create_consumer(stream_name string, durable_name string, filter_subject string) string {
+    $cfg := "\"durable_name\":" + json.quote(&durable_name) + ",\"ack_policy\":\"explicit\""
+    if filter_subject.len > 0 {
+        cfg = cfg + ",\"filter_subject\":" + json.quote(&filter_subject)
+    }
+    body := "{\"stream_name\":" + json.quote(&stream_name) + ",\"config\":{" + cfg + "}}"
+    msg := c.request("\$JS.API.CONSUMER.DURABLE.CREATE." + stream_name + "." + durable_name, body) >>>
+    _ := check_js_error(&msg.data) >>>
+    << msg.data
+}
+
+pub fn (c $&Client) js_fetch_next(stream_name string, consumer_name string, batch int) []HeaderMessage {
+    $want := batch
+    if want <= 0 { want = 1 }
+    c.next_sid = c.next_sid + 1
+    inbox := "_INBOX." + str(c.fd) + "." + str(c.next_sid)
+    sub := c.subscribe(inbox + "") >>>
+    subj := "\$JS.API.CONSUMER.MSG.NEXT." + stream_name + "." + consumer_name
+    c.publish_request(subj, inbox + "", "{\"batch\":" + str(want) + ",\"no_wait\":true}") >>>
+    $out := []HeaderMessage{}
+    for _i in 0:want {
+        hm := c.next_header_msg() >>>
+        if hm.subject != inbox { -> }
+        if hm.status_code == "404" || hm.status_code == "408" { <- }
+        out.push(hm)
+    }
+    c.unsubscribe(sub) >>>
+    << out
+}
+
+pub fn (c $&Client) js_ack(reply_to string) int {
+    << c.publish(reply_to, "+ACK") >>>
+}
+
+pub fn (c $&Client) js_nak(reply_to string) int {
+    << c.publish(reply_to, "-NAK") >>>
 }
 
 pub fn (c $&Client) close() int {

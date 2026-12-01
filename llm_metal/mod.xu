@@ -144,6 +144,8 @@ pub fn new_kv_cache(m &MetalModel, max_seq_req int) MetalKVCache {
     if ms <= 0 { ms = m.cfg.max_seq_len }
     if ms <= 0 { ms = 512 }
     dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
     kv_dim := m.cfg.kv_dim
     hid := m.cfg.hidden_dim
     voc := m.cfg.vocab_size
@@ -152,15 +154,15 @@ pub fn new_kv_cache(m &MetalModel, max_seq_req int) MetalKVCache {
         x: m.dev.matrix_f32(1, dim) >>>,
         x_next: m.dev.matrix_f32(1, dim) >>>,
         norm1: m.dev.matrix_f32(1, dim) >>>,
-        q_raw: m.dev.matrix_f32(1, dim) >>>,
+        q_raw: m.dev.matrix_f32(1, q_dim) >>>,
         k_raw: m.dev.matrix_f32(1, kv_dim) >>>,
-        q_tmp: m.dev.matrix_f32(1, dim) >>>,
+        q_tmp: m.dev.matrix_f32(1, q_dim) >>>,
         k_tmp: m.dev.matrix_f32(1, kv_dim) >>>,
-        q: m.dev.matrix_f32(1, dim) >>>,
+        q: m.dev.matrix_f32(1, q_dim) >>>,
         k: m.dev.matrix_f32(1, kv_dim) >>>,
         v_tmp: m.dev.matrix_f32(1, kv_dim) >>>,
         v: m.dev.matrix_f32(1, kv_dim) >>>,
-        att: m.dev.matrix_f32(1, dim) >>>,
+        att: m.dev.matrix_f32(1, q_dim) >>>,
         oproj: m.dev.matrix_f32(1, dim) >>>,
         norm2: m.dev.matrix_f32(1, dim) >>>,
         gate: m.dev.matrix_f32(1, hid) >>>,
@@ -228,6 +230,56 @@ fn encode_rope(b $&metal.Batch, dst $&metal.F32Matrix, src &metal.F32Matrix, pos
     << b.rope_f32(dst, src, pos, m.cfg.head_dim, m.cfg.rope_theta) >>>
 }
 
+fn encode_attn_qkv_rope(b $&metal.Batch, m &MetalModel, lw &MetalLayerWeights,
+                         norm1 &metal.F32Matrix, q_raw $&metal.F32Matrix, q_tmp $&metal.F32Matrix, q $&metal.F32Matrix,
+                         k_raw $&metal.F32Matrix, k_tmp $&metal.F32Matrix, k $&metal.F32Matrix,
+                         v_tmp $&metal.F32Matrix, v $&metal.F32Matrix, pos int) int {
+    bv_i := lw.bv_idx
+    bq_i := lw.bq_idx
+    qn_i := lw.q_norm_idx
+    bk_i := lw.bk_idx
+    kn_i := lw.k_norm_idx
+    _ := batch_linear(b, q_raw, norm1, &lw.wq, m) >>>
+    _ := batch_linear(b, k_raw, norm1, &lw.wk, m) >>>
+    if bv_i >= 0 {
+        _ := batch_linear(b, v_tmp, norm1, &lw.wv, m) >>>
+        _ := b.add_f32(v, v_tmp, &m.f32_mats[bv_i]) >>>
+    } else {
+        _ := batch_linear(b, v, norm1, &lw.wv, m) >>>
+    }
+
+    if bq_i >= 0 {
+        _ := b.add_f32(q_tmp, q_raw, &m.f32_mats[bq_i]) >>>
+        if qn_i >= 0 {
+            _ := b.qk_norm_f32(q_raw, q_tmp, &m.f32_mats[qn_i], m.cfg.n_heads, m.cfg.eps) >>>
+            _ := encode_rope(b, q, q_raw, pos, m) >>>
+        } else {
+            _ := encode_rope(b, q, q_tmp, pos, m) >>>
+        }
+    } else if qn_i >= 0 {
+        _ := b.qk_norm_f32(q_tmp, q_raw, &m.f32_mats[qn_i], m.cfg.n_heads, m.cfg.eps) >>>
+        _ := encode_rope(b, q, q_tmp, pos, m) >>>
+    } else {
+        _ := encode_rope(b, q, q_raw, pos, m) >>>
+    }
+
+    if bk_i >= 0 {
+        _ := b.add_f32(k_tmp, k_raw, &m.f32_mats[bk_i]) >>>
+        if kn_i >= 0 {
+            _ := b.qk_norm_f32(k_raw, k_tmp, &m.f32_mats[kn_i], m.cfg.n_kv_heads, m.cfg.eps) >>>
+            _ := encode_rope(b, k, k_raw, pos, m) >>>
+        } else {
+            _ := encode_rope(b, k, k_tmp, pos, m) >>>
+        }
+    } else if kn_i >= 0 {
+        _ := b.qk_norm_f32(k_tmp, k_raw, &m.f32_mats[kn_i], m.cfg.n_kv_heads, m.cfg.eps) >>>
+        _ := encode_rope(b, k, k_tmp, pos, m) >>>
+    } else {
+        _ := encode_rope(b, k, k_raw, pos, m) >>>
+    }
+    << 0
+}
+
 fn encode_decode_layers(b $&metal.Batch, m &MetalModel, kv $&MetalKVCache, token int) int {
     if kv.pos >= kv.max_seq { >> errors.new("llm_metal: KV cache full") }
     ids := [token]
@@ -236,51 +288,9 @@ fn encode_decode_layers(b $&metal.Batch, m &MetalModel, kv $&MetalKVCache, token
     for l in 0:m.cfg.n_layers {
         lw := &m.layers[l]
         an_i := lw.attn_norm_idx
-        bv_i := lw.bv_idx
-        bq_i := lw.bq_idx
-        qn_i := lw.q_norm_idx
-        bk_i := lw.bk_idx
-        kn_i := lw.k_norm_idx
         fn_i := lw.ffn_norm_idx
         _ := b.rmsnorm_f32($&kv.norm1, &kv.x, &m.f32_mats[an_i], m.cfg.eps) >>>
-        _ := batch_linear(b, $&kv.q_raw, &kv.norm1, &lw.wq, m) >>>
-        _ := batch_linear(b, $&kv.k_raw, &kv.norm1, &lw.wk, m) >>>
-        if bv_i >= 0 {
-            _ := batch_linear(b, $&kv.v_tmp, &kv.norm1, &lw.wv, m) >>>
-            _ := b.add_f32($&kv.v, &kv.v_tmp, &m.f32_mats[bv_i]) >>>
-        } else {
-            _ := batch_linear(b, $&kv.v, &kv.norm1, &lw.wv, m) >>>
-        }
-
-        if bq_i >= 0 {
-            _ := b.add_f32($&kv.q_tmp, &kv.q_raw, &m.f32_mats[bq_i]) >>>
-            if qn_i >= 0 {
-                _ := b.qk_norm_f32($&kv.q_raw, &kv.q_tmp, &m.f32_mats[qn_i], m.cfg.n_heads, m.cfg.eps) >>>
-                _ := encode_rope(b, $&kv.q, &kv.q_raw, kv.pos, m) >>>
-            } else {
-                _ := encode_rope(b, $&kv.q, &kv.q_tmp, kv.pos, m) >>>
-            }
-        } else if qn_i >= 0 {
-            _ := b.qk_norm_f32($&kv.q_tmp, &kv.q_raw, &m.f32_mats[qn_i], m.cfg.n_heads, m.cfg.eps) >>>
-            _ := encode_rope(b, $&kv.q, &kv.q_tmp, kv.pos, m) >>>
-        } else {
-            _ := encode_rope(b, $&kv.q, &kv.q_raw, kv.pos, m) >>>
-        }
-
-        if bk_i >= 0 {
-            _ := b.add_f32($&kv.k_tmp, &kv.k_raw, &m.f32_mats[bk_i]) >>>
-            if kn_i >= 0 {
-                _ := b.qk_norm_f32($&kv.k_raw, &kv.k_tmp, &m.f32_mats[kn_i], m.cfg.n_kv_heads, m.cfg.eps) >>>
-                _ := encode_rope(b, $&kv.k, &kv.k_raw, kv.pos, m) >>>
-            } else {
-                _ := encode_rope(b, $&kv.k, &kv.k_tmp, kv.pos, m) >>>
-            }
-        } else if kn_i >= 0 {
-            _ := b.qk_norm_f32($&kv.k_tmp, &kv.k_raw, &m.f32_mats[kn_i], m.cfg.n_kv_heads, m.cfg.eps) >>>
-            _ := encode_rope(b, $&kv.k, &kv.k_tmp, kv.pos, m) >>>
-        } else {
-            _ := encode_rope(b, $&kv.k, &kv.k_raw, kv.pos, m) >>>
-        }
+        _ := encode_attn_qkv_rope(b, m, lw, &kv.norm1, $&kv.q_raw, $&kv.q_tmp, $&kv.q, $&kv.k_raw, $&kv.k_tmp, $&kv.k, $&kv.v_tmp, $&kv.v, kv.pos) >>>
 
         _ := b.kv_cache_append_f16($&kv.k_caches[l], &kv.k, kv.pos) >>>
         _ := b.kv_cache_append_f16($&kv.v_caches[l], &kv.v, kv.pos) >>>
@@ -356,6 +366,8 @@ pub fn prefill_tokens(m &MetalModel, kv $&MetalKVCache, tokens &[]int) int {
     }
     p := tokens.len
     dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
     kv_dim := m.cfg.kv_dim
     hid := m.cfg.hidden_dim
     voc := m.cfg.vocab_size
@@ -364,14 +376,14 @@ pub fn prefill_tokens(m &MetalModel, kv $&MetalKVCache, tokens &[]int) int {
     $px := m.dev.matrix_f32(p, dim) >>>
     $pxn := m.dev.matrix_f32(p, dim) >>>
     $pn1 := m.dev.matrix_f32(p, dim) >>>
-    $pqr := m.dev.matrix_f32(p, dim) >>>
+    $pqr := m.dev.matrix_f32(p, q_dim) >>>
     $pkr := m.dev.matrix_f32(p, kv_dim) >>>
-    $pq := m.dev.matrix_f32(p, dim) >>>
+    $pq := m.dev.matrix_f32(p, q_dim) >>>
     $pk := m.dev.matrix_f32(p, kv_dim) >>>
     $pv := m.dev.matrix_f32(p, kv_dim) >>>
     $pk16 := m.dev.matrix_f16(p, kv_dim) >>>
     $pv16 := m.dev.matrix_f16(p, kv_dim) >>>
-    $patt := m.dev.matrix_f32(p, dim) >>>
+    $patt := m.dev.matrix_f32(p, q_dim) >>>
     $pop := m.dev.matrix_f32(p, dim) >>>
     $pn2 := m.dev.matrix_f32(p, dim) >>>
     $pg := m.dev.matrix_f32(p, hid) >>>
@@ -501,6 +513,8 @@ pub fn new_paged_kv_cache(m &MetalModel, max_seq_req int, block_size_req int) Me
     if bs <= 0 { bs = 16 }
     max_blocks := (ms + bs - 1) / bs
     dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
     kv_dim := m.cfg.kv_dim
     hid := m.cfg.hidden_dim
     voc := m.cfg.vocab_size
@@ -522,15 +536,15 @@ pub fn new_paged_kv_cache(m &MetalModel, max_seq_req int, block_size_req int) Me
         x: m.dev.matrix_f32(1, dim) >>>,
         x_next: m.dev.matrix_f32(1, dim) >>>,
         norm1: m.dev.matrix_f32(1, dim) >>>,
-        q_raw: m.dev.matrix_f32(1, dim) >>>,
+        q_raw: m.dev.matrix_f32(1, q_dim) >>>,
         k_raw: m.dev.matrix_f32(1, kv_dim) >>>,
-        q_tmp: m.dev.matrix_f32(1, dim) >>>,
+        q_tmp: m.dev.matrix_f32(1, q_dim) >>>,
         k_tmp: m.dev.matrix_f32(1, kv_dim) >>>,
-        q: m.dev.matrix_f32(1, dim) >>>,
+        q: m.dev.matrix_f32(1, q_dim) >>>,
         k: m.dev.matrix_f32(1, kv_dim) >>>,
         v_tmp: m.dev.matrix_f32(1, kv_dim) >>>,
         v: m.dev.matrix_f32(1, kv_dim) >>>,
-        att: m.dev.matrix_f32(1, dim) >>>,
+        att: m.dev.matrix_f32(1, q_dim) >>>,
         oproj: m.dev.matrix_f32(1, dim) >>>,
         norm2: m.dev.matrix_f32(1, dim) >>>,
         gate: m.dev.matrix_f32(1, hid) >>>,
@@ -597,11 +611,7 @@ pub fn forward_token_paged_argmax(m &MetalModel, kv $&MetalPagedKVCache, token i
         an_i := lw.attn_norm_idx
         fn_i := lw.ffn_norm_idx
         _ := b.rmsnorm_f32($&kv.norm1, &kv.x, &m.f32_mats[an_i], m.cfg.eps) >>>
-        _ := batch_linear($&b, $&kv.q_raw, &kv.norm1, &lw.wq, m) >>>
-        _ := batch_linear($&b, $&kv.k_raw, &kv.norm1, &lw.wk, m) >>>
-        _ := batch_linear($&b, $&kv.v, &kv.norm1, &lw.wv, m) >>>
-        _ := encode_rope($&b, $&kv.q, &kv.q_raw, kv.pos, m) >>>
-        _ := encode_rope($&b, $&kv.k, &kv.k_raw, kv.pos, m) >>>
+        _ := encode_attn_qkv_rope($&b, m, lw, &kv.norm1, $&kv.q_raw, $&kv.q_tmp, $&kv.q, $&kv.k_raw, $&kv.k_tmp, $&kv.k, $&kv.v_tmp, $&kv.v, kv.pos) >>>
         _ := b.paged_kv_cache_append_f16($&kv.k_pages[l], &kv.k, &kv.block_table, kv.pos, kv.block_size) >>>
         _ := b.paged_kv_cache_append_f16($&kv.v_pages[l], &kv.v, &kv.block_table, kv.pos, kv.block_size) >>>
         _ := b.paged_attention_decode_f16($&kv.att, &kv.q, &kv.k_pages[l], &kv.v_pages[l], &kv.block_table, kv.pos + 1, kv.block_size, m.cfg.n_heads, m.cfg.n_kv_heads, scale) >>>
@@ -747,6 +757,8 @@ pub fn train_lora_step(m &MetalModel, lora $&MetalLoRA, input_ids &[]int, target
     t := input_ids.len
     if t <= 0 || target_ids.len != t { >> errors.new("llm_metal.lora: input/target length mismatch") }
     dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
     kv_dim := m.cfg.kv_dim
     hid := m.cfg.hidden_dim
     voc := m.cfg.vocab_size
@@ -756,14 +768,14 @@ pub fn train_lora_step(m &MetalModel, lora $&MetalLoRA, input_ids &[]int, target
     $px := m.dev.matrix_f32(t, dim) >>>
     $pxn := m.dev.matrix_f32(t, dim) >>>
     $pn1 := m.dev.matrix_f32(t, dim) >>>
-    $pqr := m.dev.matrix_f32(t, dim) >>>
+    $pqr := m.dev.matrix_f32(t, q_dim) >>>
     $pkr := m.dev.matrix_f32(t, kv_dim) >>>
-    $pq := m.dev.matrix_f32(t, dim) >>>
+    $pq := m.dev.matrix_f32(t, q_dim) >>>
     $pk := m.dev.matrix_f32(t, kv_dim) >>>
     $pv := m.dev.matrix_f32(t, kv_dim) >>>
     $pk16 := m.dev.matrix_f16(t, kv_dim) >>>
     $pv16 := m.dev.matrix_f16(t, kv_dim) >>>
-    $patt := m.dev.matrix_f32(t, dim) >>>
+    $patt := m.dev.matrix_f32(t, q_dim) >>>
     $pop := m.dev.matrix_f32(t, dim) >>>
     $pn2 := m.dev.matrix_f32(t, dim) >>>
     $pg := m.dev.matrix_f32(t, hid) >>>
@@ -862,4 +874,212 @@ pub fn train_lora_step(m &MetalModel, lora $&MetalLoRA, input_ids &[]int, target
     mqclose_f32($&da_raw)
     mqclose_f32($&da)
     << lsum / f64(t)
+}
+
+pub struct SampleConfig {
+    pub temperature f64
+    pub top_k int
+    pub top_p f64
+    pub repeat_penalty f64
+    pub seed int
+}
+
+pub fn default_sample_config() SampleConfig {
+    << SampleConfig{temperature: 0.7, top_k: 40, top_p: 0.9, repeat_penalty: 1.1, seed: 42}
+}
+
+fn sample_uniform01(seed int, step int) f64 {
+    $x := (seed ^ (step * 1103515245 + 12345)) & 2147483647
+    x = ((x * 1103515245 + 12345) >> 1) & 2147483647
+    x = ((x * 1664525 + 1013904223) >> 1) & 2147483647
+    << f64(x % 1000003) / 1000003.0
+}
+
+pub fn sample_logits(logits &[]f32, recent &[]int, cfg &SampleConfig, step int) int {
+    n := logits.len
+    if n <= 0 { << 0 }
+    $scores := []f64{}
+    scores.reserve(n)
+    for i in 0:n { scores.push(f64(logits[i])) }
+    if cfg.repeat_penalty > 0.0 && cfg.repeat_penalty != 1.0 && recent.len > 0 {
+        rp := cfg.repeat_penalty
+        for i in 0:recent.len {
+            tid := recent[i]
+            if tid >= 0 && tid < n {
+                v := scores[tid]
+                if v > 0.0 { scores[tid] = v / rp } else { scores[tid] = v * rp }
+            }
+        }
+    }
+    if cfg.temperature <= 0.0 {
+        $best_i := 0
+        $best_v := scores[0]
+        for i in 1:n {
+            if scores[i] > best_v {
+                best_v = scores[i]
+                best_i = i
+            }
+        }
+        << best_i
+    }
+    $k := cfg.top_k
+    if k <= 0 || k > n { k = n }
+    // Select top-k candidates (O(n) for small k or all candidates sorted)
+    $cand_idx := []int{}
+    $cand_val := []f64{}
+    if k < n && k <= 64 {
+        $used := []bool{}
+        used.reserve(n)
+        for _ in 0:n { used.push(false) }
+        for _ in 0:k {
+            $bi := -1
+            $bv := -1.0e30
+            for j in 0:n {
+                if !used[j] && (bi < 0 || scores[j] > bv) {
+                    bi = j
+                    bv = scores[j]
+                }
+            }
+            if bi < 0 { <- }
+            used[bi] = true
+            cand_idx.push(bi)
+            cand_val.push(bv)
+        }
+    } else {
+        for i in 0:n {
+            cand_idx.push(i)
+            cand_val.push(scores[i])
+        }
+        // In-place bottom-up heapsort ascending, then reverse top-k if needed
+        m_len := cand_idx.len
+        $start := (m_len / 2) - 1
+        while start >= 0 {
+            $root := start
+            while root * 2 + 1 < m_len {
+                $child := root * 2 + 1
+                if child + 1 < m_len && cand_val[child] > cand_val[child + 1] {
+                    child = child + 1
+                }
+                if cand_val[root] > cand_val[child] {
+                    tv := cand_val[root]
+                    cand_val[root] = cand_val[child]
+                    cand_val[child] = tv
+                    ti := cand_idx[root]
+                    cand_idx[root] = cand_idx[child]
+                    cand_idx[child] = ti
+                    root = child
+                } else { <- }
+            }
+            start -= 1
+        }
+        $end := m_len - 1
+        while end > 0 {
+            tv := cand_val[0]
+            cand_val[0] = cand_val[end]
+            cand_val[end] = tv
+            ti := cand_idx[0]
+            cand_idx[0] = cand_idx[end]
+            cand_idx[end] = ti
+            end -= 1
+            $root := 0
+            while root * 2 + 1 <= end {
+                $child := root * 2 + 1
+                if child + 1 <= end && cand_val[child] > cand_val[child + 1] {
+                    child = child + 1
+                }
+                if cand_val[root] > cand_val[child] {
+                    tv2 := cand_val[root]
+                    cand_val[root] = cand_val[child]
+                    cand_val[child] = tv2
+                    ti2 := cand_idx[root]
+                    cand_idx[root] = cand_idx[child]
+                    cand_idx[child] = ti2
+                    root = child
+                } else { <- }
+            }
+        }
+        if k < cand_idx.len {
+            $tidx := []int{}
+            $tval := []f64{}
+            for j in 0:k {
+                tidx.push(cand_idx[j])
+                tval.push(cand_val[j])
+            }
+            cand_idx = ~tidx
+            cand_val = ~tval
+        }
+    }
+
+    inv_t := 1.0 / cfg.temperature
+    max_s := cand_val[0]
+    $probs := []f64{}
+    $psum := 0.0
+    for i in 0:cand_val.len {
+        w := math.exp((cand_val[i] - max_s) * inv_t)
+        probs.push(w)
+        psum += w
+    }
+    if psum <= 0.0 { << cand_idx[0] }
+    for i in 0:probs.len { probs[i] = probs[i] / psum }
+
+    $keep := probs.len
+    if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
+        $cum := 0.0
+        for i in 0:probs.len {
+            cum += probs[i]
+            if cum >= cfg.top_p {
+                keep = i + 1
+                <-
+            }
+        }
+    }
+    $sub_sum := 0.0
+    for i in 0:keep { sub_sum += probs[i] }
+    target := sample_uniform01(cfg.seed, step) * sub_sum
+    $acc := 0.0
+    for i in 0:keep {
+        acc += probs[i]
+        if acc >= target { << cand_idx[i] }
+    }
+    << cand_idx[keep - 1]
+}
+
+pub fn generate_stream(m &MetalModel, prompt_ids &[]int, max_gen int, cfg &SampleConfig,
+                       on_token fn(int) bool) []int {
+    if prompt_ids.len == 0 || max_gen <= 0 { << []int{} }
+    $kv := new_kv_cache(m, prompt_ids.len + max_gen + 2) >>>
+    $recent := []int{}
+    $logits := []f32{}
+    for i in 0:prompt_ids.len {
+        pid := prompt_ids[i]
+        recent.push(pid)
+        logits = forward_token_logits(m, $&kv, pid) >>> (err) {
+            _ := kv.close()
+            >> err
+        }
+    }
+    $out := []int{}
+    for step in 0:max_gen {
+        tok := sample_logits(&logits, &recent, cfg, step)
+        out.push(tok)
+        recent.push(tok)
+        if !on_token(tok) { <- }
+        if m.cfg.eos_id >= 0 && tok == m.cfg.eos_id { <- }
+        if step + 1 < max_gen {
+            logits = forward_token_logits(m, $&kv, tok) >>> (err) {
+                _ := kv.close()
+                >> err
+            }
+        }
+    }
+    mqclose_kv($&kv)
+    << out
+}
+
+fn always_continue_stream(tok int) bool {
+    << true
+}
+
+pub fn generate_sampled(m &MetalModel, prompt_ids &[]int, max_gen int, cfg &SampleConfig) []int {
+    << generate_stream(m, prompt_ids, max_gen, cfg, always_continue_stream) >>>
 }

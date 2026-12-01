@@ -9,6 +9,8 @@ transport #github.com/xulang-org/packages/transport
 
 pub struct Response {
     pub status_code int
+    pub query_id string
+    pub summary string
     pub body string
 }
 
@@ -157,9 +159,55 @@ pub fn parse_tsv(raw string) [][]string {
     << rows
 }
 
-pub fn (c $&Client) request(sql_query string) Response {
+fn ch_lookup_header(headers &string, name_lower string) string {
+    $pos := 0
+    while pos < headers.len {
+        $eol := pos
+        while eol < headers.len && ((*headers)[eol] & 255) != 10 { eol += 1 }
+        $line_end := eol
+        if line_end > pos && ((*headers)[line_end - 1] & 255) == 13 { line_end -= 1 }
+        line := (*headers)[pos:line_end] + ""
+        colon := strings.index_byte(&line, 58)
+        if colon > 0 {
+            k := strings.to_lower(&line[0:colon])
+            if k == name_lower {
+                v := line[colon + 1:line.len] + ""
+                << strings.trim_space(&v)
+            }
+        }
+        pos = eol + 1
+    }
+    << ""
+}
+
+fn ch_hex_char(n int) int {
+    d := n & 15
+    if d < 10 { << 48 + d }
+    << 55 + d
+}
+
+fn ch_url_encode(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        is_alpha := (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        is_num := c >= 48 && c <= 57
+        if is_alpha || is_num || c == 45 || c == 95 || c == 46 || c == 126 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37)
+            out.push_byte(ch_hex_char(c >> 4))
+            out.push_byte(ch_hex_char(c & 15))
+        }
+    }
+    << out
+}
+
+pub fn (c $&Client) request_with_query(query_params string, sql_query string) Response {
+    $target := "/"
+    if query_params.len > 0 { target = "/?" + query_params }
     if c.secure {
-        $req := "POST / HTTP/1.1\r\n"
+        $req := "POST " + target + " HTTP/1.1\r\n"
         req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
         if c.user.len > 0 { req = req + "X-ClickHouse-User: " + c.user + "\r\n" }
         if c.password.len > 0 { req = req + "X-ClickHouse-Key: " + c.password + "\r\n" }
@@ -171,12 +219,14 @@ pub fn (c $&Client) request(sql_query string) Response {
         ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
         cfg := tls.new_config(c.host + "")
         resp := transport.request_raw(ep, cfg, req, "POST") >>>
-        << Response{status_code: resp.status_code, body: resp.body}
+        qid := ch_lookup_header(&resp.headers, "x-clickhouse-query-id")
+        sum := ch_lookup_header(&resp.headers, "x-clickhouse-summary")
+        << Response{status_code: resp.status_code, query_id: qid, summary: sum, body: resp.body}
     }
     addr := c.host + ":" + str(c.port)
     fd := net.dial(strings.clone(&addr)) >>> (err) { >> err }
     $reusable := false
-    result := c.request_on_fd(fd, sql_query, $&reusable) >>> (err) {
+    result := c.request_on_fd_with_query(fd, query_params, sql_query, $&reusable) >>> (err) {
         safe_close(fd)
         >> err
     }
@@ -184,8 +234,14 @@ pub fn (c $&Client) request(sql_query string) Response {
     << result
 }
 
-fn (c $&Client) request_on_fd(fd int, sql_query string, reusable $&bool) Response {
-    $req := "POST / HTTP/1.1\r\n"
+pub fn (c $&Client) request(sql_query string) Response {
+    << c.request_with_query("", sql_query) >>>
+}
+
+fn (c $&Client) request_on_fd_with_query(fd int, query_params string, sql_query string, reusable $&bool) Response {
+    $target := "/"
+    if query_params.len > 0 { target = "/?" + query_params }
+    $req := "POST " + target + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
     if c.user.len > 0 {
         req = req + "X-ClickHouse-User: " + c.user + "\r\n"
@@ -218,11 +274,24 @@ fn (c $&Client) request_on_fd(fd int, sql_query string, reusable $&bool) Respons
         >> err
     }
     *reusable = resp.reusable("POST") && resp.status_code >= 200 && resp.status_code < 300
-    << Response{status_code: resp.status_code, body: resp.body}
+    qid := ch_lookup_header(&resp.headers, "x-clickhouse-query-id")
+    sum := ch_lookup_header(&resp.headers, "x-clickhouse-summary")
+    << Response{status_code: resp.status_code, query_id: qid, summary: sum, body: resp.body}
+}
 
+fn (c $&Client) request_on_fd(fd int, sql_query string, reusable $&bool) Response {
+    << c.request_on_fd_with_query(fd, "", sql_query, reusable) >>>
+}
+
+fn (c $&Client) request_at_with_query(fd int, query_params string, sql_query string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request_with_query(query_params, sql_query) >>>
+    }
+    if fd < 0 { << c.request_with_query(query_params, sql_query) >>> }
+    << c.request_on_fd_with_query(fd, query_params, sql_query, reusable) >>>
 }
 
 fn (c $&Client) request_at(fd int, sql_query string, reusable $&bool) Response {
-    if fd < 0 { << c.request(sql_query) >>> }
-    << c.request_on_fd(fd, sql_query, reusable) >>>
+    << c.request_at_with_query(fd, "", sql_query, reusable) >>>
 }

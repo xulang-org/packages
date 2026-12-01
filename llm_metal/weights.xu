@@ -26,6 +26,7 @@ pub struct MetalConfig {
     pub vocab_size int
     pub max_seq_len int
     pub head_dim int
+    pub q_dim int
     pub kv_dim int
     pub rope_theta f64
     pub rope_interleaved bool
@@ -488,16 +489,15 @@ fn gguf_opt_vec(m $&MetalModel, raw &string, data_base int, ts &[]GgufTensorMeta
     << upload_gguf_vec(m, raw, data_base, &ts[ti], cols) >>>
 }
 
-pub fn load_gguf(path string, max_seq_override int) MetalModel {
+fn load_gguf_raw(raw &string, max_seq_override int) MetalModel {
     if !metal.available() { >> errors.new("llm_metal: Metal GPU unavailable") }
-    raw := os.read(path + "") >>>
-    if raw.len < 24 || raw[0:4] != "GGUF" {
+    if raw.len < 24 || (*raw)[0:4] != "GGUF" {
         >> errors.new("llm_metal: invalid GGUF file")
     }
-    ver := read_u32_le(&raw, 4)
+    ver := read_u32_le(raw, 4)
     if ver < 2 || ver > 3 { >> errors.new("llm_metal.gguf: unsupported version " + str(ver)) }
-    n_tensors := read_u64_le(&raw, 8)
-    n_kv := read_u64_le(&raw, 16)
+    n_tensors := read_u64_le(raw, 8)
+    n_kv := read_u64_le(raw, 16)
     $pos := 24
     $align := 32
     $arch := "llama"
@@ -506,6 +506,7 @@ pub fn load_gguf(path string, max_seq_override int) MetalModel {
     $n_layers := 0
     $n_heads := 0
     $n_kv_heads := 0
+    $key_len := 0
     $max_seq := 512
     $rope_theta := 10000.0
     $rope_interleaved := false
@@ -515,82 +516,86 @@ pub fn load_gguf(path string, max_seq_override int) MetalModel {
     $vocab := []string{}
 
     for _ in 0:n_kv {
-        k := gguf_read_str(&raw, $&pos) >>>
+        k := gguf_read_str(raw, $&pos) >>>
         if pos + 4 > raw.len { >> errors.new("llm_metal.gguf: truncated kv type") }
-        vt := read_u32_le(&raw, pos)
+        vt := read_u32_le(raw, pos)
         pos += 4
         if k == "general.architecture" && vt == 8 {
-            arch = gguf_read_str(&raw, $&pos) >>>
+            arch = gguf_read_str(raw, $&pos) >>>
         } else if k == "general.alignment" {
-            a := gguf_read_int(&raw, $&pos, vt) >>>
+            a := gguf_read_int(raw, $&pos, vt) >>>
             if a > 0 { align = a }
         } else if k == arch + ".embedding_length" {
-            dim = gguf_read_int(&raw, $&pos, vt) >>>
+            dim = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == arch + ".feed_forward_length" {
-            hidden_dim = gguf_read_int(&raw, $&pos, vt) >>>
+            hidden_dim = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == arch + ".block_count" {
-            n_layers = gguf_read_int(&raw, $&pos, vt) >>>
+            n_layers = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == arch + ".attention.head_count" {
-            n_heads = gguf_read_int(&raw, $&pos, vt) >>>
+            n_heads = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == arch + ".attention.head_count_kv" {
-            n_kv_heads = gguf_read_int(&raw, $&pos, vt) >>>
+            n_kv_heads = gguf_read_int(raw, $&pos, vt) >>>
+        } else if k == arch + ".attention.key_length" {
+            key_len = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == arch + ".context_length" {
-            max_seq = gguf_read_int(&raw, $&pos, vt) >>>
+            max_seq = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == arch + ".rope.freq_base" {
-            rope_theta = gguf_read_f64(&raw, $&pos, vt) >>>
+            rope_theta = gguf_read_f64(raw, $&pos, vt) >>>
         } else if k == arch + ".rope.interleaved" {
-            rope_interleaved = gguf_read_int(&raw, $&pos, vt) != 0
+            rope_interleaved = gguf_read_int(raw, $&pos, vt) != 0
         } else if k == arch + ".attention.layer_norm_rms_epsilon" {
-            eps = gguf_read_f64(&raw, $&pos, vt) >>>
+            eps = gguf_read_f64(raw, $&pos, vt) >>>
         } else if k == "tokenizer.ggml.bos_token_id" {
-            bos_id = gguf_read_int(&raw, $&pos, vt) >>>
+            bos_id = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == "tokenizer.ggml.eos_token_id" {
-            eos_id = gguf_read_int(&raw, $&pos, vt) >>>
+            eos_id = gguf_read_int(raw, $&pos, vt) >>>
         } else if k == "tokenizer.ggml.tokens" && vt == 9 {
             if pos + 12 > raw.len { >> errors.new("llm_metal.gguf: truncated tokens array") }
-            et := read_u32_le(&raw, pos)
-            cnt := read_u64_le(&raw, pos + 4)
+            et := read_u32_le(raw, pos)
+            cnt := read_u64_le(raw, pos + 4)
             pos += 12
             if et != 8 { >> errors.new("llm_metal.gguf: expected string tokens") }
             vocab.reserve(cnt)
             for _ in 0:cnt {
-                tok := gguf_read_str(&raw, $&pos) >>>
+                tok := gguf_read_str(raw, $&pos) >>>
                 vocab.push(~tok)
             }
         } else {
-            gguf_skip_val(&raw, $&pos, vt) >>>
+            gguf_skip_val(raw, $&pos, vt) >>>
         }
     }
 
     $ts := []GgufTensorMeta{}
     ts.reserve(n_tensors)
     for _ in 0:n_tensors {
-        tname := gguf_read_str(&raw, $&pos) >>>
+        tname := gguf_read_str(raw, $&pos) >>>
         if pos + 4 > raw.len { >> errors.new("llm_metal.gguf: truncated ndims") }
-        nd := read_u32_le(&raw, pos)
+        nd := read_u32_le(raw, pos)
         pos += 4
         $dims := []int{}
         $nelems := 1
         for _ in 0:nd {
             if pos + 8 > raw.len { >> errors.new("llm_metal.gguf: truncated dim") }
-            d := read_u64_le(&raw, pos)
+            d := read_u64_le(raw, pos)
             pos += 8
             dims.push(d)
             nelems = nelems * d
         }
         if pos + 12 > raw.len { >> errors.new("llm_metal.gguf: truncated tensor meta") }
-        gt := read_u32_le(&raw, pos)
-        off := read_u64_le(&raw, pos + 4)
+        gt := read_u32_le(raw, pos)
+        off := read_u64_le(raw, pos + 4)
         pos += 12
         ts.push(GgufTensorMeta{name: ~tname, dims: ~dims, gtype: gt, n_elems: nelems, offset: off})
     }
     data_base := ((pos + align - 1) / align) * align
     if max_seq_override > 0 { max_seq = max_seq_override }
     if n_kv_heads <= 0 { n_kv_heads = n_heads }
-    if dim <= 0 || hidden_dim <= 0 || n_layers <= 0 || n_heads <= 0 || dim % n_heads != 0 {
+    if dim <= 0 || hidden_dim <= 0 || n_layers <= 0 || n_heads <= 0 || (key_len <= 0 && dim % n_heads != 0) {
         >> errors.new("llm_metal.gguf: invalid model metadata")
     }
-    head_dim := dim / n_heads
+    $head_dim := dim / n_heads
+    if key_len > 0 { head_dim = key_len }
+    q_dim := n_heads * head_dim
     kv_dim := n_kv_heads * head_dim
 
     emb_i := gguf_find(&ts, "token_embd.weight")
@@ -605,7 +610,7 @@ pub fn load_gguf(path string, max_seq_override int) MetalModel {
         >> err
     }
     emb_start := data_base + ts[emb_i].offset
-    emb_raw := raw[emb_start:(emb_start + emb_blen)]
+    emb_raw := (*raw)[emb_start:(emb_start + emb_blen)]
     $emb_mat := dequant_to_f32_mat(&dev, &emb_raw, ts[emb_i].gtype, vsz, dim) >>> (err) {
         qclose_dev($&dev)
         >> err
@@ -616,7 +621,7 @@ pub fn load_gguf(path string, max_seq_override int) MetalModel {
     cfg := MetalConfig{
         arch: arch, dim: dim, hidden_dim: hidden_dim, n_layers: n_layers,
         n_heads: n_heads, n_kv_heads: n_kv_heads, vocab_size: vsz, max_seq_len: max_seq,
-        head_dim: head_dim, kv_dim: kv_dim, rope_theta: rope_theta,
+        head_dim: head_dim, q_dim: q_dim, kv_dim: kv_dim, rope_theta: rope_theta,
         rope_interleaved: rope_interleaved, eps: eps, tied_output: tied,
         bos_id: bos_id, eos_id: eos_id
     }
@@ -630,51 +635,52 @@ pub fn load_gguf(path string, max_seq_override int) MetalModel {
         closed: false
     }
 
-    model.norm_idx = gguf_req_vec($&model, &raw, data_base, &ts, "output_norm.weight", dim) >>> (err) {
+    model.norm_idx = gguf_req_vec($&model, raw, data_base, &ts, "output_norm.weight", dim) >>> (err) {
         qclose_model($&model)
         >> err
     }
     if tied {
-        model.lm_head = upload_gguf_matrix($&model, &raw, data_base, &ts[emb_i], vsz, dim) >>> (err) {
+        model.lm_head = upload_gguf_matrix($&model, raw, data_base, &ts[emb_i], vsz, dim) >>> (err) {
             qclose_model($&model)
             >> err
         }
     } else {
-        model.lm_head = upload_gguf_matrix($&model, &raw, data_base, &ts[out_i], vsz, dim) >>> (err) {
+        model.lm_head = upload_gguf_matrix($&model, raw, data_base, &ts[out_i], vsz, dim) >>> (err) {
             qclose_model($&model)
             >> err
         }
     }
 
+    model.layers.reserve(n_layers)
     for l in 0:n_layers {
         lp := "blk." + str(l) + "."
-        an := gguf_req_vec($&model, &raw, data_base, &ts, lp + "attn_norm.weight", dim) >>> (err) { _ := model.close()
+        an := gguf_req_vec($&model, raw, data_base, &ts, lp + "attn_norm.weight", dim) >>> (err) { _ := model.close()
         >> err }
-        wq := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "attn_q.weight", dim, dim) >>> (err) { _ := model.close()
+        wq := gguf_req_matrix($&model, raw, data_base, &ts, lp + "attn_q.weight", q_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wk := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "attn_k.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        wk := gguf_req_matrix($&model, raw, data_base, &ts, lp + "attn_k.weight", kv_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wv := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "attn_v.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        wv := gguf_req_matrix($&model, raw, data_base, &ts, lp + "attn_v.weight", kv_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wo := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "attn_output.weight", dim, dim) >>> (err) { _ := model.close()
+        wo := gguf_req_matrix($&model, raw, data_base, &ts, lp + "attn_output.weight", dim, q_dim) >>> (err) { _ := model.close()
         >> err }
-        bq := gguf_opt_vec($&model, &raw, data_base, &ts, lp + "attn_q.bias", dim) >>> (err) { _ := model.close()
+        bq := gguf_opt_vec($&model, raw, data_base, &ts, lp + "attn_q.bias", q_dim) >>> (err) { _ := model.close()
         >> err }
-        bk := gguf_opt_vec($&model, &raw, data_base, &ts, lp + "attn_k.bias", kv_dim) >>> (err) { _ := model.close()
+        bk := gguf_opt_vec($&model, raw, data_base, &ts, lp + "attn_k.bias", kv_dim) >>> (err) { _ := model.close()
         >> err }
-        bv := gguf_opt_vec($&model, &raw, data_base, &ts, lp + "attn_v.bias", kv_dim) >>> (err) { _ := model.close()
+        bv := gguf_opt_vec($&model, raw, data_base, &ts, lp + "attn_v.bias", kv_dim) >>> (err) { _ := model.close()
         >> err }
-        qn := gguf_opt_vec($&model, &raw, data_base, &ts, lp + "attn_q_norm.weight", head_dim) >>> (err) { _ := model.close()
+        qn := gguf_opt_vec($&model, raw, data_base, &ts, lp + "attn_q_norm.weight", head_dim) >>> (err) { _ := model.close()
         >> err }
-        kn := gguf_opt_vec($&model, &raw, data_base, &ts, lp + "attn_k_norm.weight", head_dim) >>> (err) { _ := model.close()
+        kn := gguf_opt_vec($&model, raw, data_base, &ts, lp + "attn_k_norm.weight", head_dim) >>> (err) { _ := model.close()
         >> err }
-        fnm := gguf_req_vec($&model, &raw, data_base, &ts, lp + "ffn_norm.weight", dim) >>> (err) { _ := model.close()
+        fnm := gguf_req_vec($&model, raw, data_base, &ts, lp + "ffn_norm.weight", dim) >>> (err) { _ := model.close()
         >> err }
-        wg := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "ffn_gate.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        wg := gguf_req_matrix($&model, raw, data_base, &ts, lp + "ffn_gate.weight", hidden_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wu := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "ffn_up.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        wu := gguf_req_matrix($&model, raw, data_base, &ts, lp + "ffn_up.weight", hidden_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wd := gguf_req_matrix($&model, &raw, data_base, &ts, lp + "ffn_down.weight", dim, hidden_dim) >>> (err) { _ := model.close()
+        wd := gguf_req_matrix($&model, raw, data_base, &ts, lp + "ffn_down.weight", dim, hidden_dim) >>> (err) { _ := model.close()
         >> err }
         model.layers.push(MetalLayerWeights{
             attn_norm_idx: an, wq: wq, wk: wk, wv: wv, wo: wo,
@@ -683,6 +689,11 @@ pub fn load_gguf(path string, max_seq_override int) MetalModel {
         })
     }
     << model
+}
+
+pub fn load_gguf(path string, max_seq_override int) MetalModel {
+    raw := os.read(path + "") >>>
+    << load_gguf_raw(&raw, max_seq_override) >>>
 }
 
 fn doc_child_idx(doc &json.Doc, obj int, key string) int {
@@ -763,14 +774,13 @@ fn upload_st_vec(m $&MetalModel, raw &string, base int, doc &json.Doc, root int,
     << r.idx
 }
 
-pub fn load_safetensors(path string, max_seq_override int) MetalModel {
+fn load_safetensors_raw(raw &string, max_seq_override int) MetalModel {
     if !metal.available() { >> errors.new("llm_metal: Metal GPU unavailable") }
-    raw := os.read(path + "") >>>
     if raw.len < 8 { >> errors.new("llm_metal.safetensors: truncated file") }
-    hlen := read_u64_le(&raw, 0)
+    hlen := read_u64_le(raw, 0)
     if hlen <= 0 || hlen > raw.len - 8 { >> errors.new("llm_metal.safetensors: bad header len") }
     base := 8 + hlen
-    hstr := raw[8:base]
+    hstr := (*raw)[8:base]
     doc := json.parse(&hstr) >>>
     root := doc.root()
     if !doc.is_dict(root) { >> errors.new("llm_metal.safetensors: invalid json") }
@@ -793,7 +803,7 @@ pub fn load_safetensors(path string, max_seq_override int) MetalModel {
     kv_dim := n_kv_heads * head_dim
 
     emb_meta := st_parse_tensor(&doc, root, "embed_tokens.weight") >>>
-    emb_slice := raw[(base + emb_meta.start):(base + emb_meta.end)]
+    emb_slice := (*raw)[(base + emb_meta.start):(base + emb_meta.end)]
     $gdt := 0
     if emb_meta.dtype == "F16" { gdt = 1 }
     else if emb_meta.dtype != "F32" { >> errors.new("llm_metal.safetensors: unsupported embed dtype") }
@@ -808,7 +818,7 @@ pub fn load_safetensors(path string, max_seq_override int) MetalModel {
     cfg := MetalConfig{
         arch: "llama", dim: dim, hidden_dim: hidden_dim, n_layers: n_layers,
         n_heads: n_heads, n_kv_heads: n_kv_heads, vocab_size: vocab_size, max_seq_len: max_seq,
-        head_dim: head_dim, kv_dim: kv_dim, rope_theta: rope_theta,
+        head_dim: head_dim, q_dim: dim, kv_dim: kv_dim, rope_theta: rope_theta,
         rope_interleaved: false, eps: eps, tied_output: !has_head, bos_id: 1, eos_id: 2
     }
 
@@ -821,35 +831,35 @@ pub fn load_safetensors(path string, max_seq_override int) MetalModel {
         closed: false
     }
 
-    model.norm_idx = upload_st_vec($&model, &raw, base, &doc, root, "norm.weight", dim) >>> (err) { _ := model.close()
+    model.norm_idx = upload_st_vec($&model, raw, base, &doc, root, "norm.weight", dim) >>> (err) { _ := model.close()
     >> err }
     if has_head {
-        model.lm_head = upload_st_matrix($&model, &raw, base, &doc, root, "lm_head.weight", vocab_size, dim) >>> (err) { _ := model.close()
+        model.lm_head = upload_st_matrix($&model, raw, base, &doc, root, "lm_head.weight", vocab_size, dim) >>> (err) { _ := model.close()
         >> err }
     } else {
-        model.lm_head = upload_st_matrix($&model, &raw, base, &doc, root, "embed_tokens.weight", vocab_size, dim) >>> (err) { _ := model.close()
+        model.lm_head = upload_st_matrix($&model, raw, base, &doc, root, "embed_tokens.weight", vocab_size, dim) >>> (err) { _ := model.close()
         >> err }
     }
 
     for l in 0:n_layers {
         lp := "layers." + str(l) + "."
-        an := upload_st_vec($&model, &raw, base, &doc, root, lp + "input_layernorm.weight", dim) >>> (err) { _ := model.close()
+        an := upload_st_vec($&model, raw, base, &doc, root, lp + "input_layernorm.weight", dim) >>> (err) { _ := model.close()
         >> err }
-        wq := upload_st_matrix($&model, &raw, base, &doc, root, lp + "self_attn.q_proj.weight", dim, dim) >>> (err) { _ := model.close()
+        wq := upload_st_matrix($&model, raw, base, &doc, root, lp + "self_attn.q_proj.weight", dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wk := upload_st_matrix($&model, &raw, base, &doc, root, lp + "self_attn.k_proj.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        wk := upload_st_matrix($&model, raw, base, &doc, root, lp + "self_attn.k_proj.weight", kv_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wv := upload_st_matrix($&model, &raw, base, &doc, root, lp + "self_attn.v_proj.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        wv := upload_st_matrix($&model, raw, base, &doc, root, lp + "self_attn.v_proj.weight", kv_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wo := upload_st_matrix($&model, &raw, base, &doc, root, lp + "self_attn.o_proj.weight", dim, dim) >>> (err) { _ := model.close()
+        wo := upload_st_matrix($&model, raw, base, &doc, root, lp + "self_attn.o_proj.weight", dim, dim) >>> (err) { _ := model.close()
         >> err }
-        fnm := upload_st_vec($&model, &raw, base, &doc, root, lp + "post_attention_layernorm.weight", dim) >>> (err) { _ := model.close()
+        fnm := upload_st_vec($&model, raw, base, &doc, root, lp + "post_attention_layernorm.weight", dim) >>> (err) { _ := model.close()
         >> err }
-        wg := upload_st_matrix($&model, &raw, base, &doc, root, lp + "mlp.gate_proj.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        wg := upload_st_matrix($&model, raw, base, &doc, root, lp + "mlp.gate_proj.weight", hidden_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wu := upload_st_matrix($&model, &raw, base, &doc, root, lp + "mlp.up_proj.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        wu := upload_st_matrix($&model, raw, base, &doc, root, lp + "mlp.up_proj.weight", hidden_dim, dim) >>> (err) { _ := model.close()
         >> err }
-        wd := upload_st_matrix($&model, &raw, base, &doc, root, lp + "mlp.down_proj.weight", dim, hidden_dim) >>> (err) { _ := model.close()
+        wd := upload_st_matrix($&model, raw, base, &doc, root, lp + "mlp.down_proj.weight", dim, hidden_dim) >>> (err) { _ := model.close()
         >> err }
         model.layers.push(MetalLayerWeights{
             attn_norm_idx: an, wq: wq, wk: wk, wv: wv, wo: wo,
@@ -860,12 +870,17 @@ pub fn load_safetensors(path string, max_seq_override int) MetalModel {
     << model
 }
 
+pub fn load_safetensors(path string, max_seq_override int) MetalModel {
+    raw := os.read(path + "") >>>
+    << load_safetensors_raw(&raw, max_seq_override) >>>
+}
+
 pub fn load_model(path string, max_seq_override int) MetalModel {
     raw := os.read(path + "") >>>
     if raw.len >= 4 && raw[0:4] == "GGUF" {
-        << load_gguf(path, max_seq_override) >>>
+        << load_gguf_raw(&raw, max_seq_override) >>>
     }
-    << load_safetensors(path, max_seq_override) >>>
+    << load_safetensors_raw(&raw, max_seq_override) >>>
 }
 
 pub fn (m $&MetalModel) close() int {

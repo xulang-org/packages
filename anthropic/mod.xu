@@ -25,6 +25,7 @@ pub struct ContentBlock {
     pub kind string
     pub text string
     pub thinking string
+    pub signature string
     pub id string
     pub name string
     pub input_json string
@@ -82,6 +83,7 @@ pub struct MessagesResponse {
     pub stop_reason string
     pub content string
     pub thinking string
+    pub thinking_signature string
     pub tool_uses []ToolUse
     pub blocks []ContentBlock
     pub usage Usage
@@ -91,11 +93,13 @@ pub struct StreamEvent {
     pub event_type string
     pub text_delta string
     pub thinking_delta string
+    pub signature_delta string
     pub stop_reason string
     pub tool_use ToolUse
     pub has_tool_use bool
     pub usage Usage
     pub done bool
+    pub err string
 }
 
 pub fn new_client(api_key string) Client {
@@ -149,21 +153,35 @@ pub fn (c &Client) clone_client() Client {
 
 pub fn text_block(text string) ContentBlock {
     << ContentBlock{
-        kind: "text", text: text, thinking: "", id: "", name: "", input_json: "",
+        kind: "text", text: text, thinking: "", signature: "", id: "", name: "", input_json: "",
         media_type: "", data: "", cache_control: ""
+    }
+}
+
+pub fn thinking_block(thinking string, signature string) ContentBlock {
+    << ContentBlock{
+        kind: "thinking", text: "", thinking: thinking, signature: signature, id: "", name: "", input_json: "",
+        media_type: "", data: "", cache_control: ""
+    }
+}
+
+pub fn redacted_thinking_block(data string) ContentBlock {
+    << ContentBlock{
+        kind: "redacted_thinking", text: "", thinking: "", signature: "", id: "", name: "", input_json: "",
+        media_type: "", data: data, cache_control: ""
     }
 }
 
 pub fn image_base64_block(media_type string, b64_data string) ContentBlock {
     << ContentBlock{
-        kind: "image_base64", text: "", thinking: "", id: "", name: "", input_json: "",
+        kind: "image_base64", text: "", thinking: "", signature: "", id: "", name: "", input_json: "",
         media_type: media_type, data: b64_data, cache_control: ""
     }
 }
 
 pub fn image_url_block(url string) ContentBlock {
     << ContentBlock{
-        kind: "image_url", text: url, thinking: "", id: "", name: "", input_json: "",
+        kind: "image_url", text: url, thinking: "", signature: "", id: "", name: "", input_json: "",
         media_type: "", data: "", cache_control: ""
     }
 }
@@ -184,6 +202,7 @@ pub fn tool_result_message(tool_use_id string, content string, is_error bool) Me
         kind: "tool_result",
         text: content,
         thinking: "",
+        signature: "",
         id: tool_use_id,
         name: "",
         input_json: err_s,
@@ -293,7 +312,13 @@ fn encode_messages_body(req &MessagesRequest, stream bool) string {
                     s = s + "{\"type\":\"tool_use\",\"id\":" + json.quote(&b.id) +
                         ",\"name\":" + json.quote(&b.name) + ",\"input\":" + inp + "}"
                 } else if b.kind == "thinking" {
-                    s = s + "{\"type\":\"thinking\",\"thinking\":" + json.quote(&b.thinking) + "}"
+                    s = s + "{\"type\":\"thinking\",\"thinking\":" + json.quote(&b.thinking)
+                    if b.signature.len > 0 {
+                        s = s + ",\"signature\":" + json.quote(&b.signature)
+                    }
+                    s = s + "}"
+                } else if b.kind == "redacted_thinking" {
+                    s = s + "{\"type\":\"redacted_thinking\",\"data\":" + json.quote(&b.data) + "}"
                 } else if b.kind == "image_base64" {
                     s = s + "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":" +
                         json.quote(&b.media_type) + ",\"data\":" + json.quote(&b.data) + "}"
@@ -365,14 +390,6 @@ fn is_retriable_status(sc int) bool {
     << sc == 429 || sc == 529 || sc >= 500
 }
 
-fn sleep_retry_backoff(attempt int) {
-    $shift := attempt
-    if shift > 6 { shift = 6 }
-    $ms := 25 << shift
-    if ms > 2000 { ms = 2000 }
-    time.sleep(ms * time.millisecond())
-}
-
 fn json_str_or(doc &json.Doc, obj int, key string, def string) string {
     if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
     n := doc.get(obj, key) >>> (_) { << def }
@@ -395,6 +412,10 @@ fn json_encode_or(doc &json.Doc, node int, def string) string {
     << doc.encode(node) >>> (_) { << def }
 }
 
+fn doc_get_or(doc &json.Doc, obj int, key string) int {
+    << doc.get(obj, key) >>> (_) { << -1 }
+}
+
 fn extract_error_msg(status int, body &string) string {
     $msg := "anthropic: HTTP " + str(status)
     doc := json.parse(body)
@@ -403,7 +424,7 @@ fn extract_error_msg(status int, body &string) string {
         if doc.has(root, "error") {
             en := doc.get(root, "error") >>> (_) { << msg }
             emsg := json_str_or(&doc, en, "message", "")
-            if emsg.len > 0 { msg = emsg }
+            if emsg.len > 0 { msg = emsg + " (HTTP " + str(status) + ")" }
         }
     }
     << msg
@@ -422,7 +443,7 @@ fn parse_usage(doc &json.Doc, obj int) Usage {
     << u
 }
 
-fn try_request_raw(ep &transport.Endpoint, raw_req &string, err_out $&string) http.Response {
+fn try_request_raw(ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
     *err_out = ""
     ep_copy := transport.Endpoint{
         scheme: ep.scheme + "",
@@ -432,7 +453,7 @@ fn try_request_raw(ep &transport.Endpoint, raw_req &string, err_out $&string) ht
         secure: ep.secure
     }
     cfg := tls.new_config(ep_copy.host + "")
-    resp := transport.request_raw(ep_copy, cfg, *raw_req + "", "POST") >>> (err) {
+    resp := transport.request_raw_timeout(ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
         *err_out = err.msg()
         << http.new_response()
     }
@@ -449,17 +470,18 @@ fn request_retry(c &Client, body &string) http.Response {
     $attempt := 0
     for {
         $err_msg := ""
-        resp := try_request_raw(&ep, &raw_req, $&err_msg)
+        resp := try_request_raw(&ep, &raw_req, c.timeout_ns, $&err_msg)
         if err_msg.len > 0 {
             if attempt < max_r {
-                sleep_retry_backoff(attempt)
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
                 attempt += 1
                 ->
             }
             >> errors.new(err_msg)
         }
         if is_retriable_status(resp.status_code) && attempt < max_r {
-            sleep_retry_backoff(attempt)
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
             attempt += 1
             ->
         }
@@ -486,6 +508,7 @@ pub fn (c &Client) messages(req &MessagesRequest) MessagesResponse {
         stop_reason: json_str_or(&doc, root, "stop_reason", ""),
         content: "",
         thinking: "",
+        thinking_signature: "",
         tool_uses: []ToolUse{},
         blocks: []ContentBlock{},
         usage: parse_usage(&doc, root)
@@ -500,11 +523,16 @@ pub fn (c &Client) messages(req &MessagesRequest) MessagesResponse {
                 if btype == "text" {
                     txt := json_str_or(&doc, item, "text", "")
                     out.content = out.content + txt
-                    out.blocks.push(ContentBlock{kind: "text", text: txt, thinking: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+                    out.blocks.push(ContentBlock{kind: "text", text: txt, thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
                 } else if btype == "thinking" {
                     th := json_str_or(&doc, item, "thinking", "")
+                    sig := json_str_or(&doc, item, "signature", "")
                     out.thinking = out.thinking + th
-                    out.blocks.push(ContentBlock{kind: "thinking", text: "", thinking: th, id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+                    if sig.len > 0 { out.thinking_signature = sig }
+                    out.blocks.push(ContentBlock{kind: "thinking", text: "", thinking: th, signature: sig, id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+                } else if btype == "redacted_thinking" {
+                    rdata := json_str_or(&doc, item, "data", "")
+                    out.blocks.push(ContentBlock{kind: "redacted_thinking", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: rdata, cache_control: ""})
                 } else if btype == "tool_use" {
                     tid := json_str_or(&doc, item, "id", "")
                     tname := json_str_or(&doc, item, "name", "")
@@ -514,7 +542,7 @@ pub fn (c &Client) messages(req &MessagesRequest) MessagesResponse {
                         tin = json_encode_or(&doc, innode, "{}")
                     }
                     out.tool_uses.push(ToolUse{id: tid + "", name: tname + "", input_json: tin + ""})
-                    out.blocks.push(ContentBlock{kind: "tool_use", text: "", thinking: "", id: tid, name: tname, input_json: tin, media_type: "", data: "", cache_control: ""})
+                    out.blocks.push(ContentBlock{kind: "tool_use", text: "", thinking: "", signature: "", id: tid, name: tname, input_json: tin, media_type: "", data: "", cache_control: ""})
                 }
             }
         }
@@ -522,119 +550,7 @@ pub fn (c &Client) messages(req &MessagesRequest) MessagesResponse {
     << out
 }
 
-fn find_substr_from(s &string, pat &string, start int) int {
-    if pat.len <= 0 || start < 0 || start + pat.len > s.len { << -1 }
-    limit := s.len - pat.len + 1
-    for i in start:limit {
-        $eq := true
-        for j in 0:pat.len {
-            if (*s)[i + j] != (*pat)[j] {
-                eq = false
-                <-
-            }
-        }
-        if eq { << i }
-    }
-    << -1
-}
-
-fn parse_status_line(head &string) int {
-    $sp := -1
-    for i in 0:head.len {
-        if (*head)[i] == 32 {
-            sp = i
-            <-
-        }
-        if (*head)[i] == 10 { <- }
-    }
-    if sp < 0 || sp + 4 > head.len { << 0 }
-    $end := sp + 1
-    while end < head.len && (*head)[end] >= 48 && (*head)[end] <= 57 {
-        end += 1
-    }
-    if end == sp + 1 { << 0 }
-    code_s := (*head)[sp + 1:end]
-    << strconv.atoi(&code_s) >>> (_) { << 0 }
-}
-
-fn close_conn(conn $&transport.Conn) int {
-    _ := conn.close() >>> (_) { << 0 }
-    << 0
-}
-
-fn conn_read_or(conn $&transport.Conn, max int) string {
-    << conn.read(max) >>> (_) { << "" }
-}
-
-fn open_stream_attempt(ep &transport.Endpoint, raw_req &string, timeout_ns int,
-                       ok_out $&bool, retriable_out $&bool, err_code_out $&int,
-                       err_msg_out $&string, rest_out $&string) transport.Conn {
-    *ok_out = false
-    *retriable_out = false
-    *err_code_out = 0
-    *err_msg_out = ""
-    *rest_out = ""
-    ep_copy := transport.Endpoint{
-        scheme: ep.scheme + "",
-        host: ep.host + "",
-        port: ep.port,
-        path: ep.path + "",
-        secure: ep.secure
-    }
-    cfg := tls.new_config(ep_copy.host + "")
-    $conn := transport.dial(ep_copy, cfg, timeout_ns) >>> (err) {
-        *retriable_out = true
-        *err_msg_out = err.msg()
-        << transport.closed_conn()
-    }
-    _ := conn.write_all(*raw_req + "") >>> (err) {
-        _ := close_conn($&conn)
-        *retriable_out = true
-        *err_msg_out = err.msg()
-        << transport.closed_conn()
-    }
-    $buf := ""
-    crlf2 := "\r\n\r\n"
-    $hdr_end := -1
-    while hdr_end < 0 {
-        chunk := conn.read(8192) >>> (err) {
-            _ := close_conn($&conn)
-            *retriable_out = true
-            *err_msg_out = err.msg()
-            << transport.closed_conn()
-        }
-        if chunk.len == 0 { <- }
-        buf = buf + chunk
-        hdr_end = find_substr_from(&buf, &crlf2, 0)
-    }
-    if hdr_end < 0 {
-        _ := close_conn($&conn)
-        *retriable_out = true
-        *err_msg_out = "anthropic: incomplete HTTP headers"
-        << transport.closed_conn()
-    }
-    head := buf[0:hdr_end]
-    status := parse_status_line(&head)
-    $rest := buf[(hdr_end + 4):buf.len]
-    if status < 200 || status >= 300 {
-        for {
-            chunk := conn.read(8192) >>> (_) { <- }
-            if chunk.len == 0 { <- }
-            rest = rest + chunk
-        }
-        _ := close_conn($&conn)
-        *err_code_out = status
-        *err_msg_out = extract_error_msg(status, &rest)
-        *retriable_out = is_retriable_status(status)
-        << transport.closed_conn()
-    }
-    *ok_out = true
-    *err_code_out = status
-    *rest_out = rest
-    << conn
-}
-
-fn open_stream_retry(c &Client, req &MessagesRequest, rest_out $&string) transport.Conn {
+fn open_stream_retry(c &Client, req &MessagesRequest) transport.HttpStream {
     bu := c.base_url + ""
     def_port := default_port_for(&bu)
     ep := transport.parse_endpoint(bu + "", def_port) >>>
@@ -644,24 +560,45 @@ fn open_stream_retry(c &Client, req &MessagesRequest, rest_out $&string) transpo
     if max_r < 0 { max_r = 0 }
     $attempt := 0
     for {
-        $ok := false
-        $retriable := false
-        $err_code := 0
-        $err_msg := ""
-        $rest := ""
-        $conn := open_stream_attempt(&ep, &raw_req, c.timeout_ns, $&ok, $&retriable, $&err_code, $&err_msg, $&rest)
-        if ok {
-            *rest_out = rest
-            << conn
+        ep_copy := transport.Endpoint{
+            scheme: ep.scheme + "",
+            host: ep.host + "",
+            port: ep.port,
+            path: ep.path + "",
+            secure: ep.secure
         }
-        _ := close_conn($&conn)
-        if retriable && attempt < max_r {
-            sleep_retry_backoff(attempt)
+        cfg := tls.new_config(ep_copy.host + "")
+        $dial_err := ""
+        $hs := transport.open_http_stream(ep_copy, cfg, raw_req + "", c.timeout_ns) >>> (err) {
+            dial_err = err.msg()
+            << transport.HttpStream{
+                conn: transport.closed_conn(), status_code: 0, status: "", headers: "",
+                chunked: false, content_length: -1, body_read: 0, chunk_rem: 0,
+                chunk_need_crlf: false, eof: true, line_buf: "", closed: true, timeout_ns: c.timeout_ns
+            }
+        }
+        if dial_err.len > 0 {
+            if attempt < max_r {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        err_body := hs.read_all_body_quiet()
+        _ := hs.close()
+        err_msg := extract_error_msg(hs.status_code, &err_body)
+        if is_retriable_status(hs.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
             attempt += 1
             ->
         }
-        if err_code != 0 {
-            >> errors.code(err_code, err_msg)
+        if hs.status_code != 0 {
+            >> errors.code(hs.status_code, err_msg)
         }
         >> errors.new(err_msg)
     }
@@ -673,11 +610,13 @@ fn copy_stream_event(ev &StreamEvent) StreamEvent {
         event_type: ev.event_type + "",
         text_delta: ev.text_delta + "",
         thinking_delta: ev.thinking_delta + "",
+        signature_delta: ev.signature_delta + "",
         stop_reason: ev.stop_reason + "",
         tool_use: ToolUse{id: ev.tool_use.id + "", name: ev.tool_use.name + "", input_json: ev.tool_use.input_json + ""},
         has_tool_use: ev.has_tool_use,
         usage: ev.usage,
-        done: ev.done
+        done: ev.done,
+        err: ev.err + ""
     }
 }
 
@@ -701,6 +640,7 @@ fn copy_blocks(src &[]ContentBlock) []ContentBlock {
             kind: b.kind + "",
             text: b.text + "",
             thinking: b.thinking + "",
+            signature: b.signature + "",
             id: b.id + "",
             name: b.name + "",
             input_json: b.input_json + "",
@@ -714,8 +654,7 @@ fn copy_blocks(src &[]ContentBlock) []ContentBlock {
 
 fn messages_stream_impl(c &Client, req &MessagesRequest, use_cb bool, on_event fn(StreamEvent) bool,
                         has_ch bool, ch chan StreamEvent) MessagesResponse {
-    $line_buf := ""
-    $conn := open_stream_retry(c, req, $&line_buf) >>>
+    $hs := open_stream_retry(c, req) >>>
     $out := MessagesResponse{
         id: "",
         model: req.model,
@@ -723,134 +662,141 @@ fn messages_stream_impl(c &Client, req &MessagesRequest, use_cb bool, on_event f
         stop_reason: "",
         content: "",
         thinking: "",
+        thinking_signature: "",
         tool_uses: []ToolUse{},
         blocks: []ContentBlock{},
         usage: Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0}
     }
     $open_blocks := []ContentBlock{}
     $stopped := false
-    for {
-        $processed := 0
-        for {
-            $nl := -1
-            for i in processed:line_buf.len {
-                if line_buf[i] == 10 {
-                    nl = i
-                    <-
+    while !stopped {
+        sl := hs.next_line() >>> (err) {
+            _ := hs.close()
+            >> err
+        }
+        if !sl.ok { <- }
+        $line := strings.trim_space(&sl.line)
+        if line.len == 0 || !strings.has_prefix(&line, "data:") { -> }
+        $payload := line[5:line.len]
+        payload = strings.trim_space(&payload)
+        if payload.len == 0 { -> }
+        doc := json.parse(&payload)
+        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        root := doc.root()
+        ev_t := json_str_or(&doc, root, "type", "")
+        if ev_t == "error" {
+            $emsg := "anthropic: stream error"
+            if doc.has(root, "error") {
+                en := doc_get_or(&doc, root, "error")
+                if en >= 0 && doc.is_dict(en) {
+                    m := json_str_or(&doc, en, "message", "")
+                    if m.len > 0 { emsg = m }
                 }
             }
-            if nl < 0 { <- }
-            $line := line_buf[processed:nl]
-            processed = nl + 1
-            line = strings.trim_space(&line)
-            if line.len == 0 || !strings.has_prefix(&line, "data:") { -> }
-            $payload := line[5:line.len]
-            payload = strings.trim_space(&payload)
-            if payload.len == 0 { -> }
-            doc := json.parse(&payload)
-            if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-            root := doc.root()
-            ev_t := json_str_or(&doc, root, "type", "")
-            if ev_t == "message_start" {
-                if doc.has(root, "message") {
-                    mnode := doc.get(root, "message") >>> (_) { -> }
-                    out.id = json_str_or(&doc, mnode, "id", out.id)
-                    out.model = json_str_or(&doc, mnode, "model", out.model)
-                    mu := parse_usage(&doc, mnode)
-                    out.usage.input_tokens = mu.input_tokens
-                    out.usage.cache_creation_input_tokens = mu.cache_creation_input_tokens
-                    out.usage.cache_read_input_tokens = mu.cache_read_input_tokens
-                }
-            } else if ev_t == "content_block_start" {
-                idx := json_int_or(&doc, root, "index", 0)
-                while open_blocks.len <= idx {
-                    open_blocks.push(ContentBlock{kind: "", text: "", thinking: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
-                }
-                if doc.has(root, "content_block") {
-                    cb := doc.get(root, "content_block") >>> (_) { -> }
-                    open_blocks[idx].kind = json_str_or(&doc, cb, "type", "text")
-                    open_blocks[idx].text = json_str_or(&doc, cb, "text", "")
-                    open_blocks[idx].thinking = json_str_or(&doc, cb, "thinking", "")
-                    open_blocks[idx].id = json_str_or(&doc, cb, "id", "")
-                    open_blocks[idx].name = json_str_or(&doc, cb, "name", "")
-                    open_blocks[idx].input_json = ""
-                }
-            } else if ev_t == "content_block_delta" {
-                idx := json_int_or(&doc, root, "index", 0)
-                while open_blocks.len <= idx {
-                    open_blocks.push(ContentBlock{kind: "text", text: "", thinking: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
-                }
-                if doc.has(root, "delta") {
-                    dn := doc.get(root, "delta") >>> (_) { -> }
-                    dt := json_str_or(&doc, dn, "type", "")
-                    if dt == "text_delta" {
-                        td := json_str_or(&doc, dn, "text", "")
-                        out.content = out.content + td
-                        open_blocks[idx].text = open_blocks[idx].text + td
-                        emit_event(StreamEvent{
-                            event_type: "text_delta", text_delta: td, thinking_delta: "",
-                            stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-                            has_tool_use: false, usage: out.usage, done: false
-                        }, use_cb, on_event, has_ch, ch, $&stopped)
-                    } else if dt == "thinking_delta" {
-                        thd := json_str_or(&doc, dn, "thinking", "")
-                        out.thinking = out.thinking + thd
-                        open_blocks[idx].thinking = open_blocks[idx].thinking + thd
-                        emit_event(StreamEvent{
-                            event_type: "thinking_delta", text_delta: "", thinking_delta: thd,
-                            stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-                            has_tool_use: false, usage: out.usage, done: false
-                        }, use_cb, on_event, has_ch, ch, $&stopped)
-                    } else if dt == "input_json_delta" {
-                        pj := json_str_or(&doc, dn, "partial_json", "")
-                        open_blocks[idx].input_json = open_blocks[idx].input_json + pj
-                    }
-                }
-            } else if ev_t == "content_block_stop" {
-                idx := json_int_or(&doc, root, "index", 0)
-                if idx >= 0 && idx < open_blocks.len && open_blocks[idx].kind == "tool_use" {
-                    $fin_in := open_blocks[idx].input_json + ""
-                    if fin_in.len == 0 { fin_in = "{}" }
-                    open_blocks[idx].input_json = fin_in + ""
-                    tu := ToolUse{
-                        id: open_blocks[idx].id + "",
-                        name: open_blocks[idx].name + "",
-                        input_json: fin_in + ""
-                    }
-                    out.tool_uses.push(ToolUse{id: tu.id + "", name: tu.name + "", input_json: tu.input_json + ""})
+            _ := hs.close()
+            >> errors.new(emsg)
+        } else if ev_t == "message_start" {
+            if doc.has(root, "message") {
+                mnode := doc.get(root, "message") >>> (_) { -> }
+                out.id = json_str_or(&doc, mnode, "id", out.id)
+                out.model = json_str_or(&doc, mnode, "model", out.model)
+                mu := parse_usage(&doc, mnode)
+                out.usage.input_tokens = mu.input_tokens
+                out.usage.cache_creation_input_tokens = mu.cache_creation_input_tokens
+                out.usage.cache_read_input_tokens = mu.cache_read_input_tokens
+            }
+        } else if ev_t == "content_block_start" {
+            idx := json_int_or(&doc, root, "index", 0)
+            while open_blocks.len <= idx {
+                open_blocks.push(ContentBlock{kind: "", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+            }
+            if doc.has(root, "content_block") {
+                cb := doc.get(root, "content_block") >>> (_) { -> }
+                open_blocks[idx].kind = json_str_or(&doc, cb, "type", "text")
+                open_blocks[idx].text = json_str_or(&doc, cb, "text", "")
+                open_blocks[idx].thinking = json_str_or(&doc, cb, "thinking", "")
+                open_blocks[idx].signature = json_str_or(&doc, cb, "signature", "")
+                open_blocks[idx].data = json_str_or(&doc, cb, "data", "")
+                open_blocks[idx].id = json_str_or(&doc, cb, "id", "")
+                open_blocks[idx].name = json_str_or(&doc, cb, "name", "")
+                open_blocks[idx].input_json = ""
+            }
+        } else if ev_t == "content_block_delta" {
+            idx := json_int_or(&doc, root, "index", 0)
+            while open_blocks.len <= idx {
+                open_blocks.push(ContentBlock{kind: "text", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+            }
+            if doc.has(root, "delta") {
+                dn := doc.get(root, "delta") >>> (_) { -> }
+                dt := json_str_or(&doc, dn, "type", "")
+                if dt == "text_delta" {
+                    td := json_str_or(&doc, dn, "text", "")
+                    out.content = out.content + td
+                    open_blocks[idx].text = open_blocks[idx].text + td
                     emit_event(StreamEvent{
-                        event_type: "tool_use", text_delta: "", thinking_delta: "",
-                        stop_reason: "", tool_use: tu, has_tool_use: true,
-                        usage: out.usage, done: false
+                        event_type: "text_delta", text_delta: td, thinking_delta: "", signature_delta: "",
+                        stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+                        has_tool_use: false, usage: out.usage, done: false, err: ""
                     }, use_cb, on_event, has_ch, ch, $&stopped)
+                } else if dt == "thinking_delta" {
+                    thd := json_str_or(&doc, dn, "thinking", "")
+                    out.thinking = out.thinking + thd
+                    open_blocks[idx].thinking = open_blocks[idx].thinking + thd
+                    emit_event(StreamEvent{
+                        event_type: "thinking_delta", text_delta: "", thinking_delta: thd, signature_delta: "",
+                        stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+                        has_tool_use: false, usage: out.usage, done: false, err: ""
+                    }, use_cb, on_event, has_ch, ch, $&stopped)
+                } else if dt == "signature_delta" {
+                    sd := json_str_or(&doc, dn, "signature", "")
+                    out.thinking_signature = out.thinking_signature + sd
+                    open_blocks[idx].signature = open_blocks[idx].signature + sd
+                    emit_event(StreamEvent{
+                        event_type: "signature_delta", text_delta: "", thinking_delta: "", signature_delta: sd,
+                        stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+                        has_tool_use: false, usage: out.usage, done: false, err: ""
+                    }, use_cb, on_event, has_ch, ch, $&stopped)
+                } else if dt == "input_json_delta" {
+                    pj := json_str_or(&doc, dn, "partial_json", "")
+                    open_blocks[idx].input_json = open_blocks[idx].input_json + pj
                 }
-            } else if ev_t == "message_delta" {
-                if doc.has(root, "delta") {
-                    dn := doc.get(root, "delta") >>> (_) { -> }
-                    out.stop_reason = json_str_or(&doc, dn, "stop_reason", out.stop_reason)
-                }
-                du := parse_usage(&doc, root)
-                if du.output_tokens > 0 { out.usage.output_tokens = du.output_tokens }
-            } else if ev_t == "message_stop" {
-                stopped = true
-                <-
             }
-            if stopped { <- }
+        } else if ev_t == "content_block_stop" {
+            idx := json_int_or(&doc, root, "index", 0)
+            if idx >= 0 && idx < open_blocks.len && open_blocks[idx].kind == "tool_use" {
+                $fin_in := open_blocks[idx].input_json + ""
+                if fin_in.len == 0 { fin_in = "{}" }
+                open_blocks[idx].input_json = fin_in + ""
+                tu := ToolUse{
+                    id: open_blocks[idx].id + "",
+                    name: open_blocks[idx].name + "",
+                    input_json: fin_in + ""
+                }
+                out.tool_uses.push(ToolUse{id: tu.id + "", name: tu.name + "", input_json: tu.input_json + ""})
+                emit_event(StreamEvent{
+                    event_type: "tool_use", text_delta: "", thinking_delta: "", signature_delta: "",
+                    stop_reason: "", tool_use: tu, has_tool_use: true,
+                    usage: out.usage, done: false, err: ""
+                }, use_cb, on_event, has_ch, ch, $&stopped)
+            }
+        } else if ev_t == "message_delta" {
+            if doc.has(root, "delta") {
+                dn := doc.get(root, "delta") >>> (_) { -> }
+                out.stop_reason = json_str_or(&doc, dn, "stop_reason", out.stop_reason)
+            }
+            du := parse_usage(&doc, root)
+            if du.output_tokens > 0 { out.usage.output_tokens = du.output_tokens }
+        } else if ev_t == "message_stop" {
+            stopped = true
+            <-
         }
-        if processed > 0 {
-            line_buf = line_buf[processed:line_buf.len]
-        }
-        if stopped { <- }
-        chunk := conn_read_or($&conn, 8192)
-        if chunk.len == 0 { <- }
-        line_buf = line_buf + chunk
     }
-    _ := close_conn($&conn)
+    _ := hs.close()
     out.blocks = copy_blocks(&open_blocks)
     emit_event(StreamEvent{
-        event_type: "message_stop", text_delta: "", thinking_delta: "",
+        event_type: "message_stop", text_delta: "", thinking_delta: "", signature_delta: "",
         stop_reason: out.stop_reason + "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-        has_tool_use: false, usage: out.usage, done: true
+        has_tool_use: false, usage: out.usage, done: true, err: ""
     }, use_cb, on_event, has_ch, ch, $&stopped)
     << out
 }

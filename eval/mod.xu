@@ -4,6 +4,7 @@
 #errors
 #math
 #os
+#regexp
 #strconv
 #strings
 openai #github.com/xulang-org/packages/openai
@@ -65,15 +66,39 @@ fn normalize_ws_lower(s &string) string {
 fn eval_tokenize(s &string) []string {
     norm := normalize_ws_lower(s)
     $toks := []string{}
-    $start := 0
-    for i in 0:(norm.len + 1) {
-        $is_end := i == norm.len
-        if !is_end { is_end = (norm[i] & 255) == 32 }
-        if is_end {
-            if i > start { toks.push(norm[start:i]) }
-            start = i + 1
+    $cur := ""
+    $i := 0
+    while i < norm.len {
+        b0 := norm[i] & 255
+        if b0 < 128 {
+            if b0 == 32 {
+                if cur.len > 0 {
+                    toks.push(cur)
+                    cur = ""
+                }
+            } else {
+                cur.push_str(string_from_byte(b0))
+            }
+            i += 1
+        } else {
+            if cur.len > 0 {
+                toks.push(cur)
+                cur = ""
+            }
+            $clen := 2
+            if b0 >= 240 { clen = 4 }
+            else if b0 >= 224 { clen = 3 }
+            if i + clen > norm.len { clen = norm.len - i }
+            ch_str := norm[i:(i + clen)]
+            is_cjk_punct := ch_str == "。" || ch_str == "，" || ch_str == "、" || ch_str == "；" ||
+                            ch_str == "：" || ch_str == "？" || ch_str == "！"
+            if !is_cjk_punct {
+                toks.push(ch_str)
+            }
+            i += clen
         }
     }
+    if cur.len > 0 { toks.push(cur) }
     << toks
 }
 
@@ -262,6 +287,8 @@ pub fn judge_openai(client &openai.Client, model string, question string,
     sys := "You are an impartial evaluator. Score the assistant answer from 0.0 to 1.0 against the rubric and respond ONLY with a JSON object: {\"score\": <number>, \"reasoning\": \"...\"}."
     usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
     $req := openai.chat_request(model, [openai.message("system", sys), openai.message("user", usr)])
+    req.temperature = 0.0
+    req.has_temperature = true
     req.response_format_json = "{\"type\":\"json_object\"}"
     resp := client.chat(&req) >>>
     << parse_judge_response(&resp.content, pass_threshold)
@@ -273,6 +300,8 @@ pub fn judge_anthropic(client &anthropic.Client, model string, question string,
     usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
     $req := anthropic.messages_request(model, [anthropic.message("user", usr)], 512)
     req.system = sys
+    req.temperature = 0.0
+    req.has_temperature = true
     resp := client.messages(&req) >>>
     << parse_judge_response(&resp.content, pass_threshold)
 }
@@ -283,6 +312,8 @@ pub fn judge_gemini(client &gemini.Client, model string, question string,
     usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
     $req := gemini.generate_request(model, [gemini.user_text(usr)])
     req.system_instruction = sys
+    req.temperature = 0.0
+    req.has_temperature = true
     req.response_mime_type = "application/json"
     resp := client.generate(&req) >>>
     << parse_judge_response(&resp.text, pass_threshold)
@@ -420,7 +451,11 @@ pub fn rag_answer_relevancy(question &string, answer &string) f64 {
     if atoks.len == 0 { << 0.0 }
     qtoks := eval_unique_content_tokens(question)
     if qtoks.len == 0 { << 1.0 }
-    << token_cov_ratio(&qtoks, &atoks)
+    q_cov := token_cov_ratio(&qtoks, &atoks)
+    a_prec := token_cov_ratio(&atoks, &qtoks)
+    if q_cov + a_prec <= 0.0 { << 0.0 }
+    blend := 0.5 * q_cov + 0.5 * a_prec
+    << (2.0 * q_cov * blend) / (q_cov + blend)
 }
 
 pub fn evaluate_rag_triad(question &string, answer &string,
@@ -489,6 +524,8 @@ pub fn compare_openai(client &openai.Client, model string, question string,
     sys := "You are an impartial pairwise evaluator. Compare Answer A and Answer B against the rubric and respond ONLY with JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"reasoning\": \"...\"}."
     usr := "Question:\n" + question + "\n\nAnswer A:\n" + answer_a + "\n\nAnswer B:\n" + answer_b + "\n\nRubric:\n" + rubric
     $req := openai.chat_request(model + "", [openai.message("system", sys), openai.message("user", usr)])
+    req.temperature = 0.0
+    req.has_temperature = true
     req.response_format_json = "{\"type\":\"json_object\"}"
     resp := client.chat(&req) >>>
     $raw := strings.trim_space(&resp.content)
@@ -510,6 +547,25 @@ pub fn compare_openai(client &openai.Client, model string, question string,
     else if w == "b" || w == "B" { w = "B" }
     else { w = "tie" }
     << PairwiseResult{winner: w, reasoning: eval_json_str_or(&doc, root, "reasoning", "")}
+}
+
+pub fn compare_openai_debiased(client &openai.Client, model string, question string,
+                               answer_a string, answer_b string, rubric string) PairwiseResult {
+    fwd := compare_openai(client, model + "", question + "", answer_a + "", answer_b + "", rubric + "") >>>
+    rev := compare_openai(client, model + "", question + "", answer_b + "", answer_a + "", rubric + "") >>>
+    $rev_mapped := "tie"
+    if rev.winner == "A" { rev_mapped = "B" }
+    else if rev.winner == "B" { rev_mapped = "A" }
+    if fwd.winner == rev_mapped {
+        << PairwiseResult{
+            winner: fwd.winner,
+            reasoning: fwd.reasoning + " | swap: " + rev.reasoning
+        }
+    }
+    << PairwiseResult{
+        winner: "tie",
+        reasoning: "position-bias disagreement (forward=" + fwd.winner + ", swapped=" + rev.winner + "): " + fwd.reasoning + " | " + rev.reasoning
+    }
 }
 
 pub fn load_cases_jsonl(path string) []EvalCase {
@@ -676,7 +732,15 @@ fn eval_single_schema_type(doc &json.Doc, vnode int, ty &string) bool {
     if *ty == "array" || *ty == "list" { << doc.is_list(vnode) }
     if *ty == "object" || *ty == "dict" { << doc.is_dict(vnode) }
     if *ty == "null" { << doc.is_null(vnode) }
-    << true
+    << false
+}
+
+fn eval_regex_match_or(pat &string, sv &string, err_out $&string) bool {
+    re := regexp.compile((*pat) + "") >>> (err) {
+        *err_out = err.msg()
+        << false
+    }
+    << re.match_string(sv)
 }
 
 fn validate_schema_node(val_doc &json.Doc, vnode int, sch_doc &json.Doc, sroot int, snode int,
@@ -805,6 +869,19 @@ fn validate_schema_node(val_doc &json.Doc, vnode int, sch_doc &json.Doc, sroot i
             if mx >= 0 && sch_doc.is_number(mx) {
                 mv := sch_doc.as_int(mx) >>> (_) { << }
                 if ulen > mv { errs.push(path + ": string length " + str(ulen) + " > maxLength " + str(mv)) }
+            }
+        }
+        if sch_doc.has(snode, "pattern") {
+            pn := eval_doc_get_or(sch_doc, snode, "pattern")
+            if pn >= 0 && sch_doc.is_string(pn) {
+                pat := sch_doc.as_string(pn) >>> (_) { << }
+                $re_err := ""
+                ok_re := eval_regex_match_or(&pat, &sv, $&re_err)
+                if re_err.len > 0 {
+                    errs.push(path + ": invalid schema pattern '" + pat + "': " + re_err)
+                } else if !ok_re {
+                    errs.push(path + ": string does not match pattern '" + pat + "'")
+                }
             }
         }
     }

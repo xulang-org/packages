@@ -1,6 +1,6 @@
 // Private implementation included after the common registry/fence machinery.
 // Logical matrices are row-major binary32; MPS padding never crosses the ABI.
-enum { MATRIX_MAX_DIM = 262144, MATRIX_MAX_CELLS = 536870912, MATRIX_CACHE_LIMIT = 8 };
+enum { MATRIX_MAX_DIM = 262144, MATRIX_MAX_CELLS = 536870912, MATRIX_CACHE_LIMIT = 64 };
 enum { MATRIX_CLASS_UNKNOWN, MATRIX_CLASS_NORMAL, MATRIX_CLASS_UNSUPPORTED };
 
 @interface XMMatrix : XMBuffer
@@ -72,7 +72,7 @@ xu_int XM_API(matrix_f32_write)(xu_int h, const xu_i64_span *source) { @autorele
     for (xu_int i = 0; i < source->len; ++i) {
         if (input[i] < 0 || (xu_uint)input[i] > UINT32_MAX) RETURN(XM_BOUNDS);
         uint32_t bits = (uint32_t)input[i], exponent = bits & UINT32_C(0x7f800000);
-        if (exponent == UINT32_C(0x7f800000) || (!exponent && (bits & UINT32_C(0x007fffff))))
+        if (exponent == UINT32_C(0x7f800000))
             numberClass = MATRIX_CLASS_UNSUPPORTED;
     }
     // Complete input validation precedes every destination write.
@@ -104,7 +104,7 @@ xu_int XM_API(matrix_f32_write_bytes)(xu_int h, const xu_u8_span *bytes) { @auto
         uint32_t bits;
         memcpy(&bits, src + i * 4ULL, 4);
         uint32_t exponent = bits & UINT32_C(0x7f800000);
-        if (exponent == UINT32_C(0x7f800000) || (!exponent && (bits & UINT32_C(0x007fffff)))) {
+        if (exponent == UINT32_C(0x7f800000)) {
             numberClass = MATRIX_CLASS_UNSUPPORTED;
             break;
         }
@@ -195,7 +195,7 @@ static BOOL matrix_normal_inputs(XMMatrix *m) {
         uint32_t bits;
         memcpy(&bits, source + row * stride + col * 4, 4);
         uint32_t exponent = bits & UINT32_C(0x7f800000);
-        if (exponent == UINT32_C(0x7f800000) || (!exponent && (bits & UINT32_C(0x007fffff)))) {
+        if (exponent == UINT32_C(0x7f800000)) {
             m.numberClass = MATRIX_CLASS_UNSUPPORTED;
             return NO;
         }
@@ -214,7 +214,14 @@ static MPSMatrixMultiplication *matrix_kernel_typed(XMDevice *d, XMMatrix *c, XM
         tag, (unsigned long long)c.rows, (unsigned long long)c.columns,
         (unsigned long long)interior, transposeLeft ? 1 : 0, transposeRight ? 1 : 0];
     MPSMatrixMultiplication *kernel = d.matrixKernels[key];
-    if (kernel) return kernel;
+    if (kernel) {
+        NSUInteger idx = [d.matrixKeys indexOfObject:key];
+        if (idx != NSNotFound && idx + 1 < d.matrixKeys.count) {
+            [d.matrixKeys removeObjectAtIndex:idx];
+            [d.matrixKeys addObject:key];
+        }
+        return kernel;
+    }
     kernel = [[MPSMatrixMultiplication alloc] initWithDevice:d.gpu transposeLeft:transposeLeft transposeRight:transposeRight
         resultRows:c.rows resultColumns:c.columns interiorColumns:interior alpha:1 beta:0];
     if (!kernel) return nil;
@@ -1728,10 +1735,18 @@ static xu_int embedding_f32_impl(xu_int bh, xu_int dst, xu_int tableh, const xu_
     XMDevice *d = c.owner;
     if (!c.words) RETURN(finish_op(batch, d, c, inputs, nil, nil));
     if (!ensure_ai_pipelines(d)) RETURN(XM_PIPELINE);
-    id<MTLBuffer> idBuf = [d.gpu newBufferWithLength:MAX((NSUInteger)16, (NSUInteger)ids->len * 4) options:MTLResourceStorageModeShared];
-    if (!idBuf) RETURN(XM_ALLOC);
-    uint32_t *u32_ids = (uint32_t *)idBuf.contents;
-    for (xu_int i = 0; i < ids->len; ++i) u32_ids[i] = (uint32_t)ids->data[i];
+    BOOL useInlineIds = (ids->len <= 1024);
+    uint32_t stack_ids[1024];
+    id<MTLBuffer> idBuf = nil;
+    if (useInlineIds) {
+        for (xu_int i = 0; i < 4; ++i) stack_ids[i] = 0;
+        for (xu_int i = 0; i < ids->len; ++i) stack_ids[i] = (uint32_t)ids->data[i];
+    } else {
+        idBuf = [d.gpu newBufferWithLength:MAX((NSUInteger)16, (NSUInteger)ids->len * 4) options:MTLResourceStorageModeShared];
+        if (!idBuf) RETURN(XM_ALLOC);
+        uint32_t *u32_ids = (uint32_t *)idBuf.contents;
+        for (xu_int i = 0; i < ids->len; ++i) u32_ids[i] = (uint32_t)ids->data[i];
+    }
     id<MTLCommandBuffer> command = (batch && batch.command) ? batch.command : [d.queue commandBuffer];
     if (!command) RETURN(XM_COMMAND);
     @try {
@@ -1741,7 +1756,11 @@ static xu_int embedding_f32_impl(xu_int bh, xu_int dst, xu_int tableh, const xu_
         uint32_t ts = (uint32_t)(table.rowBytes / 4), ds = (uint32_t)(c.rowBytes / 4);
         [enc setComputePipelineState:d.embeddingPipeline];
         [enc setBuffer:table.memory offset:0 atIndex:0];
-        [enc setBuffer:idBuf offset:0 atIndex:1];
+        if (useInlineIds) {
+            [enc setBytes:stack_ids length:MAX((NSUInteger)16, (NSUInteger)ids->len * 4) atIndex:1];
+        } else {
+            [enc setBuffer:idBuf offset:0 atIndex:1];
+        }
         [enc setBuffer:c.memory offset:0 atIndex:2];
         [enc setBytes:&rows length:sizeof(rows) atIndex:3];
         [enc setBytes:&cols length:sizeof(cols) atIndex:4];

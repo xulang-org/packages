@@ -1,6 +1,26 @@
 @"github.com/xulang-org/packages/clickhouse"
 
 #errors
+#encoding/json
+#strconv
+#strings
+
+pub struct ColumnMeta {
+    pub name string
+    pub typ string
+}
+
+pub struct JsonQueryResult {
+    pub meta []ColumnMeta
+    pub data []string
+    pub rows int
+    pub rows_before_limit_at_least int
+    pub elapsed_sec string
+    pub read_rows int
+    pub read_bytes int
+    pub query_id string
+    pub raw_json string
+}
 
 pub fn (c $&Client) exec(sql_query string) int {
     $reusable := false
@@ -47,5 +67,217 @@ pub fn (c $&Client) ping() bool {
 
 pub fn (c $&Client) insert(table string, values_sql string) int {
     sql_text := "INSERT INTO " + table + " VALUES " + values_sql
-    << c.exec(sql_text)
+    << c.exec(sql_text) >>>
+}
+
+fn build_params_qs(params &map[string]string, extra_qs string) string {
+    $qs := extra_qs + ""
+    for k, v in params {
+        if qs.len > 0 { qs = qs + "&" }
+        ks := k + ""
+        vs := v + ""
+        qs = qs + "param_" + ch_url_encode(&ks) + "=" + ch_url_encode(&vs)
+    }
+    << qs
+}
+
+fn build_settings_qs(settings &map[string]string, extra_qs string) string {
+    $qs := extra_qs + ""
+    for k, v in settings {
+        if qs.len > 0 { qs = qs + "&" }
+        ks := k + ""
+        vs := v + ""
+        qs = qs + ch_url_encode(&ks) + "=" + ch_url_encode(&vs)
+    }
+    << qs
+}
+
+pub fn (c $&Client) query_params(sql_query string, params map[string]string) string {
+    $reusable := false
+    << c.query_params_at(-1, sql_query, params, $&reusable) >>>
+}
+
+fn (c $&Client) query_params_at(fd int, sql_query string, params map[string]string, reusable $&bool) string {
+    qs := build_params_qs(&params, "")
+    resp := c.request_at_with_query(fd, qs, sql_query, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: query_params failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) exec_params(sql_query string, params map[string]string) int {
+    qs := build_params_qs(&params, "")
+    resp := c.request_with_query(qs, sql_query) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: exec_params failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
+}
+
+pub fn (c $&Client) query_with_settings(sql_query string, settings map[string]string) string {
+    qs := build_settings_qs(&settings, "")
+    resp := c.request_with_query(qs, sql_query) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: query_with_settings failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) query_json_each_row(sql_query string) []string {
+    $reusable := false
+    << c.query_json_each_row_at(-1, sql_query, $&reusable) >>>
+}
+
+fn (c $&Client) query_json_each_row_at(fd int, sql_query string, reusable $&bool) []string {
+    resp := c.request_at_with_query(fd, "default_format=JSONEachRow", sql_query, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: query_json_each_row failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    lines := strings.split(&resp.body, "\n")
+    $out := []string{}
+    for i in 0:lines.len {
+        line := lines[i]
+        trimmed := strings.trim_space(&line)
+        if trimmed.len > 0 { out.push(trimmed) }
+    }
+    << out
+}
+
+pub fn (c $&Client) query_json(sql_query string) JsonQueryResult {
+    $reusable := false
+    << c.query_json_at(-1, sql_query, $&reusable) >>>
+}
+
+fn (c $&Client) query_json_at(fd int, sql_query string, reusable $&bool) JsonQueryResult {
+    resp := c.request_at_with_query(fd, "default_format=JSON", sql_query, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: query_json failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    raw := resp.body
+    d := json.parse(&raw)
+    if !d.ok() { >> errors.new("clickhouse: invalid JSON result: " + d.error()) }
+    $meta := []ColumnMeta{}
+    mnode := d.get(d.root(), "meta")
+    if mnode >= 0 && d.is_list(mnode) {
+        for i in 0:d.count(mnode) {
+            col := d.at(mnode, i)
+            if d.is_dict(col) {
+                $cname := ""
+                $ctyp := ""
+                nn := d.get(col, "name")
+                if nn >= 0 && d.is_string(nn) { cname = d.as_string(nn) >>> }
+                tn := d.get(col, "type")
+                if tn >= 0 && d.is_string(tn) { ctyp = d.as_string(tn) >>> }
+                meta.push(ColumnMeta{name: cname, typ: ctyp})
+            }
+        }
+    }
+    $data := []string{}
+    dnode := d.get(d.root(), "data")
+    if dnode >= 0 && d.is_list(dnode) {
+        for i in 0:d.count(dnode) {
+            data.push(d.encode(d.at(dnode, i)) >>>)
+        }
+    }
+    $rows_n := data.len
+    rn := d.get(d.root(), "rows")
+    if rn >= 0 && d.is_number(rn) {
+        rt := d.text(rn)
+        rows_n = strconv.atoi(&rt) >>>
+    }
+    $rbl := 0
+    rbln := d.get(d.root(), "rows_before_limit_at_least")
+    if rbln >= 0 && d.is_number(rbln) {
+        rblt := d.text(rbln)
+        rbl = strconv.atoi(&rblt) >>>
+    }
+    $elapsed := ""
+    $read_rows := 0
+    $read_bytes := 0
+    snode := d.get(d.root(), "statistics")
+    if snode >= 0 && d.is_dict(snode) {
+        eln := d.get(snode, "elapsed")
+        if eln >= 0 && d.is_number(eln) { elapsed = d.text(eln) }
+        rrn := d.get(snode, "rows_read")
+        if rrn >= 0 && d.is_number(rrn) {
+            rrt := d.text(rrn)
+            read_rows = strconv.atoi(&rrt) >>>
+        }
+        rbn := d.get(snode, "bytes_read")
+        if rbn >= 0 && d.is_number(rbn) {
+            rbt := d.text(rbn)
+            read_bytes = strconv.atoi(&rbt) >>>
+        }
+    }
+    << JsonQueryResult{
+        meta: meta,
+        data: data,
+        rows: rows_n,
+        rows_before_limit_at_least: rbl,
+        elapsed_sec: elapsed,
+        read_rows: read_rows,
+        read_bytes: read_bytes,
+        query_id: resp.query_id,
+        raw_json: raw
+    }
+}
+
+pub fn (c $&Client) insert_json_each_row(table string, json_rows []string) int {
+    $reusable := false
+    << c.insert_json_each_row_at(-1, table, json_rows, $&reusable) >>>
+}
+
+fn (c $&Client) insert_json_each_row_at(fd int, table string, json_rows []string, reusable $&bool) int {
+    if json_rows.len == 0 { << 0 }
+    $body := ""
+    for i in 0:json_rows.len {
+        body = body + json_rows[i] + "\n"
+    }
+    q := "INSERT INTO " + table + " FORMAT JSONEachRow"
+    qs := "query=" + ch_url_encode(&q)
+    resp := c.request_at_with_query(fd, qs, body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: insert_json_each_row failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
+}
+
+fn escape_tsv_cell(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        if c == 9 { out = out + "\\t" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c == 92 { out = out + "\\\\" }
+        else { out.push_byte(c) }
+    }
+    << out
+}
+
+pub fn (c $&Client) insert_tsv(table string, rows [][]string) int {
+    $reusable := false
+    << c.insert_tsv_at(-1, table, rows, $&reusable) >>>
+}
+
+fn (c $&Client) insert_tsv_at(fd int, table string, rows [][]string, reusable $&bool) int {
+    if rows.len == 0 { << 0 }
+    $body := ""
+    for r in 0:rows.len {
+        row := &rows[r]
+        for col in 0:row.len {
+            if col > 0 { body = body + "\t" }
+            cell := row[col]
+            body = body + escape_tsv_cell(&cell)
+        }
+        body = body + "\n"
+    }
+    q := "INSERT INTO " + table + " FORMAT TabSeparated"
+    qs := "query=" + ch_url_encode(&q)
+    resp := c.request_at_with_query(fd, qs, body, reusable) >>>
+    if resp.status_code != 200 {
+        >> errors.new("clickhouse: insert_tsv failed (status " + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
 }

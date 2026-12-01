@@ -1,7 +1,11 @@
 @"github.com/xulang-org/packages/prometheus"
 
-#strings
 #errors
+#math
+#strconv
+#strings
+
+const MAX_SUMMARY_SAMPLES = 4096
 
 pub struct Label {
     pub name string
@@ -13,79 +17,294 @@ pub struct MetricSample {
     pub value string
 }
 
+struct FloatSample {
+    pub label_str string
+    pub value f64
+}
+
+struct GaugeSample {
+    pub label_str string
+    pub value f64
+    pub raw_str string
+    pub is_raw bool
+}
+
+struct HistogramSeries {
+    pub label_str string
+    pub counts []int
+    pub count int
+    pub sum f64
+}
+
+struct SummarySeries {
+    pub label_str string
+    pub values []f64
+    pub next_idx int
+    pub count int
+    pub sum f64
+}
+
+struct CounterState {
+    pub samples []FloatSample
+}
+
+struct GaugeState {
+    pub samples []GaugeSample
+}
+
+struct HistogramState {
+    pub buckets []f64
+    pub series []HistogramSeries
+}
+
+struct SummaryState {
+    pub quantiles []f64
+    pub series []SummarySeries
+}
+
 pub struct Counter {
     pub name string
     pub help string
-    pub samples []MetricSample
+    state chan CounterState
 }
 
 pub struct Gauge {
     pub name string
     pub help string
-    pub samples []MetricSample
+    state chan GaugeState
 }
 
-pub fn new_counter(name string, help string) Counter {
-    << Counter{
-        name: name,
-        help: help,
-        samples: []MetricSample{}
-    }
+pub struct Histogram {
+    pub name string
+    pub help string
+    state chan HistogramState
 }
 
-pub fn new_gauge(name string, help string) Gauge {
-    << Gauge{
-        name: name,
-        help: help,
-        samples: []MetricSample{}
+pub struct Summary {
+    pub name string
+    pub help string
+    state chan SummaryState
+}
+
+fn escape_help(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 92 { out.push_str("\\\\") }
+        else if b == 10 { out.push_str("\\n") }
+        else { out.push_byte(b) }
     }
+    << out
+}
+
+fn escape_label_value(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 92 { out.push_str("\\\\") }
+        else if b == 34 { out.push_str("\\\"") }
+        else if b == 10 { out.push_str("\\n") }
+        else { out.push_byte(b) }
+    }
+    << out
+}
+
+fn format_prom_f64(v f64) string {
+    if math.is_nan(v) { << "NaN" }
+    if math.is_inf(v) {
+        if v > 0.0 { << "+Inf" }
+        << "-Inf"
+    }
+    iv := int(v)
+    if f64(iv) == v { << str(iv) }
+    << strconv.format_float(v, 103, -1) >>> (_) { << "0" }
+}
+
+fn sort_labels(labels &[]Label) []Label {
+    $sorted := []Label{}
+    for i in 0:labels.len {
+        sorted.push(Label{name: labels[i].name + "", value: labels[i].value + ""})
+    }
+    $i := 1
+    while i < sorted.len {
+        key := sorted[i]
+        $j := i - 1
+        while j >= 0 && strings.compare(&sorted[j].name, &key.name) > 0 {
+            sorted[j + 1] = sorted[j]
+            j -= 1
+        }
+        sorted[j + 1] = key
+        i += 1
+    }
+    << sorted
 }
 
 fn format_labels(labels &[]Label) string {
     if labels.len == 0 {
         << ""
     }
+    sorted := sort_labels(labels)
     $out := "{"
-    $i := 0
-    while i < labels.len {
-        if i > 0 {
-            out = out + ","
-        }
-        out = out + labels[i].name + "=\"" + labels[i].value + "\""
-        i = i + 1
+    for i in 0:sorted.len {
+        if i > 0 { out.push_str(",") }
+        out.push_str(sorted[i].name)
+        out.push_str("=\"")
+        out.push_str(escape_label_value(&sorted[i].value))
+        out.push_str("\"")
     }
-    out = out + "}"
+    out.push_str("}")
     << out
 }
 
+fn append_extra_label(base_label_str &string, key string, val string) string {
+    ev := escape_label_value(&val)
+    if base_label_str.len <= 2 {
+        << "{" + key + "=\"" + ev + "\"}"
+    }
+    inner := (*base_label_str)[1:base_label_str.len - 1]
+    << "{" + inner + "," + key + "=\"" + ev + "\"}"
+}
+
+pub fn new_counter(name string, help string) Counter {
+    ch := chan CounterState{cap: 1}
+    ch <- CounterState{samples: []FloatSample{}}
+    << Counter{
+        name: name,
+        help: help,
+        state: ch
+    }
+}
+
+pub fn new_gauge(name string, help string) Gauge {
+    ch := chan GaugeState{cap: 1}
+    ch <- GaugeState{samples: []GaugeSample{}}
+    << Gauge{
+        name: name,
+        help: help,
+        state: ch
+    }
+}
+
+pub fn default_buckets() []f64 {
+    << [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+}
+
+pub fn new_histogram(name string, help string, buckets []f64) Histogram {
+    $src := []f64{}
+    if buckets.len == 0 {
+        src = default_buckets()
+    } else {
+        for i in 0:buckets.len {
+            if !math.is_nan(buckets[i]) && !math.is_inf(buckets[i]) {
+                src.push(buckets[i])
+            }
+        }
+    }
+    $i := 1
+    while i < src.len {
+        k := src[i]
+        $j := i - 1
+        while j >= 0 && src[j] > k {
+            src[j + 1] = src[j]
+            j -= 1
+        }
+        src[j + 1] = k
+        i += 1
+    }
+    $dedup := []f64{}
+    for bi in 0:src.len {
+        if dedup.len == 0 || src[bi] != dedup[dedup.len - 1] {
+            dedup.push(src[bi])
+        }
+    }
+    ch := chan HistogramState{cap: 1}
+    ch <- HistogramState{buckets: ~dedup, series: []HistogramSeries{}}
+    << Histogram{name: name, help: help, state: ch}
+}
+
+pub fn default_quantiles() []f64 {
+    << [0.5, 0.9, 0.99]
+}
+
+pub fn new_summary(name string, help string, quantiles []f64) Summary {
+    $qs := []f64{}
+    if quantiles.len == 0 {
+        qs = default_quantiles()
+    } else {
+        for i in 0:quantiles.len {
+            if quantiles[i] >= 0.0 && quantiles[i] <= 1.0 {
+                qs.push(quantiles[i])
+            }
+        }
+    }
+    $i := 1
+    while i < qs.len {
+        k := qs[i]
+        $j := i - 1
+        while j >= 0 && qs[j] > k {
+            qs[j + 1] = qs[j]
+            j -= 1
+        }
+        qs[j + 1] = k
+        i += 1
+    }
+    ch := chan SummaryState{cap: 1}
+    ch <- SummaryState{quantiles: ~qs, series: []SummarySeries{}}
+    << Summary{name: name, help: help, state: ch}
+}
+
+pub fn (c &Counter) dup() Counter {
+    << Counter{name: c.name + "", help: c.help + "", state: c.state}
+}
+
+pub fn (g &Gauge) dup() Gauge {
+    << Gauge{name: g.name + "", help: g.help + "", state: g.state}
+}
+
+pub fn (h &Histogram) dup() Histogram {
+    << Histogram{name: h.name + "", help: h.help + "", state: h.state}
+}
+
+pub fn (s &Summary) dup() Summary {
+    << Summary{name: s.name + "", help: s.help + "", state: s.state}
+}
+
 pub fn (c $&Counter) inc() {
-    c.inc_by(1)
+    c.inc_f64(1.0)
 }
 
 pub fn (c $&Counter) inc_by(delta int) {
     empty_lbls := []Label{}
-    c.inc_labels(empty_lbls, delta)
+    c.inc_labels_f64(empty_lbls, f64(delta))
+}
+
+pub fn (c $&Counter) inc_f64(delta f64) {
+    empty_lbls := []Label{}
+    c.inc_labels_f64(empty_lbls, delta)
 }
 
 pub fn (c $&Counter) inc_labels(labels []Label, delta int) {
+    c.inc_labels_f64(labels, f64(delta))
+}
+
+pub fn (c $&Counter) inc_labels_f64(labels []Label, delta f64) {
+    if delta < 0.0 || math.is_nan(delta) {
+        <<
+    }
     lbl_str := format_labels(&labels)
+    $st := <-c.state
     $found := false
-    $i := 0
-    while i < c.samples.len {
-        if c.samples[i].label_str == lbl_str {
-            old_val := parse_int_def(c.samples[i].value + "", 0)
-            c.samples[i].value = str(old_val + delta)
+    for i in 0:st.samples.len {
+        if st.samples[i].label_str == lbl_str {
+            st.samples[i].value = st.samples[i].value + delta
             found = true
             <-
         }
-        i = i + 1
     }
     if !found {
-        c.samples.push(MetricSample{
-            label_str: lbl_str,
-            value: str(delta)
-        })
+        st.samples.push(FloatSample{label_str: lbl_str, value: delta})
     }
+    c.state <- st
 }
 
 pub fn (g $&Gauge) set(val string) {
@@ -93,44 +312,234 @@ pub fn (g $&Gauge) set(val string) {
     g.set_labels(empty_lbls, val)
 }
 
+fn parse_f64_or(s &string, def f64) f64 {
+    << strconv.parse_float(s) >>> (_) { << def }
+}
+
 pub fn (g $&Gauge) set_labels(labels []Label, val string) {
     lbl_str := format_labels(&labels)
+    num := parse_f64_or(&val, 0.0)
+    $st := <-g.state
     $found := false
-    $i := 0
-    while i < g.samples.len {
-        if g.samples[i].label_str == lbl_str {
-            g.samples[i].value = val + ""
+    for i in 0:st.samples.len {
+        if st.samples[i].label_str == lbl_str {
+            st.samples[i].value = num
+            st.samples[i].raw_str = val + ""
+            st.samples[i].is_raw = true
             found = true
             <-
         }
-        i = i + 1
     }
     if !found {
-        g.samples.push(MetricSample{
-            label_str: lbl_str,
-            value: val + ""
-        })
+        st.samples.push(GaugeSample{label_str: lbl_str, value: num, raw_str: val + "", is_raw: true})
     }
+    g.state <- st
+}
+
+pub fn (g $&Gauge) set_f64(val f64) {
+    empty_lbls := []Label{}
+    g.set_labels_f64(empty_lbls, val)
+}
+
+pub fn (g $&Gauge) set_labels_f64(labels []Label, val f64) {
+    lbl_str := format_labels(&labels)
+    $st := <-g.state
+    $found := false
+    for i in 0:st.samples.len {
+        if st.samples[i].label_str == lbl_str {
+            st.samples[i].value = val
+            st.samples[i].raw_str = ""
+            st.samples[i].is_raw = false
+            found = true
+            <-
+        }
+    }
+    if !found {
+        st.samples.push(GaugeSample{label_str: lbl_str, value: val, raw_str: "", is_raw: false})
+    }
+    g.state <- st
+}
+
+pub fn (g $&Gauge) inc() { g.add(1.0) }
+pub fn (g $&Gauge) dec() { g.add(-1.0) }
+pub fn (g $&Gauge) add(delta f64) {
+    empty_lbls := []Label{}
+    g.add_labels(empty_lbls, delta)
+}
+pub fn (g $&Gauge) sub(delta f64) { g.add(-delta) }
+
+pub fn (g $&Gauge) add_labels(labels []Label, delta f64) {
+    lbl_str := format_labels(&labels)
+    $st := <-g.state
+    $found := false
+    for i in 0:st.samples.len {
+        if st.samples[i].label_str == lbl_str {
+            st.samples[i].value = st.samples[i].value + delta
+            st.samples[i].raw_str = ""
+            st.samples[i].is_raw = false
+            found = true
+            <-
+        }
+    }
+    if !found {
+        st.samples.push(GaugeSample{label_str: lbl_str, value: delta, raw_str: "", is_raw: false})
+    }
+    g.state <- st
+}
+
+pub fn (h $&Histogram) observe(v f64) {
+    empty_lbls := []Label{}
+    h.observe_labels(empty_lbls, v)
+}
+
+pub fn (h $&Histogram) observe_labels(labels []Label, v f64) {
+    if math.is_nan(v) { << }
+    lbl_str := format_labels(&labels)
+    $st := <-h.state
+    $idx := -1
+    for i in 0:st.series.len {
+        if st.series[i].label_str == lbl_str {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        $cts := []int{}
+        for _ in 0:st.buckets.len { cts.push(0) }
+        st.series.push(HistogramSeries{label_str: lbl_str, counts: ~cts, count: 0, sum: 0.0})
+        idx = st.series.len - 1
+    }
+    st.series[idx].count += 1
+    st.series[idx].sum += v
+    for bi in 0:st.buckets.len {
+        if v <= st.buckets[bi] {
+            st.series[idx].counts[bi] += 1
+        }
+    }
+    h.state <- st
+}
+
+pub fn (s $&Summary) observe(v f64) {
+    empty_lbls := []Label{}
+    s.observe_labels(empty_lbls, v)
+}
+
+pub fn (s $&Summary) observe_labels(labels []Label, v f64) {
+    if math.is_nan(v) { << }
+    lbl_str := format_labels(&labels)
+    $st := <-s.state
+    $idx := -1
+    for i in 0:st.series.len {
+        if st.series[i].label_str == lbl_str {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        st.series.push(SummarySeries{label_str: lbl_str, values: []f64{}, next_idx: 0, count: 0, sum: 0.0})
+        idx = st.series.len - 1
+    }
+    st.series[idx].count += 1
+    st.series[idx].sum += v
+    if st.series[idx].values.len < MAX_SUMMARY_SAMPLES {
+        st.series[idx].values.push(v)
+    } else {
+        nx := st.series[idx].next_idx
+        st.series[idx].values[nx] = v
+        st.series[idx].next_idx = (nx + 1) % MAX_SUMMARY_SAMPLES
+    }
+    s.state <- st
 }
 
 pub fn (c Counter) format() string {
-    $out := "# HELP " + c.name + " " + c.help + "\n"
-    out = out + "# TYPE " + c.name + " counter\n"
-    $i := 0
-    while i < c.samples.len {
-        out = out + c.name + c.samples[i].label_str + " " + c.samples[i].value + "\n"
-        i = i + 1
+    st := <-c.state
+    $out := "# HELP " + c.name + " " + escape_help(&c.help) + "\n"
+    out.push_str("# TYPE " + c.name + " counter\n")
+    for i in 0:st.samples.len {
+        out.push_str(c.name + st.samples[i].label_str + " " + format_prom_f64(st.samples[i].value) + "\n")
     }
+    c.state <- st
     << out
 }
 
 pub fn (g Gauge) format() string {
-    $out := "# HELP " + g.name + " " + g.help + "\n"
-    out = out + "# TYPE " + g.name + " gauge\n"
-    $i := 0
-    while i < g.samples.len {
-        out = out + g.name + g.samples[i].label_str + " " + g.samples[i].value + "\n"
-        i = i + 1
+    st := <-g.state
+    $out := "# HELP " + g.name + " " + escape_help(&g.help) + "\n"
+    out.push_str("# TYPE " + g.name + " gauge\n")
+    for i in 0:st.samples.len {
+        $vstr := ""
+        if st.samples[i].is_raw { vstr = st.samples[i].raw_str + "" }
+        else { vstr = format_prom_f64(st.samples[i].value) }
+        out.push_str(g.name + st.samples[i].label_str + " " + vstr + "\n")
     }
+    g.state <- st
+    << out
+}
+
+pub fn (h Histogram) format() string {
+    st := <-h.state
+    $out := "# HELP " + h.name + " " + escape_help(&h.help) + "\n"
+    out.push_str("# TYPE " + h.name + " histogram\n")
+    for i in 0:st.series.len {
+        sr := &st.series[i]
+        for bi in 0:st.buckets.len {
+            lbl := append_extra_label(&sr.label_str, "le", format_prom_f64(st.buckets[bi]))
+            out.push_str(h.name + "_bucket" + lbl + " " + str(sr.counts[bi]) + "\n")
+        }
+        inf_lbl := append_extra_label(&sr.label_str, "le", "+Inf")
+        out.push_str(h.name + "_bucket" + inf_lbl + " " + str(sr.count) + "\n")
+        out.push_str(h.name + "_sum" + sr.label_str + " " + format_prom_f64(sr.sum) + "\n")
+        out.push_str(h.name + "_count" + sr.label_str + " " + str(sr.count) + "\n")
+    }
+    h.state <- st
+    << out
+}
+
+fn sort_f64s(src &[]f64) []f64 {
+    $a := []f64{}
+    for i in 0:src.len { a.push(src[i]) }
+    $i := 1
+    while i < a.len {
+        k := a[i]
+        $j := i - 1
+        while j >= 0 && a[j] > k {
+            a[j + 1] = a[j]
+            j -= 1
+        }
+        a[j + 1] = k
+        i += 1
+    }
+    << a
+}
+
+fn compute_quantile(sorted &[]f64, q f64) f64 {
+    if sorted.len == 0 { << 0.0 }
+    if sorted.len == 1 { << sorted[0] }
+    if q <= 0.0 { << sorted[0] }
+    if q >= 1.0 { << sorted[sorted.len - 1] }
+    rank := q * f64(sorted.len - 1)
+    lo := int(rank)
+    hi := lo + 1
+    if hi >= sorted.len { << sorted[lo] }
+    frac := rank - f64(lo)
+    << sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+pub fn (s Summary) format() string {
+    st := <-s.state
+    $out := "# HELP " + s.name + " " + escape_help(&s.help) + "\n"
+    out.push_str("# TYPE " + s.name + " summary\n")
+    for i in 0:st.series.len {
+        sr := &st.series[i]
+        sorted := sort_f64s(&sr.values)
+        for qi in 0:st.quantiles.len {
+            qv := compute_quantile(&sorted, st.quantiles[qi])
+            lbl := append_extra_label(&sr.label_str, "quantile", format_prom_f64(st.quantiles[qi]))
+            out.push_str(s.name + lbl + " " + format_prom_f64(qv) + "\n")
+        }
+        out.push_str(s.name + "_sum" + sr.label_str + " " + format_prom_f64(sr.sum) + "\n")
+        out.push_str(s.name + "_count" + sr.label_str + " " + str(sr.count) + "\n")
+    }
+    s.state <- st
     << out
 }

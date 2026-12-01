@@ -15,6 +15,65 @@ pub struct WsClient {
     pub secure bool
 }
 
+pub struct Message {
+    pub opcode int
+    pub payload string
+    pub close_code int
+    pub close_reason string
+}
+
+pub struct DialResult {
+    pub fd int
+    pub protocol string
+    pub headers map[string]string
+}
+
+pub struct SecureDialResult {
+    pub conn transport.Conn
+    pub protocol string
+    pub headers map[string]string
+}
+
+fn clone_ws_headers(m &map[string]string) map[string]string {
+    $out := map[string]string{}
+    for k, v in m {
+        out[k] = v
+    }
+    << out
+}
+
+fn read_handshake_headers_fd(fd int) string {
+    $resp := ""
+    while resp.len < 65536 {
+        chunk := net.conn_read(fd, 1) >>> (err) {
+            >> errors.new("ws handshake read error: " + err.msg())
+        }
+        if chunk.len == 0 {
+            >> errors.new("ws handshake unexpected EOF")
+        }
+        resp = resp + chunk
+        n := resp.len
+        if n >= 4 && (resp[n - 4] & 255) == 13 && (resp[n - 3] & 255) == 10 && (resp[n - 2] & 255) == 13 && (resp[n - 1] & 255) == 10 {
+            << resp
+        }
+    }
+    >> errors.new("ws handshake headers too large")
+}
+
+fn read_handshake_headers_tls(tc $&transport.Conn) string {
+    $resp := ""
+    while resp.len < 65536 {
+        chunk := tc.read(1) >>> (err) { >> err }
+        if chunk.len == 0 { >> errors.new("wss handshake unexpected EOF") }
+        resp = resp + chunk
+        n := resp.len
+        if n >= 4 && (resp[n - 4] & 255) == 13 && (resp[n - 3] & 255) == 10 && (resp[n - 2] & 255) == 13 && (resp[n - 1] & 255) == 10 {
+            << resp
+        }
+    }
+    >> errors.new("wss handshake headers too large")
+}
+
 fn read_exact(fd int, need int) string {
     $buf := ""
     while buf.len < need {
@@ -119,31 +178,22 @@ fn write_secure(c $&transport.Conn, data string) int {
     << c.write_all(data) >>>
 }
 
-pub fn (c WsClient) connect_secure() transport.Conn {
+fn (c WsClient) dial_secure_and_read_headers(cfg tls.Config, opts &DialOptions) transport.Conn {
     if !c.secure { >> errors.new("ws: endpoint is not wss") }
     ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: c.path + "", secure: true}
-    cfg := tls.new_config(c.host + "")
     $tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
     nonce := rand.read(16) >>>
     key := base64.encode_to_string(nonce)
-    req := build_handshake_request(c.host, c.port, c.path, key + "")
+    req := build_handshake_request_opts(c.host, c.port, c.path, key + "", opts)
     write_secure($&tc, req) >>> (err) {
         tc.close()
         >> err
     }
-    $resp := ""
-    while strings.index_of(&resp, "\r\n\r\n") < 0 {
-        chunk := tc.read(256) >>> (err) {
-            tc.close()
-            >> err
-        }
-        if chunk.len == 0 {
-            tc.close()
-            >> errors.new("wss handshake unexpected EOF")
-        }
-        resp = resp + chunk
+    resp := read_handshake_headers_tls($&tc) >>> (err) {
+        tc.close()
+        >> err
     }
-    parsed := parse_handshake_response(resp)
+    parsed := parse_handshake_response_full(resp)
     if parsed.status_code != 101 {
         tc.close()
         >> errors.new("wss handshake rejected")
@@ -155,13 +205,66 @@ pub fn (c WsClient) connect_secure() transport.Conn {
     << tc
 }
 
+pub fn (c WsClient) connect_secure_config(cfg tls.Config, opts DialOptions) SecureDialResult {
+    if !c.secure { >> errors.new("ws: endpoint is not wss") }
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: c.path + "", secure: true}
+    $tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
+    nonce := rand.read(16) >>>
+    key := base64.encode_to_string(nonce)
+    req := build_handshake_request_opts(c.host, c.port, c.path, key + "", &opts)
+    write_secure($&tc, req) >>> (err) {
+        tc.close()
+        >> err
+    }
+    resp := read_handshake_headers_tls($&tc) >>> (err) {
+        tc.close()
+        >> err
+    }
+    parsed := parse_handshake_response_full(resp)
+    if parsed.status_code != 101 {
+        tc.close()
+        >> errors.new("wss handshake rejected")
+    }
+    if parsed.accept_key != compute_accept_key(key) {
+        tc.close()
+        >> errors.new("wss handshake accept mismatch")
+    }
+    << SecureDialResult{conn: tc, protocol: parsed.protocol + "", headers: clone_ws_headers(&parsed.headers)}
+}
+
+pub fn (c WsClient) connect_secure() transport.Conn {
+    if !c.secure { >> errors.new("ws: endpoint is not wss") }
+    cfg := tls.new_config(c.host + "")
+    opts := default_dial_options()
+    << c.dial_secure_and_read_headers(cfg, &opts) >>>
+}
+
+pub fn (c WsClient) connect_secure_opts(cfg tls.Config, opts DialOptions) transport.Conn {
+    << c.dial_secure_and_read_headers(cfg, &opts) >>>
+}
+
 pub fn (c WsClient) send_text_secure(tc $&transport.Conn, text string) bool {
     write_secure(tc, build_frame(OPCODE_TEXT, text, true, true)) >>> (err) { << false }
     << true
 }
 
+pub fn (c WsClient) send_binary_secure(tc $&transport.Conn, data string) bool {
+    write_secure(tc, build_frame(OPCODE_BINARY, data, true, true)) >>> (err) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_ping_secure(tc $&transport.Conn, payload string) bool {
+    write_secure(tc, build_frame(OPCODE_PING, payload, true, true)) >>> (err) { << false }
+    << true
+}
+
 pub fn (c WsClient) send_pong_secure(tc $&transport.Conn, payload string) bool {
     write_secure(tc, build_frame(OPCODE_PONG, payload, true, true)) >>> (err) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_close_secure(tc $&transport.Conn, code int, reason string) bool {
+    write_secure(tc, build_frame(OPCODE_CLOSE, build_close_payload(code, reason), true, true)) >>> (err) { << false }
     << true
 }
 
@@ -182,6 +285,9 @@ pub fn (c WsClient) read_frame_secure(tc $&transport.Conn) Frame {
         n = 0
         for i in 0:8 { n = (n << 8) | (ext[i] & 255) }
     }
+    if n < 0 || n > MAX_FRAME_BYTES {
+        >> errors.new("wss: frame exceeds max size")
+    }
     $m0 := 0
     $m1 := 0
     $m2 := 0
@@ -196,70 +302,89 @@ pub fn (c WsClient) read_frame_secure(tc $&transport.Conn) Frame {
     $payload := ""
     if n > 0 { payload = read_exact_secure(tc, n) >>> }
     if masked { payload = apply_mask(payload, m0, m1, m2, m3) }
-    if opcode == OPCODE_PING { c.send_pong_secure(tc, payload) >>> (err) { << Frame{fin: fin, opcode: opcode, masked: masked, payload: payload} } }
+    if opcode == OPCODE_PING { _ := c.send_pong_secure(tc, payload) }
     << Frame{fin: fin, opcode: opcode, masked: masked, payload: payload}
+}
+
+pub fn (c WsClient) read_message_secure(tc $&transport.Conn) Message {
+    $in_frag := false
+    $frag_opcode := 0
+    $acc := ""
+    while true {
+        f := c.read_frame_secure(tc) >>>
+        if f.opcode == OPCODE_PING || f.opcode == OPCODE_PONG {
+            ->
+        }
+        if f.opcode == OPCODE_CLOSE {
+            ci := parse_close_payload(&f.payload)
+            _ := c.send_close_secure(tc, ci.code, ci.reason + "")
+            << Message{opcode: OPCODE_CLOSE, payload: f.payload, close_code: ci.code, close_reason: ci.reason}
+        }
+        if f.opcode == OPCODE_CONTINUATION {
+            if !in_frag { >> errors.new("wss: unexpected continuation frame") }
+            if acc.len + f.payload.len > MAX_FRAME_BYTES { >> errors.new("wss: message exceeds max size") }
+            acc = acc + f.payload
+            if f.fin { << Message{opcode: frag_opcode, payload: acc, close_code: 0, close_reason: ""} }
+            ->
+        }
+        if in_frag { >> errors.new("wss: interleaved data frame during fragmentation") }
+        if f.fin { << Message{opcode: f.opcode, payload: f.payload, close_code: 0, close_reason: ""} }
+        in_frag = true
+        frag_opcode = f.opcode
+        acc = f.payload + ""
+    }
+    << Message{opcode: 0, payload: "", close_code: 0, close_reason: ""}
 }
 
 pub fn (c WsClient) read_text_secure(tc $&transport.Conn) string {
     while true {
-        f := c.read_frame_secure(tc) >>>
-        if f.opcode == OPCODE_TEXT { << f.payload }
-        if f.opcode == OPCODE_CLOSE { >> errors.new("wss connection closed by peer") }
+        m := c.read_message_secure(tc) >>>
+        if m.opcode == OPCODE_TEXT { << m.payload }
+        if m.opcode == OPCODE_CLOSE {
+            >> errors.new("wss connection closed (" + str(m.close_code) + "): " + m.close_reason)
+        }
     }
     << ""
 }
 
 pub fn (c WsClient) close_secure(tc $&transport.Conn) {
-    write_secure(tc, build_frame(OPCODE_CLOSE, "", true, true)) >>> (err) { << }
+    write_secure(tc, build_frame(OPCODE_CLOSE, build_close_payload(CLOSE_NORMAL, ""), true, true)) >>> (err) { << }
     tc.close()
 }
 
-pub fn (c WsClient) connect() int {
-    if c.secure { >> errors.new("ws: use connect_secure for wss endpoint") }
+pub fn (c WsClient) connect_with_options(opts DialOptions) DialResult {
+    if c.secure { >> errors.new("ws: use connect_secure_config for wss endpoint") }
     addr := c.host + ":" + str(c.port)
     fd := net.dial(strings.clone(&addr)) >>> (err) {
         >> errors.new("ws dial failed: " + err.msg())
     }
-
     nonce := rand.read(16) >>>
     client_key := base64.encode_to_string(nonce)
-    req := build_handshake_request(c.host, c.port, c.path, client_key + "")
+    req := build_handshake_request_opts(c.host, c.port, c.path, client_key + "", &opts)
     write_all(fd, req) >>> (err) {
         safe_close(fd)
         >> err
     }
-
-    // Read HTTP response headers until "\r\n\r\n"
-    $resp := ""
-    $found_header_end := false
-    while !found_header_end {
-        chunk := net.conn_read(fd, 256) >>> (err) {
-            safe_close(fd)
-            >> errors.new("ws handshake read error: " + err.msg())
-        }
-        if chunk.len == 0 {
-            safe_close(fd)
-            >> errors.new("ws handshake unexpected EOF")
-        }
-        resp = resp + chunk
-        if strings.index_of(&resp, "\r\n\r\n") >= 0 {
-            found_header_end = true
-        }
+    resp := read_handshake_headers_fd(fd) >>> (err) {
+        safe_close(fd)
+        >> err
     }
-
-    res := parse_handshake_response(resp)
+    res := parse_handshake_response_full(resp)
     if res.status_code != 101 {
         safe_close(fd)
         >> errors.new("ws handshake rejected, status: " + str(res.status_code))
     }
-
     expected_accept := compute_accept_key(client_key)
     if res.accept_key != expected_accept {
         safe_close(fd)
         >> errors.new("ws handshake Sec-WebSocket-Accept mismatch: expected " + expected_accept + ", got " + res.accept_key)
     }
+    << DialResult{fd: fd, protocol: res.protocol + "", headers: clone_ws_headers(&res.headers)}
+}
 
-    << fd
+pub fn (c WsClient) connect() int {
+    res := c.connect_with_options(default_dial_options()) >>>
+    << res.fd
 }
 
 pub fn (c WsClient) send_text(fd int, text string) bool {
@@ -282,9 +407,26 @@ pub fn (c WsClient) send_pong(fd int, payload string) bool {
     << write_all(fd, f)
 }
 
+pub fn (c WsClient) send_close(fd int, code int, reason string) bool {
+    f := build_frame(OPCODE_CLOSE, build_close_payload(code, reason), true, true)
+    << write_all(fd, f)
+}
+
+pub fn (c WsClient) send_fragmented_text(fd int, chunks []string) bool {
+    if chunks.len == 0 { << c.send_text(fd, "") }
+    for i in 0:chunks.len {
+        $op := OPCODE_CONTINUATION
+        if i == 0 { op = OPCODE_TEXT }
+        fin := i == (chunks.len - 1)
+        f := build_frame(op, chunks[i] + "", fin, true)
+        write_all(fd, f) >>>
+    }
+    << true
+}
+
 pub fn (c WsClient) close_conn(fd int) {
     if fd >= 0 {
-        f := build_frame(OPCODE_CLOSE, "", true, true)
+        f := build_frame(OPCODE_CLOSE, build_close_payload(CLOSE_NORMAL, ""), true, true)
         write_all(fd, f) >>> (e) {
             <<
         }
@@ -318,6 +460,9 @@ pub fn (c WsClient) read_frame(fd int) Frame {
             i = i + 1
         }
         payload_len = l
+    }
+    if payload_len < 0 || payload_len > MAX_FRAME_BYTES {
+        >> errors.new("ws: frame exceeds max size")
     }
 
     $m0 := 0
@@ -357,14 +502,49 @@ pub fn (c WsClient) read_frame(fd int) Frame {
     }
 }
 
-pub fn (c WsClient) read_text(fd int) string {
+fn (c WsClient) send_close_silent(fd int, code int, reason string) int {
+    _ := c.send_close(fd, code, reason) >>> (_) { << 0 }
+    << 0
+}
+
+pub fn (c WsClient) read_message(fd int) Message {
+    $in_frag := false
+    $frag_opcode := 0
+    $acc := ""
     while true {
         f := c.read_frame(fd) >>>
-        if f.opcode == OPCODE_TEXT {
-            << f.payload
+        if f.opcode == OPCODE_PING || f.opcode == OPCODE_PONG {
+            ->
         }
         if f.opcode == OPCODE_CLOSE {
-            >> errors.new("ws connection closed by peer")
+            ci := parse_close_payload(&f.payload)
+            _ := c.send_close_silent(fd, ci.code, ci.reason + "")
+            << Message{opcode: OPCODE_CLOSE, payload: f.payload, close_code: ci.code, close_reason: ci.reason}
+        }
+        if f.opcode == OPCODE_CONTINUATION {
+            if !in_frag { >> errors.new("ws: unexpected continuation frame") }
+            if acc.len + f.payload.len > MAX_FRAME_BYTES { >> errors.new("ws: message exceeds max size") }
+            acc = acc + f.payload
+            if f.fin { << Message{opcode: frag_opcode, payload: acc, close_code: 0, close_reason: ""} }
+            ->
+        }
+        if in_frag { >> errors.new("ws: interleaved data frame during fragmentation") }
+        if f.fin { << Message{opcode: f.opcode, payload: f.payload, close_code: 0, close_reason: ""} }
+        in_frag = true
+        frag_opcode = f.opcode
+        acc = f.payload + ""
+    }
+    << Message{opcode: 0, payload: "", close_code: 0, close_reason: ""}
+}
+
+pub fn (c WsClient) read_text(fd int) string {
+    while true {
+        m := c.read_message(fd) >>>
+        if m.opcode == OPCODE_TEXT {
+            << m.payload
+        }
+        if m.opcode == OPCODE_CLOSE {
+            >> errors.new("ws connection closed (" + str(m.close_code) + "): " + m.close_reason)
         }
     }
     << ""

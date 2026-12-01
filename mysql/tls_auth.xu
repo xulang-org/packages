@@ -3,6 +3,26 @@
 #crypto/tls
 transport #github.com/xulang-org/packages/transport
 
+fn finish_caching_sha2_tls(tc $&transport.Conn, cfg &Config, p Packet) string {
+    if p.payload.len >= 2 && (p.payload[1] & 255) == 3 {
+        p3 := recv_packet_tls(tc)
+        if p3.err.len > 0 { << p3.err }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 0 { << "" }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 255 { << err_text(p3.payload) }
+        << "mysql: unexpected packet after caching_sha2_password fast auth"
+    }
+    if p.payload.len >= 2 && (p.payload[1] & 255) == 4 {
+        e := send_packet_tls(tc, p.seq + 1, cfg.password + string_from_byte(0))
+        if e.len > 0 { << e }
+        p3 := recv_packet_tls(tc)
+        if p3.err.len > 0 { << p3.err }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 0 { << "" }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 255 { << err_text(p3.payload) }
+        << "mysql: unexpected packet after caching_sha2_password full TLS auth"
+    }
+    << "mysql: unsupported caching_sha2_password status"
+}
+
 fn handshake_tls_greeting(tc $&transport.Conn, cfg &Config, p Packet) string {
     if p.err.len > 0 { << p.err }
     if p.payload.len < 1 || (p.payload[0] & 255) != 10 { << "mysql: unsupported server handshake" }
@@ -43,8 +63,8 @@ fn handshake_tls_greeting(tc $&transport.Conn, cfg &Config, p Packet) string {
             if pr.err.len == 0 && pr.data.len > 0 { plugin = pr.data }
         }
     }
-    if plugin != "mysql_native_password" && plugin != "" {
-        << "mysql: authentication plugin " + plugin + " is not supported; use mysql_native_password"
+    if plugin != "mysql_native_password" && plugin != "caching_sha2_password" && plugin != "" {
+        << "mysql: authentication plugin " + plugin + " is not supported"
     }
     if (cap_flags & 512) == 0 || (cap_flags & 32768) == 0 {
         << "mysql: server does not support protocol 4.1 secure authentication"
@@ -52,14 +72,22 @@ fn handshake_tls_greeting(tc $&transport.Conn, cfg &Config, p Packet) string {
     $cap := 1 | 8 | 512 | 32768 | 8192 | 131072 | 524288
     // CLIENT_CONNECT_WITH_DB is only valid when a database is present.
     if cfg.database.len == 0 { cap = cap & (0 - 9) }
-    auth := native_token(cfg.password, trim_scramble(scramble1 + scramble2))
+    cur_scramble := trim_scramble(scramble1 + scramble2)
+    $eff_plugin := plugin + ""
+    if eff_plugin.len == 0 { eff_plugin = "mysql_native_password" }
+    $auth := ""
+    if eff_plugin == "caching_sha2_password" {
+        auth = sha256_token(cfg.password, cur_scramble)
+    } else {
+        auth = native_token(cfg.password, cur_scramble)
+    }
     body := le32(cap) + le32(16777216) + string_from_byte(45)
     $resp := body
     for i in 0:23 { resp = resp + string_from_byte(0) }
     resp = resp + cfg.user + string_from_byte(0)
     resp = resp + string_from_byte(auth.len) + auth
     if cfg.database.len > 0 { resp = resp + cfg.database + string_from_byte(0) }
-    resp = resp + "mysql_native_password" + string_from_byte(0)
+    resp = resp + eff_plugin + string_from_byte(0)
     e := send_packet_tls(tc, 2, resp)
     if e.len > 0 { << e }
     p2 := recv_packet_tls(tc)
@@ -67,20 +95,33 @@ fn handshake_tls_greeting(tc $&transport.Conn, cfg &Config, p Packet) string {
     if p2.payload.len == 0 { << "mysql: empty authentication response" }
     if (p2.payload[0] & 255) == 0 { << "" }
     if (p2.payload[0] & 255) == 255 { << err_text(p2.payload) }
+    if (p2.payload[0] & 255) == 1 {
+        << finish_caching_sha2_tls(tc, cfg, p2)
+    }
     if (p2.payload[0] & 255) == 254 {
         sw := cstring(&p2.payload, 1)
         if sw.err.len > 0 { << sw.err }
-        if sw.data != "mysql_native_password" { << "mysql: authentication plugin " + sw.data + " is not supported" }
+        if sw.data != "mysql_native_password" && sw.data != "caching_sha2_password" {
+            << "mysql: authentication plugin " + sw.data + " is not supported"
+        }
         sstart := 1 + sw.data.len + 1
         $scramble := p2.payload[sstart:p2.payload.len]
         scramble = trim_scramble(scramble)
-        e2 := send_packet_tls(tc, p2.seq + 1, native_token(cfg.password, scramble))
+        $tok := ""
+        if sw.data == "caching_sha2_password" {
+            tok = sha256_token(cfg.password, scramble)
+        } else {
+            tok = native_token(cfg.password, scramble)
+        }
+        e2 := send_packet_tls(tc, p2.seq + 1, tok)
         if e2.len > 0 { << e2 }
         p3 := recv_packet_tls(tc)
         if p3.err.len > 0 { << p3.err }
         if p3.payload.len > 0 && (p3.payload[0] & 255) == 0 { << "" }
         if p3.payload.len > 0 && (p3.payload[0] & 255) == 255 { << err_text(p3.payload) }
+        if p3.payload.len > 0 && (p3.payload[0] & 255) == 1 {
+            << finish_caching_sha2_tls(tc, cfg, p3)
+        }
     }
-    if (p2.payload[0] & 255) == 1 { << "mysql: caching_sha2_password is not supported; use mysql_native_password" }
     << "mysql: malformed authentication response"
 }

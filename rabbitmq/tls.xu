@@ -70,3 +70,159 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
     $tls_c := $&tc.tls_conn
     << tls_c.set_write_deadline(t_ns) >>>
 }
+
+pub fn (c $&TlsClient) send_frame(frame_type int, channel int, payload string) int {
+    << c.write_all(build_frame(frame_type, channel, payload)) >>>
+}
+
+pub fn (c $&TlsClient) read_frame() Frame {
+    hdr := c.read_exact(7) >>>
+    frame_type := decode_i8(hdr + "", 0)
+    channel := decode_i16(hdr + "", 1)
+    size := decode_i32(hdr + "", 3)
+    $payload := ""
+    if size > 0 { payload = c.read_exact(size) >>> }
+    end_byte := c.read_exact(1) >>>
+    if decode_i8(end_byte + "", 0) != FRAME_END {
+        >> errors.new("rabbitmq: invalid TLS frame end byte")
+    }
+    << Frame{frame_type: frame_type, channel: channel, payload: payload}
+}
+
+pub fn (c $&TlsClient) read_non_heartbeat_frame() Frame {
+    while true {
+        f := c.read_frame() >>>
+        if f.frame_type == FRAME_HEARTBEAT {
+            c.send_frame(FRAME_HEARTBEAT, 0, "") >>>
+            ->
+        }
+        << f
+    }
+    << Frame{frame_type: 0, channel: 0, payload: ""}
+}
+
+pub fn (c $&TlsClient) handshake(user string, password string, vhost string, channel_id int) int {
+    $u := user
+    if u.len == 0 { u = "guest" }
+    $pwd := password
+    if pwd.len == 0 { pwd = "guest" }
+    $vh := vhost
+    if vh.len == 0 { vh = "/" }
+    $ch := channel_id
+    if ch <= 0 { ch = 1 }
+
+    $proto_hdr := ""
+    proto_hdr.push_byte(65)
+    proto_hdr.push_byte(77)
+    proto_hdr.push_byte(81)
+    proto_hdr.push_byte(80)
+    proto_hdr.push_byte(0)
+    proto_hdr.push_byte(0)
+    proto_hdr.push_byte(9)
+    proto_hdr.push_byte(1)
+    c.write_all(proto_hdr) >>>
+
+    f1 := c.read_non_heartbeat_frame() >>>
+    if f1.frame_type != FRAME_METHOD || f1.payload.len < 4 {
+        >> errors.new("rabbitmq: expected TLS Connection.Start")
+    }
+    $plain_resp := ""
+    plain_resp.push_byte(0)
+    plain_resp = plain_resp + u
+    plain_resp.push_byte(0)
+    plain_resp = plain_resp + pwd
+    start_ok_args := encode_empty_table() + encode_shortstr("PLAIN") + encode_longstr(plain_resp) + encode_shortstr("en_US")
+    c.send_frame(FRAME_METHOD, 0, build_method_payload(CLASS_CONNECTION, 11, start_ok_args)) >>>
+
+    f2 := c.read_non_heartbeat_frame() >>>
+    if f2.frame_type != FRAME_METHOD || f2.payload.len < 12 {
+        >> errors.new("rabbitmq: expected TLS Connection.Tune")
+    }
+    channel_max := decode_i16(f2.payload + "", 4)
+    frame_max := decode_i32(f2.payload + "", 6)
+    heartbeat := decode_i16(f2.payload + "", 10)
+    tune_ok_args := encode_i16(channel_max) + encode_i32(frame_max) + encode_i16(heartbeat)
+    c.send_frame(FRAME_METHOD, 0, build_method_payload(CLASS_CONNECTION, 31, tune_ok_args)) >>>
+
+    open_args := encode_shortstr(vh) + encode_shortstr("") + encode_i8(0)
+    c.send_frame(FRAME_METHOD, 0, build_method_payload(CLASS_CONNECTION, 40, open_args)) >>>
+    f3 := c.read_non_heartbeat_frame() >>>
+    if f3.frame_type != FRAME_METHOD || f3.payload.len < 4 {
+        >> errors.new("rabbitmq: expected TLS Connection.Open-Ok")
+    }
+
+    c.send_frame(FRAME_METHOD, ch, build_method_payload(CLASS_CHANNEL, 10, encode_shortstr(""))) >>>
+    f4 := c.read_non_heartbeat_frame() >>>
+    if f4.frame_type != FRAME_METHOD || f4.payload.len < 4 {
+        >> errors.new("rabbitmq: expected TLS Channel.Open-Ok")
+    }
+    << ch
+}
+
+pub fn (c $&TlsClient) declare_queue(channel_id int, queue_name string, durable bool) int {
+    $flags := 0
+    if durable { flags = 2 }
+    args := encode_i16(0) + encode_shortstr(queue_name) + encode_i8(flags) + encode_empty_table()
+    c.send_frame(FRAME_METHOD, channel_id, build_method_payload(CLASS_QUEUE, 10, args)) >>>
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        >> errors.new("rabbitmq: invalid TLS Queue.Declare-Ok")
+    }
+    << 0
+}
+
+pub fn (c $&TlsClient) publish(channel_id int, exchange_name string, routing_key string, body string) int {
+    pub_args := encode_i16(0) + encode_shortstr(exchange_name) + encode_shortstr(routing_key) + encode_i8(0)
+    c.send_frame(FRAME_METHOD, channel_id, build_method_payload(CLASS_BASIC, 40, pub_args)) >>>
+    hdr_payload := encode_i16(CLASS_BASIC) + encode_i16(0) + encode_i64(body.len) + encode_i16(0)
+    c.send_frame(FRAME_HEADER, channel_id, hdr_payload) >>>
+    if body.len > 0 { c.send_frame(FRAME_BODY, channel_id, body) >>> }
+    << 0
+}
+
+pub fn (c $&TlsClient) get_delivery(channel_id int, queue_name string, auto_ack bool) Delivery {
+    $get_args := encode_i16(0) + encode_shortstr(queue_name)
+    if auto_ack { get_args = get_args + encode_i8(1) } else { get_args = get_args + encode_i8(0) }
+    c.send_frame(FRAME_METHOD, channel_id, build_method_payload(CLASS_BASIC, 70, get_args)) >>>
+    m_frame := c.read_non_heartbeat_frame() >>>
+    if m_frame.frame_type != FRAME_METHOD || m_frame.payload.len < 4 {
+        >> errors.new("rabbitmq: invalid TLS Basic.Get response")
+    }
+    m_id := decode_i16(m_frame.payload + "", 2)
+    if m_id == 72 { << empty_delivery() }
+    if m_id != 71 || m_frame.payload.len < 13 {
+        >> errors.new("rabbitmq: unexpected TLS Basic.Get method " + str(m_id))
+    }
+    dtag := decode_i64(m_frame.payload + "", 4)
+    redel := (m_frame.payload[12] & 255) != 0
+    ex_res := decode_shortstr(&m_frame.payload, 13)
+    rk_res := decode_shortstr(&m_frame.payload, ex_res.next)
+    hdr_frame := c.read_non_heartbeat_frame() >>>
+    if hdr_frame.frame_type != FRAME_HEADER || hdr_frame.payload.len < 14 {
+        >> errors.new("rabbitmq: expected TLS content header")
+    }
+    body_size := decode_i64(hdr_frame.payload + "", 4)
+    props := decode_basic_properties(&hdr_frame.payload, 12)
+    $total_body := ""
+    while total_body.len < body_size {
+        bf := c.read_non_heartbeat_frame() >>>
+        if bf.frame_type != FRAME_BODY { >> errors.new("rabbitmq: expected TLS body frame") }
+        total_body = total_body + bf.payload
+    }
+    << Delivery{
+        found: true,
+        consumer_tag: "",
+        delivery_tag: dtag,
+        redelivered: redel,
+        exchange: ex_res.val,
+        routing_key: rk_res.val,
+        message_count: 0,
+        body: total_body,
+        content_type: props.content_type,
+        correlation_id: props.correlation_id,
+        reply_to: props.reply_to,
+        message_id: props.message_id + "",
+        delivery_mode: props.delivery_mode,
+        headers: clone_str_map(&props.headers)
+    }
+}
