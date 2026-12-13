@@ -1,0 +1,144 @@
+@"github.com/xulang-org/packages/anthropic"
+
+#encoding/json
+#errors
+#net/http
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+pub fn compress_messages_payload(plain_json &string, encoding string) string {
+    << transport.compress_http_body_limit(plain_json, encoding, MAX_REQUEST_BODY_BYTES) >>>
+}
+
+fn build_anth_comp_req(ep &transport.Endpoint, c &Client, wire &string, enc &string) string {
+    _ := validate_anthropic_headers(c) >>>
+    if transport.has_header_line(&c.extra_headers, "host") ||
+       transport.has_header_line(&c.extra_headers, "content-length") ||
+       transport.has_header_line(&c.extra_headers, "transfer-encoding") ||
+       transport.has_header_line(&c.extra_headers, "content-encoding") {
+        >> errors.new("anthropic: extra_headers cannot override framing headers")
+    }
+    full_path := join_path(ep.path, "/v1/messages")
+    $raw := "POST " + full_path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    raw = raw + "Accept: application/json, text/event-stream\r\n"
+    if !transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
+    raw = raw + "Content-Type: application/json\r\n"
+    if enc.len > 0 && wire.len > 0 {
+        raw = raw + "Content-Encoding: " + (*enc) + "\r\n"
+    }
+    if c.api_key.len > 0 { raw = raw + "x-api-key: " + c.api_key + "\r\n" }
+    ver := c.api_version + ""
+    if ver.len > 0 { raw = raw + "anthropic-version: " + ver + "\r\n" }
+    for hi in 0:c.extra_headers.len { raw = raw + c.extra_headers[hi] + "\r\n" }
+    raw = raw + "Content-Length: " + str(wire.len) + "\r\n"
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        raw = raw + "Connection: keep-alive\r\n\r\n"
+    } else {
+        raw = raw + "\r\n"
+    }
+    << raw + (*wire)
+}
+
+fn request_compressed_retry(c &Client, plain_body &string, encoding string) http.Response {
+    if c.is_closed() { >> errors.new("anthropic: client is closed") }
+    enc := transport.normalize_http_encoding(&encoding) >>>
+    if c.is_local() { << local_request_raw(c, plain_body) >>> }
+    wire := compress_messages_payload(plain_body, enc + "") >>>
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_anth_comp_req(&ep, c, &wire, &enc) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := try_request_pooled(c, &cache_key, &ep, &raw_req, c.effective_timeout_ns(), $&err_msg)
+        if err_msg.len > 0 {
+            if attempt < max_r {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if is_retriable_status(resp.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+pub fn (c &Client) messages_compressed(req &MessagesRequest, encoding string) MessagesResponse {
+    body := encode_messages_body(req, false) >>>
+    _ := transport.normalize_http_encoding(&encoding) >>>
+    if c.local_mode() == 2 { << local_typed_messages(c, req) >>> }
+    resp := request_compressed_retry(c, &body, encoding) >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.code(resp.status_code, extract_error_msg(resp.status_code, &resp.body))
+    }
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("anthropic: invalid JSON response")
+    }
+    root := doc.root()
+    $out := MessagesResponse{
+        id: json_str_or(&doc, root, "id", ""),
+        model: json_str_or(&doc, root, "model", req.model),
+        role: json_str_or(&doc, root, "role", "assistant"),
+        stop_reason: json_str_or(&doc, root, "stop_reason", ""),
+        content: "",
+        thinking: "",
+        thinking_signature: "",
+        tool_uses: []ToolUse{},
+        blocks: []ContentBlock{},
+        usage: parse_usage(&doc, root)
+    }
+    arr := doc_get_or(&doc, root, "content")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            btype := json_str_or(&doc, item, "type", "")
+            if btype == "text" {
+                txt := json_str_or(&doc, item, "text", "")
+                out.content = out.content + txt
+                out.blocks.push(ContentBlock{kind: "text", text: txt, thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+            } else if btype == "thinking" {
+                th := json_str_or(&doc, item, "thinking", "")
+                sig := json_str_or(&doc, item, "signature", "")
+                out.thinking = out.thinking + th
+                if sig.len > 0 { out.thinking_signature = sig }
+                out.blocks.push(ContentBlock{kind: "thinking", text: "", thinking: th, signature: sig, id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+            } else if btype == "redacted_thinking" {
+                rdata := json_str_or(&doc, item, "data", "")
+                out.blocks.push(ContentBlock{kind: "redacted_thinking", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: rdata, cache_control: ""})
+            } else if btype == "tool_use" {
+                tid := json_str_or(&doc, item, "id", "")
+                tname := json_str_or(&doc, item, "name", "")
+                $tin := "{}"
+                innode := doc_get_or(&doc, item, "input")
+                if innode >= 0 { tin = json_encode_or(&doc, innode, "{}") }
+                out.tool_uses.push(ToolUse{id: tid + "", name: tname + "", input_json: tin + ""})
+                out.blocks.push(ContentBlock{kind: "tool_use", text: "", thinking: "", signature: "", id: tid, name: tname, input_json: tin, media_type: "", data: "", cache_control: ""})
+            }
+        }
+    }
+    << out
+}
+
+pub fn (c &Client) messages_lz4(req &MessagesRequest) MessagesResponse {
+    << c.messages_compressed(req, ENCODING_LZ4) >>>
+}

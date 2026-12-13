@@ -1,0 +1,383 @@
+@"github.com/xulang-org/packages/agent"
+
+#errors
+#time
+anthropic #github.com/xulang-org/packages/anthropic
+mcp #github.com/xulang-org/packages/mcp
+guardrails #github.com/xulang-org/packages/guardrails
+
+fn clone_anth_client(src &anthropic.Client) anthropic.Client {
+    << src.clone_client()
+}
+
+fn empty_anth_resp() anthropic.MessagesResponse {
+    << anthropic.MessagesResponse{
+        id: "", model: "", role: "assistant", stop_reason: "", content: "", thinking: "", thinking_signature: "",
+        tool_uses: []anthropic.ToolUse{}, blocks: []anthropic.ContentBlock{},
+        usage: anthropic.Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0}
+    }
+}
+
+struct AnthStreamOutcome {
+    ok bool
+    err_msg string
+    resp anthropic.MessagesResponse
+}
+
+fn anth_stream_worker(c anthropic.Client, req anthropic.MessagesRequest,
+                      ech chan anthropic.StreamEvent, rch chan AnthStreamOutcome) {
+    resp := c.messages_stream_chan(&req, ech) >>> (err) {
+        ech <- anthropic.StreamEvent{
+            event_type: "message_stop", text_delta: "", thinking_delta: "", signature_delta: "", stop_reason: "",
+            tool_use: anthropic.ToolUse{id: "", name: "", input_json: ""}, has_tool_use: false,
+            usage: anthropic.Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0},
+            done: true, err: err.msg()
+        }
+        rch <- AnthStreamOutcome{ok: false, err_msg: err.msg(), resp: empty_anth_resp()}
+        <<
+    }
+    rch <- AnthStreamOutcome{ok: true, err_msg: "", resp: ~resp}
+}
+
+fn run_anth_loop_history_impl(a &AnthropicAgent, history $&[]anthropic.Message, use_http_mcp bool, http_mc $&mcp.Client,
+                              use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() { >> errors.new("agent: AnthropicAgent is closed") }
+    $limit := a.max_turns
+    if limit <= 0 { >> errors.new("agent: max_turns must be positive") }
+    if limit > MAX_AGENT_TURNS { >> errors.new("agent: max_turns exceeds limit") }
+    for hi in 0:history.len {
+        if history[hi].content.len > MAX_AGENT_INPUT_BYTES {
+            >> errors.new("agent: message content exceeds max size")
+        }
+    }
+    $extra_tools := []mcp.ToolInfo{}
+    if use_http_mcp {
+        extra_tools = http_mc.list_tools() >>>
+    }
+    $steps := []Step{}
+    $turn_box := [0]
+    $pt := 0
+    $ct := 0
+    $last_content := ""
+    $all_thinking := ""
+    $last_stop := ""
+    trace_id := "tr_" + str(time.now_time().unix_nano())
+    $last_user_prompt := ""
+    if a.has_guardrails || a.skills.len > 0 {
+        $ui := -1
+        for hi in 0:history.len {
+            if history[hi].role == "user" && history[hi].content.len > 0 { ui = hi }
+        }
+        if ui >= 0 {
+            last_user_prompt = history[ui].content + ""
+            if a.has_guardrails {
+                g_in := guardrails.check_input(&a.guard_policy, &history[ui].content)
+                if !g_in.allowed {
+                    >> errors.new("agent guard" + "rails input blocked: " + g_in.reason)
+                }
+                history[ui].content = g_in.sanitized_text + ""
+                last_user_prompt = history[ui].content + ""
+            }
+        }
+    }
+
+    while turn_box[0] < limit {
+        turns := bump_turn($&turn_box)
+        $req_msgs := copy_anth_messages(history)
+        if a.context_max_tokens > 0 {
+            req_msgs = compact_anthropic_messages_with(&req_msgs, a.context_max_tokens, 4, a.token_counter)
+        }
+        $sys_txt := a.system_prompt + ""
+        if a.skills.len > 0 {
+            $sk_txt := ""
+            if a.progressive_skills {
+                sk_txt = format_skills_catalog(&a.skills)
+            } else {
+                sk_txt = format_skills_prompt(&a.skills, &last_user_prompt)
+            }
+            if sk_txt.len > 0 {
+                if sys_txt.len > 0 { sys_txt = sys_txt + "\n\n" + sk_txt }
+                else { sys_txt = sk_txt }
+            }
+        }
+        $req := anthropic.messages_request(a.model + "", ~req_msgs, a.max_tokens)
+        req.system = sys_txt
+        req.tools = build_anth_tools_ex(&a.local_tools, &extra_tools, a.progressive_skills && a.skills.len > 0)
+        if a.has_temperature {
+            req.temperature = a.temperature
+            req.has_temperature = true
+        }
+        if a.thinking_budget_tokens > 0 {
+            req.thinking_budget_tokens = a.thinking_budget_tokens
+        }
+        $resp := empty_anth_resp()
+        turn_t0 := time.now()
+        if use_stream {
+            ech := chan anthropic.StreamEvent{cap: 64}
+            rch := chan AnthStreamOutcome{cap: 1}
+            c_copy := clone_anth_client(&a.client)
+            xu anth_stream_worker(~c_copy, ~req, ech, rch)
+            for {
+                ev := <-ech
+                if ev.thinking_delta.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "reasoning_delta", turn: turns, text_delta: "",
+                        reasoning_delta: ev.thinking_delta + "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if ev.text_delta.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "text_delta", turn: turns, text_delta: ev.text_delta + "",
+                        reasoning_delta: "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if ev.done { <- }
+            }
+            outc := <-rch
+            if !outc.ok { >> errors.new(outc.err_msg) }
+            resp = ~outc.resp
+        } else {
+            resp = a.client.messages(&req) >>>
+        }
+        turn_ms := time.since(turn_t0) / 1000000
+        pt += resp.usage.input_tokens
+        ct += resp.usage.output_tokens
+        if a.has_trace_hook {
+            th := a.trace_hook
+            th(TraceSpan{
+                trace_id: trace_id + "", kind: "llm_turn", name: a.model + "",
+                turn: turns, duration_ms: turn_ms, tokens: resp.usage.input_tokens + resp.usage.output_tokens,
+                is_error: false, detail: resp.stop_reason + ""
+            })
+        }
+        if a.max_total_tokens > 0 && (pt + ct) > a.max_total_tokens {
+            >> errors.new("agent: token budget exceeded")
+        }
+        if resp.thinking.len > 0 {
+            if all_thinking.len > 0 { all_thinking.push_byte(10) }
+            all_thinking.push_str(resp.thinking)
+        }
+        last_content = resp.content + ""
+        last_stop = resp.stop_reason + ""
+        if resp.tool_uses.len == 0 {
+            if a.has_guardrails {
+                g_out := guardrails.check_output(&a.guard_policy, &last_content)
+                if !g_out.allowed {
+                    >> errors.new("agent guard" + "rails output blocked: " + g_out.reason)
+                }
+                last_content = g_out.sanitized_text + ""
+            }
+            history.push(anthropic.message("assistant", last_content + ""))
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_stop + ""
+                })
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "done", turn: turns, text_delta: last_content + "", reasoning_delta: all_thinking + "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_stop + ""
+                })
+            }
+            << RunResult{
+                content: last_content, reasoning_content: all_thinking, steps: ~steps, turns: turns,
+                prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, finish_reason: last_stop
+            }
+        }
+        $asst_blocks := copy_anth_blocks(&resp.blocks)
+        if asst_blocks.len == 0 {
+            for ti in 0:resp.tool_uses.len {
+                tu := &resp.tool_uses[ti]
+                asst_blocks.push(anthropic.ContentBlock{
+                    kind: "tool_use", text: "", thinking: "", signature: "",
+                    id: tu.id + "", name: tu.name + "", input_json: tu.input_json + "",
+                    media_type: "", data: "", cache_control: ""
+                })
+            }
+        }
+        history.push(anthropic.Message{role: "assistant", content: "", blocks: ~asst_blocks})
+        $specs := []ToolExecSpec{}
+        for ti in 0:resp.tool_uses.len {
+            tu := &resp.tool_uses[ti]
+            specs.push(ToolExecSpec{name: tu.name + "", arguments: tu.input_json + ""})
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_start", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: tu.name + "", arguments_json: tu.input_json + "",
+                    tool_output: "", is_error: false, finish_reason: ""
+                })
+            }
+        }
+        $dummy_stdio := mcp.closed_stdio_client()
+        tool_t0 := time.now()
+        results := execute_agent_tools(&a.local_tools, &specs, a.parallel_tools, use_http_mcp, http_mc, false, $&dummy_stdio, a.tool_hook, a.has_approval_hook, a.approval_hook, &a.skills, a.progressive_skills)
+        tool_ms := time.since(tool_t0) / 1000000
+        $res_blocks := []anthropic.ContentBlock{}
+        for ti in 0:resp.tool_uses.len {
+            tu := &resp.tool_uses[ti]
+            res := &results[ti]
+            $tout := res.output + ""
+            $terr := res.is_error
+            if a.has_guardrails {
+                g_tool := guardrails.check_tool_output(&a.guard_policy, &tu.name, &tout)
+                if !g_tool.allowed {
+                    tout = "blocked by guard" + "rails: " + g_tool.reason
+                    terr = true
+                } else {
+                    tout = g_tool.sanitized_text + ""
+                }
+            }
+            if a.max_tool_output_chars > 0 && tout.len > a.max_tool_output_chars {
+                tout = utf8_truncate_prefix(&tout, a.max_tool_output_chars) + "\n...[truncated]"
+            }
+            if a.has_trace_hook {
+                th := a.trace_hook
+                th(TraceSpan{
+                    trace_id: trace_id + "", kind: "tool_call", name: tu.name + "",
+                    turn: turns, duration_ms: tool_ms, tokens: 0,
+                    is_error: terr, detail: utf8_truncate_prefix(&tout, 64)
+                })
+            }
+            steps.push(Step{
+                turn: turns, tool_name: tu.name + "", arguments_json: tu.input_json + "",
+                output: tout + "", is_error: terr
+            })
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: tu.name + "", arguments_json: tu.input_json + "",
+                    tool_output: tout + "", is_error: terr, finish_reason: ""
+                })
+            }
+            $ie := "false"
+            if terr { ie = "true" }
+            res_blocks.push(anthropic.ContentBlock{
+                kind: "tool_result", text: tout + "", thinking: "", signature: "",
+                id: tu.id + "", name: "", input_json: ie,
+                media_type: "", data: "", cache_control: ""
+            })
+        }
+        history.push(anthropic.Message{role: "user", content: "", blocks: ~res_blocks})
+        if use_stream {
+            emit_agent_ev(on_event, AgentEvent{
+                kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                finish_reason: last_stop + ""
+            })
+        }
+    }
+    final_turns := turn_box[0]
+    if use_stream {
+        emit_agent_ev(on_event, AgentEvent{
+            kind: "done", turn: final_turns, text_delta: last_content + "", reasoning_delta: all_thinking + "",
+            tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+            finish_reason: last_stop + ""
+        })
+    }
+    << RunResult{
+        content: last_content, reasoning_content: all_thinking, steps: ~steps, turns: final_turns,
+        prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, finish_reason: last_stop
+    }
+}
+
+fn run_anth_loop_impl(a &AnthropicAgent, user_prompt string, use_http_mcp bool, http_mc $&mcp.Client,
+                      use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() { >> errors.new("agent: AnthropicAgent is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $history := [anthropic.message("user", user_prompt)]
+    << run_anth_loop_history_impl(a, $&history, use_http_mcp, http_mc, use_stream, on_event) >>>
+}
+
+pub fn (a &AnthropicAgent) run(user_prompt string) RunResult {
+    $dummy_http := new_noop_gem_http_mcp()
+    << run_anth_loop_impl(a, user_prompt, false, $&dummy_http, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &AnthropicAgent) run_with_mcp(user_prompt string, mc $&mcp.Client) RunResult {
+    << run_anth_loop_impl(a, user_prompt, true, mc, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &AnthropicAgent) run_stream(user_prompt string, on_event fn(AgentEvent) bool) RunResult {
+    $dummy_http := new_noop_gem_http_mcp()
+    << run_anth_loop_impl(a, user_prompt, false, $&dummy_http, true, on_event) >>>
+}
+
+pub fn (a &AnthropicAgent) run_stream_with_mcp(user_prompt string, mc $&mcp.Client, on_event fn(AgentEvent) bool) RunResult {
+    << run_anth_loop_impl(a, user_prompt, true, mc, true, on_event) >>>
+}
+
+pub struct AnthropicSession {
+    pub agent AnthropicAgent
+    messages []anthropic.Message
+    pub closed bool
+}
+
+pub fn new_anthropic_session(agent AnthropicAgent) AnthropicSession {
+    << AnthropicSession{agent: agent, messages: []anthropic.Message{}, closed: false}
+}
+
+pub fn (s &AnthropicSession) is_closed() bool {
+    << s.closed || s.agent.is_closed()
+}
+
+pub fn (s $&AnthropicSession) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    s.messages = []anthropic.Message{}
+    << s.agent.close()
+}
+
+pub fn (s $&AnthropicSession) clear() {
+    if s.closed { << }
+    s.messages = []anthropic.Message{}
+}
+
+pub fn (s &AnthropicSession) history() []anthropic.Message {
+    if s.closed { << []anthropic.Message{} }
+    << copy_anth_messages(&s.messages)
+}
+
+pub fn (s $&AnthropicSession) send(user_prompt string) RunResult {
+    if s.is_closed() { >> errors.new("agent: AnthropicSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := new_noop_gem_http_mcp()
+    $working := copy_anth_messages(&s.messages)
+    working.push(anthropic.message("user", user_prompt))
+    res := run_anth_loop_history_impl(&s.agent, $&working, false, $&dummy_http, false, ignore_agent_ev) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&AnthropicSession) send_with_mcp(user_prompt string, mc $&mcp.Client) RunResult {
+    if s.is_closed() { >> errors.new("agent: AnthropicSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $working := copy_anth_messages(&s.messages)
+    working.push(anthropic.message("user", user_prompt))
+    res := run_anth_loop_history_impl(&s.agent, $&working, true, mc, false, ignore_agent_ev) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&AnthropicSession) send_stream(user_prompt string, on_event fn(AgentEvent) bool) RunResult {
+    if s.is_closed() { >> errors.new("agent: AnthropicSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := new_noop_gem_http_mcp()
+    $working := copy_anth_messages(&s.messages)
+    working.push(anthropic.message("user", user_prompt))
+    res := run_anth_loop_history_impl(&s.agent, $&working, false, $&dummy_http, true, on_event) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&AnthropicSession) send_stream_with_mcp(user_prompt string, mc $&mcp.Client, on_event fn(AgentEvent) bool) RunResult {
+    if s.is_closed() { >> errors.new("agent: AnthropicSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $working := copy_anth_messages(&s.messages)
+    working.push(anthropic.message("user", user_prompt))
+    res := run_anth_loop_history_impl(&s.agent, $&working, true, mc, true, on_event) >>>
+    s.messages = ~working
+    << res
+}

@@ -1,0 +1,365 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#encoding/json
+#errors
+#math
+mmap #os/mmap
+metal #"github.com/xulang-org/packages/metal"
+
+pub const MAX_ST_HEADER_BYTES = 67108864
+pub const MAX_ST_TENSOR_ELEMS = 536870912
+pub const MAX_AUDIO_SAMPLES = 52920000
+pub const MAX_VOCODER_TOKENS = 32768
+pub const MAX_SYNTH_STEPS = 4096
+pub const MAX_WHISPER_VOCAB = 524288
+pub const MAX_WHISPER_TENSORS = 16384
+
+pub struct StTensorInfo {
+    pub dtype string
+    pub shape []int
+    pub start int
+    pub end int
+}
+
+pub struct StReader {
+    mp mmap.Mapping
+    doc json.ArenaDoc
+    root int
+    base int
+    closed bool
+}
+
+fn qclose_mmap(mp $&mmap.Mapping) {
+    _ := mp.close() >>> (_) { << }
+}
+
+pub fn qclose_f32(m $&metal.F32Matrix) {
+    _ := m.close() >>> (_) { << }
+}
+
+pub fn qclose_f16(m $&metal.F16Matrix) {
+    _ := m.close() >>> (_) { << }
+}
+
+pub fn qclose_batch(b $&metal.Batch) {
+    _ := b.close() >>> (_) { << }
+}
+
+pub fn qclose_fence(f $&metal.Fence) {
+    _ := f.close() >>> (_) { << }
+}
+
+pub fn is_finite_f64(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+pub fn is_pow2_fft(n int) bool {
+    << n >= 16 && n <= 32768 && (n & (n - 1)) == 0
+}
+
+pub fn open_st(path string) StReader {
+    $mp := mmap.open(path + "") >>>
+    total := mp.len()
+    if total < 8 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.safetensors: truncated file")
+    }
+    hlen := mp.u64_le(0) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    if hlen <= 0 || hlen > MAX_ST_HEADER_BYTES || hlen > total - 8 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.safetensors: invalid header length")
+    }
+    base := 8 + hlen
+    hstr := mp.string_at(8, hlen) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    doc := json.parse_arena(&hstr)
+    root := doc.root()
+    if !doc.ok() || !doc.is_dict(root) {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.safetensors: invalid json header")
+    }
+    if doc.count(root) > 65536 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.safetensors: header entry count exceeds limit")
+    }
+    << StReader{mp: mp, doc: doc, root: root, base: base, closed: false}
+}
+
+pub fn (r &StReader) is_closed() bool {
+    << r.closed
+}
+
+pub fn (r $&StReader) close() {
+    if r.closed { << }
+    r.closed = true
+    qclose_mmap($&r.mp)
+}
+
+fn (r $&StReader) drop() {
+    r.close()
+}
+
+pub fn close_st_ref(r $&StReader) {
+    r.close()
+}
+
+pub fn mat_to_f32(m &metal.F32Matrix) []f32 {
+    bs := m.bits() >>>
+    $out := []f32{}
+    out.reserve(bs.len)
+    for i in 0:bs.len {
+        out.push(f32(math.float32_from_bits(bs[i])))
+    }
+    << out
+}
+
+pub fn (r &StReader) has(name string) bool {
+    if r.closed || name == "__metadata__" { << false }
+    n := r.doc.get(r.root, &name)
+    << n >= 0 && r.doc.is_dict(n)
+}
+
+pub fn (r &StReader) info(name string) StTensorInfo {
+    if r.closed { >> errors.new("voice_tts.safetensors: reader closed") }
+    if name == "__metadata__" {
+        >> errors.new("voice_tts.safetensors: metadata is not a tensor")
+    }
+    n := r.doc.get(r.root, &name)
+    if n < 0 || !r.doc.is_dict(n) {
+        >> errors.new("voice_tts.safetensors: missing tensor " + name)
+    }
+    dn := r.doc.get(n, &"dtype")
+    dt := r.doc.as_string(dn) >>>
+    sn := r.doc.get(n, &"shape")
+    if sn < 0 || !r.doc.is_list(sn) {
+        >> errors.new("voice_tts.safetensors: invalid shape for " + name)
+    }
+    $sh := []int{}
+    scnt := r.doc.count(sn)
+    if scnt < 0 || scnt > 8 {
+        >> errors.new("voice_tts.safetensors: invalid rank for " + name)
+    }
+    for i in 0:scnt {
+        dim := r.doc.as_int(r.doc.at(sn, i)) >>>
+        if dim < 0 || dim > MAX_ST_TENSOR_ELEMS {
+            >> errors.new("voice_tts.safetensors: invalid dimension for " + name)
+        }
+        sh.push(dim)
+    }
+    on := r.doc.get(n, &"data_offsets")
+    if on < 0 || !r.doc.is_list(on) || r.doc.count(on) != 2 {
+        >> errors.new("voice_tts.safetensors: invalid offsets for " + name)
+    }
+    st := r.doc.as_int(r.doc.at(on, 0)) >>>
+    en := r.doc.as_int(r.doc.at(on, 1)) >>>
+    avail := r.mp.len() - r.base
+    if st < 0 || en < st || en > avail {
+        >> errors.new("voice_tts.safetensors: truncated tensor " + name)
+    }
+    << StTensorInfo{dtype: dt, shape: sh, start: st, end: en}
+}
+
+fn f16_bits_to_f32(h int) f32 {
+    sign := (h >> 15) & 1
+    exp := (h >> 10) & 31
+    mant := h & 1023
+    $out_bits := 0
+    if exp == 0 {
+        if mant == 0 {
+            out_bits = sign << 31
+        } else {
+            $e := -14
+            $m := mant
+            while (m & 1024) == 0 {
+                m = m << 1
+                e -= 1
+            }
+            m = m & 1023
+            out_bits = (sign << 31) | ((e + 127) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        out_bits = (sign << 31) | (255 << 23) | (mant << 13)
+    } else {
+        out_bits = (sign << 31) | ((exp - 15 + 127) << 23) | (mant << 13)
+    }
+    << f32(math.float32_from_bits(out_bits))
+}
+
+fn checked_shape_elems(shape &[]int, name &string) int {
+    if shape.len == 0 { << 0 }
+    $n := 1
+    for i in 0:shape.len {
+        d := shape[i]
+        if d < 0 { >> errors.new("voice_tts.safetensors: negative shape in " + (*name)) }
+        if d == 0 { << 0 }
+        if n > MAX_ST_TENSOR_ELEMS / d {
+            >> errors.new("voice_tts.safetensors: tensor too large " + (*name))
+        }
+        n = n * d
+    }
+    << n
+}
+
+pub fn check_finite_st_f32(vals &[]f32, name &string) int {
+    for i in 0:vals.len {
+        if !is_finite_f64(f64(vals[i])) {
+            >> errors.new("voice_tts: corrupted non-finite weight in " + (*name))
+        }
+    }
+    << 0
+}
+
+pub fn (r &StReader) read_f32_flat(name string, expected_elems int) []f32 {
+    if expected_elems < 0 || expected_elems > MAX_ST_TENSOR_ELEMS {
+        >> errors.new("voice_tts.safetensors: invalid expected element count for " + name)
+    }
+    ti := r.info(name + "") >>>
+    n := checked_shape_elems(&ti.shape, &name) >>>
+    if expected_elems > 0 && n != expected_elems {
+        >> errors.new("voice_tts.safetensors: element count mismatch for " + name)
+    }
+    blen := ti.end - ti.start
+    if ti.dtype == "F32" {
+        if blen != n * 4 { >> errors.new("voice_tts.safetensors: byte size mismatch for " + name) }
+        $vals := []f32{}
+        vals.resize_zero(n)
+        if n > 0 {
+            _ := r.mp.read_f32_slice_le(r.base + ti.start, $&vals, 0, n) >>>
+        }
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    raw := r.mp.string_at(r.base + ti.start, blen) >>>
+    if ti.dtype == "BF16" {
+        if blen != n * 2 { >> errors.new("voice_tts.safetensors: byte size mismatch for " + name) }
+        $vals := []f32{}
+        vals.reserve(n)
+        for i in 0:n {
+            bits := ((raw[i * 2] & 255) | ((raw[i * 2 + 1] & 255) << 8)) << 16
+            vals.push(f32(math.float32_from_bits(bits)))
+        }
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    if ti.dtype == "F16" {
+        if blen != n * 2 { >> errors.new("voice_tts.safetensors: byte size mismatch for " + name) }
+        $vals := []f32{}
+        vals.reserve(n)
+        for i in 0:n {
+            hb := (raw[i * 2] & 255) | ((raw[i * 2 + 1] & 255) << 8)
+            vals.push(f16_bits_to_f32(hb))
+        }
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    >> errors.new("voice_tts.safetensors: unsupported dtype " + ti.dtype)
+}
+
+pub fn (r &StReader) upload_f32(dev &metal.Device, name string, rows int, cols int) metal.F32Matrix {
+    if rows <= 0 || cols <= 0 || rows > MAX_ST_TENSOR_ELEMS / cols {
+        >> errors.new("voice_tts.safetensors: invalid matrix shape for " + name)
+    }
+    vals := r.read_f32_flat(name + "", rows * cols) >>>
+    $mat := dev.matrix_f32(rows, cols) >>>
+    _ := mat.write_f32(&vals) >>> (err) {
+        qclose_f32($&mat)
+        >> err
+    }
+    << mat
+}
+
+pub fn (r &StReader) upload_opt_bias(dev &metal.Device, name string, cols int, out_has $&bool) metal.F32Matrix {
+    if r.has(name + "") {
+        *out_has = true
+        << r.upload_f32(dev, name + "", 1, cols) >>>
+    }
+    *out_has = false
+    << dev.matrix_f32(1, 1) >>>
+}
+
+pub fn (r &StReader) upload_f16(dev &metal.Device, name string, rows int, cols int) metal.F16Matrix {
+    if rows <= 0 || cols <= 0 || rows > MAX_ST_TENSOR_ELEMS / cols {
+        >> errors.new("voice_tts.safetensors: invalid f16 matrix shape for " + name)
+    }
+    ti := r.info(name + "") >>>
+    n := rows * cols
+    if ti.dtype == "F16" {
+        if ti.end - ti.start != n * 2 {
+            >> errors.new("voice_tts.safetensors: f16 size mismatch for " + name)
+        }
+        raw := r.mp.string_at(r.base + ti.start, n * 2) >>>
+        $dst := dev.matrix_f16(rows, cols) >>>
+        _ := dst.write_bytes(&raw) >>> (err) {
+            qclose_f16($&dst)
+            >> err
+        }
+        << dst
+    }
+    $tmp := r.upload_f32(dev, name + "", rows, cols) >>>
+    $dst := dev.matrix_f16(rows, cols) >>> (err) {
+        qclose_f32($&tmp)
+        >> err
+    }
+    $f := metal.f32_to_f16($&dst, &tmp) >>> (err) {
+        qclose_f32($&tmp)
+        qclose_f16($&dst)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        qclose_fence($&f)
+        qclose_f32($&tmp)
+        qclose_f16($&dst)
+        >> err
+    }
+    qclose_fence($&f)
+    qclose_f32($&tmp)
+    << dst
+}
+
+pub fn (r &StReader) read_row_f32(name string, row_idx int, cols int) []f32 {
+    ti := r.info(name + "") >>>
+    if row_idx < 0 || cols <= 0 || cols > MAX_ST_TENSOR_ELEMS {
+        >> errors.new("voice_tts.safetensors: invalid row read for " + name)
+    }
+    $elem_bytes := 4
+    if ti.dtype == "BF16" || ti.dtype == "F16" {
+        elem_bytes = 2
+    } else if ti.dtype != "F32" {
+        >> errors.new("voice_tts.safetensors: unsupported row dtype " + ti.dtype)
+    }
+    row_bytes := cols * elem_bytes
+    blen := ti.end - ti.start
+    if row_bytes <= 0 || row_idx >= blen / row_bytes || (row_idx + 1) * row_bytes > blen {
+        >> errors.new("voice_tts.safetensors: row out of range for " + name)
+    }
+    off := ti.start + row_idx * row_bytes
+    if ti.dtype == "F32" {
+        $vals := []f32{}
+        vals.resize_zero(cols)
+        _ := r.mp.read_f32_slice_le(r.base + off, $&vals, 0, cols) >>>
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    raw := r.mp.string_at(r.base + off, row_bytes) >>>
+    $vals := []f32{}
+    vals.reserve(cols)
+    if ti.dtype == "BF16" {
+        for i in 0:cols {
+            bits := ((raw[i * 2] & 255) | ((raw[i * 2 + 1] & 255) << 8)) << 16
+            vals.push(f32(math.float32_from_bits(bits)))
+        }
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    for i in 0:cols {
+        hb := (raw[i * 2] & 255) | ((raw[i * 2 + 1] & 255) << 8)
+        vals.push(f16_bits_to_f32(hb))
+    }
+    _ := check_finite_st_f32(&vals, &name) >>>
+    << vals
+}

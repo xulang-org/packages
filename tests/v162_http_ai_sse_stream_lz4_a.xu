@@ -1,0 +1,474 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strconv
+#strings
+anthropic #"github.com/xulang-org/packages/anthropic"
+cohere #"github.com/xulang-org/packages/cohere"
+gateway #"github.com/xulang-org/packages/gateway"
+gemini #"github.com/xulang-org/packages/gemini"
+llm #"github.com/xulang-org/packages/llm_metal"
+openai #"github.com/xulang-org/packages/openai"
+rag #"github.com/xulang-org/packages/rag"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v162_a: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+
+struct CertBundle {
+    ca string
+    sc string
+    sk string
+    cc string
+    ck string
+}
+
+fn clone_cb(cb &CertBundle) CertBundle {
+    << CertBundle{ca: cb.ca + "", sc: cb.sc + "", sk: cb.sk + "", cc: cb.cc + "", ck: cb.ck + ""}
+}
+
+fn load_mtls_bundle() CertBundle {
+    raw := os.read("mtls_bundle.json") >>>
+    doc := json.parse_arena(&raw)
+    r := doc.root()
+    << CertBundle{
+        ca: transport.arena_str_or(&doc, r, "ca", ""),
+        sc: transport.arena_str_or(&doc, r, "sc", ""),
+        sk: transport.arena_str_or(&doc, r, "sk", ""),
+        cc: transport.arena_str_or(&doc, r, "cc", ""),
+        ck: transport.arena_str_or(&doc, r, "ck", "")
+    }
+}
+
+fn expect_chunked_overflow_err() bool {
+    raw := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3FFFFFE\r\nxxxx"
+    $hs := transport.memory_http_stream(&raw, 1000000000) >>> (_) { << false }
+    _ := hs.read_body_chunk(16) >>> (err) {
+        _ := hs.close()
+        << err_has(err.msg(), "chunked stream body exceeds max size")
+    }
+    _ := hs.read_body_chunk(16) >>> (err) {
+        _ := hs.close()
+        << err_has(err.msg(), "chunked stream body exceeds max size")
+    }
+    _ := hs.close()
+    << false
+}
+
+fn expect_ae_override_err(ep &transport.Endpoint) bool {
+    bad := ["Accept-Encoding: gzip"]
+    body := "{\"stream\":true}"
+    _ := transport.build_http_request_stream_lz4("POST", ep, "/v1/stream", "application/json", &bad, &body, 4096) >>> (err) {
+        << err_has(err.msg(), "Accept-Encoding")
+    }
+    << false
+}
+
+fn str_hex(v int) string {
+    hex := "0123456789abcdef"
+    if v == 0 { << "0" }
+    $n := v
+    $rev := ""
+    while n > 0 {
+        d := n & 15
+        rev.push_byte(hex[d] & 255)
+        n = n >> 4
+    }
+    $out := ""
+    $i := rev.len - 1
+    while i >= 0 {
+        out.push_byte(rev[i] & 255)
+        i -= 1
+    }
+    << out
+}
+
+fn quiet_close_tls(c $&tls.Conn) {
+    c.close() >>> (_) { << }
+}
+
+fn mtls_lz4_sse_peer(pc net.PipeConn, cb CertBundle, expected_plain string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cb.sc
+    scfg.key_pem = cb.sk
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &cb.ca) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sconn.read(4096) >>> (_) {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        if c.len == 0 {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        buf = buf + c
+    }
+    hend := strings.index_of(&buf, "\r\n\r\n")
+    hdrs := buf[0:hend]
+    cl_str := transport.header_value(&hdrs, "content-length")
+    clen := strconv.atoi(&cl_str) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    $body_raw := buf[(hend + 4):buf.len]
+    while body_raw.len < clen {
+        c := sconn.read(4096) >>> (_) {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        if c.len == 0 {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        body_raw = body_raw + c
+    }
+    ce := transport.header_value(&hdrs, "content-encoding")
+    ae := transport.header_value(&hdrs, "accept-encoding")
+    dec := transport.lz4_decompress_limit(&body_raw, 65536) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    if ce != "lz4" || ae != "identity" || dec != expected_plain {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    sse := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    ev1 := "event: delta\ndata: line-one\ndata: line-two\n\n"
+    ev2 := "data: [DONE]\n\n"
+    wire := sse + str_hex(ev1.len) + "\r\n" + ev1 + "\r\n" + str_hex(ev2.len) + "\r\n" + ev2 + "\r\n0\r\n\r\n"
+    _ := sconn.write(&wire) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    quiet_close_tls($&sconn)
+    done <- 1
+}
+
+fn test_transport_stream_bounds_and_mtls_lz4_sse(cb &CertBundle) int {
+    _ := assert_ok(expect_chunked_overflow_err(), "HttpStream multi-chunk >64MiB cumulative bound") >>>
+    ep := transport.parse_endpoint("https://localhost:19443", 443) >>>
+    _ := assert_ok(expect_ae_override_err(&ep), "build_http_request_stream_lz4 blocks Accept-Encoding override") >>>
+    _ := assert_ok(!transport.is_retriable_http_client_err(&"transport: incomplete HTTP headers (partial response)"), "partial response blocked from retry") >>>
+    _ := assert_ok(!transport.is_retriable_http_client_err(&"x509: certificate signed by unknown authority"), "x509 error blocked from retry") >>>
+    _ := assert_ok(transport.is_retriable_http_client_err(&"transport: stream read deadline exceeded"), "transient deadline allowed under explicit max_retries") >>>
+
+    $pcache := transport.new_pool_cache(4)
+    $tcfg := tls.new_config("localhost")
+    tcfg.cert_pem = cb.cc + ""
+    tcfg.key_pem = cb.ck + ""
+    _ := x509.append_certificates($&tcfg.root_cas, &cb.ca) >>>
+    $tcfg2 := tls.new_config("localhost")
+    tcfg2.cert_pem = cb.cc + ""
+    tcfg2.key_pem = cb.ck + ""
+    _ := x509.append_certificates($&tcfg2.root_cas, &cb.ca) >>>
+    ep2 := transport.parse_endpoint("https://localhost:19443", 443) >>>
+    ck := "https://localhost:19443|mtls-stream"
+    pp := net.pipe()
+    sdone := chan int{cap: 1}
+    pat := "mtls-outbound-lz4-prompt-block-"
+    big_prompt := "{\"prompt\":\"" + strings.repeat(&pat, 30) + "\"}"
+    xu mtls_lz4_sse_peer(pp.c2, clone_cb(cb), big_prompt + "", sdone)
+    cconn := tls.client_pipe(pp.c1, &tcfg) >>>
+    _ := pcache.seed_conn(&ck, ep, tcfg, 2000000000, transport.from_tls(cconn)) >>>
+    empty_h := []string{}
+    $hs := pcache.open_http_stream_lz4(&ck, ep2, tcfg2, "/v1/stream", "application/json", &empty_h, &big_prompt, 2000000000, 65536) >>>
+    e1 := hs.next_sse_event() >>>
+    e2 := hs.next_sse_event() >>>
+    _ := hs.close()
+    _ := pcache.close()
+    _ := assert_ok(e1.ok && e1.event == "delta" && e1.data == "line-one\nline-two" && e2.ok && e2.data == "[DONE]" && (<-sdone) == 1, "PoolCache.open_http_stream_lz4 over mTLS 1.3") >>>
+    << 0
+}
+
+fn partial_100_peer(fd int, hits chan int) {
+    req := read_q_fd(fd, 16384)
+    if req.len > 0 {
+        hits <- 1
+        _ := write_all_fd(fd, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200")
+    }
+    close_fd_q(fd)
+}
+
+fn standby_never_peer(fd int, hits chan int) {
+    req := read_q_fd(fd, 4096)
+    if req.len > 0 { hits <- 1 }
+    close_fd_q(fd)
+}
+
+fn drain_chan_count(ch chan int) int {
+    $n := 0
+    for {
+        select {
+            v := <-ch { n += v }
+            else { << n }
+        }
+    }
+    << n
+}
+
+fn ignore_oai_delta(d openai.StreamDelta) bool {
+    _ := d
+    << true
+}
+fn ignore_ant_ev(e anthropic.StreamEvent) bool {
+    _ := e
+    << true
+}
+fn ignore_gem_ch(c gemini.StreamChunk) bool {
+    _ := c
+    << true
+}
+fn ignore_coh_d(s &string) bool {
+    _ := s
+    << true
+}
+
+fn expect_oai_partial_noreplay(c &openai.Client, req &openai.ChatRequest) string {
+    _ := c.chat_stream_lz4(req, ignore_oai_delta) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+fn expect_ant_partial_noreplay(c &anthropic.Client, req &anthropic.MessagesRequest) string {
+    _ := c.messages_stream(req, ignore_ant_ev) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+fn expect_gem_partial_noreplay(c &gemini.Client, req &gemini.GenerateRequest) string {
+    _ := c.generate_stream(req, ignore_gem_ch) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+fn expect_coh_partial_noreplay(c &cohere.Client, req &cohere.ChatRequest) string {
+    _ := c.chat_stream(req, ignore_coh_d) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn test_four_ai_sdks_partial_stream_non_replay() int {
+    $oc := openai.new_client("http://no-redial.invalid:18081", "sk-test")
+    oc.set_max_retries(2)
+    oh1 := chan int{cap: 4}
+    oh2 := chan int{cap: 4}
+    op1 := make_pair() >>>
+    op2 := make_pair() >>>
+    xu partial_100_peer(op1[1], oh1)
+    xu standby_never_peer(op2[1], oh2)
+    _ := oc.seed_conn(transport.from_fd(op1[0]) >>>) >>>
+    _ := oc.seed_conn(transport.from_fd(op2[0]) >>>) >>>
+    oreq := openai.chat_request("gpt-4o", [openai.message("user", "hello")])
+    oerr := expect_oai_partial_noreplay(&oc, &oreq)
+    _ := assert_ok(err_has(oerr + "", "partial response"), "openai chat_stream_lz4 partial response error: " + oerr) >>>
+    _ := oc.close()
+    _ := assert_ok(drain_chan_count(oh1) == 1 && drain_chan_count(oh2) == 0, "openai chat_stream_lz4 zero replay after 100 Continue") >>>
+
+    $ac := anthropic.new_client_with_base("http://no-redial.invalid:18082", "ak-test")
+    ac.set_max_retries(2)
+    ah1 := chan int{cap: 4}
+    ah2 := chan int{cap: 4}
+    ap1 := make_pair() >>>
+    ap2 := make_pair() >>>
+    xu partial_100_peer(ap1[1], ah1)
+    xu standby_never_peer(ap2[1], ah2)
+    _ := ac.seed_conn(transport.from_fd(ap1[0]) >>>) >>>
+    _ := ac.seed_conn(transport.from_fd(ap2[0]) >>>) >>>
+    areq := anthropic.messages_request("claude-sonnet-4-5", [anthropic.message("user", "hi")], 32)
+    aerr := expect_ant_partial_noreplay(&ac, &areq)
+    _ := assert_ok(err_has(aerr + "", "partial response"), "anthropic messages_stream partial response error: " + aerr) >>>
+    _ := ac.close()
+    _ := assert_ok(drain_chan_count(ah1) == 1 && drain_chan_count(ah2) == 0, "anthropic messages_stream zero replay") >>>
+
+    $gc := gemini.new_client_with_base("http://no-redial.invalid:18083", "gk-test")
+    gc.set_max_retries(2)
+    gh1 := chan int{cap: 4}
+    gh2 := chan int{cap: 4}
+    gp1 := make_pair() >>>
+    gp2 := make_pair() >>>
+    xu partial_100_peer(gp1[1], gh1)
+    xu standby_never_peer(gp2[1], gh2)
+    _ := gc.seed_conn(transport.from_fd(gp1[0]) >>>) >>>
+    _ := gc.seed_conn(transport.from_fd(gp2[0]) >>>) >>>
+    greq := gemini.generate_request("gemini-2.5-flash", [gemini.user_text("hi")])
+    gerr := expect_gem_partial_noreplay(&gc, &greq)
+    _ := assert_ok(err_has(gerr + "", "partial response"), "gemini generate_stream partial response error: " + gerr) >>>
+    _ := gc.close()
+    _ := assert_ok(drain_chan_count(gh1) == 1 && drain_chan_count(gh2) == 0, "gemini generate_stream zero replay") >>>
+
+    $cc := cohere.new_client_with_base("http://no-redial.invalid:18084", "ck-test")
+    cc.set_max_retries(2)
+    ch1 := chan int{cap: 4}
+    ch2 := chan int{cap: 4}
+    cp1 := make_pair() >>>
+    cp2 := make_pair() >>>
+    xu partial_100_peer(cp1[1], ch1)
+    xu standby_never_peer(cp2[1], ch2)
+    _ := cc.seed_conn(transport.from_fd(cp1[0]) >>>) >>>
+    _ := cc.seed_conn(transport.from_fd(cp2[0]) >>>) >>>
+    creq := cohere.chat_request("command-r", [cohere.message("user", "hi")])
+    cerr := expect_coh_partial_noreplay(&cc, &creq)
+    _ := assert_ok(err_has(cerr + "", "partial response"), "cohere chat_stream partial response error: " + cerr) >>>
+    _ := cc.close()
+    _ := assert_ok(drain_chan_count(ch1) == 1 && drain_chan_count(ch2) == 0, "cohere chat_stream zero replay") >>>
+    << 0
+}
+
+fn local_edge_raw_sse(suffix &string, body &string) string {
+    _ := suffix
+    $p0 := "ERR"
+    if strings.contains(body, "EdgeRAG-LZ4-Chunk") { p0 = "跨模" }
+    c0 := "{\"id\":\"cmpl-e\",\"model\":\"edge-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + p0 + "\"}}]}"
+    c1 := "{\"id\":\"cmpl-e\",\"model\":\"edge-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"块流\"}}]}"
+    c2 := "{\"id\":\"cmpl-e\",\"model\":\"edge-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"式推\"}}]}"
+    c3 := "{\"id\":\"cmpl-e\",\"model\":\"edge-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"理OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":4,\"total_tokens\":20}}"
+    << "data: " + c0 + "\n\ndata: " + c1 + "\n\ndata: " + c2 + "\n\ndata: " + c3 + "\n\ndata: [DONE]\n\n"
+}
+
+fn gw_serve_peer(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn oai_lz4_sse_worker(sg gateway.SharedGateway, wid int, rag_ctx string, out chan int) {
+    pr := make_pair() >>> (_) {
+        out <- 0
+        <<
+    }
+    sdone := chan int{cap: 1}
+    xu gw_serve_peer(sg.dup(), pr[1], sdone)
+    $cli := openai.new_client("http://no-redial.invalid:18090", "gw-secret")
+    fconn := transport.from_fd(pr[0]) >>> (_) {
+        close_fd_q(pr[0])
+        out <- 0
+        <<
+    }
+    _ := cli.seed_conn(fconn) >>> (_) {
+        close_fd_q(pr[0])
+        out <- 0
+        <<
+    }
+    req := openai.chat_request("edge-qwen", [openai.message("user", rag_ctx + " #" + str(wid))])
+    dch := chan openai.StreamDelta{cap: 32}
+    resp := cli.chat_stream_chan_lz4(&req, dch) >>> (_) {
+        _ := cli.close()
+        _ := <-sdone
+        out <- 0
+        <<
+    }
+    $dec := llm.new_utf8_stream_decoder()
+    $rebuilt := ""
+    for {
+        sd := <-dch
+        if sd.content.len > 0 {
+            rebuilt = rebuilt + dec.push(&sd.content)
+        }
+        if sd.done { <- }
+    }
+    rebuilt = rebuilt + dec.flush()
+    _ := cli.close()
+    _ := <-sdone
+    if resp.content == "跨模块流式推理OK" && rebuilt == "跨模块流式推理OK" {
+        out <- 1
+    } else {
+        out <- 0
+    }
+}
+
+fn test_rag_lz4_to_gateway_sse_to_utf8_stream_pipeline() int {
+    snap_path := "v162_rag_stream.lz4"
+    quiet_rm(snap_path + "")
+    quiet_rm(snap_path + ".bak")
+    $st := rag.new_store(2)
+    pat := "EdgeRAG-LZ4-Chunk-Context-"
+    big_chunk := strings.repeat(&pat, 24)
+    _ := st.add_chunk("c1", "d1", big_chunk + "", "edge.md", "{}", &[1.0, 0.0]) >>>
+    _ := st.compact_vectors()
+    _ := st.save_lz4(snap_path + "") >>>
+    loaded := rag.load_lz4_limit(snap_path + "", 65536) >>>
+    hits := loaded.search(&[1.0, 0.0], 1, "") >>>
+    hit_txt := hits[0].chunk.text + ""
+    _ := assert_ok(hits.len == 1 && strings.contains(&hit_txt, "EdgeRAG-LZ4-Chunk"), "RAG LZ4 snapshot search") >>>
+    quiet_rm(snap_path + "")
+    quiet_rm(snap_path + ".bak")
+
+    $gw := gateway.new_gateway()
+    gw.set_server_api_key("gw-secret")
+    gw.add_local_raw_route("edge-local", "edge-qwen", local_edge_raw_sse, 1)
+    sg := gateway.share_gateway(gw)
+
+    wout := chan int{cap: 6}
+    for w in 0:6 {
+        xu oai_lz4_sse_worker(sg.dup(), w, hit_txt + "", wout)
+    }
+    for _ in 0:6 {
+        _ := assert_ok((<-wout) == 1, "6-worker RAG->chat_stream_chan_lz4->SharedGateway->SSE->Utf8StreamDecoder") >>>
+    }
+    _ := assert_ok(sg.active_connections() == 0, "SharedGateway active_connections == 0 after 6 concurrent LZ4 SSE streams") >>>
+    _ := sg.close()
+    << 0
+}
+
+fn run_all() int {
+    cb := load_mtls_bundle() >>>
+    _ := test_transport_stream_bounds_and_mtls_lz4_sse(&cb) >>>
+    _ := test_four_ai_sdks_partial_stream_non_replay() >>>
+    _ := test_rag_lz4_to_gateway_sse_to_utf8_stream_pipeline() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v162_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v162_http_ai_sse_stream_lz4_a")
+    << 0
+}

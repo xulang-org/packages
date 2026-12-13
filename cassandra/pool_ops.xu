@@ -1,0 +1,373 @@
+@"github.com/xulang-org/packages/cassandra"
+
+#errors
+#strings
+
+fn validate_pool_cql(cql &string) int {
+    if strings.trim_space(cql).len == 0 {
+        >> errors.new("cassandra: empty CQL query")
+    }
+    if cql.len > MAX_CQL_FRAME_BYTES - 64 {
+        >> errors.new("cassandra: CQL query exceeds maximum frame size")
+    }
+    << 0
+}
+
+pub fn (p &Pool) ping() bool {
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>> (_) { << false }
+    if clone_cass_client(&p.client).options_on_fd_timeout(fd, wait) {
+        p.put_conn(fd)
+        << true
+    }
+    safe_close(fd)
+    if !reused || p.is_closed() {
+        << false
+    }
+    fd2 := p.checkout_fd() >>> (_) { << false }
+    if clone_cass_client(&p.client).options_on_fd_timeout(fd2, wait) {
+        p.put_conn(fd2)
+        << true
+    }
+    safe_close(fd2)
+    << false
+}
+
+pub fn (p &Pool) execute(cql string) string {
+    _ := validate_pool_cql(&cql) >>>
+    readonly := is_cql_readonly_stmt(&cql)
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    res := clone_cass_client(&p.client).execute_on_fd_timeout(fd, ~cql, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        can_retry := (readonly && p.can_redial_readonly(reused, &m)) || (!readonly && p.can_redial_prewrite(reused, &m))
+        if !can_retry {
+            >> err
+        }
+        fd2 := p.checkout_fd() >>>
+        res2 := clone_cass_client(&p.client).execute_on_fd_timeout(fd2, cql, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &Pool) query(cql string) RowsResult {
+    << p.query_paged(cql, CONSISTENCY_ONE, 0, "") >>>
+}
+
+pub fn (p &Pool) query_paged(cql string, consistency int, page_size int, paging_state string) RowsResult {
+    _ := validate_pool_cql(&cql) >>>
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    readonly := is_cql_readonly_stmt(&cql)
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    res := clone_cass_client(&p.client).query_on_fd_timeout(fd, ~cql, consistency, &[]QueryValue{}, page_size, ~paging_state, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        can_retry := (readonly && p.can_redial_readonly(reused, &m)) || (!readonly && p.can_redial_prewrite(reused, &m))
+        if !can_retry {
+            >> err
+        }
+        fd2 := p.checkout_fd() >>>
+        res2 := clone_cass_client(&p.client).query_on_fd_timeout(fd2, cql, consistency, &[]QueryValue{}, page_size, paging_state, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &Pool) query_paged_stream(cql string, consistency int, page_size int, max_pages int, max_rows int, on_page fn(RowsResult) bool) int {
+    _ := validate_pool_cql(&cql) >>>
+    if max_pages < 0 || max_rows < 0 {
+        >> errors.new("cassandra: negative paged stream budget")
+    }
+    $ps := page_size
+    if ps <= 0 { ps = 256 }
+    $eff_pages := max_pages
+    if eff_pages <= 0 { eff_pages = 4096 }
+    $state := ""
+    $pages := 0
+    $total_rows := 0
+    while pages < eff_pages {
+        pages += 1
+        rr := p.query_paged(cql + "", consistency, ps, state) >>>
+        total_rows += rr.rows.len
+        if max_rows > 0 && total_rows > max_rows {
+            >> errors.new("cassandra: paged stream exceeds max_rows budget")
+        }
+        has_more := rr.has_more_pages && rr.paging_state.len > 0
+        next_state := rr.paging_state + ""
+        if !on_page(rr) {
+            << total_rows
+        }
+        if !has_more {
+            << total_rows
+        }
+        if next_state == state {
+            >> errors.new("cassandra: non-advancing paging_state detected")
+        }
+        state = next_state
+    }
+    >> errors.new("cassandra: paged stream exceeds max_pages budget")
+}
+
+pub fn (p &Pool) batch(batch_type int, queries &[]BatchQuery, consistency int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    res := clone_cass_client(&p.client).batch_on_fd_timeout(fd, batch_type, queries, consistency, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        if !(p.can_redial_prewrite(reused, &m)) {
+            >> err
+        }
+        fd2 := p.checkout_fd() >>>
+        res2 := clone_cass_client(&p.client).batch_on_fd_timeout(fd2, batch_type, queries, consistency, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &Pool) prepare_and_execute(cql string, consistency int, values &[]QueryValue) RowsResult {
+    _ := validate_pool_cql(&cql) >>>
+    if values.len > MAX_CQL_SHORT_BYTES {
+        >> errors.new("cassandra: too many query values")
+    }
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    cli := clone_cass_client(&p.client)
+    prep := cli.prepare_on_fd_timeout(fd, ~cql, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        if !(p.can_redial_readonly(reused, &m)) {
+            >> err
+        }
+        fd2 := p.checkout_fd() >>>
+        cli2 := clone_cass_client(&p.client)
+        prep2 := cli2.prepare_on_fd_timeout(fd2, cql, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        res2 := cli2.execute_prepared_on_fd_timeout(fd2, prep2.id, consistency, values, 0, "", wait) >>> (err3) {
+            m3 := err3.msg()
+            p.recycle_or_close_fd(fd2, &m3)
+            >> err3
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    res := cli.execute_prepared_on_fd_timeout(fd, prep.id, consistency, values, 0, "", wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        >> err
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &TlsPool) ping() bool {
+    $reused := false
+    $c := p.get_tracked($&reused) >>> (_) { << false }
+    if c.ping() {
+        p.put(c)
+        << true
+    }
+    quiet_close_cass_tls($&c)
+    if !reused || p.is_closed() {
+        << false
+    }
+    $c2 := p.get() >>> (_) { << false }
+    if c2.ping() {
+        p.put(c2)
+        << true
+    }
+    quiet_close_cass_tls($&c2)
+    << false
+}
+
+pub fn (p &TlsPool) query(cql string) RowsResult {
+    << p.query_paged(cql, CONSISTENCY_ONE, 0, "") >>>
+}
+
+pub fn (p &TlsPool) query_paged(cql string, consistency int, page_size int, paging_state string) RowsResult {
+    _ := validate_pool_cql(&cql) >>>
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    readonly := is_cql_readonly_stmt(&cql)
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.query_paged(~cql, consistency, page_size, ~paging_state) >>> (err) {
+        m := err.msg()
+        can_retry := (readonly && p.can_redial_readonly_tls(reused, &c, &m)) || (!readonly && p.can_redial_prewrite_tls(reused, &c, &m))
+        if !can_retry {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.query_paged(cql, consistency, page_size, paging_state) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) query_paged_stream(cql string, consistency int, page_size int, max_pages int, max_rows int, on_page fn(RowsResult) bool) int {
+    _ := validate_pool_cql(&cql) >>>
+    if max_pages < 0 || max_rows < 0 {
+        >> errors.new("cassandra: negative TLS paged stream budget")
+    }
+    $ps := page_size
+    if ps <= 0 { ps = 256 }
+    $eff_pages := max_pages
+    if eff_pages <= 0 { eff_pages = 4096 }
+    $state := ""
+    $pages := 0
+    $total_rows := 0
+    while pages < eff_pages {
+        pages += 1
+        rr := p.query_paged(cql + "", consistency, ps, state) >>>
+        total_rows += rr.rows.len
+        if max_rows > 0 && total_rows > max_rows {
+            >> errors.new("cassandra: TLS paged stream exceeds max_rows budget")
+        }
+        has_more := rr.has_more_pages && rr.paging_state.len > 0
+        next_state := rr.paging_state + ""
+        if !on_page(rr) {
+            << total_rows
+        }
+        if !has_more {
+            << total_rows
+        }
+        if next_state == state {
+            >> errors.new("cassandra: non-advancing TLS paging_state detected")
+        }
+        state = next_state
+    }
+    >> errors.new("cassandra: TLS paged stream exceeds max_pages budget")
+}
+
+pub fn (p &TlsPool) execute(cql string) string {
+    _ := validate_pool_cql(&cql) >>>
+    readonly := is_cql_readonly_stmt(&cql)
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.execute(~cql) >>> (err) {
+        m := err.msg()
+        can_retry := (readonly && p.can_redial_readonly_tls(reused, &c, &m)) || (!readonly && p.can_redial_prewrite_tls(reused, &c, &m))
+        if !can_retry {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.execute(cql) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) prepare(cql string) PreparedQuery {
+    _ := validate_pool_cql(&cql) >>>
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.prepare(~cql) >>> (err) {
+        m := err.msg()
+        if !(p.can_redial_readonly_tls(reused, &c, &m)) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.prepare(cql) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) execute_prepared(stmt_id string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    if stmt_id.len == 0 || stmt_id.len > MAX_CQL_SHORT_BYTES {
+        >> errors.new("cassandra: invalid prepared statement id length")
+    }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.execute_prepared(~stmt_id, consistency, values, page_size, ~paging_state) >>> (err) {
+        m := err.msg()
+        if !(p.can_redial_prewrite_tls(reused, &c, &m)) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.execute_prepared(stmt_id, consistency, values, page_size, paging_state) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) batch(batch_type int, queries &[]BatchQuery, consistency int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.batch(batch_type, queries, consistency) >>> (err) {
+        m := err.msg()
+        if !(p.can_redial_prewrite_tls(reused, &c, &m)) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.batch(batch_type, queries, consistency) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}

@@ -1,0 +1,388 @@
+@"github.com/xulang-org/packages/rag"
+
+#database/sql
+#errors
+#strconv
+#strings
+#time
+postgres #github.com/xulang-org/packages/postgres
+transport #github.com/xulang-org/packages/transport
+
+struct PgVectorPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    max_lifetime_ns int
+    ping_on_borrow bool
+    last_used_ns int
+}
+
+pub struct PgVectorPool {
+    pub store PgVectorStore
+    db sql.DB
+    meta chan PgVectorPoolMeta
+}
+
+fn new_pgv_pool_meta(max_idle int, idle_ttl_ns int, max_lifetime_ns int) chan PgVectorPoolMeta {
+    $mi := max_idle
+    if mi <= 0 { mi = 2 }
+    ch := chan PgVectorPoolMeta{cap: 1}
+    ch <- PgVectorPoolMeta{
+        closed: false,
+        max_idle: mi,
+        idle_ttl_ns: idle_ttl_ns,
+        max_lifetime_ns: max_lifetime_ns,
+        ping_on_borrow: false,
+        last_used_ns: time.now()
+    }
+    << ch
+}
+
+pub fn new_pgvector_pool(db sql.DB, table string, dim int, metric string) PgVectorPool {
+    st := new_pgvector_store(table, dim, metric) >>>
+    << PgVectorPool{store: st, db: db, meta: new_pgv_pool_meta(4, 0, 0)}
+}
+
+pub fn open_pgvector_pool(dsn string, table string, dim int, metric string, max_open int, max_idle int) PgVectorPool {
+    st := new_pgvector_store(table, dim, metric) >>>
+    db := postgres.open_pool(dsn + "", max_open, max_idle)
+    $mi := max_idle
+    if mi <= 0 { mi = 2 }
+    << PgVectorPool{store: st, db: db, meta: new_pgv_pool_meta(mi, 0, 0)}
+}
+
+pub fn open_pgvector_pool_with_ttl(dsn string, table string, dim int, metric string,
+                                   max_open int, max_idle int,
+                                   max_idle_time_ns int, max_lifetime_ns int) PgVectorPool {
+    st := new_pgvector_store(table, dim, metric) >>>
+    db := postgres.open_pool_with_ttl(dsn + "", max_open, max_idle, max_idle_time_ns, max_lifetime_ns)
+    $mi := max_idle
+    if mi <= 0 { mi = 2 }
+    $ttl := max_idle_time_ns
+    if ttl < 0 { ttl = 0 }
+    $life := max_lifetime_ns
+    if life < 0 { life = 0 }
+    << PgVectorPool{store: st, db: db, meta: new_pgv_pool_meta(mi, ttl, life)}
+}
+
+pub fn (p &PgVectorPool) dup() PgVectorPool {
+    db_copy := sql.DB{
+        drv: p.db.drv.dup(),
+        dsn: p.db.dsn + "",
+        use_connector: p.db.use_connector,
+        opener: p.db.opener,
+        idle: p.db.idle,
+        st: p.db.st
+    }
+    st_copy := PgVectorStore{
+        table: p.store.table + "",
+        dim: p.store.dim,
+        metric: p.store.metric + ""
+    }
+    << PgVectorPool{store: st_copy, db: db_copy, meta: p.meta}
+}
+
+pub fn (p &PgVectorPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &PgVectorPool) idle_connections() int {
+    << p.db.stats().idle
+}
+
+pub fn (p &PgVectorPool) set_idle_ttl_ns(ttl_ns int) {
+    if ttl_ns < 0 { << }
+    $m := <-p.meta
+    m.idle_ttl_ns = ttl_ns
+    p.meta <- m
+    p.db.set_conn_max_idle_time(ttl_ns)
+}
+
+pub fn (p &PgVectorPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &PgVectorPool) set_max_lifetime_ns(ns int) {
+    if ns < 0 { << }
+    $m := <-p.meta
+    m.max_lifetime_ns = ns
+    p.meta <- m
+    p.db.set_conn_max_lifetime(ns)
+}
+
+pub fn (p &PgVectorPool) max_lifetime_ns() int {
+    m := <-p.meta
+    life := m.max_lifetime_ns
+    p.meta <- m
+    << life
+}
+
+pub fn (p &PgVectorPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &PgVectorPool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &PgVectorPool) evict_expired() int {
+    now_ns := time.now()
+    m := <-p.meta
+    closed := m.closed
+    ttl := m.idle_ttl_ns
+    last := m.last_used_ns
+    saved_mi := m.max_idle
+    p.meta <- m
+    if closed || ttl <= 0 || (now_ns - last) <= ttl {
+        << 0
+    }
+    before := p.db.stats().idle
+    if before <= 0 { << 0 }
+    p.db.set_max_idle_conns(0)
+    p.db.set_max_idle_conns(saved_mi)
+    after := p.db.stats().idle
+    if before > after { << before - after }
+    << 0
+}
+
+fn pgv_pre_borrow(p &PgVectorPool) int {
+    $m := <-p.meta
+    closed := m.closed
+    need_probe := m.ping_on_borrow
+    m.last_used_ns = time.now()
+    p.meta <- m
+    if closed {
+        >> errors.new("rag: PgVectorPool is closed")
+    }
+    if need_probe {
+        _ := p.db.ping() >>>
+    }
+    << 0
+}
+
+fn pgv_mark_used(p &PgVectorPool) {
+    $m := <-p.meta
+    m.last_used_ns = time.now()
+    p.meta <- m
+}
+
+fn pgv_has_nul(s &string) bool {
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 { << true }
+    }
+    << false
+}
+
+fn pgv_validate_chunk_meta(ch &Chunk, dim int) string {
+    if ch.id.len == 0 || pgv_has_nul(&ch.id) || pgv_has_nul(&ch.doc_id) || pgv_has_nul(&ch.text) || pgv_has_nul(&ch.source) {
+        >> errors.new("rag: invalid pgvector chunk string field")
+    }
+    if ch.embedding.len != dim {
+        >> errors.new("rag: pgvector chunk embedding dimension mismatch")
+    }
+    if !rag_is_finite_f32_vec(&ch.embedding) {
+        >> errors.new("rag: non-finite pgvector chunk embedding")
+    }
+    if ch.text.len > MAX_RAG_TEXT_BYTES || ch.metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: pgvector chunk text or metadata exceeds max size")
+    }
+    if pgv_has_nul(&ch.metadata_json) {
+        >> errors.new("rag: NUL byte in pgvector metadata_json")
+    }
+    if ch.metadata_json.len == 0 { << "{}" }
+    << transport.validate_json_object_or_default(&ch.metadata_json, "{}", "metadata_json") >>>
+}
+
+pub fn (p &PgVectorPool) ensure_table() int {
+    _ := pgv_pre_borrow(p) >>>
+    _ := p.db.exec(postgres.pgvector_create_extension_sql()) >>>
+    ddl := pg_table_ddl(&p.store.table, p.store.dim)
+    _ := p.db.exec(ddl) >>>
+    pgv_mark_used(p)
+    << 0
+}
+
+pub fn (p &PgVectorPool) ensure_index(index_name string, method string) int {
+    sql_txt := p.store.create_index_sql(index_name, method) >>>
+    _ := pgv_pre_borrow(p) >>>
+    _ := p.db.exec(sql_txt) >>>
+    pgv_mark_used(p)
+    << 0
+}
+
+pub fn (p &PgVectorPool) upsert_chunk(ch &Chunk) int {
+    meta := pgv_validate_chunk_meta(ch, p.store.dim) >>>
+    vec_lit := postgres.vector_encode_checked(&ch.embedding) >>>
+    _ := pgv_pre_borrow(p) >>>
+    sql_txt := pg_upsert_param_sql(&p.store.table)
+    res := p.db.exec(sql_txt, ch.id + "", ch.doc_id + "", ch.text + "", ch.source + "", meta, vec_lit) >>>
+    pgv_mark_used(p)
+    << res.rows_affected
+}
+
+fn quiet_rollback_pg_tx(tx $&sql.Tx) {
+    _ := tx.rollback() >>> (_) { << }
+}
+
+fn pgv_begin_retry(p &PgVectorPool) sql.Tx {
+    tx1 := p.db.begin() >>> (err) {
+        emsg := err.msg()
+        if sql.is_bad_conn(err) {
+            << p.db.begin() >>>
+        }
+        >> errors.new(emsg)
+    }
+    << tx1
+}
+
+pub fn (p &PgVectorPool) upsert_batch(chunks &[]Chunk) int {
+    if chunks.len == 0 { << 0 }
+    if chunks.len > MAX_RAG_CHUNKS {
+        >> errors.new("rag: pgvector batch size exceeds limit")
+    }
+    $metas := []string{}
+    $vecs := []string{}
+    metas.reserve(chunks.len)
+    vecs.reserve(chunks.len)
+    for i in 0:chunks.len {
+        m := pgv_validate_chunk_meta(&chunks[i], p.store.dim) >>>
+        v := postgres.vector_encode_checked(&chunks[i].embedding) >>>
+        metas.push(m)
+        vecs.push(v)
+    }
+    _ := pgv_pre_borrow(p) >>>
+    sql_txt := pg_upsert_param_sql(&p.store.table)
+    $tx := pgv_begin_retry(p) >>>
+    $total := 0
+    for i in 0:chunks.len {
+        ch := &chunks[i]
+        res := tx.exec(sql_txt, ch.id + "", ch.doc_id + "", ch.text + "", ch.source + "", metas[i] + "", vecs[i] + "") >>> (err) {
+            quiet_rollback_pg_tx($&tx)
+            >> err
+        }
+        total += res.rows_affected
+    }
+    _ := tx.commit() >>> (err) {
+        quiet_rollback_pg_tx($&tx)
+        >> err
+    }
+    pgv_mark_used(p)
+    << total
+}
+
+pub fn (p &PgVectorPool) ping() int {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    if closed {
+        >> errors.new("rag: PgVectorPool is closed")
+    }
+    rc := p.db.ping() >>>
+    pgv_mark_used(p)
+    << rc
+}
+
+pub fn (p &PgVectorPool) stats() sql.DBStats {
+    << p.db.stats()
+}
+
+pub fn (p &PgVectorPool) delete_doc(doc_id string) int {
+    if doc_id.len == 0 || pgv_has_nul(&doc_id) {
+        >> errors.new("rag: invalid pgvector doc_id")
+    }
+    _ := pgv_pre_borrow(p) >>>
+    sql_txt := "DELETE FROM " + p.store.table + " WHERE doc_id = $1"
+    res := p.db.exec(sql_txt, doc_id + "") >>>
+    pgv_mark_used(p)
+    << res.rows_affected
+}
+
+fn pg_parse_f64_or(s &string, def f64) f64 {
+    v := strconv.parse_float(s) >>> (_) { << def }
+    if !rag_is_finite_f64(v) { << def }
+    << v
+}
+
+fn decode_pg_pool_rows(rs $&sql.Rows, metric &string) []SearchHit {
+    $hits := []SearchHit{}
+    while rs.next() {
+        raw := rs.take() >>> (err) {
+            rs.close()
+            >> err
+        }
+        vals := sql_temp_strings(raw)
+        if vals.len >= 6 {
+            $meta := vals[4] + ""
+            if meta.len == 0 { meta = "{}" }
+            dtrimmed := strings.trim_space(&vals[5])
+            dist := pg_parse_f64_or(&dtrimmed, 0.0)
+            $score := -dist
+            if *metric == "cosine" { score = 1.0 - dist }
+            hits.push(SearchHit{
+                chunk: Chunk{
+                    id: vals[0] + "",
+                    doc_id: vals[1] + "",
+                    text: vals[2] + "",
+                    source: vals[3] + "",
+                    metadata_json: meta,
+                    embedding: []f32{}
+                },
+                score: score
+            })
+        }
+    }
+    rs.close()
+    << hits
+}
+
+pub fn (p &PgVectorPool) search(query_emb &[]f64, top_k int, filter_doc_id string) []SearchHit {
+    if query_emb.len != p.store.dim {
+        >> errors.new("rag: pgvector query embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(query_emb) {
+        >> errors.new("rag: non-finite pgvector query embedding")
+    }
+    if top_k <= 0 || top_k > MAX_RAG_CHUNKS {
+        >> errors.new("rag: pgvector top_k out of range")
+    }
+    if pgv_has_nul(&filter_doc_id) {
+        >> errors.new("rag: invalid pgvector filter_doc_id")
+    }
+    sql_txt := pg_search_param_sql(&p.store, top_k, filter_doc_id.len > 0) >>>
+    vec_lit := postgres.vector_encode_f64_checked(query_emb) >>>
+    _ := pgv_pre_borrow(p) >>>
+    if filter_doc_id.len > 0 {
+        $rs := p.db.query(sql_txt, vec_lit, filter_doc_id + "") >>>
+        hits_f := decode_pg_pool_rows($&rs, &p.store.metric) >>>
+        pgv_mark_used(p)
+        << hits_f
+    }
+    $rs := p.db.query(sql_txt, vec_lit) >>>
+    hits := decode_pg_pool_rows($&rs, &p.store.metric) >>>
+    pgv_mark_used(p)
+    << hits
+}
+
+pub fn (p $&PgVectorPool) close() int {
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        << 0
+    }
+    m.closed = true
+    p.meta <- m
+    db_ref := $&p.db
+    _ := db_ref.close() >>>
+    << 0
+}

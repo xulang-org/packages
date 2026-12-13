@@ -10,6 +10,12 @@ pub const FRAME_BODY = 3
 pub const FRAME_HEARTBEAT = 8
 pub const FRAME_END = 206 // 0xCE
 
+pub const MAX_AMQP_FRAME_BYTES = 16777216
+pub const MAX_AMQP_BODY_BYTES = 67108864
+pub const MAX_AMQP_DECOMPRESSED_BYTES = 67108864
+pub const MAX_AMQP_HEARTBEAT_SKIP = 256
+pub const MAX_AMQP_HEADERS = 256
+
 // Class IDs
 pub const CLASS_CONNECTION = 10
 pub const CLASS_CHANNEL = 20
@@ -18,7 +24,6 @@ pub const CLASS_QUEUE = 50
 pub const CLASS_BASIC = 60
 pub const CLASS_CONFIRM = 85
 
-// Frame structure
 pub struct Frame {
     pub frame_type int
     pub channel int
@@ -61,6 +66,7 @@ pub struct Delivery {
     pub message_count int
     pub body string
     pub content_type string
+    pub content_encoding string
     pub correlation_id string
     pub reply_to string
     pub message_id string
@@ -79,6 +85,7 @@ pub fn empty_delivery() Delivery {
         message_count: 0,
         body: "",
         content_type: "",
+        content_encoding: "",
         correlation_id: "",
         reply_to: "",
         message_id: "",
@@ -86,6 +93,51 @@ pub fn empty_delivery() Delivery {
         headers: map[string]string{}
     }
 }
+
+pub fn validate_amqp_shortstr(s &string, label string) int {
+    if s.len > 255 {
+        >> errors.new("rabbitmq: " + label + " exceeds 255-byte shortstr limit")
+    }
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 {
+            >> errors.new("rabbitmq: " + label + " contains NUL byte")
+        }
+    }
+    << 0
+}
+
+pub fn validate_amqp_headers(headers &map[string]string) int {
+    $count := 0
+    for k, _v in headers {
+        count += 1
+        if count > MAX_AMQP_HEADERS {
+            >> errors.new("rabbitmq: header count exceeds limit")
+        }
+        if k.len == 0 {
+            >> errors.new("rabbitmq: empty header key")
+        }
+        _ := validate_amqp_shortstr(&k, "header key") >>>
+    }
+    << 0
+}
+
+pub fn validate_publish_properties(props &PublishProperties) int {
+    _ := validate_amqp_shortstr(&props.content_type, "content_type") >>>
+    _ := validate_amqp_shortstr(&props.content_encoding, "content_encoding") >>>
+    _ := validate_amqp_shortstr(&props.correlation_id, "correlation_id") >>>
+    _ := validate_amqp_shortstr(&props.reply_to, "reply_to") >>>
+    _ := validate_amqp_shortstr(&props.expiration, "expiration") >>>
+    _ := validate_amqp_shortstr(&props.message_id, "message_id") >>>
+    _ := validate_amqp_headers(&props.headers) >>>
+    << 0
+}
+
+pub fn is_amqp_server_close_err(msg &string) bool {
+    << strings.has_prefix(msg, "rabbitmq: channel closed by server") ||
+       strings.has_prefix(msg, "rabbitmq: connection closed by server")
+}
+
+
 
 pub fn encode_i8(v int) string {
     $s := ""
@@ -123,79 +175,62 @@ pub fn encode_i64(v int) string {
 }
 
 pub fn decode_i8(s string, off int) int {
-    if off >= s.len {
-        << 0
-    }
+    if off < 0 || off >= s.len { << 0 }
     << s[off] & 255
 }
 
 pub fn decode_i16(s string, off int) int {
-    if off + 2 > s.len {
-        << 0
-    }
-    b0 := s[off] & 255
-    b1 := s[off + 1] & 255
-    << (b0 << 8) | b1
+    if off < 0 || off + 2 > s.len { << 0 }
+    << ((s[off] & 255) << 8) | (s[off + 1] & 255)
 }
 
 pub fn decode_i32(s string, off int) int {
-    if off + 4 > s.len {
-        << 0
-    }
-    b0 := s[off] & 255
-    b1 := s[off + 1] & 255
-    b2 := s[off + 2] & 255
-    b3 := s[off + 3] & 255
-    << (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if off < 0 || off + 4 > s.len { << 0 }
+    << ((s[off] & 255) << 24) | ((s[off + 1] & 255) << 16) | ((s[off + 2] & 255) << 8) | (s[off + 3] & 255)
+}
+
+pub fn decode_i32_signed(s &string, off int) int {
+    if off < 0 || off + 4 > s.len { << 0 }
+    u := ((s[off] & 255) << 24) | ((s[off + 1] & 255) << 16) | ((s[off + 2] & 255) << 8) | (s[off + 3] & 255)
+    if u >= 2147483648 { << u - 4294967296 }
+    << u
 }
 
 pub fn decode_i64(s string, off int) int {
-    if off + 8 > s.len {
-        << 0
-    }
+    if off < 0 || off + 8 > s.len { << 0 }
     $v := 0
-    $i := 0
-    while i < 8 {
-        v = (v << 8) | (s[off + i] & 255)
-        i = i + 1
-    }
+    for i in 0:8 { v = (v << 8) | (s[off + i] & 255) }
     << v
 }
 
-// Short string: 1-byte length prefix (0-255) + content
+fn decode_u16_ref(s &string, off int) int {
+    if off < 0 || off + 2 > s.len { << 0 }
+    << ((s[off] & 255) << 8) | (s[off + 1] & 255)
+}
+
+fn decode_i64_ref(s &string, off int) int {
+    if off < 0 || off + 8 > s.len { << -1 }
+    if (s[off] & 128) != 0 { << -1 }
+    $v := 0
+    for i in 0:8 { v = (v << 8) | (s[off + i] & 255) }
+    << v
+}
+
 pub fn encode_shortstr(s string) string {
     $len_val := s.len
-    if len_val > 255 {
-        len_val = 255
-    }
+    if len_val > 255 { len_val = 255 }
     $res := encode_i8(len_val)
-    if len_val > 0 {
-        res = res + s[0:len_val]
-    }
+    if len_val > 0 { res = res + s[0:len_val] }
     << res
 }
 
-// Long string: 4-byte length prefix + content
-pub fn encode_longstr(s string) string {
-    << encode_i32(s.len) + s
-}
+pub fn encode_longstr(s string) string { << encode_i32(s.len) + s }
+pub fn encode_empty_table() string { << encode_i32(0) }
 
-// Empty AMQP field table (4 bytes = 0 length)
-pub fn encode_empty_table() string {
-    << encode_i32(0)
-}
-
-// Frame builder
 pub fn build_frame(frame_type int, channel int, payload string) string {
-    $f := encode_i8(frame_type)
-    f = f + encode_i16(channel)
-    f = f + encode_i32(payload.len)
-    f = f + payload
-    f = f + encode_i8(FRAME_END)
-    << f
+    << encode_i8(frame_type) + encode_i16(channel) + encode_i32(payload.len) + payload + encode_i8(FRAME_END)
 }
 
-// Method payload builder: Class ID (2B) + Method ID (2B) + Arguments
 pub fn build_method_payload(class_id int, method_id int, arguments string) string {
     << encode_i16(class_id) + encode_i16(method_id) + arguments
 }
@@ -206,18 +241,37 @@ pub struct ShortStrRes {
 }
 
 pub fn decode_shortstr(s &string, off int) ShortStrRes {
-    if off >= s.len { << ShortStrRes{val: "", next: off} }
+    if off < 0 || off >= s.len { << ShortStrRes{val: "", next: s.len} }
     slen := s[off] & 255
+    if slen > s.len - off - 1 { << ShortStrRes{val: "", next: s.len} }
     end := off + 1 + slen
-    if end > s.len { << ShortStrRes{val: "", next: s.len} }
     << ShortStrRes{val: s[(off + 1):end] + "", next: end}
+}
+
+// Formats AMQP Connection.Close (10,50) or Channel.Close (20,40) reply-code + reply-text.
+fn amqp_server_close_err(payload &string) string {
+    if payload.len < 4 { << "" }
+    c_id := decode_u16_ref(payload, 0)
+    m_id := decode_u16_ref(payload, 2)
+    if c_id != CLASS_CONNECTION && c_id != CLASS_CHANNEL { << "" }
+    if c_id == CLASS_CONNECTION && m_id != 50 { << "" }
+    if c_id == CLASS_CHANNEL && m_id != 40 { << "" }
+    $kind := "channel"
+    if c_id == CLASS_CONNECTION { kind = "connection" }
+    if payload.len < 7 { << "rabbitmq: " + kind + " closed by server" }
+    code := decode_u16_ref(payload, 4)
+    txt := decode_shortstr(payload, 6).val
+    if txt.len > 0 {
+        << "rabbitmq: " + kind + " closed by server (" + str(code) + "): " + txt
+    }
+    << "rabbitmq: " + kind + " closed by server (" + str(code) + ")"
 }
 
 pub fn encode_string_table(headers &map[string]string) string {
     $inner := ""
     for k, v in headers {
         inner = inner + encode_shortstr(k)
-        inner.push_byte(83) // 'S' long string
+        inner.push_byte(83)
         inner = inner + encode_longstr(v)
     }
     << encode_i32(inner.len) + inner
@@ -225,16 +279,12 @@ pub fn encode_string_table(headers &map[string]string) string {
 
 pub fn clone_str_map(m &map[string]string) map[string]string {
     $out := map[string]string{}
-    for k, v in m {
-        out[k] = v
-    }
+    for k, v in m { out[k] = v }
     << out
 }
 
 fn map_has_entries(m &map[string]string) bool {
-    for _k, _v in m {
-        << true
-    }
+    for _k, _v in m { << true }
     << false
 }
 
@@ -245,30 +295,35 @@ struct TableRes {
 
 fn decode_string_table(s &string, off int) TableRes {
     $hdrs := map[string]string{}
-    if off + 4 > s.len { << TableRes{headers: hdrs, next: off} }
-    tlen := decode_i32(s + "", off)
+    if off < 0 || off + 4 > s.len { << TableRes{headers: hdrs, next: s.len} }
+    tlen := decode_i32_signed(s, off)
     $pos := off + 4
+    if tlen < 0 || tlen > s.len - pos { << TableRes{headers: hdrs, next: s.len} }
     end := pos + tlen
-    if tlen < 0 || end > s.len { << TableRes{headers: hdrs, next: off + 4} }
+    $count := 0
     while pos < end {
+        if count >= MAX_AMQP_HEADERS { <- }
         kres := decode_shortstr(s, pos)
+        if kres.next <= pos || kres.next >= end { <- }
         pos = kres.next
-        if pos >= end { <- }
         tag := s[pos] & 255
         pos = pos + 1
-        if tag == 83 && pos + 4 <= end { // 'S'
-            vlen := decode_i32(s + "", pos)
+        if tag == 83 && pos + 4 <= end {
+            vlen := decode_i32_signed(s, pos)
             pos = pos + 4
-            if vlen >= 0 && pos + vlen <= end {
+            if vlen >= 0 && vlen <= end - pos {
                 hdrs[kres.val] = s[pos:(pos + vlen)] + ""
                 pos = pos + vlen
+                count += 1
             } else { <- }
-        } else if tag == 73 && pos + 4 <= end { // 'I' i32
-            hdrs[kres.val] = str(decode_i32(s + "", pos))
+        } else if tag == 73 && pos + 4 <= end {
+            hdrs[kres.val] = str(decode_i32_signed(s, pos))
             pos = pos + 4
-        } else if tag == 116 && pos + 1 <= end { // 't' bool
+            count += 1
+        } else if tag == 116 && pos + 1 <= end {
             if (s[pos] & 255) != 0 { hdrs[kres.val] = "true" } else { hdrs[kres.val] = "false" }
             pos = pos + 1
+            count += 1
         } else {
             <-
         }
@@ -320,6 +375,7 @@ pub fn encode_basic_properties(props &PublishProperties) string {
 
 pub struct DecodedProps {
     pub content_type string
+    pub content_encoding string
     pub correlation_id string
     pub reply_to string
     pub message_id string
@@ -329,15 +385,16 @@ pub struct DecodedProps {
 
 pub fn decode_basic_properties(payload &string, off int) DecodedProps {
     $ct := ""
+    $ce := ""
     $cid := ""
     $rto := ""
     $mid := ""
     $dmode := 0
     $hdrs := map[string]string{}
-    if off + 2 > payload.len {
-        << DecodedProps{content_type: ct, correlation_id: cid, reply_to: rto, message_id: mid, delivery_mode: dmode, headers: hdrs}
+    if off < 0 || off + 2 > payload.len {
+        << DecodedProps{content_type: ct, content_encoding: ce, correlation_id: cid, reply_to: rto, message_id: mid, delivery_mode: dmode, headers: hdrs}
     }
-    flags := decode_i16(payload + "", off)
+    flags := decode_u16_ref(payload, off)
     $pos := off + 2
     if (flags & 0x8000) != 0 {
         r := decode_shortstr(payload, pos)
@@ -346,22 +403,19 @@ pub fn decode_basic_properties(payload &string, off int) DecodedProps {
     }
     if (flags & 0x4000) != 0 {
         r := decode_shortstr(payload, pos)
+        ce = r.val
         pos = r.next
     }
     if (flags & 0x2000) != 0 {
         tr := decode_string_table(payload, pos)
-        for hk, hv in tr.headers {
-            hdrs[hk] = hv
-        }
+        for hk, hv in tr.headers { hdrs[hk] = hv }
         pos = tr.next
     }
     if (flags & 0x1000) != 0 && pos < payload.len {
         dmode = payload[pos] & 255
         pos = pos + 1
     }
-    if (flags & 0x0800) != 0 && pos < payload.len {
-        pos = pos + 1
-    }
+    if (flags & 0x0800) != 0 && pos < payload.len { pos = pos + 1 }
     if (flags & 0x0400) != 0 {
         r := decode_shortstr(payload, pos)
         cid = r.val
@@ -381,5 +435,5 @@ pub fn decode_basic_properties(payload &string, off int) DecodedProps {
         mid = r.val
         pos = r.next
     }
-    << DecodedProps{content_type: ct, correlation_id: cid, reply_to: rto, message_id: mid, delivery_mode: dmode, headers: hdrs}
+    << DecodedProps{content_type: ct, content_encoding: ce, correlation_id: cid, reply_to: rto, message_id: mid, delivery_mode: dmode, headers: hdrs}
 }

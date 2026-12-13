@@ -1,0 +1,420 @@
+@main
+
+#database/sql/driver
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+gateway #"github.com/xulang-org/packages/gateway"
+grpc #"github.com/xulang-org/packages/grpc"
+mcp #"github.com/xulang-org/packages/mcp"
+openai #"github.com/xulang-org/packages/openai"
+otel #"github.com/xulang-org/packages/otel"
+rag #"github.com/xulang-org/packages/rag"
+sqlite #"github.com/xulang-org/packages/sqlite"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v148_b: " + msg) }
+    << 0
+}
+
+fn rm_q(p string) {
+    _ := os.remove(p) >>> (_) { << }
+}
+
+fn close_fd_q(fd int) {
+    _ := net.conn_close(fd) >>> (_) { << }
+}
+
+fn dummy_local_llm(req &openai.ChatRequest) openai.ChatResponse {
+    _ := req
+    << openai.ChatResponse{
+        id: "1", model: "local-m", content: "ok", reasoning_content: "",
+        finish_reason: "stop", tool_calls: []openai.ToolCall{},
+        usage: openai.Usage{prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn dummy_a2a_fn(tid &string, inp &string) string {
+    _ := tid
+    << "echo:" + (*inp)
+}
+
+fn expect_strict_rag_load_err(path string) bool {
+    _ := rag.load_json(path) >>> (_) { << true }
+    << false
+}
+
+fn expect_sqlite_vec_open_err(path string, tbl string, dim int) bool {
+    $sv := rag.open_sqlite_store(path, tbl, dim) >>> (_) { << true }
+    _ := sv.close() >>> (_) { << false }
+    << false
+}
+
+fn expect_grpc_cont_flood(gc &grpc.GrpcClient, fd int) bool {
+    _ := gc.call_unary_on_fd(fd, "/pkg.Svc/Call", "hi", 1) >>> (e) {
+        << strings.contains(&e.msg(), "CONTINUATION")
+    }
+    << false
+}
+
+fn test_atomic_persistence_and_power_loss_recovery() int {
+    vp := "v148_vec_store.json"
+    rm_q(vp + "")
+    rm_q(vp + ".bak")
+    rm_q(vp + ".tmp")
+
+    $ms := rag.new_store(3)
+    v1 := [1.0, 0.0, 0.0]
+    v2 := [0.0, 1.0, 0.0]
+    _ := ms.add_chunk("c1", "d1", "alpha", "src1", "malformed-raw-metadata", &v1) >>>
+    _ := ms.save_json(vp + "") >>>
+    _ := ms.add_chunk("c2", "d1", "beta", "src1", "{\"k\":2}", &v2) >>>
+    _ := ms.save_json(vp + "") >>>
+
+    _ := os.write(vp + "", "{\"dim\":3,\"chunks\":[{\"id\":\"torn") >>>
+    assert_ok(expect_strict_rag_load_err(vp + ""), "strict load_json must reject power-cut truncated file") >>>
+
+    rec := rag.load_json_recoverable(vp + "") >>>
+    assert_ok(rec.len() >= 1, "load_json_recoverable must restore committed snapshot from .bak") >>>
+    healed := rag.load_json(vp + "") >>>
+    assert_ok(healed.len() == rec.len(), "load_json_recoverable must self-heal primary path") >>>
+
+    v3 := [0.0, 0.0, 1.0]
+    _ := ms.add_chunk("c3", "d2", "gamma", "src2", "{}", &v3) >>>
+    _ := ms.save_json(vp + ".tmp_stage") >>>
+    stage_raw := os.read(vp + ".tmp_stage") >>>
+    rm_q(vp + ".tmp_stage")
+    rm_q(vp + ".tmp_stage.bak")
+    _ := os.write(vp + ".tmp", stage_raw) >>>
+    rm_q(vp + "")
+    rec3 := rag.load_json_recoverable(vp + "") >>>
+    assert_ok(rec3.len() == 3, "load_json_recoverable must promote complete .tmp when primary missing") >>>
+    rm_q(vp + "")
+    rm_q(vp + ".bak")
+    rm_q(vp + ".tmp")
+
+    kgp := "v148_kg.json"
+    $kg := rag.new_knowledge_graph()
+    kg.add_triple("Xu", "runs_on", "Edge", "doc1")
+    kg.add_triple("Edge", "recovers_from", "PowerCut", "doc1")
+    _ := kg.save_json(kgp + "") >>>
+    _ := os.write(kgp + "", "{\"triples\":[{\"sub") >>>
+    rkg := rag.load_knowledge_graph_recoverable(kgp + "") >>>
+    assert_ok(rkg.len() == 2, "KnowledgeGraph recovered 2 triples after power-cut") >>>
+    rm_q(kgp + "")
+    rm_q(kgp + ".bak")
+
+    mp := "v148_ag_mem.json"
+    $am := agent.new_memory(2)
+    mv := [0.6, 0.8]
+    _ := am.remember("device calibration", "edge", &mv) >>>
+    _ := am.save_json(mp + "") >>>
+    _ := os.write(mp + "", "") >>>
+    ram := agent.load_memory_json_recoverable(mp + "") >>>
+    assert_ok(ram.len() == 1, "AgentMemory recovered after zero-byte power-cut") >>>
+    rm_q(mp + "")
+    rm_q(mp + ".bak")
+
+    sp := "v148_sess.json"
+    $ag := agent.new_local_agent("local-m", dummy_local_llm)
+    ag.system_prompt = "sys"
+    $sess := agent.new_session(ag)
+    _ := sess.send("hello edge") >>>
+    _ := sess.save_checkpoint_json(sp + "") >>>
+    _ := os.write(sp + "", "{\"version\":1") >>>
+    $ag2 := agent.new_local_agent("local-m", dummy_local_llm)
+    ag2.system_prompt = "sys"
+    $rsess := agent.load_session_checkpoint_recoverable(ag2, sp + "") >>>
+    assert_ok(rsess.history().len >= 2, "Session checkpoint recovered after power-cut") >>>
+    _ := sess.close()
+    _ := rsess.close()
+    rm_q(sp + "")
+    rm_q(sp + ".bak")
+
+    gp := "v148_graph_ckpt.json"
+    gck := agent.GraphCheckpoint{
+        next_node: "verify",
+        state: "ok",
+        last_node: "init",
+        steps: [agent.GraphStep{step: 1, node: "init", input: "a", output: "b"}]
+    }
+    _ := agent.save_graph_checkpoint(&gck, gp + "") >>>
+    _ := os.write(gp + "", "{corrupt") >>>
+    rgck := agent.load_graph_checkpoint_recoverable(gp + "") >>>
+    assert_ok(rgck.steps.len == 1 && rgck.next_node == "verify", "StateGraph checkpoint recovered") >>>
+    rm_q(gp + "")
+    rm_q(gp + ".bak")
+    << 0
+}
+
+fn test_sqlite_wal_recovery_and_corrupt_row_guards() int {
+    dbp := "v148_vec_wal.db"
+    rm_q(dbp + "")
+    rm_q(dbp + "-wal")
+    rm_q(dbp + "-shm")
+
+    $sv := rag.open_sqlite_store(dbp + "", "edge_vecs", 3) >>>
+    v := [0.5, -0.5, 0.25]
+    _ := sv.add_chunk("k1", "doc1", "edge rag", "s1", "{}", &v) >>>
+    _ := sv.verify_integrity() >>>
+    st := sv.checkpoint_wal() >>>
+    assert_ok(st.busy == 0, "sqlite wal_checkpoint_truncate busy == 0") >>>
+    _ := sv.close() >>>
+
+    st2 := sqlite.recover_and_verify_path(dbp + "") >>>
+    assert_ok(st2.busy == 0, "recover_and_verify_path succeeded") >>>
+
+    raw_c := sqlite.open(dbp + "") >>>
+    _ := raw_c.exec("INSERT INTO edge_vecs (id, doc_id, text, source, metadata, embedding) VALUES ('bad', 'd', 't', 's', '{}', '[1.0,2.0]')", []driver.NamedValue{}) >>>
+    _ := raw_c.close() >>>
+    assert_ok(expect_sqlite_vec_open_err(dbp + "", "edge_vecs", 3), "corrupted dimension row in SQLite must fail closed") >>>
+    rm_q(dbp + "")
+    rm_q(dbp + "-wal")
+    rm_q(dbp + "-shm")
+
+    adbp := "v148_a2a_tasks.db"
+    rm_q(adbp + "")
+    rm_q(adbp + "-wal")
+    rm_q(adbp + "-shm")
+    card := a2a.new_agent_card("edge-a2a", "desc", "http://mock.local", "1.0")
+    $srv1 := a2a.new_server(card, dummy_a2a_fn)
+    srv1.set_max_tasks(3)
+    _ := srv1.set_sqlite_store(adbp + "") >>>
+    for i in 0:6 {
+        req_j := "{\"jsonrpc\":\"2.0\",\"id\":" + str(i + 1) + ",\"method\":\"tasks/send\",\"params\":{\"id\":\"task_" + str(i + 1) + "\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"hi\"}]}}}"
+        _ := srv1.handle_rpc(req_j)
+    }
+    _ := srv1.checkpoint_sqlite_store() >>>
+    _ := srv1.close()
+
+    card2 := a2a.new_agent_card("edge-a2a", "desc", "http://mock.local", "1.0")
+    $srv2 := a2a.new_server(card2, dummy_a2a_fn)
+    srv2.set_max_tasks(3)
+    loaded_n := srv2.set_sqlite_store(adbp + "") >>>
+    assert_ok(loaded_n == 3, "a2a reboot SQLite load bounded to max_tasks=3, got " + str(loaded_n)) >>>
+    _ := srv2.close()
+    rm_q(adbp + "")
+    rm_q(adbp + "-wal")
+    rm_q(adbp + "-shm")
+    << 0
+}
+
+fn mcp_conn_holder(srv mcp.Server, fd int, done_ch chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done_ch <- 1
+}
+
+fn a2a_conn_holder(srv a2a.Server, fd int, done_ch chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done_ch <- 1
+}
+
+fn gw_conn_holder(sg gateway.SharedGateway, fd int, done_ch chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done_ch <- 1
+}
+
+fn h2_cont_flood_peer(fd int, empty_frame bool) {
+    _ := net.conn_read(fd, 64) >>> (_) {
+        close_fd_q(fd)
+        <<
+    }
+    sf := grpc.build_settings_frame(false)
+    _ := net.conn_write(fd, &sf) >>> (_) {
+        close_fd_q(fd)
+        <<
+    }
+    _ := net.conn_read(fd, 4096) >>> (_) {
+        close_fd_q(fd)
+        <<
+    }
+    $h1 := grpc.encode_h2_header(1, grpc.FRAME_HEADERS, 0, 1)
+    h1.push_byte(136)
+    _ := net.conn_write(fd, &h1) >>> (_) {
+        close_fd_q(fd)
+        <<
+    }
+    if empty_frame {
+        c0 := grpc.encode_h2_header(0, grpc.FRAME_CONTINUATION, 0, 1)
+        _ := net.conn_write(fd, &c0) >>> (_) {
+            close_fd_q(fd)
+            <<
+        }
+    } else {
+        for _ in 0:36 {
+            $c1 := grpc.encode_h2_header(1, grpc.FRAME_CONTINUATION, 0, 1)
+            c1.push_byte(64)
+            _ := net.conn_write(fd, &c1) >>> (_) { <- }
+        }
+    }
+    time.sleep(20000000)
+    close_fd_q(fd)
+}
+
+fn test_net_protocol_stack_concurrency_and_malformed_frames() int {
+    p_hdr := make_pair() >>>
+    $req_flood := "GET / HTTP/1.1\r\nHost: mock.local\r\n"
+    for i in 0:260 {
+        req_flood.push_str("X-H" + str(i) + ": 1\r\n")
+    }
+    req_flood.push_str("\r\n")
+    _ := net.conn_write(p_hdr[0], &req_flood) >>>
+    $ic := transport.new_inbound_http_conn(p_hdr[1])
+    out_hdr := transport.read_inbound_http_request($&ic, 2000000000, 65536, 1048576)
+    assert_ok(!out_hdr.ok && out_hdr.err_status == 431, "260 inbound headers must be rejected with 431") >>>
+    _ := ic.close()
+    close_fd_q(p_hdr[0])
+
+    $msrv := mcp.new_server("edge-mcp", "1.0")
+    msrv.set_max_concurrent_conns(1)
+    assert_ok(msrv.max_concurrent_conns() == 1, "mcp max_concurrent_conns == 1") >>>
+    mp1 := make_pair() >>>
+    mp2 := make_pair() >>>
+    mdone := chan int{cap: 2}
+    xu mcp_conn_holder(msrv.dup(), mp1[1], mdone)
+    time.sleep(15000000)
+    assert_ok(msrv.active_connections() == 1, "mcp active_connections == 1 while held") >>>
+    opt_req := "OPTIONS / HTTP/1.1\r\nHost: mock.local\r\n\r\n"
+    _ := net.conn_write(mp2[0], &opt_req) >>>
+    _ := msrv.serve_conn_fd(mp2[1])
+    resp_503 := net.conn_read(mp2[0], 4096) >>>
+    assert_ok(strings.contains(&resp_503, "503 Service Unavailable"), "mcp excess concurrent conn must get 503") >>>
+    close_fd_q(mp2[0])
+    close_fd_q(mp1[0])
+    _ := <-mdone
+    assert_ok(msrv.active_connections() == 0, "mcp active_connections returns to 0") >>>
+    _ := msrv.close()
+
+    card := a2a.new_agent_card("a2a", "d", "http://mock.local", "1.0")
+    $asrv := a2a.new_server(card, dummy_a2a_fn)
+    asrv.set_max_concurrent_conns(1)
+    ap1 := make_pair() >>>
+    ap2 := make_pair() >>>
+    adone := chan int{cap: 2}
+    xu a2a_conn_holder(asrv.dup(), ap1[1], adone)
+    time.sleep(15000000)
+    _ := net.conn_write(ap2[0], &opt_req) >>>
+    _ := asrv.serve_conn_fd(ap2[1])
+    aresp := net.conn_read(ap2[0], 4096) >>>
+    assert_ok(strings.contains(&aresp, "503 Service Unavailable"), "a2a excess concurrent conn must get 503") >>>
+    close_fd_q(ap2[0])
+    close_fd_q(ap1[0])
+    _ := <-adone
+    assert_ok(asrv.active_connections() == 0, "a2a active_connections returns to 0") >>>
+    _ := asrv.close()
+
+    $gw := gateway.new_local_gateway("local", "m", dummy_local_llm)
+    gw.set_max_concurrent_conns(1)
+    sg := gateway.share_gateway(gw)
+    gp1 := make_pair() >>>
+    gp2 := make_pair() >>>
+    gdone := chan int{cap: 2}
+    xu gw_conn_holder(sg.dup(), gp1[1], gdone)
+    time.sleep(15000000)
+    _ := net.conn_write(gp2[0], &opt_req) >>>
+    _ := sg.serve_conn_fd(gp2[1])
+    gresp := net.conn_read(gp2[0], 4096) >>>
+    assert_ok(strings.contains(&gresp, "503 Service Unavailable"), "gateway excess concurrent conn must get 503") >>>
+    close_fd_q(gp2[0])
+    close_fd_q(gp1[0])
+    _ := <-gdone
+    assert_ok(sg.active_connections() == 0, "gateway active_connections returns to 0") >>>
+    _ := sg.close()
+
+    hp1 := make_pair() >>>
+    xu h2_cont_flood_peer(hp1[1], true)
+    gc := grpc.new_client("http://mock.local:9000")
+    _ := gc.init_h2_fd(hp1[0]) >>>
+    assert_ok(expect_grpc_cont_flood(&gc, hp1[0]), "grpc empty CONTINUATION frame flood must be rejected") >>>
+    close_fd_q(hp1[0])
+
+    hp2 := make_pair() >>>
+    xu h2_cont_flood_peer(hp2[1], false)
+    _ := gc.init_h2_fd(hp2[0]) >>>
+    assert_ok(expect_grpc_cont_flood(&gc, hp2[0]), "grpc >32 CONTINUATION frames flood must be rejected") >>>
+    close_fd_q(hp2[0])
+
+    tr := otel.new_tracer("svc", "1.0")
+    tr.set_max_queue_size(100000000)
+    mt := otel.new_meter("svc", "1.0")
+    mt.set_max_queue_size(100000000)
+    lg := otel.new_logger("svc", "1.0")
+    lg.set_max_queue_size(100000000)
+    $exp := otel.new_exporter("http://mock.local:4318")
+    exp.add_header("Bad\r\nHeader", "1")
+    exp.add_header("X-Key", "bad\r\ninject: 2")
+    assert_ok(exp.headers.len == 0, "otel exporter must reject CRLF header injection") >>>
+    exp.add_header("X-Tenant", "edge-01")
+    assert_ok(exp.headers.len == 1, "otel exporter accepts valid header") >>>
+    _ := tr.close()
+    _ := mt.close()
+    _ := lg.close()
+    _ := exp.close()
+    << 0
+}
+
+fn run_all() int {
+    _ := test_atomic_persistence_and_power_loss_recovery() >>>
+    _ := test_sqlite_wal_recovery_and_corrupt_row_guards() >>>
+    _ := test_net_protocol_stack_concurrency_and_malformed_frames() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v148_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v148_vec_persist_net_stack_bounds_b")
+    << 0
+}

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import math
 import os
 import random
@@ -42,6 +44,8 @@ def run_metal_bin(exe: Path, work: Path, args: list[str]) -> str:
         text=True,
     )
     if res.returncode != 0:
+        if "device or platform unavailable" in res.stderr or "Metal GPU unavailable" in res.stderr:
+            raise unittest.SkipTest("Metal device unavailable on host")
         raise AssertionError(f"Exit {res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
     return res.stdout
 
@@ -462,6 +466,8 @@ fn main() int {
                 XU_TASK_POLL="0",
             )
             cpu_src = REPO / "examples" / "llm_engine" / "main.xu"
+            if not cpu_src.is_file():
+                cpu_src = ROOT.parent / "examples" / "llm_engine" / "main.xu"
             bres = subprocess.run(
                 [str(XU), "build", str(cpu_src), "-o", str(cpu_exe)],
                 cwd=REPO,

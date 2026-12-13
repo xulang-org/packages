@@ -1,0 +1,442 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strconv
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+mcp #"github.com/xulang-org/packages/mcp"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v163_b: " + msg) }
+    << 0
+}
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn quiet_close_tls(c $&tls.Conn) { c.close() >>> (_) { << } }
+
+struct CertBundle {
+    ca string
+    sc string
+    sk string
+    cc string
+    ck string
+}
+
+fn clone_cb(cb &CertBundle) CertBundle {
+    << CertBundle{ca: cb.ca + "", sc: cb.sc + "", sk: cb.sk + "", cc: cb.cc + "", ck: cb.ck + ""}
+}
+
+fn load_mtls_bundle() CertBundle {
+    raw := os.read("mtls_bundle.json") >>>
+    doc := json.parse_arena(&raw)
+    r := doc.root()
+    << CertBundle{
+        ca: transport.arena_str_or(&doc, r, "ca", ""),
+        sc: transport.arena_str_or(&doc, r, "sc", ""),
+        sk: transport.arena_str_or(&doc, r, "sk", ""),
+        cc: transport.arena_str_or(&doc, r, "cc", ""),
+        ck: transport.arena_str_or(&doc, r, "ck", "")
+    }
+}
+
+fn str_hex(v int) string {
+    hex := "0123456789abcdef"
+    if v == 0 { << "0" }
+    $n := v
+    $rev := ""
+    while n > 0 {
+        d := n & 15
+        rev.push_byte(hex[d] & 255)
+        n = n >> 4
+    }
+    $out := ""
+    $i := rev.len - 1
+    while i >= 0 {
+        out.push_byte(rev[i] & 255)
+        i -= 1
+    }
+    << out
+}
+
+fn partial_100_peer(fd int, hits chan int) {
+    req := read_q_fd(fd, 16384)
+    if req.len > 0 {
+        hits <- 1
+        _ := write_all_fd(fd, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200")
+    }
+    close_fd_q(fd)
+}
+
+fn standby_never_peer(fd int, hits chan int) {
+    req := read_q_fd(fd, 4096)
+    if req.len > 0 { hits <- 1 }
+    close_fd_q(fd)
+}
+
+fn drain_chan_count(ch chan int) int {
+    $n := 0
+    for {
+        select {
+            v := <-ch { n += v }
+            else { << n }
+        }
+    }
+    << n
+}
+
+fn keep_mcp_ev(ev &string) bool {
+    _ := ev
+    << true
+}
+
+fn keep_a2a_task(tk a2a.Task) bool {
+    _ := tk
+    << true
+}
+
+fn mcp_mtls_lz4_sse_peer(pc net.PipeConn, cb CertBundle, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cb.sc
+    scfg.key_pem = cb.sk
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &cb.ca) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sconn.read(4096) >>> (_) {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        if c.len == 0 {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        buf = buf + c
+    }
+    hend := strings.index_of(&buf, "\r\n\r\n")
+    hdrs := buf[0:hend]
+    cl_str := transport.header_value(&hdrs, "content-length")
+    clen := strconv.atoi(&cl_str) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    $body_raw := buf[(hend + 4):buf.len]
+    while body_raw.len < clen {
+        c := sconn.read(4096) >>> (_) {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        if c.len == 0 {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        body_raw = body_raw + c
+    }
+    ce := transport.header_value(&hdrs, "content-encoding")
+    ae := transport.header_value(&hdrs, "accept-encoding")
+    dec := transport.lz4_decompress_limit(&body_raw, 65536) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    if ce != "lz4" || ae != "identity" || !strings.contains(&dec, "hybrid_lookup") {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    head := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-v163-mtls\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    ev1 := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"step\":1}}\n\n"
+    ev2 := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"mcp-sse-lz4-ok\"}]}}\n\n"
+    wire := head + str_hex(ev1.len) + "\r\n" + ev1 + "\r\n" + str_hex(ev2.len) + "\r\n" + ev2 + "\r\n0\r\n\r\n"
+    _ := sconn.write(&wire) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    quiet_close_tls($&sconn)
+    done <- 1
+}
+
+fn expect_mcp_bad_params(c $&mcp.Client) string {
+    _ := c.rpc_call_lz4("tools/list", "[1,2,3]") >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_mcp_bad_hdr(c $&mcp.Client) string {
+    _ := c.call_tool_stream_lz4("echo", "{}", keep_mcp_ev) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_mcp_partial_noreplay(c $&mcp.Client) string {
+    _ := c.call_tool_stream_lz4("echo", "{\"x\":1}", keep_mcp_ev) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn mcp_tool_handler(args_json &string) mcp.ToolResult {
+    doc := json.parse_arena(args_json)
+    q := transport.arena_str_or(&doc, doc.root(), "q", "")
+    << mcp.text_result("srv:" + q)
+}
+
+fn mcp_srv_peer(srv mcp.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn test_mcp_lz4_sse_mtls_and_non_replay(cb &CertBundle) int {
+    $bad_c := mcp.new_http_client("http://no-redial.invalid:18101/mcp")
+    p_err := expect_mcp_bad_params($&bad_c)
+    _ := assert_ok(err_has(p_err + "", "mcp params"), "mcp rejects non-object params_json: " + p_err) >>>
+    bad_c.add_header("Accept-Encoding", "gzip")
+    h_err := expect_mcp_bad_hdr($&bad_c)
+    _ := bad_c.close()
+    _ := assert_ok(err_has(h_err + "", "Accept-Encoding"), "mcp stream blocks Accept-Encoding override: " + h_err) >>>
+
+    $mc := mcp.new_http_client("https://localhost:19543/mcp")
+    mc.set_tls_pem(cb.ca + "", cb.cc + "", cb.ck + "", false)
+    $tcfg := tls.new_config("localhost")
+    tcfg.cert_pem = cb.cc + ""
+    tcfg.key_pem = cb.ck + ""
+    _ := x509.append_certificates($&tcfg.root_cas, &cb.ca) >>>
+    pp := net.pipe()
+    sdone := chan int{cap: 1}
+    xu mcp_mtls_lz4_sse_peer(pp.c2, clone_cb(cb), sdone)
+    cconn := tls.client_pipe(pp.c1, &tcfg) >>>
+    _ := mc.seed_conn(transport.from_tls(cconn)) >>>
+    pat := "rag-hybrid-query-"
+    args := "{\"q\":\"" + strings.repeat(&pat, 16) + "\"}"
+    tres := mc.call_tool_stream_lz4("hybrid_lookup", args, keep_mcp_ev) >>>
+    _ := assert_ok(!tres.is_error && tres.content.len == 1 && tres.content[0].text == "mcp-sse-lz4-ok" && mc.session_id == "sess-v163-mtls" && (<-sdone) == 1, "mcp.Client.call_tool_stream_lz4 over mTLS 1.3") >>>
+    _ := mc.close()
+
+    $msrv := mcp.new_server("v163-mcp", "1.63.0")
+    msrv.add_tool("lookup", "lookup tool", "{\"type\":\"object\"}", mcp_tool_handler)
+    spr := make_pair() >>>
+    srv_done := chan int{cap: 1}
+    xu mcp_srv_peer(msrv.dup(), spr[1], srv_done)
+    $live_mc := mcp.new_http_client("http://no-redial.invalid:18102/mcp")
+    _ := live_mc.seed_conn(transport.from_fd(spr[0]) >>>) >>>
+    _ := live_mc.initialize() >>>
+    live_res := live_mc.call_tool_lz4("lookup", "{\"q\":\"lz4-keepalive\"}") >>>
+    _ := live_mc.close()
+    _ := <-srv_done
+    _ := assert_ok(!live_res.is_error && live_res.content[0].text == "srv:lz4-keepalive" && msrv.active_connections() == 0, "mcp.Server Keep-Alive + inbound LZ4 call_tool_lz4") >>>
+    _ := msrv.close()
+
+    $nr_mc := mcp.new_http_client("http://no-redial.invalid:18103/mcp")
+    nr_mc.set_max_retries(2)
+    h1 := chan int{cap: 4}
+    h2 := chan int{cap: 4}
+    pr1 := make_pair() >>>
+    pr2 := make_pair() >>>
+    xu partial_100_peer(pr1[1], h1)
+    xu standby_never_peer(pr2[1], h2)
+    _ := nr_mc.seed_conn(transport.from_fd(pr1[0]) >>>) >>>
+    _ := nr_mc.seed_conn(transport.from_fd(pr2[0]) >>>) >>>
+    nr_err := expect_mcp_partial_noreplay($&nr_mc)
+    _ := nr_mc.close()
+    _ := assert_ok(err_has(nr_err, "partial response") && drain_chan_count(h1) == 1 && drain_chan_count(h2) == 0, "mcp call_tool_stream_lz4 zero replay after 100 Continue") >>>
+    << 0
+}
+
+fn a2a_sync_handler(tid &string, text &string) string {
+    << "sync:" + (*tid) + ":" + (*text)
+}
+
+fn a2a_live_stream_handler(tid &string, text &string, ch chan a2a.StreamChunk) string {
+    ch <- a2a.StreamChunk{text: "part1:" + (*tid) + "|", done: false}
+    ch <- a2a.StreamChunk{text: "part2:" + (*text), done: false}
+    ch <- a2a.StreamChunk{text: "", done: true}
+    << ""
+}
+
+fn a2a_overflow_stream_handler(tid &string, text &string, ch chan a2a.StreamChunk) string {
+    _ := tid
+    _ := text
+    blk := strings.repeat(&"X", 1048576)
+    for _ in 0:20 {
+        ch <- a2a.StreamChunk{text: blk + "", done: false}
+    }
+    ch <- a2a.StreamChunk{text: "", done: true}
+    << ""
+}
+
+fn expect_a2a_hdr_override(c &a2a.Client) string {
+    _ := c.send_task_stream_lz4("t1", "hi", keep_a2a_task) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_a2a_inproc_overflow(c &a2a.Client) string {
+    _ := c.send_task_stream_lz4("t_big", "boom", keep_a2a_task) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_a2a_partial_noreplay(c &a2a.Client) string {
+    _ := c.send_task_stream_lz4("t_nr", "hello", keep_a2a_task) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn a2a_srv_peer(srv a2a.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn a2a_lz4_stream_worker(srv a2a.Server, wid int, out chan int) {
+    pr := make_pair() >>> (_) {
+        out <- 0
+        <<
+    }
+    sdone := chan int{cap: 1}
+    xu a2a_srv_peer(srv.dup(), pr[1], sdone)
+    $cli := a2a.new_client("http://no-redial.invalid:18200")
+    cli.set_auth_token("a2a-secret")
+    fconn := transport.from_fd(pr[0]) >>> (_) {
+        close_fd_q(pr[0])
+        out <- 0
+        <<
+    }
+    _ := cli.seed_conn(fconn) >>> (_) {
+        close_fd_q(pr[0])
+        out <- 0
+        <<
+    }
+    tch := chan a2a.Task{cap: 16}
+    tid := "task_" + str(wid)
+    pat := "specialist-payload-"
+    body := strings.repeat(&pat, 12) + str(wid)
+    tasks := cli.send_task_stream_chan_lz4(tid + "", body + "", tch) >>> (_) {
+        _ := cli.close()
+        _ := <-sdone
+        out <- 0
+        <<
+    }
+    $chan_events := 0
+    for {
+        select {
+            _ := <-tch { chan_events += 1 }
+            else { <- }
+        }
+    }
+    _ := cli.close()
+    _ := <-sdone
+    if tasks.len < 3 {
+        out <- 0
+        <<
+    }
+    last_i := tasks.len - 1
+    if chan_events == tasks.len && tasks[last_i].state == "completed" &&
+       strings.contains(&tasks[last_i].output, "part1:" + tid) &&
+       strings.contains(&tasks[last_i].output, "part2:") {
+        out <- 1
+    } else {
+        out <- 0
+    }
+}
+
+fn test_a2a_lz4_sse_bounds_concurrency_and_non_replay() int {
+    $hc := a2a.new_client("http://no-redial.invalid:18201")
+    hc.add_header("Accept-Encoding", "gzip")
+    herr := expect_a2a_hdr_override(&hc)
+    _ := hc.close()
+    _ := assert_ok(err_has(herr + "", "Accept-Encoding"), "a2a stream blocks Accept-Encoding override: " + herr) >>>
+
+    $card_ov := a2a.new_agent_card("ov-agent", "overflow test", "http://localhost", "1.63.0")
+    $srv_ov := a2a.new_server(card_ov, a2a_sync_handler)
+    srv_ov.set_stream_handler(a2a_overflow_stream_handler)
+    ov_cli := a2a.new_inproc_client(srv_ov.dup())
+    ov_err := expect_a2a_inproc_overflow(&ov_cli)
+    _ := ov_cli.close()
+    _ := srv_ov.close()
+    _ := assert_ok(err_has(ov_err + "", "MAX_A2A_STREAM_OUTPUT_BYTES"), "a2a inproc enforces MAX_A2A_STREAM_OUTPUT_BYTES: " + ov_err) >>>
+
+    $card := a2a.new_agent_card("rag-specialist", "A2A streaming specialist", "http://localhost", "1.63.0")
+    card.add_skill("hybrid", "Hybrid Search", "Runs hybrid retrieval")
+    $srv := a2a.new_server(card, a2a_sync_handler)
+    srv.set_api_key("a2a-secret")
+    srv.set_stream_handler(a2a_live_stream_handler)
+
+    wout := chan int{cap: 6}
+    for w in 0:6 {
+        xu a2a_lz4_stream_worker(srv.dup(), w, wout)
+    }
+    for _ in 0:6 {
+        _ := assert_ok((<-wout) == 1, "6-worker concurrent a2a.Client.send_task_stream_chan_lz4 -> a2a.Server SSE") >>>
+    }
+    _ := assert_ok(srv.active_connections() == 0, "a2a.Server active_connections == 0 after 6 concurrent LZ4 SSE streams") >>>
+    _ := srv.close()
+
+    $nrc := a2a.new_client("http://no-redial.invalid:18202")
+    nrc.set_max_retries(2)
+    h1 := chan int{cap: 4}
+    h2 := chan int{cap: 4}
+    p1 := make_pair() >>>
+    p2 := make_pair() >>>
+    xu partial_100_peer(p1[1], h1)
+    xu standby_never_peer(p2[1], h2)
+    _ := nrc.seed_conn(transport.from_fd(p1[0]) >>>) >>>
+    _ := nrc.seed_conn(transport.from_fd(p2[0]) >>>) >>>
+    nr_err := expect_a2a_partial_noreplay(&nrc)
+    _ := nrc.close()
+    _ := assert_ok(err_has(nr_err, "partial response") && drain_chan_count(h1) == 1 && drain_chan_count(h2) == 0, "a2a send_task_stream_lz4 dial_err pointer capture + zero replay after 100 Continue") >>>
+    << 0
+}
+
+fn run_all() int {
+    cb := load_mtls_bundle() >>>
+    _ := test_mcp_lz4_sse_mtls_and_non_replay(&cb) >>>
+    _ := test_a2a_lz4_sse_bounds_concurrency_and_non_replay() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v163_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v163_mcp_a2a_lz4_sse_stream_b")
+    << 0
+}

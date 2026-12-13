@@ -1,0 +1,335 @@
+@main
+
+#compress/gzip
+#compress/zstd
+#encoding/json
+#errors
+#ffi
+#net
+#strings
+#time
+cassandra #"github.com/xulang-org/packages/cassandra"
+dns #"github.com/xulang-org/packages/dns"
+grpc #"github.com/xulang-org/packages/grpc"
+kafka #"github.com/xulang-org/packages/kafka"
+transport #"github.com/xulang-org/packages/transport"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_fcntl_int(fn_ptr c_ptr, fd c_int, cmd c_int, arg c_int) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_socketpair_named(tag string) []int {
+    _ := tag
+    unsafe {
+        $rtld := ffi.null()
+        $nonblock := 2048
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            nonblock = 4
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        fc_name := "fcntl"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        fc_fn := ffi.dlsym(rtld, &fc_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) || ffi.is_null(fc_fn) { >> errors.new("dlsym socketpair/fcntl failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+        }
+        ffi.free(buf)
+        fl0 := int(c_fcntl_int(fc_fn, i32(fd0), i32(3), i32(0)))
+        fl1 := int(c_fcntl_int(fc_fn, i32(fd1), i32(3), i32(0)))
+        _ := c_fcntl_int(fc_fn, i32(fd0), i32(4), i32(fl0 | nonblock))
+        _ := c_fcntl_int(fc_fn, i32(fd1), i32(4), i32(fl1 | nonblock))
+        << [fd0, fd1]
+    }
+}
+
+fn make_zero_bytes(n int) string {
+    $chunk := ""
+    for _ in 0:1024 { chunk.push_byte(0) }
+    $out := ""
+    blocks := n / 1024
+    for _ in 0:blocks { out.push_str(chunk) }
+    rem := n - blocks * 1024
+    for _ in 0:rem { out.push_byte(0) }
+    << out
+}
+
+fn expect_gunzip_err(gz &string, lim int) bool {
+    _ := transport.gunzip_limit(gz, lim) >>> (_) { << true }
+    << false
+}
+
+fn expect_http_resp_err(c $&transport.Conn, max_b int) bool {
+    _ := transport.read_response_limit(c, "GET", max_b) >>> (_) { << true }
+    << false
+}
+
+fn expect_grpc_dec_err(raw string, enc string) bool {
+    _ := grpc.decode_grpc_message_encoding(raw, enc) >>> (_) { << true }
+    << false
+}
+
+fn expect_kafka_fetch_err(raw string) bool {
+    _ := kafka.parse_fetch_records(raw) >>> (_) { << true }
+    << false
+}
+
+fn expect_cass_rows_err(body &string) bool {
+    _ := cassandra.decode_rows_result(body) >>> (_) { << true }
+    << false
+}
+
+fn expect_zk_children_err(s $&zookeeper.Session) bool {
+    _ := s.get_children("/root", false) >>> (_) { << true }
+    << false
+}
+
+fn quiet_write_fd(fd int, data &string) {
+    $off := 0
+    while off < data.len {
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << }
+        if n <= 0 { << }
+        off += n
+    }
+}
+
+fn quiet_read_fd(fd int, max_n int) {
+    _ := net.conn_read(fd, max_n) >>> (_) { << }
+}
+
+fn quiet_close_fd(fd int) {
+    _ := net.conn_close(fd) >>> (_) { << }
+}
+
+fn http_chunked_mock_peer(fd int, gz_large string, done chan int) {
+    quiet_read_fd(fd, 1024)
+    resp1 := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trail-A: 1\r\nX-Trail-B: 2\r\n\r\n"
+    quiet_write_fd(fd, &resp1)
+    quiet_read_fd(fd, 1024)
+    resp2 := "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + str(gz_large.len) + "\r\n\r\n" + gz_large
+    quiet_write_fd(fd, &resp2)
+    quiet_read_fd(fd, 64)
+    quiet_close_fd(fd)
+    done <- 1
+}
+
+fn zk_mock_peer(fd int, done chan int) {
+    quiet_read_fd(fd, 256)
+    cresp_body := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(99) + zookeeper.zk_enc_str("pass")
+    cresp := zookeeper.zk_enc_i32(cresp_body.len) + cresp_body
+    quiet_write_fd(fd, &cresp)
+
+    quiet_read_fd(fd, 256)
+    $batch := ""
+    for i in 0:4100 {
+        wbody := zookeeper.zk_enc_i32(-1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i32(0) +
+                 zookeeper.zk_enc_i32(zookeeper.EVENT_NODE_DATA_CHANGED) + zookeeper.zk_enc_i32(3) +
+                 zookeeper.zk_enc_str("/w" + str(i))
+        batch.push_str(zookeeper.zk_enc_i32(wbody.len) + wbody)
+        if batch.len >= 16384 {
+            quiet_write_fd(fd, &batch)
+            batch = ""
+        }
+    }
+    rbody := zookeeper.zk_enc_i32(1) + zookeeper.zk_enc_i64(2) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(1000000)
+    batch.push_str(zookeeper.zk_enc_i32(rbody.len) + rbody)
+    quiet_write_fd(fd, &batch)
+    // Wait for client OP_CLOSE / EOF before closing peer fd so Unix socketpair never raises SIGPIPE
+    quiet_read_fd(fd, 64)
+    quiet_close_fd(fd)
+    done <- 1
+}
+
+fn test_transport_gunzip_arena_and_stream() int {
+    zeros128k := make_zero_bytes(131072)
+    gz128k := gzip.compress(&zeros128k) >>>
+    unz := transport.gunzip_limit(&gz128k, 131072) >>>
+    if unz.len != 131072 {
+        >> errors.new("gunzip_limit exact limit failed")
+    }
+    if !expect_gunzip_err(&gz128k, 16384) {
+        >> errors.new("gunzip_limit failed to abort gzip stream exceeding limit")
+    }
+
+    bad_json := "{broken"
+    bdoc := json.parse_arena(&bad_json)
+    if transport.arena_get(&bdoc, 0, "a") != -1 ||
+       transport.arena_has(&bdoc, 999, "a") ||
+       transport.arena_str_or(&bdoc, -5, "a", "def") != "def" ||
+       transport.encode_arena_node(&bdoc, 9999) != "null" {
+        >> errors.new("transport arena_* guards failed on invalid ArenaDoc/node")
+    }
+    ok_json := "{\"x\":42}"
+    odoc := json.parse_arena(&ok_json)
+    if transport.arena_int_or(&odoc, 99999, "x", -1) != -1 ||
+       transport.arena_int_or(&odoc, odoc.root(), "x", -1) != 42 {
+        >> errors.new("transport arena_int_or valid_node check failed")
+    }
+
+    sp := make_socketpair_named("./v137_http.sock") >>>
+    srv_done := chan int{cap: 1}
+    xu http_chunked_mock_peer(sp[1], gz128k, srv_done)
+
+    conn := transport.from_fd(sp[0]) >>>
+    req1 := "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    $hs := transport.open_http_stream_on_conn(conn, req1, 5000000000) >>>
+    body1 := hs.read_all_body() >>>
+    if body1 != "hello" {
+        >> errors.new("HttpStream chunked body mismatch: " + body1)
+    }
+    req2 := "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    hc := $&hs.conn
+    hc.write_all(req2) >>>
+    if !expect_http_resp_err(hc, 16384) {
+        >> errors.new("read_response_limit failed to reject oversized gzip body")
+    }
+    hs.close()
+    _ := <-srv_done
+    << 0
+}
+
+fn build_kafka_fetch_wrap(batch string) string {
+    << kafka.encode_i32(1) + kafka.encode_i32(0) +
+       kafka.encode_i32(1) + kafka.encode_string("t") +
+       kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0) +
+       kafka.encode_i64(1) + kafka.encode_i64(1) + kafka.encode_i32(0) +
+       kafka.encode_i32(batch.len) + batch
+}
+
+fn test_grpc_and_kafka_wire_bounds() int {
+    $over_v := ""
+    for _ in 0:10 { over_v.push_byte(128) }
+    over_v.push_byte(1)
+    if grpc.decode_varint_full(&over_v, 0).bytes_read != 0 ||
+       kafka.decode_varint(&over_v, 0).bytes_read != 0 {
+        >> errors.new("overlong 11-byte varint was not rejected")
+    }
+    trunc_v := string_from_byte(128) + string_from_byte(128)
+    if grpc.decode_varint_full(&trunc_v, 0).bytes_read != 0 ||
+       kafka.decode_varint(&trunc_v, 0).bytes_read != 0 {
+        >> errors.new("truncated varint returned non-zero bytes_read")
+    }
+
+    neg_field := grpc.encode_tag(1, grpc.WIRE_LENGTH_DELIMITED) + grpc.encode_varint(-5) + grpc.encode_int_field(2, 99)
+    if grpc.get_string_field(neg_field + "", 1) != "" ||
+       grpc.get_int_field(neg_field + "", 2) != 0 ||
+       grpc.get_repeated_string_field(neg_field + "", 1).len != 0 ||
+       grpc.get_repeated_int_field(neg_field + "", 2).len != 0 {
+        >> errors.new("negative protobuf length varint was not rejected")
+    }
+    trunc_f64 := grpc.encode_tag(1, grpc.WIRE_FIXED64) + "abc"
+    if grpc.get_fixed64_field(trunc_f64 + "", 1) != 0 || grpc.get_int_field(trunc_f64, 2) != 0 {
+        >> errors.new("truncated protobuf fixed64 was not rejected")
+    }
+
+    large17m := make_zero_bytes(17825792)
+    grpc_large := grpc.build_grpc_message_gzip(large17m) >>>
+    if !expect_grpc_dec_err(grpc_large, "gzip") {
+        >> errors.new("grpc failed to reject >16MiB gzip frame")
+    }
+
+    bad_batch := kafka.encode_i64(0) + kafka.encode_i32(10) + make_zero_bytes(52)
+    if kafka.parse_fetch_records(build_kafka_fetch_wrap(bad_batch)).len != 0 {
+        >> errors.new("kafka failed to reject truncated batch_len < 49")
+    }
+
+    large65m := make_zero_bytes(68157440)
+    zcomp := zstd.compress(&large65m) >>>
+    $bp := kafka.encode_i16(kafka.COMPRESSION_ZSTD) + kafka.encode_i32(0) +
+           kafka.encode_i64(0) + kafka.encode_i64(0) + kafka.encode_i64(-1) +
+           kafka.encode_i16(-1) + kafka.encode_i32(-1) + kafka.encode_i32(1) + zcomp
+    $bh := kafka.encode_i32(-1) + kafka.encode_i8(2) + kafka.encode_i32(0) + bp
+    zbatch := kafka.encode_i64(0) + kafka.encode_i32(bh.len) + bh
+    if !expect_kafka_fetch_err(build_kafka_fetch_wrap(zbatch)) {
+        >> errors.new("kafka failed to reject >64MiB zstd record batch")
+    }
+    << 0
+}
+
+fn test_dns_zk_and_cassandra_bounds() int {
+    $lbl70 := ""
+    for _ in 0:70 { lbl70.push_str("a") }
+    long_dom := lbl70 + ".example.com"
+    if dns.validate_domain(&long_dom) || !dns.validate_domain(&"api.example.com") {
+        >> errors.new("dns.validate_domain 63-octet label check failed")
+    }
+    enc := dns.encode_domain(long_dom)
+    if (enc[0] & 0xc0) != 0 || (enc[0] & 255) != 63 {
+        >> errors.new("dns.encode_domain produced invalid label length or pointer bits")
+    }
+    $self_pkt := make_zero_bytes(12)
+    self_pkt.push_byte(192)
+    self_pkt.push_byte(12)
+    nr := dns.decode_name(&self_pkt, 12)
+    if nr.name != "" || nr.next != 14 {
+        >> errors.new("dns.decode_name self-pointer guard failed")
+    }
+
+    zsp := make_socketpair_named("./v137_zk.sock") >>>
+    zdone := chan int{cap: 1}
+    xu zk_mock_peer(zsp[1], zdone)
+    $zs := zookeeper.session_from_fd(zsp[0], "localhost", 2181, 5000) >>>
+    if !expect_zk_children_err($&zs) {
+        >> errors.new("zookeeper get_children failed to reject 1000000 count in 4-byte body")
+    }
+    evs := zs.drain_events()
+    if evs.len != zookeeper.MAX_ZK_WATCH_EVENTS || evs[0].path != "/w4" {
+        >> errors.new("zookeeper watch event FIFO cap mismatch: len=" + str(evs.len))
+    }
+    _ := zs.close()
+    _ := <-zdone
+
+    cass_zero_cols := zookeeper.zk_enc_i32(2) + zookeeper.zk_enc_i32(4) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(1000000)
+    if !expect_cass_rows_err(&cass_zero_cols) {
+        >> errors.new("cassandra failed to reject 0-column 1000000-row payload")
+    }
+    cass_trunc_rows := zookeeper.zk_enc_i32(2) + zookeeper.zk_enc_i32(1) + zookeeper.zk_enc_i32(1) +
+                       string_from_byte(0) + string_from_byte(1) + "k" +
+                       string_from_byte(0) + string_from_byte(1) + "t" +
+                       string_from_byte(0) + string_from_byte(1) + "c" +
+                       string_from_byte(0) + string_from_byte(9) +
+                       zookeeper.zk_enc_i32(500000)
+    if !expect_cass_rows_err(&cass_trunc_rows) {
+        >> errors.new("cassandra failed to reject truncated 500000-row payload")
+    }
+    << 0
+}
+
+fn run_all() int {
+    _ := test_transport_gunzip_arena_and_stream() >>>
+    _ := test_grpc_and_kafka_wire_bounds() >>>
+    _ := test_dns_zk_and_cassandra_bounds() >>>
+    println("V137_PART_B_OK")
+    << 0
+}
+
+fn main() {
+    _ := run_all() >>> (err) {
+        eprintln("V137_PART_B_ERR: " + err.msg())
+        <<< 1
+    }
+}

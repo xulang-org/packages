@@ -1,13 +1,13 @@
 # packages/meilisearch
 
-Xu 语言原生 Meilisearch 搜索引擎客户端驱动包。
+Xu 语言原生 Meilisearch 搜索引擎客户端与双模连接池驱动包。
 
 ## 特性
 
-- **轻量开箱即用**：支持健康探针（`health`）、索引管理（`create_index`, `delete_index`）；
-- **文档批量写入**：支持批量 JSON 文档推送（`add_documents`）；
-- **全文即时检索**：支持毫秒级 Top-K 全文搜索（`search`）；
-- **连接池接口**：业务方法实际复用串行 HTTP 连接；支持手工借还、关闭及失败连接淘汰。
+- **索引、异步任务与设置管理**：支持健康检查 `health` / `ping`、索引管理（`create_index`、`delete_index`，严格校验 `uid` 路径段防穿越）、异步任务查询 `get_task` / `wait_for_task`（校验非负 `task_uid` 并限制轮询上限 `10000` 次）与索引配置更新 `update_settings`（JSON 对象校验）；
+- **文档 CRUD 与结构校验**：支持批量写入/更新 `add_documents`、`update_documents`（JSON 数组校验与 `MAX_REQUEST_BODY_BYTES = 64 MiB` 上限）、单文档读取 `get_document`、删除 `delete_document`（严格校验 `doc_id` 路径段）与批量删除 `delete_documents_batch`；
+- **全文检索与联邦多检索**：支持 `search`、带过滤/排序/高亮选项的 `search_with_options` 以及 `multi_search`（校验 JSON 数组查询负载并基于 `json.ArenaDoc` 解析）；
+- **双模无锁连接池、`MeiliClient.is_closed()` 关闭防重拨门闩、借出探活与退避重试**：`MeiliClient` 与 `MeiliPool` 同时支持 `http://` 与 `https://` Keep-Alive 连接，统一提供 `is_closed()`（关闭后明文 TCP 与 TLS 均立即拒绝重拨）、`idle_count()`、`plain_idle_count()`、`tls_idle_count()`、`set_idle_ttl_ns()`、`idle_ttl_ns()`、`evict_expired()`、`set_ping_on_borrow()`、`ping_on_borrow()`、`probe_http()`、`ping()`、`set_timeout_ns()`、`timeout_ns()`、`set_max_retries()`、`max_retries()`、`dup()`、`seed_fd()` 与 `seed_tls_conn()`。
 
 ## 快速使用
 
@@ -15,33 +15,35 @@ Xu 语言原生 Meilisearch 搜索引擎客户端驱动包。
 meilisearch #github.com/xulang-org/packages/meilisearch
 
 $p := meilisearch.pool("http://127.0.0.1:7700", "masterKey", 5)
+p.set_idle_ttl_ns(30000000000)
+p.set_ping_on_borrow(true)
+p.set_max_retries(2)
 
-// 创建电影索引
-p.create_index("movies", "id")
-
-// 写入文档
+p.create_index("movies", "id") >>>
 docs := "[{\"id\": 1, \"title\": \"Inception\"}, {\"id\": 2, \"title\": \"Interstellar\"}]"
-p.add_documents("movies", docs)
+p.add_documents("movies", docs) >>>
 
-// 检索
-res := p.search("movies", "Inception", 5)
+res := p.search("movies", "Inception", 5) >>>
 p.close()
 ```
 
-## 搜索结果与边界
+## 连接池生命周期、借出探活与超时退避重试
 
-`search` 返回真实 title 与完整命中 JSON，total_hits 使用 totalHits 或 estimatedTotalHits，缺失为 -1。当前 SearchHit.id 为 int，字符串 ID 明确报错；title 缺失/null 为 ""。查询文本使用标准 JSON 转义，HTTP 非 2xx 明确报错。
+- **借出探活与陈旧连接恢复**：使用 `pool`、`open_pool` 或 `new_pool` 创建连接池；`p.dup()` 复制配置并共享底层连接池、空闲 TTL、探活、超时重试与关闭状态。开启 `set_ping_on_borrow(true)` 后，借出空闲连接时发送 `HEAD /health` 探活（支持 `probe_http()` 与 `ping()`）；对端断开的陈旧明文连接自动单次重拨，配合 `set_timeout_ns` / `timeout_ns` 与 `set_max_retries` / `max_retries` 支持 HTTP `429`/`5xx` 指数退避重试。
+- **空闲 TTL 驱逐**：通过 `set_idle_ttl_ns(ttl_ns)` 与 `evict_expired()` 对明文套接字与 `transport.PoolCache` TLS 会话执行惰性借出淘汰与主动批量驱逐，所有 `conn_close` 均在通道锁外执行。
+- **关闭一致性**：`close()` 幂等关闭明文与 TLS 空闲连接；当 `is_closed()` 为 `true` 时，`health()` / `ping()` 返回 `false`，其余明文与 `https://` 方法均立即返回 `meilisearch: pool is closed`，不会在关闭后静默重建 TLS 连接池。
 
-HTTP 响应使用共享 framing 解析，支持 chunked，拒绝截断与歧义长度；仅支持串行请求，当前报文总量限制约 10 MiB。连接池业务方法实际借还连接，服务端要求关闭或无长度正文时丢弃连接。在仓库根运行 `make test` 验证。
+## TLS 与双向 mTLS
 
-## 连接池 1.0.0 迁移与生命周期
+同时支持 `http://` 与 `https://` 端点。HTTPS 默认校验证书链与 SNI（可通过 `set_tls_server_name` 覆盖），支持通过 `set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)` 配置自定义根证书与客户端双向 mTLS 证书，TLS 会话通过 `transport.PoolCache` 持久复用。
 
-请使用 `open_pool` / `pool` 构造器；公开池结构的 `idle` 通道已替换为内部 `state` 通道，旧结构字面量需要迁移。不要读写 `state`、关闭或复制管理借出的 fd。`p.dup()` 复制配置并共享生命周期，可将返回的值传入 Xu 并发任务；关闭任何副本会关闭同一个池。
+## `v1.52.0` 明文墙钟总截止时间、连接池超时透传与任务 JSON 严格校验
 
-`get_conn()` 在关闭或拨号失败时返回 -1；每个借出的 fd 必须且只能归还一次。确认协议流同步时用 `put_conn(fd)`，读写失败或无法确认流状态时用 `discard_conn(fd)`；不要先手动关闭再归还。`close()` 可重复调用，关闭空闲连接并拒绝新借用；正在借出的连接可完成操作，归还时关闭。并发拨号期间关闭池，新拨出的连接也会立即关闭。
+- **明文与加密单调墙钟往返及防重放**：拆分 `pool_ops.xu`，明文 `raw_request_on_fd` 与 `probe_head_at` 统一接入 `transport.roundtrip_fd_limit_timeout`，HTTPS 切换至 `request_with_limit` 并以 `meili_should_retry_resp` 门控退避重试，拦截负分页参数与非瞬态错误重放；
+- **`MeiliPool` 全方法超时同步与半开闪断重拨**：修复池操作绕过 `client_copy` 导致 `set_timeout_ns` 未生效的问题，全方法补齐借用前参数校验、HTTP `4xx` 连接无损复用与半开闪断单次重拨；
+- **严格 JSON 结构解析替代子串匹配**：`health`、`create_index`、`delete_index`、`add_documents`、`get_document`、`get_settings` 与 `multi_search` 统一通过 `json.ArenaDoc` 严格校验 JSON 对象结构与数值 `taskUid`，收到损坏 JSON 时显式报错并驱逐连接。
 
-`max_idle` 仅限制保留的空闲连接数量，不限制总打开数量；当前没有 max_open、等待队列、空闲超时或请求截止时间。每个借出的连接仅支持串行 HTTP/1.x 请求，不支持 pipelining。业务方法遇到 HTTP 错误、截断或解析失败会淘汰连接；Connection: close、默认 HTTP/1.0 和依赖 EOF 定界的成功响应保留结果但不入池。不会自动重试业务请求。
+## `v1.56.0` 文档批次出站有界 LZ4 压缩导入
 
-## TLS
-
-`http://` and `https://` endpoints are accepted. HTTPS uses Xu `crypto/tls`, verifies the server against the system root pool, and sends the endpoint host as SNI. Secure business calls establish a verified TLS connection per request; manual fd pool APIs remain for plaintext sockets until the connection-object pool migration is complete.
+- 新增独立 `meilisearch/compress.xu`（保持 `client.xu` 487 行低于 500 行门禁），明文与 HTTPS 请求头升级 `Accept-Encoding: gzip, zstd, lz4`，导出 `ENCODING_GZIP`、`ENCODING_ZSTD`、`ENCODING_LZ4` 与 `compress_documents_json`。
+- 为 `MeiliClient` 与 `MeiliPool` 新增 `add_documents_compressed`、`add_documents_lz4`、`add_documents_task_compressed` 与 `add_documents_task_lz4`，借连接前校验 `uid` 路径段与 JSON 文档结构，写后读 EOF 绝不重复提交异步导入任务。

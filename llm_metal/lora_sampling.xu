@@ -1,0 +1,365 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+struct LoraTrainScratch {
+    px metal.F32Matrix
+    pxn metal.F32Matrix
+    pn1 metal.F32Matrix
+    pqr metal.F32Matrix
+    pkr metal.F32Matrix
+    pq metal.F32Matrix
+    pk metal.F32Matrix
+    pv metal.F32Matrix
+    pk16 metal.F16Matrix
+    pv16 metal.F16Matrix
+    patt metal.F32Matrix
+    pop metal.F32Matrix
+    pn2 metal.F32Matrix
+    pg metal.F32Matrix
+    pu metal.F32Matrix
+    pa metal.F32Matrix
+    pf metal.F32Matrix
+    h_fin metal.F32Matrix
+    logits metal.F32Matrix
+    targets metal.F32Matrix
+    dlogits metal.F32Matrix
+    losses metal.F32Matrix
+    h_a metal.F32Matrix
+    db_raw metal.F32Matrix
+    db metal.F32Matrix
+    d_ha metal.F32Matrix
+    da_raw metal.F32Matrix
+    da metal.F32Matrix
+}
+
+fn close_lora_scratch(sc $&LoraTrainScratch) {
+    mqclose_f32($&sc.px)
+    mqclose_f32($&sc.pxn)
+    mqclose_f32($&sc.pn1)
+    mqclose_f32($&sc.pqr)
+    mqclose_f32($&sc.pkr)
+    mqclose_f32($&sc.pq)
+    mqclose_f32($&sc.pk)
+    mqclose_f32($&sc.pv)
+    mqclose_f16($&sc.pk16)
+    mqclose_f16($&sc.pv16)
+    mqclose_f32($&sc.patt)
+    mqclose_f32($&sc.pop)
+    mqclose_f32($&sc.pn2)
+    mqclose_f32($&sc.pg)
+    mqclose_f32($&sc.pu)
+    mqclose_f32($&sc.pa)
+    mqclose_f32($&sc.pf)
+    mqclose_f32($&sc.h_fin)
+    mqclose_f32($&sc.logits)
+    mqclose_f32($&sc.targets)
+    mqclose_f32($&sc.dlogits)
+    mqclose_f32($&sc.losses)
+    mqclose_f32($&sc.h_a)
+    mqclose_f32($&sc.db_raw)
+    mqclose_f32($&sc.db)
+    mqclose_f32($&sc.d_ha)
+    mqclose_f32($&sc.da_raw)
+    mqclose_f32($&sc.da)
+}
+
+fn encode_lora_train_batch(b $&metal.Batch, m &MetalModel, lora $&MetalLoRA, input_ids &[]int,
+                           sc $&LoraTrainScratch, inv_t_scale f64, lr f64, weight_decay f64, next_step int) int {
+    scale := 1.0 / math.sqrt(f64(m.cfg.head_dim))
+    _ := b.embedding_f32($&sc.px, &m.embed_table, input_ids) >>>
+    for l in 0:m.cfg.n_layers {
+        lw := &m.layers[l]
+        an_i := lw.attn_norm_idx
+        fn_i := lw.ffn_norm_idx
+        _ := b.rmsnorm_f32($&sc.pn1, &sc.px, &m.f32_mats[an_i], m.cfg.eps) >>>
+        _ := batch_linear(b, $&sc.pqr, &sc.pn1, &lw.wq, m) >>>
+        _ := batch_linear(b, $&sc.pkr, &sc.pn1, &lw.wk, m) >>>
+        _ := batch_linear(b, $&sc.pv, &sc.pn1, &lw.wv, m) >>>
+        _ := encode_rope(b, $&sc.pq, &sc.pqr, 0, m) >>>
+        _ := encode_rope(b, $&sc.pk, &sc.pkr, 0, m) >>>
+        _ := b.f32_to_f16($&sc.pk16, &sc.pk) >>>
+        _ := b.f32_to_f16($&sc.pv16, &sc.pv) >>>
+        _ := b.causal_attention_f16($&sc.patt, &sc.pq, &sc.pk16, &sc.pv16, m.cfg.n_heads, m.cfg.n_kv_heads, scale) >>>
+        _ := batch_linear(b, $&sc.pop, &sc.patt, &lw.wo, m) >>>
+        _ := b.add_rmsnorm_f32($&sc.pn2, $&sc.pxn, &sc.px, &sc.pop, &m.f32_mats[fn_i], m.cfg.eps) >>>
+        _ := batch_linear(b, $&sc.pg, &sc.pn2, &lw.wg, m) >>>
+        _ := batch_linear(b, $&sc.pu, &sc.pn2, &lw.wu, m) >>>
+        _ := b.swiglu_f32($&sc.pa, &sc.pg, &sc.pu) >>>
+        _ := batch_linear(b, $&sc.pf, &sc.pa, &lw.wd, m) >>>
+        _ := b.add_f32($&sc.px, &sc.pxn, &sc.pf) >>>
+    }
+    nm_i := m.norm_idx
+    _ := b.rmsnorm_f32($&sc.h_fin, &sc.px, &m.f32_mats[nm_i], m.cfg.eps) >>>
+    _ := batch_linear(b, $&sc.logits, &sc.h_fin, &m.lm_head, m) >>>
+    _ := b.lora_add_f32($&sc.logits, &sc.h_fin, &lora.a_mat, &lora.b_mat, lora.scale) >>>
+    _ := b.cross_entropy_grad_f32($&sc.dlogits, $&sc.losses, &sc.logits, &sc.targets) >>>
+    _ := b.gemm_f32_nt($&sc.h_a, &sc.h_fin, &lora.a_mat) >>>
+    _ := b.gemm_f32_tn($&sc.db_raw, &sc.dlogits, &sc.h_a) >>>
+    _ := b.scale_f32($&sc.db, &sc.db_raw, inv_t_scale) >>>
+    _ := b.gemm_f32($&sc.d_ha, &sc.dlogits, &lora.b_mat) >>>
+    _ := b.gemm_f32_tn($&sc.da_raw, &sc.d_ha, &sc.h_fin) >>>
+    _ := b.scale_f32($&sc.da, &sc.da_raw, inv_t_scale) >>>
+    _ := b.adamw_step_f32($&lora.b_mat, &sc.db, $&lora.m_b, $&lora.v_b, lr, 0.9, 0.999, 1e-8, weight_decay, next_step) >>>
+    _ := b.adamw_step_f32($&lora.a_mat, &sc.da, $&lora.m_a, $&lora.v_a, lr, 0.9, 0.999, 1e-8, weight_decay, next_step) >>>
+    << 0
+}
+
+fn alloc_lora_pinned(m &MetalModel, rank_req int, alpha_req f64) MetalLoRA {
+    if !is_finite_lm(alpha_req) { >> errors.new("llm_metal.lora: non-finite alpha") }
+    $rk := rank_req
+    if rk <= 0 { rk = 4 }
+    if rk > MAX_LORA_RANK { >> errors.new("llm_metal.lora: rank exceeds MAX_LORA_RANK") }
+    $al := alpha_req
+    if al <= 0.0 { al = f64(rk) * 2.0 }
+    dim := m.cfg.dim
+    voc := m.cfg.vocab_size
+    $a_mat := m.dev.matrix_f32(rk, dim) >>>
+    $b_mat := m.dev.matrix_f32(voc, rk) >>> (err) {
+        mqclose_f32($&a_mat)
+        >> err
+    }
+    $a_bits := []int{}
+    a_bits.reserve(rk * dim)
+    for r in 0:rk {
+        for c in 0:dim {
+            v := (f64(((r * 131 + c * 17) % 19) - 9)) * 0.005
+            a_bits.push(math.float32_bits(v))
+        }
+    }
+    _ := a_mat.write_bits(&a_bits) >>> (err) {
+        mqclose_f32($&a_mat)
+        mqclose_f32($&b_mat)
+        >> err
+    }
+    $m_a := m.dev.matrix_f32(rk, dim) >>> (err) {
+        mqclose_f32($&a_mat)
+        mqclose_f32($&b_mat)
+        >> err
+    }
+    $v_a := m.dev.matrix_f32(rk, dim) >>> (err) {
+        mqclose_f32($&a_mat)
+        mqclose_f32($&b_mat)
+        mqclose_f32($&m_a)
+        >> err
+    }
+    $m_b := m.dev.matrix_f32(voc, rk) >>> (err) {
+        mqclose_f32($&a_mat)
+        mqclose_f32($&b_mat)
+        mqclose_f32($&m_a)
+        mqclose_f32($&v_a)
+        >> err
+    }
+    $v_b := m.dev.matrix_f32(voc, rk) >>> (err) {
+        mqclose_f32($&a_mat)
+        mqclose_f32($&b_mat)
+        mqclose_f32($&m_a)
+        mqclose_f32($&v_a)
+        mqclose_f32($&m_b)
+        >> err
+    }
+    << MetalLoRA{
+        rank: rk, alpha: al, scale: al / f64(rk), step: 0,
+        a_mat: a_mat, b_mat: b_mat,
+        m_a: m_a, v_a: v_a, m_b: m_b, v_b: v_b,
+        mu_ch: new_mu_ch(), closed: false
+    }
+}
+
+pub fn new_lora(m &MetalModel, rank_req int, alpha_req f64) MetalLoRA {
+    pin_model(m) >>>
+    lora := alloc_lora_pinned(m, rank_req, alpha_req) >>> (err) {
+        unpin_model(m)
+        >> err
+    }
+    unpin_model(m)
+    << lora
+}
+
+pub fn (l &MetalLoRA) is_closed() bool {
+    << l.closed
+}
+
+pub fn (l $&MetalLoRA) close() int {
+    _ := <-l.mu_ch
+    if l.closed {
+        l.mu_ch <- 1
+        << 0
+    }
+    l.closed = true
+    mqclose_f32($&l.a_mat)
+    mqclose_f32($&l.b_mat)
+    mqclose_f32($&l.m_a)
+    mqclose_f32($&l.v_a)
+    mqclose_f32($&l.m_b)
+    mqclose_f32($&l.v_b)
+    l.mu_ch <- 1
+    << 0
+}
+
+fn run_lora_decode_locked(m &MetalModel, kv $&MetalKVCache, lora &MetalLoRA, token int) int {
+    if kv.closed { >> errors.new("llm_metal: KV cache is closed") }
+    if lora.closed { >> errors.new("llm_metal: LoRA adapter is closed") }
+    check_token_id(m, token) >>>
+    $b := m.dev.begin_batch() >>>
+    _ := encode_decode_layers($&b, m, kv, token) >>> (err) {
+        mqclose_batch($&b)
+        >> err
+    }
+    _ := b.lora_add_f32($&kv.logits, &kv.norm1, &lora.a_mat, &lora.b_mat, lora.scale) >>> (err) {
+        mqclose_batch($&b)
+        >> err
+    }
+    _ := b.argmax_f32($&kv.idx_mat, &kv.logits) >>> (err) {
+        mqclose_batch($&b)
+        >> err
+    }
+    $f := b.commit() >>> (err) {
+        mqclose_batch($&b)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        mqclose_fence($&f)
+        >> err
+    }
+    mqclose_fence($&f)
+    kv.pos += 1
+    bits := kv.idx_mat.bits() >>>
+    << int(math.float32_from_bits(bits[0]) + 0.5)
+}
+
+pub fn forward_token_lora_argmax(m &MetalModel, kv $&MetalKVCache, lora &MetalLoRA, token int) int {
+    check_model_kv_open(m, kv) >>>
+    if lora.closed { >> errors.new("llm_metal: LoRA adapter is closed") }
+    _ := <-kv.mu_ch
+    _ := <-lora.mu_ch
+    pin_model(m) >>> (err) {
+        lora.mu_ch <- 1
+        kv.mu_ch <- 1
+        >> err
+    }
+    out := run_lora_decode_locked(m, kv, lora, token) >>> (err) {
+        unpin_model(m)
+        lora.mu_ch <- 1
+        kv.mu_ch <- 1
+        >> err
+    }
+    unpin_model(m)
+    lora.mu_ch <- 1
+    kv.mu_ch <- 1
+    << out
+}
+
+fn run_train_lora_locked(m &MetalModel, lora $&MetalLoRA, input_ids &[]int, target_ids &[]int,
+                         lr f64, weight_decay f64) f64 {
+    if lora.closed { >> errors.new("llm_metal: LoRA adapter is closed") }
+    t := input_ids.len
+    dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
+    kv_dim := m.cfg.kv_dim
+    hid := m.cfg.hidden_dim
+    voc := m.cfg.vocab_size
+    rk := lora.rank
+
+    $sc := LoraTrainScratch{
+        px: m.dev.matrix_f32(t, dim) >>>,
+        pxn: m.dev.matrix_f32(t, dim) >>>,
+        pn1: m.dev.matrix_f32(t, dim) >>>,
+        pqr: m.dev.matrix_f32(t, q_dim) >>>,
+        pkr: m.dev.matrix_f32(t, kv_dim) >>>,
+        pq: m.dev.matrix_f32(t, q_dim) >>>,
+        pk: m.dev.matrix_f32(t, kv_dim) >>>,
+        pv: m.dev.matrix_f32(t, kv_dim) >>>,
+        pk16: m.dev.matrix_f16(t, kv_dim) >>>,
+        pv16: m.dev.matrix_f16(t, kv_dim) >>>,
+        patt: m.dev.matrix_f32(t, q_dim) >>>,
+        pop: m.dev.matrix_f32(t, dim) >>>,
+        pn2: m.dev.matrix_f32(t, dim) >>>,
+        pg: m.dev.matrix_f32(t, hid) >>>,
+        pu: m.dev.matrix_f32(t, hid) >>>,
+        pa: m.dev.matrix_f32(t, hid) >>>,
+        pf: m.dev.matrix_f32(t, dim) >>>,
+        h_fin: m.dev.matrix_f32(t, dim) >>>,
+        logits: m.dev.matrix_f32(t, voc) >>>,
+        targets: m.dev.matrix_f32(t, 1) >>>,
+        dlogits: m.dev.matrix_f32(t, voc) >>>,
+        losses: m.dev.matrix_f32(t, 1) >>>,
+        h_a: m.dev.matrix_f32(t, rk) >>>,
+        db_raw: m.dev.matrix_f32(voc, rk) >>>,
+        db: m.dev.matrix_f32(voc, rk) >>>,
+        d_ha: m.dev.matrix_f32(t, rk) >>>,
+        da_raw: m.dev.matrix_f32(rk, dim) >>>,
+        da: m.dev.matrix_f32(rk, dim) >>>
+    }
+
+    $tbits := []int{}
+    tbits.reserve(t)
+    for i in 0:t { tbits.push(math.float32_bits(f64(target_ids[i]))) }
+    tref := $&sc.targets
+    _ := tref.write_bits(&tbits) >>> (err) {
+        close_lora_scratch($&sc)
+        >> err
+    }
+
+    next_step := lora.step + 1
+    inv_t_scale := lora.scale / f64(t)
+    $b := m.dev.begin_batch() >>> (err) {
+        close_lora_scratch($&sc)
+        >> err
+    }
+    _ := encode_lora_train_batch($&b, m, lora, input_ids, $&sc, inv_t_scale, lr, weight_decay, next_step) >>> (err) {
+        mqclose_batch($&b)
+        close_lora_scratch($&sc)
+        >> err
+    }
+    $f := b.commit() >>> (err) {
+        mqclose_batch($&b)
+        close_lora_scratch($&sc)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        mqclose_fence($&f)
+        close_lora_scratch($&sc)
+        >> err
+    }
+    mqclose_fence($&f)
+    lora.step = next_step
+
+    lbits := sc.losses.bits() >>> (err) {
+        close_lora_scratch($&sc)
+        >> err
+    }
+    $lsum := 0.0
+    for i in 0:lbits.len { lsum += math.float32_from_bits(lbits[i]) }
+    close_lora_scratch($&sc)
+    << lsum / f64(t)
+}
+
+pub fn train_lora_step(m &MetalModel, lora $&MetalLoRA, input_ids &[]int, target_ids &[]int,
+                       lr f64, weight_decay f64) f64 {
+    check_model_open(m) >>>
+    if lora.closed { >> errors.new("llm_metal: LoRA adapter is closed") }
+    t := input_ids.len
+    if t <= 0 || target_ids.len != t { >> errors.new("llm_metal.lora: input/target length mismatch") }
+    if !is_finite_lm(lr) || lr < 0.0 || !is_finite_lm(weight_decay) || weight_decay < 0.0 {
+        >> errors.new("llm_metal.lora: invalid learning rate or weight decay")
+    }
+    check_token_ids(m, input_ids) >>>
+    check_token_ids(m, target_ids) >>>
+    _ := <-lora.mu_ch
+    pin_model(m) >>> (err) {
+        lora.mu_ch <- 1
+        >> err
+    }
+    loss := run_train_lora_locked(m, lora, input_ids, target_ids, lr, weight_decay) >>> (err) {
+        unpin_model(m)
+        lora.mu_ch <- 1
+        >> err
+    }
+    unpin_model(m)
+    lora.mu_ch <- 1
+    << loss
+}

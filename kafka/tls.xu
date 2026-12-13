@@ -28,22 +28,63 @@ pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) Tls
     << TlsClient{conn: tc, host: host, port: port}
 }
 
-pub fn (c $&TlsClient) write_all(data string) int {
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port}
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
     $tc := $&c.conn
-    << tc.write_all(data) >>>
+    _ := tc.close() >>> (_) { << }
+}
+
+fn (c $&TlsClient) abort_if_frame_err(err_msg &string) {
+    if !is_kafka_broker_app_err(err_msg) {
+        c.abort_conn()
+    }
+}
+
+pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("kafka: TLS client is closed") }
+    $tc := $&c.conn
+    << tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("kafka: TLS client is closed") }
     $tc := $&c.conn
-    << tc.read(max) >>>
+    << tc.read(max) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("kafka: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("kafka: TLS client is closed") }
+    if need < 0 || need > MAX_KAFKA_FRAME_BYTES {
+        c.abort_conn()
+        >> errors.new("kafka: invalid TLS read length")
+    }
     $out := ""
     while out.len < need {
         part := c.read(need - out.len) >>>
-        if part.len == 0 { >> errors.new("kafka: TLS connection closed") }
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("kafka: TLS connection closed")
+        }
         out = out + part
     }
     << out
@@ -73,27 +114,50 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
 }
 
 pub fn (c $&TlsClient) round_trip(req_bytes string) string {
+    if c.conn.closed { >> errors.new("kafka: TLS client is closed") }
+    if req_bytes.len < 12 || req_bytes.len - 4 > MAX_KAFKA_FRAME_BYTES {
+        >> errors.new("kafka: invalid TLS request frame size")
+    }
+    api_key := decode_i16(&req_bytes, 4)
+    req_corr := decode_i32(&req_bytes, 8)
     c.write_all(req_bytes) >>>
     len_hdr := c.read_exact(4) >>>
     resp_len := decode_i32(&len_hdr, 0)
-    if resp_len <= 0 || resp_len > 67108864 {
+    if resp_len < 4 || resp_len > MAX_KAFKA_FRAME_BYTES {
+        c.abort_conn()
         >> errors.new("kafka: invalid TLS response length: " + str(resp_len))
     }
-    << c.read_exact(resp_len) >>>
+    body := c.read_exact(resp_len) >>>
+    if !kafka_corr_matches(api_key, req_corr, &body) {
+        c.abort_conn()
+        >> errors.new("kafka: TLS correlation_id mismatch")
+    }
+    << body
 }
 
 pub fn (c $&TlsClient) ping(client_id string) bool {
+    if c.conn.closed { << false }
+    _ := validate_kafka_str(&client_id, "client_id") >>> (_) { << false }
     req := build_apiversions_request(1, client_id)
-    resp := c.round_trip(req) >>> (err) { << false }
+    resp := c.round_trip(req) >>> (_) {
+        c.abort_conn()
+        << false
+    }
     if resp.len >= 6 { << decode_i16(&resp, 4) == 0 }
+    c.abort_conn()
     << false
 }
 
 pub fn (c $&TlsClient) sasl_plain_auth(client_id string, username string, password string) bool {
+    _ := validate_kafka_str(&client_id, "client_id") >>>
     cid := strings.clone(&client_id)
     hs_req := build_sasl_handshake_request(2, cid, "PLAIN")
     hs_resp := c.round_trip(hs_req) >>>
-    _ := parse_sasl_handshake_response(hs_resp) >>>
+    _ := parse_sasl_handshake_response(hs_resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
     $auth_bytes := ""
     auth_bytes.push_byte(0)
     auth_bytes = auth_bytes + username
@@ -101,18 +165,66 @@ pub fn (c $&TlsClient) sasl_plain_auth(client_id string, username string, passwo
     auth_bytes = auth_bytes + password
     auth_req := build_sasl_authenticate_request(3, strings.clone(&client_id), auth_bytes)
     auth_resp := c.round_trip(auth_req) >>>
-    _ := parse_sasl_authenticate_response(auth_resp) >>>
+    _ := parse_sasl_authenticate_response(auth_resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
     << true
 }
 
 pub fn (c $&TlsClient) produce_key_value(client_id string, topic string, partition int, key string, val string) int {
+    _ := validate_kafka_str(&client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 { >> errors.new("kafka: negative partition " + str(partition)) }
     req := build_produce_request(4, client_id, topic, partition, key, val)
     resp := c.round_trip(req) >>>
-    << parse_produce_response(resp) >>>
+    << parse_produce_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) produce_compressed(client_id string, topic string, partition int, key string, val string, codec int) int {
+    _ := validate_kafka_str(&client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 { >> errors.new("kafka: negative partition " + str(partition)) }
+    req := build_produce_request_compressed(4, client_id, topic, partition, key, val, codec) >>>
+    resp := c.round_trip(req) >>>
+    << parse_produce_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) produce_batch_compressed(client_id string, topic string, partition int, acks int, records []ProduceRecord, codec int) int {
+    if partition < 0 { >> errors.new("kafka: negative partition " + str(partition)) }
+    req := build_produce_batch_request_compressed(4, client_id, topic, partition, acks, 5000, &records, codec) >>>
+    resp := c.round_trip(req) >>>
+    << parse_produce_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) fetch_records_limit(client_id string, topic string, partition int, offset int, max_decompressed_bytes int) []FetchRecord {
+    _ := validate_kafka_str(&client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 || offset < 0 {
+        >> errors.new("kafka: negative partition or offset")
+    }
+    req := build_fetch_request(5, client_id, topic, partition, offset)
+    resp := c.round_trip(req) >>>
+    << parse_fetch_records_limit(resp, max_decompressed_bytes) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
 }
 
 pub fn (c $&TlsClient) fetch_records(client_id string, topic string, partition int, offset int) []FetchRecord {
-    req := build_fetch_request(5, client_id, topic, partition, offset)
-    resp := c.round_trip(req) >>>
-    << parse_fetch_records(resp) >>>
+    << c.fetch_records_limit(client_id, topic, partition, offset, MAX_KAFKA_DECOMPRESSED_BYTES) >>>
 }

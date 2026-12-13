@@ -1,0 +1,166 @@
+@"github.com/xulang-org/packages/mysql"
+
+#database/sql/driver
+#errors
+#time
+
+struct MysqlStreamRes {
+    pub rows_read int
+    pub status_flags int
+    pub aborted bool
+    pub err string
+}
+
+fn stream_query_fd_timeout(fd int, q string, eff_max int, timeout_ns int, on_row fn([]string) bool) MysqlStreamRes {
+    if mysql_has_nul_byte(&q) {
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: false, err: "mysql: SQL contains NUL byte"}
+    }
+    $dl := 0
+    if timeout_ns > 0 { dl = time.now() + timeout_ns }
+    e := send_packet_deadline(fd, 0, string_from_byte(3) + q, timeout_ns, dl)
+    if e.len > 0 {
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: e}
+    }
+    p0 := recv_packet_deadline(fd, timeout_ns, dl)
+    if p0.err.len > 0 {
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: p0.err}
+    }
+    first := p0.payload
+    if first.len == 0 {
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: "mysql: empty response"}
+    }
+    tag := first[0] & 255
+    if tag == 0 {
+        ok_qr := parse_ok(first)
+        << MysqlStreamRes{rows_read: 0, status_flags: ok_qr.status_flags, aborted: ok_qr.err.len > 0, err: ok_qr.err}
+    }
+    if tag == 255 {
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: false, err: err_text(first)}
+    }
+    cnt := read_len(&first, 0)
+    if cnt.err.len > 0 || cnt.null != 0 || cnt.n <= 0 || cnt.n > 4096 || cnt.next != first.len {
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: "mysql: malformed result set"}
+    }
+    $total_bytes := 0
+    for _ in 0:cnt.n {
+        cp := recv_packet_deadline(fd, timeout_ns, dl)
+        if cp.err.len > 0 {
+            << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: cp.err}
+        }
+        d := parse_coldef(cp.payload)
+        if d.kind < 0 {
+            << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: "mysql: malformed column definition"}
+        }
+        total_bytes += d.name.len
+        if total_bytes > eff_max {
+            << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: "mysql: stream result exceeds memory budget"}
+        }
+    }
+    eof := recv_packet_deadline(fd, timeout_ns, dl)
+    if eof.err.len > 0 || !is_eof(&eof.payload) {
+        $eof_err := "mysql: expected EOF packet after column definitions"
+        if eof.err.len > 0 { eof_err = eof.err }
+        << MysqlStreamRes{rows_read: 0, status_flags: 0, aborted: true, err: eof_err}
+    }
+    $rows_read := 0
+    $sflags := 0
+    while true {
+        rp := recv_packet_deadline(fd, timeout_ns, dl)
+        if rp.err.len > 0 {
+            << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: true, err: rp.err}
+        }
+        if is_eof(&rp.payload) {
+            if rp.payload.len >= 5 {
+                sf := le16_at(&rp.payload, 3)
+                if sf >= 0 { sflags = sf }
+            }
+            << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: false, err: ""}
+        }
+        if rp.payload.len > 0 && (rp.payload[0] & 255) == 255 {
+            << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: false, err: err_text(rp.payload)}
+        }
+        total_bytes += rp.payload.len
+        if total_bytes > eff_max {
+            << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: true, err: "mysql: stream result exceeds memory budget"}
+        }
+        $row_vals := []string{}
+        row_vals.reserve(cnt.n)
+        $off := 0
+        for _ in 0:cnt.n {
+            r := read_len(&rp.payload, off)
+            if r.err.len > 0 {
+                << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: true, err: r.err}
+            }
+            off = r.next
+            if r.null != 0 {
+                row_vals.push("")
+            } else {
+                if r.n < 0 || r.n > rp.payload.len - off {
+                    << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: true, err: "mysql: malformed row"}
+                }
+                row_vals.push(rp.payload[off:(off + r.n)] + "")
+                off += r.n
+            }
+        }
+        if off != rp.payload.len {
+            << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: true, err: "mysql: trailing row bytes"}
+        }
+        rows_read += 1
+        if !on_row(row_vals) {
+            << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: true, err: ""}
+        }
+    }
+    << MysqlStreamRes{rows_read: rows_read, status_flags: sflags, aborted: false, err: ""}
+}
+
+fn (p &WirePool) finish_stream_fd(fd int, sr &MysqlStreamRes, wait_ns int) {
+    if sr.aborted || (sr.err.len > 0 && (is_mysql_conn_err(&sr.err) || is_mysql_desync_err(&sr.err))) {
+        close_fd(fd)
+        <<
+    }
+    if (sr.status_flags & SERVER_STATUS_IN_TRANS) != 0 {
+        rb := query_wire_timeout(fd, "ROLLBACK", []driver.NamedValue{}, wait_ns)
+        if rb.err.len > 0 || (rb.status_flags & SERVER_STATUS_IN_TRANS) != 0 {
+            close_fd(fd)
+            <<
+        }
+    }
+    p.put_conn(fd)
+}
+
+pub fn (p &WirePool) query_stream_sql(q string, max_bytes int, on_row fn([]string) bool) int {
+    if mysql_has_nul_byte(&q) {
+        >> errors.new("mysql: SQL contains NUL byte")
+    }
+    if max_bytes < 0 {
+        >> errors.new("mysql: negative stream memory budget")
+    }
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > MAX_RESULT_BYTES {
+        eff_max = MAX_RESULT_BYTES
+    }
+    readonly := is_mysql_readonly_sql(&q)
+    wait := p.effective_timeout_ns()
+    $reused := false
+    fd := p.acquire_ex($&reused) >>>
+    sr := stream_query_fd_timeout(fd, q + "", eff_max, wait, on_row)
+    if sr.err.len == 0 {
+        p.finish_stream_fd(fd, &sr, wait)
+        << sr.rows_read
+    }
+    if sr.rows_read > 0 || !is_mysql_conn_err(&sr.err) {
+        p.finish_stream_fd(fd, &sr, wait)
+        >> errors.new(sr.err)
+    }
+    close_fd(fd)
+    can_retry := reused && !p.is_closed() && ((readonly && is_mysql_stale_read_err(&sr.err)) || (!readonly && is_mysql_prewrite_err(&sr.err)))
+    if !can_retry {
+        >> errors.new(sr.err)
+    }
+    $reused2 := false
+    fresh := p.acquire_ex($&reused2) >>>
+    sr2 := stream_query_fd_timeout(fresh, q + "", eff_max, wait, on_row)
+    p.finish_stream_fd(fresh, &sr2, wait)
+    if sr2.err.len > 0 { >> errors.new(sr2.err) }
+    << sr2.rows_read
+}

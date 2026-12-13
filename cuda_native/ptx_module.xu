@@ -1,0 +1,198 @@
+@"github.com/xulang-org/packages/cuda_native"
+
+#ffi
+#errors
+
+fn free_c_ptrs(ptrs &[]c_ptr) {
+    unsafe {
+        for i in 0:ptrs.len {
+            if !ffi.is_null(ptrs[i]) { ffi.free(ptrs[i]) }
+        }
+    }
+}
+
+pub fn compile_ptx_opts(src string, name string, opts &[]string) string {
+    if !has_nvrtc() { >> errors.new("cuda_native: libnvrtc unavailable") }
+    unsafe {
+        prog_box := ffi.calloc(8)
+        sz_box := ffi.calloc(8)
+        c_src := ffi.cstring(&src)
+        c_name := ffi.cstring(&name)
+        if ffi.is_null(prog_box) || ffi.is_null(sz_box) || ffi.is_null(c_src) || ffi.is_null(c_name) {
+            if !ffi.is_null(c_name) { ffi.free(c_name) }
+            if !ffi.is_null(c_src) { ffi.free(c_src) }
+            if !ffi.is_null(sz_box) { ffi.free(sz_box) }
+            if !ffi.is_null(prog_box) { ffi.free(prog_box) }
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        rc1 := int(xc_nvrtc_create_program(sym(SYM_NVRTC_CREATE_PROGRAM), prog_box, c_src, c_name, i32(0), ffi.null(), ffi.null()))
+        ffi.free(c_src)
+        ffi.free(c_name)
+        if rc1 != 0 {
+            ffi.free(prog_box)
+            ffi.free(sz_box)
+            _ := cu_err("nvrtcCreateProgram", rc1) >>>
+        }
+        prog := ffi.read_ptr(prog_box, 0)
+
+        $opts_arr := ffi.null()
+        $opt_ptrs := []c_ptr{}
+        $alloc_fail := false
+        for i in 0:opts.len {
+            if opts[i].len > 0 {
+                cp := ffi.cstring(&opts[i])
+                if ffi.is_null(cp) {
+                    alloc_fail = true
+                    <-
+                }
+                opt_ptrs.push(cp)
+            }
+        }
+        n_opts := opt_ptrs.len
+        if !alloc_fail && n_opts > 0 {
+            opts_arr = ffi.calloc(n_opts * 8)
+            if ffi.is_null(opts_arr) {
+                alloc_fail = true
+            } else {
+                for i in 0:n_opts {
+                    ffi.write_ptr(opts_arr, i * 8, opt_ptrs[i])
+                }
+            }
+        }
+        if alloc_fail {
+            free_c_ptrs(&opt_ptrs)
+            if !ffi.is_null(opts_arr) { ffi.free(opts_arr) }
+            _ := xc_nvrtc_destroy_program(sym(SYM_NVRTC_DESTROY_PROGRAM), prog_box)
+            ffi.free(prog_box)
+            ffi.free(sz_box)
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        rc2 := int(xc_nvrtc_compile_program(sym(SYM_NVRTC_COMPILE_PROGRAM), prog, i32(n_opts), opts_arr))
+        free_c_ptrs(&opt_ptrs)
+        if !ffi.is_null(opts_arr) { ffi.free(opts_arr) }
+        if rc2 != 0 {
+            $log_msg := ""
+            if int(xc_nvrtc_get_log_size(sym(SYM_NVRTC_GET_LOG_SIZE), prog, sz_box)) == 0 {
+                lsz := ffi.read_i64(sz_box, 0)
+                if lsz > 0 {
+                    lbuf := ffi.calloc(lsz + 1)
+                    if !ffi.is_null(lbuf) {
+                        if int(xc_nvrtc_get_log(sym(SYM_NVRTC_GET_LOG), prog, lbuf)) == 0 {
+                            log_msg = ffi.string_from(lbuf)
+                        }
+                        ffi.free(lbuf)
+                    }
+                }
+            }
+            _ := xc_nvrtc_destroy_program(sym(SYM_NVRTC_DESTROY_PROGRAM), prog_box)
+            ffi.free(prog_box)
+            ffi.free(sz_box)
+            >> errors.new("cuda_native: nvrtcCompileProgram failed: " + log_msg)
+        }
+
+        rc3 := int(xc_nvrtc_get_ptx_size(sym(SYM_NVRTC_GET_PTX_SIZE), prog, sz_box))
+        ptx_sz := ffi.read_i64(sz_box, 0)
+        if rc3 != 0 || ptx_sz <= 0 {
+            _ := xc_nvrtc_destroy_program(sym(SYM_NVRTC_DESTROY_PROGRAM), prog_box)
+            ffi.free(prog_box)
+            ffi.free(sz_box)
+            _ := cu_err("nvrtcGetPTXSize", rc3) >>>
+        }
+        ptx_buf := ffi.calloc(ptx_sz + 1)
+        if ffi.is_null(ptx_buf) {
+            _ := xc_nvrtc_destroy_program(sym(SYM_NVRTC_DESTROY_PROGRAM), prog_box)
+            ffi.free(prog_box)
+            ffi.free(sz_box)
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        rc4 := int(xc_nvrtc_get_ptx(sym(SYM_NVRTC_GET_PTX), prog, ptx_buf))
+        ptx := ffi.string_from(ptx_buf)
+        ffi.free(ptx_buf)
+        _ := xc_nvrtc_destroy_program(sym(SYM_NVRTC_DESTROY_PROGRAM), prog_box)
+        ffi.free(prog_box)
+        ffi.free(sz_box)
+        if rc4 != 0 { _ := cu_err("nvrtcGetPTX", rc4) >>> }
+        << ptx
+    }
+}
+
+pub fn compile_ptx(src string, name string, arch_opt string) string {
+    $opts := []string{}
+    if arch_opt.len > 0 { opts.push(arch_opt + "") }
+    << compile_ptx_opts(src, name, &opts) >>>
+}
+
+fn load_raw_module_ptx(d &CudaDevice, ptx string) c_ptr {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        d.make_current() >>>
+        mod_box := ffi.calloc(8)
+        c_ptx := ffi.cstring(&ptx)
+        if ffi.is_null(mod_box) || ffi.is_null(c_ptx) {
+            if !ffi.is_null(c_ptx) { ffi.free(c_ptx) }
+            if !ffi.is_null(mod_box) { ffi.free(mod_box) }
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        rc := int(xc_cu_module_load_data(sym(SYM_CU_MODULE_LOAD_DATA), mod_box, c_ptx))
+        ffi.free(c_ptx)
+        hm := ffi.read_ptr(mod_box, 0)
+        ffi.free(mod_box)
+        if rc != 0 || ffi.is_null(hm) { _ := cu_err("cuModuleLoadData", rc) >>> }
+        << hm
+    }
+}
+
+pub fn (d &CudaDevice) load_module_ptx(ptx string) CudaModule {
+    hm := load_raw_module_ptx(d, ptx) >>>
+    retain_ctx_token(d.ctx_token)
+    inc_live_handle()
+    << CudaModule{handle: hm, ctx: d.ctx, ctx_token: d.ctx_token, closed: false}
+}
+
+pub fn (m &CudaModule) is_closed() bool { << m.closed }
+
+pub fn (f &CudaFunction) is_valid() bool {
+    unsafe { << !ffi.is_null(f.handle) }
+}
+
+pub fn (m &CudaModule) get_function(name string) CudaFunction {
+    if m.closed { >> errors.new("cuda_native: module closed") }
+    if !ctx_token_alive(m.ctx_token) { >> errors.new("cuda_native: parent device closed") }
+    unsafe {
+        rc_ctx := int(xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), m.ctx))
+        if rc_ctx != 0 { _ := cu_err("cuCtxSetCurrent", rc_ctx) >>> }
+        fn_box := ffi.calloc(8)
+        c_name := ffi.cstring(&name)
+        if ffi.is_null(fn_box) || ffi.is_null(c_name) {
+            if !ffi.is_null(c_name) { ffi.free(c_name) }
+            if !ffi.is_null(fn_box) { ffi.free(fn_box) }
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        rc := int(xc_cu_module_get_function(sym(SYM_CU_MODULE_GET_FUNCTION), fn_box, m.handle, c_name))
+        ffi.free(c_name)
+        hf := ffi.read_ptr(fn_box, 0)
+        ffi.free(fn_box)
+        if rc != 0 || ffi.is_null(hf) { _ := cu_err("cuModuleGetFunction(" + name + ")", rc) >>> }
+        << CudaFunction{handle: hf}
+    }
+}
+
+pub fn (m $&CudaModule) close() int {
+    if m.closed { << 0 }
+    m.closed = true
+    unsafe {
+        had_tok := !ffi.is_null(m.ctx_token)
+        if !ffi.is_null(m.handle) && ctx_token_alive(m.ctx_token) {
+            _ := xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), m.ctx)
+            _ := xc_cu_module_unload(sym(SYM_CU_MODULE_UNLOAD), m.handle)
+        }
+        m.handle = ffi.null()
+        m.ctx = ffi.null()
+        if had_tok {
+            release_ctx_token(m.ctx_token)
+            m.ctx_token = ffi.null()
+            dec_live_handle()
+        }
+    }
+    << 0
+}

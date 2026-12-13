@@ -1,37 +1,168 @@
 @"github.com/xulang-org/packages/mqtt"
 
-#net
 #errors
+#time
 
-// Connection Pool for MQTT 3.1.1 clients.
-// Uses channel of socket file descriptors for lightweight and high-throughput pooling.
+const MQTT_DEFAULT_IDLE_TTL_NS = 60000000000
+
+struct MqttPlainPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    ping_on_borrow bool
+    count int
+}
+
 pub struct Pool {
     pub addr string
     pub id_prefix string
+    pub username string
+    pub password string
     pub idle chan int
     pub max_idle int
     pub seq chan int
+    meta chan MqttPlainPoolMeta
+    idle_conns chan Client
+    idle_since chan int
 }
 
-pub fn new_pool(addr string, id_prefix string, max_idle int) Pool {
+fn new_mqtt_plain_pool_base(addr string, id_prefix string, username string, secret string, max_idle int) Pool {
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     ch := chan int{cap: cap_val}
     seq_ch := chan int{cap: 1}
     seq_ch <- 1
+    mch := chan MqttPlainPoolMeta{cap: 1}
+    mch <- MqttPlainPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: MQTT_DEFAULT_IDLE_TTL_NS,
+        ping_on_borrow: false,
+        count: 0
+    }
+    cch := chan Client{cap: cap_val}
+    sch := chan int{cap: cap_val}
     $prefix := id_prefix
     if prefix.len == 0 {
         prefix = "xu_mqtt_pool"
     }
     << Pool{
-        addr: addr,
-        id_prefix: prefix,
+        addr: addr + "",
+        id_prefix: prefix + "",
+        username: username + "",
+        password: secret + "",
         idle: ch,
         max_idle: cap_val,
-        seq: seq_ch
+        seq: seq_ch,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: sch
     }
+}
+
+pub fn new_pool(addr string, id_prefix string, max_idle int) Pool {
+    << new_mqtt_plain_pool_base(addr, id_prefix, "", "", max_idle)
+}
+
+pub fn new_pool_auth(addr string, id_prefix string, username string, secret string, max_idle int) Pool {
+    << new_mqtt_plain_pool_base(addr, id_prefix, username, secret, max_idle)
+}
+
+pub fn open_pool_auth(addr string, id_prefix string, username string, secret string, max_idle int) Pool {
+    << new_pool_auth(addr, id_prefix, username, secret, max_idle)
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        addr: p.addr + "",
+        id_prefix: p.id_prefix + "",
+        username: p.username + "",
+        password: p.password + "",
+        idle: p.idle,
+        max_idle: p.max_idle,
+        seq: p.seq,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &Pool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &Pool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &Pool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    kept_c := chan Client{cap: total}
+    kept_s := chan int{cap: total}
+    $kept_n := 0
+    for _ in 0:total {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        if cand.fd < 0 || (now_ns - since) > m.idle_ttl_ns {
+            to_close.push(cand.fd)
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    m.count = kept_n
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        disconnect_fd(to_close[i])
+    }
+    << to_close.len
 }
 
 fn (p &Pool) next_client_id() string {
@@ -49,78 +180,185 @@ fn (p &Pool) next_client_id() string {
     << p.id_prefix + "_" + str(id_num)
 }
 
-pub fn (p &Pool) get() Client {
+fn (p &Pool) build_pool_opts() ConnectOptions {
+    cid := p.next_client_id()
+    $opts := default_connect_options(cid)
+    opts.username = p.username + ""
+    opts.password = p.password + ""
+    << opts
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("mqtt: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("mqtt: Pool is closed")
+    }
+    opts := p.build_pool_opts()
+    c := connect_fd_with_options(fd, p.addr + "", opts) >>>
+    p.put(c)
+    << 0
+}
+
+fn (p &Pool) get_tracked(reused_out $&bool) Client {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("mqtt: Pool is closed")
+        }
+        if m.count == 0 {
+            p.meta <- m
+            <-
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if cand.fd < 0 || expired {
+            disconnect_fd(cand.fd)
+            ->
+        }
+        if need_probe && !cand.ping() {
+            safe_close(cand.fd)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
     select {
         fd := <-p.idle {
             if fd >= 0 {
+                if p.is_closed() {
+                    safe_close(fd)
+                    >> errors.new("mqtt: Pool is closed")
+                }
+                *reused_out = true
                 << Client{
                     fd: fd,
-                    addr: p.addr,
-                    client_id: p.id_prefix,
+                    addr: p.addr + "",
+                    client_id: p.id_prefix + "",
                     next_pid: 1
                 }
             }
         }
-        else {
-            cid := p.next_client_id()
-            $c := connect(p.addr + "", cid) >>>
-            << c
-        }
+        else {}
     }
-    cid := p.next_client_id()
-    $c := connect(p.addr + "", cid) >>>
-    << c
+    opts := p.build_pool_opts()
+    << connect_with_options(p.addr + "", opts) >>>
+}
+
+pub fn (p &Pool) get() Client {
+    $reused := false
+    << p.get_tracked($&reused) >>>
 }
 
 pub fn (p &Pool) put_conn(fd int) {
     if fd < 0 {
         <<
     }
-    select {
-        p.idle <- fd {
-            <<
-        }
-        else {
-            safe_close(fd)
-        }
-    }
+    p.put(Client{
+        fd: fd,
+        addr: p.addr + "",
+        client_id: p.id_prefix + "",
+        next_pid: 1
+    })
 }
 
 pub fn (p &Pool) put(c Client) {
-    p.put_conn(c.fd)
+    if c.fd < 0 {
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        disconnect_fd(c.fd)
+        <<
+    }
+    p.idle_conns <- c
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
 }
 
 pub fn (p &Pool) publish(topic string, payload string, qos int) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.publish(topic + "", payload + "", qos) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
+    << p.publish_retain(topic, payload, qos, false) >>>
 }
 
 pub fn (p &Pool) publish_retain(topic string, payload string, qos int, retain bool) int {
-    $c := p.get() >>>
-    fd := c.fd
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
     res := c.publish_opts(topic + "", payload + "", qos, retain) >>> (err) {
-        safe_close(fd)
-        >> err
+        if !c.is_closed() {
+            p.put(c)
+            >> err
+        }
+        if !(reused && !p.is_closed()) {
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.publish_opts(topic + "", payload + "", qos, retain) >>> (err2) {
+            if !c2.is_closed() {
+                p.put(c2)
+                >> err2
+            }
+            safe_close(c2.fd)
+            >> err2
+        }
+        p.put(c2)
+        << res2
     }
-    p.put_conn(fd)
+    p.put(c)
     << res
 }
 
+pub fn (p &Pool) publish_opts(topic string, payload string, qos int, retain bool) int {
+    << p.publish_retain(topic, payload, qos, retain) >>>
+}
+
 pub fn (p &Pool) ping() bool {
-    $c := p.get() >>> (err) { << false }
-    fd := c.fd
-    ok := c.ping()
-    if ok { p.put_conn(fd) } else { safe_close(fd) }
-    << ok
+    $reused := false
+    $c := p.get_tracked($&reused) >>> (_) { << false }
+    if c.ping() {
+        p.put(c)
+        << true
+    }
+    safe_close(c.fd)
+    if !reused || p.is_closed() {
+        << false
+    }
+    $c2 := p.get() >>> (_) { << false }
+    if c2.ping() {
+        p.put(c2)
+        << true
+    }
+    safe_close(c2.fd)
+    << false
 }
 
 pub fn (p &Pool) close() {
+    $to_close := []int{}
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        for _ in 0:rem {
+            item := <-p.idle_conns
+            _ := <-p.idle_since
+            to_close.push(item.fd)
+        }
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        disconnect_fd(to_close[i])
+    }
     $done := false
     while !done {
         select {

@@ -1,0 +1,257 @@
+@"github.com/xulang-org/packages/consul"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#encoding/json
+#errors
+#net
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_consul_encoding(raw &string) string {
+    t := strings.trim_space(raw)
+    low := strings.to_lower(&t)
+    if low.len == 0 || low == "identity" { << "" }
+    if low == "gzip" || low == "x-gzip" { << ENCODING_GZIP }
+    if low == "zstd" { << ENCODING_ZSTD }
+    if low == "lz4" || low == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("consul: unsupported Content-Encoding: " + low)
+}
+
+pub fn compress_consul_payload(plain_body &string, encoding string) string {
+    if plain_body.len > MAX_KV_VALUE_BYTES {
+        >> errors.new("consul: request body exceeds max size")
+    }
+    enc := normalize_consul_encoding(&encoding) >>>
+    if enc.len == 0 || plain_body.len == 0 { << (*plain_body) + "" }
+    $out := ""
+    if enc == ENCODING_GZIP {
+        out = gzip.compress(plain_body) >>> (err) {
+            >> errors.new("consul: gzip compress failed: " + err.msg())
+        }
+    } else if enc == ENCODING_ZSTD {
+        out = zstd.compress(plain_body) >>> (err) {
+            >> errors.new("consul: zstd compress failed: " + err.msg())
+        }
+    } else {
+        out = lz4.compress(plain_body)
+    }
+    if out.len > MAX_KV_VALUE_BYTES {
+        >> errors.new("consul: compressed request body exceeds max size")
+    }
+    << out
+}
+
+fn consul_is_prewrite_err(msg &string) bool {
+    if !transport.sp_is_stale_conn_err(msg) { << false }
+    low := strings.to_lower(msg)
+    << strings.contains(&low, "write") && !strings.contains(&low, "incomplete http")
+}
+
+fn build_consul_compressed_http(c &Client, method &string, path &string, ctype &string, wire_body &string, enc &string) string {
+    $ct := (*ctype) + ""
+    if ct.len == 0 { ct = "application/octet-stream" }
+    $req := (*method) + " " + (*path) + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if c.token.len > 0 { req = req + "X-Consul-Token: " + c.token + "\r\n" }
+    if wire_body.len > 0 || (*method) != "HEAD" {
+        req = req + "Content-Type: " + ct + "\r\n"
+        if enc.len > 0 && wire_body.len > 0 {
+            req = req + "Content-Encoding: " + (*enc) + "\r\n"
+        }
+        req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+    }
+    req = req + "Connection: keep-alive\r\n\r\n"
+    if wire_body.len > 0 { req = req + (*wire_body) }
+    << req
+}
+
+fn (c $&Client) request_compressed_on_fd(fd int, method string, path string, ctype string, wire_body &string, enc &string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("consul: client is closed") }
+    _ := transport.validate_http_header_value(&c.token, "X-Consul-Token") >>>
+    _ := transport.validate_http_header_value(&ctype, "Content-Type") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    req := build_consul_compressed_http(c, &method, &p, &ctype, wire_body, enc)
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_KV_VALUE_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+fn consul_try_plain_comp_once(c $&Client, addr &string, method &string, path &string, ctype &string, wire_body &string, enc &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "consul: dial failed: " + err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    consul_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_compressed_on_fd(fd, (*method) + "", (*path) + "", (*ctype) + "", wire_body, enc, $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c $&Client) request_compressed(method string, path string, content_type string, body string, encoding string) Response {
+    if c.is_closed() { >> errors.new("consul: client is closed") }
+    enc := normalize_consul_encoding(&encoding) >>>
+    wire := compress_consul_payload(&body, enc + "") >>>
+    _ := transport.validate_http_header_value(&c.token, "X-Consul-Token") >>>
+    $ct := content_type + ""
+    if ct.len == 0 { ct = "application/octet-stream" }
+    _ := transport.validate_http_header_value(&ct, "Content-Type") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    if c.secure {
+        req := build_consul_compressed_http(c, &method, &p, &ct, &wire, &enc)
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := consul_try_tls_once(c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body}
+            }
+            if attempt < max_r && consul_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := consul_try_plain_comp_once(c, &addr, &method, &p, &ct, &wire, &enc, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 { << res }
+        if attempt < max_r && consul_should_retry_resp(&err_msg, res.status_code) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+pub fn (c $&Client) put_kv_compressed(key string, val string, encoding string) bool {
+    ek := validate_consul_kv_key(&key, false) >>> (_) { << false }
+    resp := c.request_compressed("PUT", "/v1/kv/" + ek, "application/octet-stream", val, encoding) >>> (_) { << false }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) != "false"
+}
+
+pub fn (c $&Client) put_kv_lz4(key string, val string) bool {
+    << c.put_kv_compressed(key, val, ENCODING_LZ4)
+}
+
+pub fn (c $&Client) put_kv_cas_lz4(key string, val string, cas_index int) bool {
+    if cas_index < 0 { << false }
+    ek := validate_consul_kv_key(&key, false) >>> (_) { << false }
+    resp := c.request_compressed("PUT", "/v1/kv/" + ek + "?cas=" + str(cas_index), "application/octet-stream", val, ENCODING_LZ4) >>> (_) { << false }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) == "true"
+}
+
+pub fn (c $&Client) register_service_lz4(id string, name string, address string, port int) bool {
+    if id.len == 0 || name.len == 0 || port < 0 || port > 65535 { << false }
+    body := "{\"ID\":" + json.quote(&id) + ",\"Name\":" + json.quote(&name) + ",\"Address\":" + json.quote(&address) + ",\"Port\":" + str(port) + "}"
+    resp := c.request_compressed("PUT", "/v1/agent/service/register", "application/json", body, ENCODING_LZ4) >>> (_) { << false }
+    << resp.status_code == 200
+}
+
+fn consul_try_comp_fd(p &Pool, fd int, method &string, pt &string, ct &string, wire &string, enc &string, reusable $&bool, err_out $&string) Response {
+    *err_out = ""
+    $c := p.get()
+    << c.request_compressed_on_fd(fd, (*method) + "", (*pt) + "", (*ct) + "", wire, enc, reusable) >>> (err) {
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+}
+
+pub fn (p &Pool) request_compressed(method string, path string, content_type string, body string, encoding string, idempotent bool) Response {
+    enc := normalize_consul_encoding(&encoding) >>>
+    wire := compress_consul_payload(&body, enc + "") >>>
+    _ := transport.validate_http_header_value(&p.token, "X-Consul-Token") >>>
+    $ct := content_type + ""
+    if ct.len == 0 { ct = "application/octet-stream" }
+    _ := transport.validate_http_header_value(&ct, "Content-Type") >>>
+    $pt := path + ""
+    if pt.len == 0 || (pt[0] & 255) != 47 { pt = "/" + pt }
+    _ := transport.validate_http_target(&pt) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        if !idempotent { c.max_retries = 0 }
+        << c.request_compressed(method, pt, ct, body, enc) >>>
+    }
+    $stale_redials := 0
+    $last_err := ""
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 {
+            if last_err.len > 0 && !p.is_closed() { >> errors.new(last_err) }
+            >> errors.new("consul: pool closed or dial failed")
+        }
+        $reusable := false
+        $err_msg := ""
+        resp := consul_try_comp_fd(p, fd, &method, &pt, &ct, &wire, &enc, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << resp
+        }
+        p.discard_conn(fd)
+        last_err = err_msg + ""
+        can_failover := (idempotent && transport.sp_is_stale_conn_err(&err_msg)) || (!idempotent && consul_is_prewrite_err(&err_msg))
+        if reused && stale_redials < 2 && can_failover {
+            stale_redials += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+pub fn (p &Pool) put_kv_compressed(key string, val string, encoding string) bool {
+    ek := validate_consul_kv_key(&key, false) >>> (_) { << false }
+    resp := p.request_compressed("PUT", "/v1/kv/" + ek, "application/octet-stream", val, encoding, true) >>> (_) { << false }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) != "false"
+}
+
+pub fn (p &Pool) put_kv_lz4(key string, val string) bool {
+    << p.put_kv_compressed(key, val, ENCODING_LZ4)
+}
+
+pub fn (p &Pool) put_kv_cas_lz4(key string, val string, cas_index int) bool {
+    if cas_index < 0 { << false }
+    ek := validate_consul_kv_key(&key, false) >>> (_) { << false }
+    resp := p.request_compressed("PUT", "/v1/kv/" + ek + "?cas=" + str(cas_index), "application/octet-stream", val, ENCODING_LZ4, false) >>> (_) { << false }
+    << resp.status_code == 200 && strings.trim_space(&resp.body) == "true"
+}
+
+pub fn (p &Pool) register_service_lz4(id string, name string, address string, port int) bool {
+    if id.len == 0 || name.len == 0 || port < 0 || port > 65535 { << false }
+    body := "{\"ID\":" + json.quote(&id) + ",\"Name\":" + json.quote(&name) + ",\"Address\":" + json.quote(&address) + ",\"Port\":" + str(port) + "}"
+    resp := p.request_compressed("PUT", "/v1/agent/service/register", "application/json", body, ENCODING_LZ4, true) >>> (_) { << false }
+    << resp.status_code == 200
+}

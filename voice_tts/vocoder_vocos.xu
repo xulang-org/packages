@@ -1,0 +1,370 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+fn transpose_f32_vals(src &[]f32, rows int, cols int) []f32 {
+    $out := []f32{}
+    out.resize_zero(rows * cols)
+    for r in 0:rows {
+        for c in 0:cols {
+            out[c * rows + r] = src[r * cols + c]
+        }
+    }
+    << out
+}
+
+fn gpu_transpose_mat(dev &metal.Device, m &metal.F32Matrix) metal.F32Matrix {
+    rows := m.rows() >>>
+    cols := m.columns() >>>
+    vals := m.to_f32() >>>
+    tr := transpose_f32_vals(&vals, rows, cols)
+    $dst := dev.matrix_f32(cols, rows) >>>
+    _ := dst.write_f32(&tr) >>> (err) {
+        qclose_f32($&dst)
+        >> err
+    }
+    << dst
+}
+
+fn embed_tokens_ct(dev &metal.Device, embed &metal.F32Matrix, tokens &[]int, c int) metal.F32Matrix {
+    t := tokens.len
+    $tc := dev.matrix_f32(t, c) >>>
+    $f := metal.embedding_f32($&tc, embed, tokens) >>> (err) {
+        qclose_f32($&tc)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        qclose_fence($&f)
+        qclose_f32($&tc)
+        >> err
+    }
+    qclose_fence($&f)
+    ct := gpu_transpose_mat(dev, &tc) >>> (err) {
+        qclose_f32($&tc)
+        >> err
+    }
+    qclose_f32($&tc)
+    << ct
+}
+
+fn conv1d_sync(dev &metal.Device, x &metal.F32Matrix, w &metal.F32Matrix, bias &metal.F32Matrix, has_b bool,
+               c_out int, l_out int, k int, stride int, pad int, dil int, groups int) metal.F32Matrix {
+    $dst := dev.matrix_f32(c_out, l_out) >>>
+    if has_b {
+        $f := metal.conv1d_f32($&dst, x, w, bias, k, stride, pad, dil, groups) >>> (err) {
+            qclose_f32($&dst)
+            >> err
+        }
+        _ := f.wait() >>> (err) {
+            qclose_fence($&f)
+            qclose_f32($&dst)
+            >> err
+        }
+        qclose_fence($&f)
+        << dst
+    }
+    $f := metal.conv1d_f32_nobias($&dst, x, w, k, stride, pad, dil, groups) >>> (err) {
+        qclose_f32($&dst)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        qclose_fence($&f)
+        qclose_f32($&dst)
+        >> err
+    }
+    qclose_fence($&f)
+    << dst
+}
+
+fn close_vocos_step_mats(dw_tc $&metal.F32Matrix, ln_tc $&metal.F32Matrix, p1_raw $&metal.F32Matrix,
+                         p1_b $&metal.F32Matrix, p1_act $&metal.F32Matrix, p2_raw $&metal.F32Matrix) {
+    qclose_f32(dw_tc)
+    qclose_f32(ln_tc)
+    qclose_f32(p1_raw)
+    qclose_f32(p1_b)
+    qclose_f32(p1_act)
+    qclose_f32(p2_raw)
+}
+
+fn decode_vocos(v &MetalVocoder, tokens &[]int) []f32 {
+    t := tokens.len
+    c := v.cfg.channels
+    ffn_d := c * v.cfg.ffn_mult
+    dw_k := v.cfg.kernel_size
+
+    $emb_ct := embed_tokens_ct(&v.dev, &v.embed, tokens, c) >>>
+    $x_ct := conv1d_sync(&v.dev, &emb_ct, &v.conv_in_w, &v.conv_in_b, v.conv_in_has_b, c, t, 7, 1, 3, 1, 1) >>> (err) {
+        qclose_f32($&emb_ct)
+        >> err
+    }
+    qclose_f32($&emb_ct)
+
+    for bi in 0:v.vocos_blocks.len {
+        blk := &v.vocos_blocks[bi]
+        $dw_ct := conv1d_sync(&v.dev, &x_ct, &blk.dw_w, &blk.dw_b, blk.dw_has_b, c, t, dw_k, 1, (dw_k - 1) / 2, 1, c) >>> (err) {
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $dw_tc := gpu_transpose_mat(&v.dev, &dw_ct) >>> (err) {
+            qclose_f32($&dw_ct)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        qclose_f32($&dw_ct)
+
+        $ln_tc := v.dev.matrix_f32(t, c) >>> (err) {
+            qclose_f32($&dw_tc)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $p1_raw := v.dev.matrix_f32(t, ffn_d) >>> (err) {
+            qclose_f32($&ln_tc)
+            qclose_f32($&dw_tc)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $p1_b := v.dev.matrix_f32(t, ffn_d) >>> (err) {
+            qclose_f32($&p1_raw)
+            qclose_f32($&ln_tc)
+            qclose_f32($&dw_tc)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $p1_act := v.dev.matrix_f32(t, ffn_d) >>> (err) {
+            qclose_f32($&p1_b)
+            qclose_f32($&p1_raw)
+            qclose_f32($&ln_tc)
+            qclose_f32($&dw_tc)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $p2_raw := v.dev.matrix_f32(t, c) >>> (err) {
+            qclose_f32($&p1_act)
+            qclose_f32($&p1_b)
+            qclose_f32($&p1_raw)
+            qclose_f32($&ln_tc)
+            qclose_f32($&dw_tc)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $p2_b := v.dev.matrix_f32(t, c) >>> (err) {
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+
+        $bat := v.dev.begin_batch() >>> (err) {
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := bat.layernorm_f32($&ln_tc, &dw_tc, &blk.ln_g, &blk.ln_b, 0.000001) >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := bat.gemm_f32_nt($&p1_raw, &ln_tc, &blk.pw1_w) >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := bat.add_f32($&p1_b, &p1_raw, &blk.pw1_b) >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := bat.gelu_f32($&p1_act, &p1_b) >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := bat.gemm_f32_nt($&p2_raw, &p1_act, &blk.pw2_w) >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := bat.add_f32($&p2_b, &p2_raw, &blk.pw2_b) >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $fb := bat.commit() >>> (err) {
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := fb.wait() >>> (err) {
+            qclose_fence($&fb)
+            qclose_batch($&bat)
+            qclose_f32($&p2_b)
+            close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        qclose_fence($&fb)
+        qclose_batch($&bat)
+        close_vocos_step_mats($&dw_tc, $&ln_tc, $&p1_raw, $&p1_b, $&p1_act, $&p2_raw)
+
+        $res_ct := gpu_transpose_mat(&v.dev, &p2_b) >>> (err) {
+            qclose_f32($&p2_b)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        qclose_f32($&p2_b)
+        $x_next := v.dev.matrix_f32(c, t) >>> (err) {
+            qclose_f32($&res_ct)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        $fa := metal.add_f32($&x_next, &x_ct, &res_ct) >>> (err) {
+            qclose_f32($&x_next)
+            qclose_f32($&res_ct)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        _ := fa.wait() >>> (err) {
+            qclose_fence($&fa)
+            qclose_f32($&x_next)
+            qclose_f32($&res_ct)
+            qclose_f32($&x_ct)
+            >> err
+        }
+        qclose_fence($&fa)
+        qclose_f32($&res_ct)
+        qclose_f32($&x_ct)
+        x_ct = x_next
+    }
+
+    $x_tc := gpu_transpose_mat(&v.dev, &x_ct) >>> (err) {
+        qclose_f32($&x_ct)
+        >> err
+    }
+    qclose_f32($&x_ct)
+
+    out_cols := v.cfg.n_fft + 2
+    $fn_tc := v.dev.matrix_f32(t, c) >>> (err) {
+        qclose_f32($&x_tc)
+        >> err
+    }
+    $hd_raw := v.dev.matrix_f32(t, out_cols) >>> (err) {
+        qclose_f32($&fn_tc)
+        qclose_f32($&x_tc)
+        >> err
+    }
+    $hd_out := v.dev.matrix_f32(t, out_cols) >>> (err) {
+        qclose_f32($&hd_raw)
+        qclose_f32($&fn_tc)
+        qclose_f32($&x_tc)
+        >> err
+    }
+
+    $bh := v.dev.begin_batch() >>> (err) {
+        qclose_f32($&hd_out)
+        qclose_f32($&hd_raw)
+        qclose_f32($&fn_tc)
+        qclose_f32($&x_tc)
+        >> err
+    }
+    _ := bh.layernorm_f32($&fn_tc, &x_tc, &v.final_ln_g, &v.final_ln_b, 0.000001) >>> (err) {
+        qclose_batch($&bh)
+        qclose_f32($&hd_out)
+        qclose_f32($&hd_raw)
+        qclose_f32($&fn_tc)
+        qclose_f32($&x_tc)
+        >> err
+    }
+    if v.head_has_b {
+        _ := bh.gemm_f32_nt($&hd_raw, &fn_tc, &v.head_w) >>> (err) {
+            qclose_batch($&bh)
+            qclose_f32($&hd_out)
+            qclose_f32($&hd_raw)
+            qclose_f32($&fn_tc)
+            qclose_f32($&x_tc)
+            >> err
+        }
+        _ := bh.add_f32($&hd_out, &hd_raw, &v.head_b) >>> (err) {
+            qclose_batch($&bh)
+            qclose_f32($&hd_out)
+            qclose_f32($&hd_raw)
+            qclose_f32($&fn_tc)
+            qclose_f32($&x_tc)
+            >> err
+        }
+    } else {
+        _ := bh.gemm_f32_nt($&hd_out, &fn_tc, &v.head_w) >>> (err) {
+            qclose_batch($&bh)
+            qclose_f32($&hd_out)
+            qclose_f32($&hd_raw)
+            qclose_f32($&fn_tc)
+            qclose_f32($&x_tc)
+            >> err
+        }
+    }
+    $fh := bh.commit() >>> (err) {
+        qclose_batch($&bh)
+        qclose_f32($&hd_out)
+        qclose_f32($&hd_raw)
+        qclose_f32($&fn_tc)
+        qclose_f32($&x_tc)
+        >> err
+    }
+    _ := fh.wait() >>> (err) {
+        qclose_fence($&fh)
+        qclose_batch($&bh)
+        qclose_f32($&hd_out)
+        qclose_f32($&hd_raw)
+        qclose_f32($&fn_tc)
+        qclose_f32($&x_tc)
+        >> err
+    }
+    qclose_fence($&fh)
+    qclose_batch($&bh)
+
+    spec_vals := hd_out.to_f32() >>> (err) {
+        qclose_f32($&x_tc)
+        qclose_f32($&fn_tc)
+        qclose_f32($&hd_raw)
+        qclose_f32($&hd_out)
+        >> err
+    }
+    qclose_f32($&x_tc)
+    qclose_f32($&fn_tc)
+    qclose_f32($&hd_raw)
+    qclose_f32($&hd_out)
+
+    n_bins := v.cfg.n_fft / 2 + 1
+    $spec_re := []f64{}
+    $spec_im := []f64{}
+    spec_re.resize_zero(t * n_bins)
+    spec_im.resize_zero(t * n_bins)
+    for fr in 0:t {
+        base := fr * out_cols
+        ob := fr * n_bins
+        for b in 0:n_bins {
+            $lm := f64(spec_vals[base + b])
+            if lm > 11.5 { lm = 11.5 }
+            if lm < -11.5 { lm = -11.5 }
+            mag := math.exp(lm)
+            ph := f64(spec_vals[base + n_bins + b])
+            spec_re[ob + b] = mag * math.cos(ph)
+            spec_im[ob + b] = mag * math.sin(ph)
+        }
+    }
+    << istft_vocos_f32(&spec_re, &spec_im, v.cfg.n_fft, v.cfg.hop, t)
+}

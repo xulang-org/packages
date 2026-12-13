@@ -1,0 +1,309 @@
+@"github.com/xulang-org/packages/nats"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#encoding/json
+#errors
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const MAX_NATS_LINE_BYTES = 65536
+pub const MAX_NATS_PAYLOAD_BYTES = 16777216
+pub const MAX_NATS_DECOMPRESSED_BYTES = 16777216
+pub const MAX_NATS_BUF_BYTES = 16781312
+pub const MAX_NATS_CTRL_LINES = 256
+pub const MAX_NATS_HEADERS = 256
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+pub fn find_crlf_from(s &string, start int) int {
+    if s.len < 2 {
+        << -1
+    }
+    $i := start
+    if i < 0 { i = 0 }
+    if i > 0 { i = i - 1 }
+    while i + 1 < s.len {
+        if (s[i] & 255) == 13 && (s[i + 1] & 255) == 10 {
+            << i
+        }
+        i = i + 1
+    }
+    << -1
+}
+
+pub fn validate_nats_token(tok &string, label string) int {
+    if tok.len == 0 {
+        >> errors.new("nats: empty " + label)
+    }
+    if tok.len > 4096 {
+        >> errors.new("nats: " + label + " too long")
+    }
+    for i in 0:tok.len {
+        b := tok[i] & 255
+        if b <= 32 || b == 127 {
+            >> errors.new("nats: invalid whitespace or control character in " + label)
+        }
+    }
+    << 0
+}
+
+pub fn validate_nats_headers(headers &map[string]string) int {
+    $count := 0
+    for k, v in headers {
+        count += 1
+        if count > MAX_NATS_HEADERS {
+            >> errors.new("nats: header count exceeds limit")
+        }
+        if k.len == 0 {
+            >> errors.new("nats: empty header key")
+        }
+        for i in 0:k.len {
+            b := k[i] & 255
+            if b < 33 || b == 58 || b == 127 {
+                >> errors.new("nats: invalid character in header key")
+            }
+        }
+        for j in 0:v.len {
+            b := v[j] & 255
+            if b == 13 || b == 10 || b == 0 {
+                >> errors.new("nats: invalid CR/LF/NUL in header value")
+            }
+        }
+    }
+    << 0
+}
+
+fn normalize_nats_encoding(encoding &string) string {
+    trimmed := strings.trim_space(encoding)
+    enc := strings.to_lower(&trimmed)
+    if enc == "" || enc == "identity" || enc == "none" { << "" }
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("nats: unsupported payload encoding " + (*encoding))
+}
+
+pub fn compress_payload(data &string, encoding string) string {
+    norm := normalize_nats_encoding(&encoding) >>>
+    if norm.len == 0 {
+        << (*data) + ""
+    }
+    if norm == ENCODING_GZIP {
+        << gzip.compress(data) >>> (err) {
+            >> errors.new("nats: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_LZ4 {
+        << lz4.compress(data)
+    }
+    << zstd.compress(data) >>> (err) {
+        >> errors.new("nats: zstd compress failed: " + err.msg())
+    }
+}
+
+pub fn (c $&Client) publish_compressed(subject string, reply_to string, data string, encoding string) int {
+    norm := normalize_nats_encoding(&encoding) >>>
+    comp := compress_payload(&data, norm + "") >>>
+    $hdrs := map[string]string{}
+    if norm.len > 0 { hdrs["Content-Encoding"] = norm }
+    << c.publish_headers(subject, reply_to, hdrs, comp) >>>
+}
+
+pub fn (c $&Client) publish_lz4(subject string, data string) int {
+    << c.publish_compressed(subject, "", data, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&TlsNatsClient) publish_compressed(subject string, reply_to string, data string, encoding string) int {
+    norm := normalize_nats_encoding(&encoding) >>>
+    comp := compress_payload(&data, norm + "") >>>
+    $hdrs := map[string]string{}
+    if norm.len > 0 { hdrs["Content-Encoding"] = norm }
+    << c.publish_headers(subject, reply_to, hdrs, comp) >>>
+}
+
+pub fn (c $&TlsNatsClient) publish_lz4(subject string, data string) int {
+    << c.publish_compressed(subject, "", data, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) publish_compressed(subject string, reply_to string, data string, encoding string) int {
+    norm := normalize_nats_encoding(&encoding) >>>
+    comp := compress_payload(&data, norm + "") >>>
+    $hdrs := map[string]string{}
+    if norm.len > 0 { hdrs["Content-Encoding"] = norm }
+    << p.publish_headers(subject, reply_to, hdrs, comp) >>>
+}
+
+pub fn (p &Pool) publish_lz4(subject string, data string) int {
+    << p.publish_compressed(subject, "", data, ENCODING_LZ4) >>>
+}
+
+pub fn (p &TlsPool) publish_compressed(subject string, reply_to string, data string, encoding string) int {
+    norm := normalize_nats_encoding(&encoding) >>>
+    comp := compress_payload(&data, norm + "") >>>
+    $hdrs := map[string]string{}
+    if norm.len > 0 { hdrs["Content-Encoding"] = norm }
+    << p.publish_headers(subject, reply_to, hdrs, comp) >>>
+}
+
+pub fn (p &TlsPool) publish_lz4(subject string, data string) int {
+    << p.publish_compressed(subject, "", data, ENCODING_LZ4) >>>
+}
+
+pub fn decompress_payload_limit(data &string, encoding string, max_bytes int) string {
+    if max_bytes < 0 {
+        >> errors.new("nats: negative decompression limit")
+    }
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > MAX_NATS_DECOMPRESSED_BYTES {
+        eff_max = MAX_NATS_DECOMPRESSED_BYTES
+    }
+    enc := strings.trim_space(&encoding)
+    if enc.len == 0 || strings.to_lower(&enc) == "none" {
+        if data.len > eff_max {
+            >> errors.new("nats: payload exceeds memory budget")
+        }
+        << (*data) + ""
+    }
+    << transport.decompress_body(&enc, data, eff_max) >>> (err) {
+        >> errors.new("nats: payload decompress failed: " + err.msg())
+    }
+}
+
+pub fn decompress_header_msg_limit(hm &HeaderMessage, max_bytes int) string {
+    $enc := ""
+    for k, v in hm.headers {
+        kl := strings.to_lower(&k)
+        if kl == "content-encoding" || kl == "nats-content-encoding" {
+            enc = v + ""
+            <-
+        }
+    }
+    << decompress_payload_limit(&hm.data, enc, max_bytes) >>>
+}
+
+pub fn parse_nats_nonneg_len(raw string, max_len int, label string) int {
+    if raw.len == 0 || raw.len > 10 {
+        >> errors.new("nats: invalid " + label)
+    }
+    $val := 0
+    for i in 0:raw.len {
+        b := raw[i] & 255
+        if b < 48 || b > 57 {
+            >> errors.new("nats: non-numeric " + label)
+        }
+        val = val * 10 + (b - 48)
+        if val > max_len {
+            >> errors.new("nats: " + label + " exceeds limit")
+        }
+    }
+    << val
+}
+
+pub fn is_nats_server_app_err(msg &string) bool {
+    << strings.has_prefix(msg, "nats error: -ERR") ||
+       strings.has_prefix(msg, "nats tls error: -ERR") ||
+       strings.has_prefix(msg, "nats js: ")
+}
+
+fn split_space_tokens(s &string) []string {
+    $tokens := []string{}
+    $cur := ""
+    $i := 0
+    while i < s.len {
+        c := s[i] & 255
+        if c == 32 || c == 9 {
+            if cur.len > 0 {
+                tokens.push(cur)
+                cur = ""
+            }
+        } else {
+            cur.push_byte(c)
+        }
+        i = i + 1
+    }
+    if cur.len > 0 {
+        tokens.push(cur)
+    }
+    << tokens
+}
+
+fn build_nats_connect_cmd(opts &ConnectOptions) string {
+    $cname := opts.name
+    if cname.len == 0 { cname = "xu-nats" }
+    $cmd := "CONNECT {\"verbose\":false,\"pedantic\":false,\"name\":" + json.quote(&cname)
+    if opts.headers { cmd = cmd + ",\"headers\":true" }
+    if opts.no_echo { cmd = cmd + ",\"echo\":false" }
+    if opts.token.len > 0 { cmd = cmd + ",\"auth_token\":" + json.quote(&opts.token) }
+    if opts.user.len > 0 {
+        cmd = cmd + ",\"user\":" + json.quote(&opts.user) + ",\"pass\":" + json.quote(&opts.pass)
+    }
+    << cmd + "}\r\n"
+}
+
+fn format_nats_headers_blob(headers &map[string]string) string {
+    $blob := "NATS/1.0\r\n"
+    for k, v in headers {
+        blob = blob + k + ": " + v + "\r\n"
+    }
+    << blob + "\r\n"
+}
+
+struct ParsedNatsHdr {
+    pub status_code string
+    pub status_desc string
+    pub headers map[string]string
+}
+
+fn has_nul_byte_nats(s &string) bool {
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 { << true }
+    }
+    << false
+}
+
+fn parse_nats_headers_blob(raw &string) ParsedNatsHdr {
+    $hdrs := map[string]string{}
+    $scode := ""
+    $sdesc := ""
+    $hdr_count := 0
+    lines := strings.split(raw, "\r\n")
+    for idx in 0:lines.len {
+        ln := strings.trim_space(&lines[idx])
+        if ln.len == 0 { -> }
+        if idx == 0 && strings.has_prefix(&ln, "NATS/1.0") {
+            rest := strings.trim_space(&ln[8:ln.len])
+            if rest.len > 0 {
+                sp := strings.index_byte(&rest, 32)
+                if sp >= 0 {
+                    scode = rest[0:sp] + ""
+                    sdesc = strings.trim_space(&rest[(sp + 1):rest.len])
+                } else {
+                    scode = rest
+                }
+            }
+            ->
+        }
+        col := strings.index_byte(&ln, 58)
+        if col > 0 {
+            if hdr_count >= MAX_NATS_HEADERS { <- }
+            k := strings.trim_space(&ln[0:col])
+            v := strings.trim_space(&ln[(col + 1):ln.len])
+            if k.len > 0 && !has_nul_byte_nats(&k) && !has_nul_byte_nats(&v) {
+                hdrs[k] = v
+                hdr_count += 1
+            }
+        }
+    }
+    << ParsedNatsHdr{status_code: scode, status_desc: sdesc, headers: hdrs}
+}
+
+fn clone_nats_headers(m &map[string]string) map[string]string {
+    $out := map[string]string{}
+    for k, v in m {
+        out[k] = v
+    }
+    << out
+}

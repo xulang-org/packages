@@ -1,0 +1,597 @@
+@main
+#crypto/hmac
+#crypto/pbkdf2
+#crypto/sha256
+#crypto/subtle
+#crypto/tls
+#crypto/x509
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#net
+#os
+#strings
+cohere #"github.com/xulang-org/packages/cohere"
+cuda_native #"github.com/xulang-org/packages/cuda_native"
+gateway #"github.com/xulang-org/packages/gateway"
+grpc #"github.com/xulang-org/packages/grpc"
+guardrails #"github.com/xulang-org/packages/guardrails"
+kafka #"github.com/xulang-org/packages/kafka"
+llm_metal #"github.com/xulang-org/packages/llm_metal"
+mcp #"github.com/xulang-org/packages/mcp"
+mongodb #"github.com/xulang-org/packages/mongodb"
+openai #"github.com/xulang-org/packages/openai"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+transport #"github.com/xulang-org/packages/transport"
+vulkan_native #"github.com/xulang-org/packages/vulkan_native"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn read_exact_tls_srv(sconn $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := sconn.read(need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn read_exact_fd_srv(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+// --- 1. MongoDB mTLS + SCRAM-SHA-256 (#crypto/pbkdf2) server over net.pipe ---
+
+fn raw_hex_bytes(hexs string) string {
+    << hex.decode_string(hexs) >>> (_) { << "" }
+}
+
+fn hmac_sha256_raw(k string, msg string) string {
+    << raw_hex_bytes(hmac.sum256(&k, &msg))
+}
+
+fn scram_kv(msg &string, key string) string {
+    parts := strings.split(msg, ",")
+    pref := key + "="
+    for i in 0:parts.len {
+        p := parts[i] + ""
+        if strings.has_prefix(&p, pref) {
+            << p[pref.len:p.len] + ""
+        }
+    }
+    << ""
+}
+
+fn build_mongo_op_msg_reply(response_to int, doc_bytes string) string {
+    total_len := 16 + 4 + 1 + doc_bytes.len
+    $pkt := mongodb.encode_i32(total_len)
+    pkt = pkt + mongodb.encode_i32(500 + response_to)
+    pkt = pkt + mongodb.encode_i32(response_to)
+    pkt = pkt + mongodb.encode_i32(2013)
+    pkt = pkt + mongodb.encode_i32(0)
+    pkt.push_byte(0)
+    pkt = pkt + doc_bytes
+    << pkt
+}
+
+struct MongoReqPkt {
+    ok bool
+    req_id int
+    doc string
+}
+
+fn read_mongo_tls_req(sconn $&tls.Conn) MongoReqPkt {
+    hdr := read_exact_tls_srv(sconn, 16)
+    if hdr.len != 16 {
+        << MongoReqPkt{ok: false, req_id: 0, doc: ""}
+    }
+    mlen := mongodb.decode_i32(&hdr, 0)
+    req_id := mongodb.decode_i32(&hdr, 4)
+    opcode := mongodb.decode_i32(&hdr, 12)
+    if opcode != 2013 || mlen < 26 {
+        << MongoReqPkt{ok: false, req_id: 0, doc: ""}
+    }
+    rest := read_exact_tls_srv(sconn, mlen - 16)
+    if rest.len != mlen - 16 {
+        << MongoReqPkt{ok: false, req_id: 0, doc: ""}
+    }
+    doc := mongodb.decode_op_msg_doc(hdr + rest) >>> (_) {
+        << MongoReqPkt{ok: false, req_id: 0, doc: ""}
+    }
+    << MongoReqPkt{ok: true, req_id: req_id, doc: doc}
+}
+
+fn mtls_mongo_scram_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, expected_user string, expected_secret string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    // Step 0: hello
+    r0 := read_mongo_tls_req($&sconn)
+    if !r0.ok || !mongodb.bson_has_field(r0.doc + "", "hello") {
+        done <- 0
+        <<
+    }
+    rep0 := build_mongo_op_msg_reply(r0.req_id, mongodb.build_doc(mongodb.bson_double("ok", 1.0)))
+    _ := sconn.write(&rep0) >>> (_) {
+        done <- 0
+        <<
+    }
+
+    // Step 1: saslStart (SCRAM-SHA-256)
+    r1 := read_mongo_tls_req($&sconn)
+    if !r1.ok || mongodb.find_bson_string(r1.doc + "", "mechanism") != "SCRAM-SHA-256" {
+        done <- 0
+        <<
+    }
+    cfirst := mongodb.find_bson_binary(r1.doc + "", "payload")
+    if !strings.has_prefix(&cfirst, "n,,") {
+        done <- 0
+        <<
+    }
+    cbare := cfirst[3:cfirst.len] + ""
+    cuser := scram_kv(&cbare, "n")
+    cnonce := scram_kv(&cbare, "r")
+    if cuser != expected_user || cnonce.len < 8 {
+        done <- 0
+        <<
+    }
+    salt_raw := "0123456789abcdef"
+    salt_b64 := base64.encode_to_string(salt_raw + "")
+    snonce := cnonce + "srv125"
+    sfirst := "r=" + snonce + ",s=" + salt_b64 + ",i=4096"
+    rep1_doc := mongodb.build_doc(
+        mongodb.bson_int32("conversationId", 7) +
+        mongodb.bson_bool("done", false) +
+        mongodb.bson_binary("payload", 0, sfirst + "") +
+        mongodb.bson_double("ok", 1.0)
+    )
+    rep1 := build_mongo_op_msg_reply(r1.req_id, rep1_doc)
+    _ := sconn.write(&rep1) >>> (_) {
+        done <- 0
+        <<
+    }
+
+    // Step 2: saslContinue -> verify client proof & emit server signature v=...
+    r2 := read_mongo_tls_req($&sconn)
+    if !r2.ok || mongodb.find_bson_int32(r2.doc + "", "conversationId") != 7 {
+        done <- 0
+        <<
+    }
+    cfinal := mongodb.find_bson_binary(r2.doc + "", "payload")
+    cproof_b64 := scram_kv(&cfinal, "p")
+    cproof := base64.decode_raw(cproof_b64) >>> (_) {
+        done <- 0
+        <<
+    }
+    salted := pbkdf2.key_sha256(&expected_secret, &salt_raw, 4096, 32) >>> (_) {
+        done <- 0
+        <<
+    }
+    client_key := hmac_sha256_raw(salted + "", "Client Key")
+    stored_key := raw_hex_bytes(sha256.sum256(client_key + ""))
+    final_no_proof := "c=biws,r=" + snonce
+    auth_msg := cbare + "," + sfirst + "," + final_no_proof
+    expected_sig := hmac_sha256_raw(stored_key, auth_msg + "")
+    recovered_key := subtle.xor_bytes(&cproof, &expected_sig) >>> (_) {
+        done <- 0
+        <<
+    }
+    if recovered_key != client_key {
+        done <- 0
+        <<
+    }
+    server_key := hmac_sha256_raw(salted + "", "Server Key")
+    server_sig_b64 := base64.encode_to_string(hmac_sha256_raw(server_key, auth_msg + ""))
+    rep2_doc := mongodb.build_doc(
+        mongodb.bson_int32("conversationId", 7) +
+        mongodb.bson_bool("done", true) +
+        mongodb.bson_binary("payload", 0, "v=" + server_sig_b64) +
+        mongodb.bson_double("ok", 1.0)
+    )
+    rep2 := build_mongo_op_msg_reply(r2.req_id, rep2_doc)
+    _ := sconn.write(&rep2) >>> (_) {
+        done <- 0
+        <<
+    }
+
+    // Step 3: ping on SAME authenticated mTLS connection
+    r3 := read_mongo_tls_req($&sconn)
+    if !r3.ok || !mongodb.bson_has_field(r3.doc + "", "ping") {
+        done <- 0
+        <<
+    }
+    rep3 := build_mongo_op_msg_reply(r3.req_id, mongodb.build_doc(mongodb.bson_double("ok", 1.0)))
+    _ := sconn.write(&rep3) >>> (_) {
+        done <- 0
+        <<
+    }
+
+    // Step 4: insert_one on SAME authenticated mTLS connection
+    r4 := read_mongo_tls_req($&sconn)
+    if !r4.ok || mongodb.find_bson_string(r4.doc + "", "insert") != "events" {
+        done <- 0
+        <<
+    }
+    rep4 := build_mongo_op_msg_reply(r4.req_id, mongodb.build_doc(mongodb.bson_int32("n", 1) + mongodb.bson_double("ok", 1.0)))
+    _ := sconn.write(&rep4) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// --- 2. Plaintext gRPC HTTP/2 multi-stream (stream 1 -> stream 3) server over Unix socket ---
+
+fn hpack_lit_hdr(name string, val string) string {
+    $b := ""
+    b.push_byte(0)
+    b.push_byte(name.len & 127)
+    b = b + name
+    b.push_byte(val.len & 127)
+    b = b + val
+    << b
+}
+
+fn read_h2_plain_srv_frame(fd int) grpc.H2Frame {
+    hdr := read_exact_fd_srv(fd, 9)
+    if hdr.len != 9 {
+        << grpc.H2Frame{length: -1, frame_type: -1, flags: 0, stream_id: 0, payload: ""}
+    }
+    flen := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    ftype := hdr[3] & 255
+    flags := hdr[4] & 255
+    sid := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $payload := ""
+    if flen > 0 {
+        payload = read_exact_fd_srv(fd, flen)
+    }
+    << grpc.H2Frame{length: flen, frame_type: ftype, flags: flags, stream_id: sid, payload: payload}
+}
+
+fn drain_plain_client_stream(fd int, expected_sid int) bool {
+    for {
+        f := read_h2_plain_srv_frame(fd)
+        if f.length < 0 { << false }
+        if f.frame_type == grpc.FRAME_SETTINGS || f.frame_type == grpc.FRAME_WINDOW_UPDATE {
+            ->
+        }
+        if f.stream_id != expected_sid { << false }
+        if f.frame_type == grpc.FRAME_DATA && (f.flags & grpc.FLAG_END_STREAM) != 0 {
+            << true
+        }
+    }
+    << false
+}
+
+fn send_plain_grpc_reply(fd int, sid int, payloads &[]string) bool {
+    $hblk := ""
+    hblk.push_byte(136) // :status 200
+    hblk = hblk + hpack_lit_hdr("content-type", "application/grpc")
+    hframe := grpc.encode_h2_header(hblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + hblk
+    if !write_all_fd_srv(fd, hframe) { << false }
+    for i in 0:payloads.len {
+        gmsg := grpc.build_grpc_message(payloads[i] + "")
+        dframe := grpc.build_data_frame(sid, gmsg, false)
+        if !write_all_fd_srv(fd, dframe) { << false }
+    }
+    tblk := hpack_lit_hdr("grpc-status", "0") + hpack_lit_hdr("grpc-message", "ok")
+    tframe := grpc.encode_h2_header(tblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + tblk
+    << write_all_fd_srv(fd, tframe)
+}
+
+fn plain_grpc_unix_server(ln net.Listener, done chan int) {
+    $sconn := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sconn.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    preface := read_exact_fd_srv(sfd, grpc.H2_CLIENT_PREFACE.len)
+    if preface != grpc.H2_CLIENT_PREFACE {
+        done <- 0
+        <<
+    }
+    f_set := read_h2_plain_srv_frame(sfd)
+    if f_set.frame_type != grpc.FRAME_SETTINGS {
+        done <- 0
+        <<
+    }
+    if !write_all_fd_srv(sfd, grpc.build_settings_frame(false)) {
+        done <- 0
+        <<
+    }
+    // Stream 1: call_unary
+    if !drain_plain_client_stream(sfd, 1) {
+        done <- 0
+        <<
+    }
+    u_msgs := [grpc.encode_string_field(1, "plain-unary-125")]
+    if !send_plain_grpc_reply(sfd, 1, &u_msgs) {
+        done <- 0
+        <<
+    }
+    // Stream 3 on SAME plaintext HTTP/2 connection: call_server_stream
+    if !drain_plain_client_stream(sfd, 3) {
+        done <- 0
+        <<
+    }
+    s_msgs := [grpc.encode_string_field(1, "plain-s1"), grpc.encode_string_field(1, "plain-s2")]
+    if !send_plain_grpc_reply(sfd, 3, &s_msgs) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sconn.close() >>> (_) { << }
+}
+
+fn verify_plain_grpc_pool() int {
+    sock_path := "grpc_plain_125.sock"
+    _ := os.remove(sock_path + "") >>> (_) { << 0 }
+    uaddr := net.resolve_unix_addr("unix", sock_path + "")
+    $ln := net.listen_unix("unix", uaddr) >>>
+    done := chan int{cap: 1}
+    xu plain_grpc_unix_server(ln, done)
+
+    empty_laddr := net.resolve_unix_addr("unix", "")
+    raddr := net.resolve_unix_addr("unix", sock_path + "")
+    cconn := net.dial_unix("unix", empty_laddr, raddr) >>>
+    cfd := cconn.descriptor() >>>
+
+    $gpool := grpc.open_pool("grpc://grpc.local:9000", 4)
+    _ := gpool.seed_fd(cfd) >>>
+    if gpool.idle_count() != 1 {
+        >> errors.new("grpc.Pool grpc:// initial idle_count != 1")
+    }
+    r1 := gpool.call_unary("/demo.Svc/Echo", grpc.encode_string_field(1, "hello")) >>>
+    if r1.status != 0 || grpc.get_string_field(r1.payload, 1) != "plain-unary-125" {
+        >> errors.new("grpc.Pool grpc:// stream 1 unary failed")
+    }
+    r2 := gpool.dup().call_server_stream("/demo.Svc/Feed", grpc.encode_string_field(1, "sub"), grpc.default_call_options()) >>>
+    if r2.status != 0 || r2.messages.len != 2 ||
+       grpc.get_string_field(r2.messages[0], 1) != "plain-s1" ||
+       grpc.get_string_field(r2.messages[1], 1) != "plain-s2" ||
+       gpool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("grpc.Pool grpc:// stream 3 multi-stream reuse failed")
+    }
+    gpool.close()
+    if gpool.idle_count() != 0 {
+        >> errors.new("grpc.Pool grpc:// close left idle sessions")
+    }
+    _ := os.remove(sock_path) >>> (_) { << 0 }
+    << 0
+}
+
+// --- 3. Plaintext ZooKeeper Jute persistent Session Pool over Unix socket ---
+
+fn build_zk_stat_bytes(dlen int) string {
+    $b := ""
+    b = b + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1)
+    b = b + zookeeper.zk_enc_i64(1000) + zookeeper.zk_enc_i64(1000)
+    b = b + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0)
+    b = b + zookeeper.zk_enc_i64(0) + zookeeper.zk_enc_i32(dlen) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+    << b
+}
+
+fn plain_zk_unix_server(ln net.Listener, done chan int) {
+    $sconn := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sconn.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    clhdr := read_exact_fd_srv(sfd, 4)
+    if clhdr.len != 4 {
+        done <- 0
+        <<
+    }
+    clen := zookeeper.zk_dec_i32(&clhdr, 0)
+    _ := read_exact_fd_srv(sfd, clen)
+    cresp_body := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(125) + zookeeper.zk_enc_str("zk16bytes0000000")
+    if !write_all_fd_srv(sfd, zookeeper.zk_enc_i32(cresp_body.len) + cresp_body) {
+        done <- 0
+        <<
+    }
+    // 4 frames on 1 persistent Jute Session: PING (-2, 11), CREATE (1, 1), GET_DATA (2, 4), CLOSE (3, -11)
+    for step in 0:4 {
+        lhdr := read_exact_fd_srv(sfd, 4)
+        if lhdr.len != 4 {
+            done <- 0
+            <<
+        }
+        flen := zookeeper.zk_dec_i32(&lhdr, 0)
+        fbody := read_exact_fd_srv(sfd, flen)
+        xid := zookeeper.zk_dec_i32(&fbody, 0)
+        op := zookeeper.zk_dec_i32(&fbody, 4)
+        if step == 3 {
+            if op != zookeeper.OP_CLOSE || xid != 3 {
+                done <- 0
+                <<
+            }
+            done <- 1
+            _ := sconn.close() >>> (_) { << }
+            <<
+        }
+        $rbody := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(20 + step) + zookeeper.zk_enc_i32(0)
+        if step == 0 {
+            if op != zookeeper.OP_PING {
+                done <- 0
+                <<
+            }
+        } else if step == 1 {
+            if op != zookeeper.OP_CREATE {
+                done <- 0
+                <<
+            }
+            rbody = rbody + zookeeper.zk_enc_str("/nodes/worker")
+        } else {
+            if op != zookeeper.OP_GET_DATA {
+                done <- 0
+                <<
+            }
+            rbody = rbody + zookeeper.zk_enc_str("zk-plain-125") + build_zk_stat_bytes(12)
+        }
+        if !write_all_fd_srv(sfd, zookeeper.zk_enc_i32(rbody.len) + rbody) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 0
+}
+
+fn verify_plain_zookeeper_pool() int {
+    sock_path := "zk_plain_125.sock"
+    _ := os.remove(sock_path + "") >>> (_) { << 0 }
+    uaddr := net.resolve_unix_addr("unix", sock_path + "")
+    $ln := net.listen_unix("unix", uaddr) >>>
+    done := chan int{cap: 1}
+    xu plain_zk_unix_server(ln, done)
+
+    empty_laddr := net.resolve_unix_addr("unix", "")
+    raddr := net.resolve_unix_addr("unix", sock_path + "")
+    cconn := net.dial_unix("unix", empty_laddr, raddr) >>>
+    cfd := cconn.descriptor() >>>
+
+    $zpool := zookeeper.new_pool_timeout("zk.local:2181", 8000, 4)
+    _ := zpool.seed_fd(cfd) >>>
+    if zpool.idle_count() != 1 {
+        >> errors.new("zookeeper.Pool initial idle_count != 1")
+    }
+    if !zpool.ping() {
+        >> errors.new("zookeeper.Pool ping failed")
+    }
+    cpath := zpool.dup().create("/nodes/worker", "zk-plain-125", zookeeper.MODE_EPHEMERAL) >>>
+    nd := zpool.get_data("/nodes/worker") >>>
+    if cpath != "/nodes/worker" || nd.data != "zk-plain-125" || zpool.idle_count() != 1 {
+        >> errors.new("zookeeper.Pool single Jute session reuse failed")
+    }
+    zpool.close()
+    if zpool.idle_count() != 0 || (<-done) != 1 {
+        >> errors.new("zookeeper.Pool close OP_CLOSE handshake failed")
+    }
+    _ := os.remove(sock_path) >>> (_) { << 0 }
+    << 0
+}
+
+// --- 4. Verify all 10 newly split <700-line packages ---
+
+fn verify_10_sub700_split_packages() int {
+    scfg := llm_metal.default_sample_config()
+    if scfg.top_k <= 0 { >> errors.new("llm_metal default_sample_config invalid") }
+
+    $gw := gateway.new_gateway()
+    gw.set_cache_ttl(120)
+
+    $oc := openai.new_client("https://openai.local", "tk")
+    creq := openai.chat_request("gpt-4o-mini", []openai.Message{})
+    if creq.model != "gpt-4o-mini" { >> errors.new("openai chat_request mismatch") }
+    _ := oc.close()
+
+    $cc := cohere.new_client_with_base("https://cohere.local", "tk")
+    _ := cc.close()
+
+    _ := vulkan_native.available()
+    _ := cuda_native.available()
+
+    khdr := kafka.RecordHeader{key: "trace", value: "v125"}
+    krec := kafka.ProduceRecord{key: "k1", value: "v1", headers: [khdr]}
+    if krec.headers.len != 1 { >> errors.new("kafka/proto_batch.xu struct mismatch") }
+
+    stdio_cli := mcp.closed_stdio_client()
+    if !stdio_cli.closed { >> errors.new("mcp/stdio_client.xu closed_stdio_client mismatch") }
+
+    rmq_pay := rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 10, "")
+    if rmq_pay.len != 4 { >> errors.new("rabbitmq method payload length != 4") }
+
+    sample_txt := "Reach ops@example.com for status."
+    red := guardrails.redact_pii(&sample_txt)
+    if strings.contains(&red.sanitized_text, "ops@example.com") {
+        >> errors.new("guardrails/pii_redact.xu email redaction failed")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json ArenaDoc parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    // 1. mongodb.TlsPool (new_tls_pool_auth) with hello + full SCRAM-SHA-256 (#crypto/pbkdf2) + ping + insert_one over 1 mTLS 1.3 pipe
+    mpipe := net.pipe()
+    mdone := chan int{cap: 1}
+    xu mtls_mongo_scram_pool_server(mpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", "muser125", "msecret125", mdone)
+    $mpool := mongodb.new_tls_pool_auth("tls://mongo.local:27017", "muser125", "msecret125", "admin", 4)
+    mpool.tls_server_name = "localhost"
+    mpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    mcconn := tls.client_pipe(mpipe.c1, &ccfg) >>>
+    _ := mpool.seed_conn(transport.Conn{fd: -1, tls_conn: mcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if mpool.idle_count() != 1 { >> errors.new("mongodb.TlsPool auth initial idle_count != 1") }
+    if !mpool.ping() { >> errors.new("mongodb.TlsPool auth ping failed") }
+    mdoc := mongodb.build_doc(mongodb.bson_string("ver", "1.25.0"))
+    mins := mpool.dup().insert_one("appdb", "events", mdoc) >>>
+    if mins != 0 || mpool.idle_count() != 1 || (<-mdone) != 1 {
+        >> errors.new("mongodb.TlsPool SCRAM-SHA-256 single mTLS session reuse failed")
+    }
+    if mpool.close() != 1 { >> errors.new("mongodb.TlsPool auth close != 1") }
+
+    // 2. grpc.Pool (grpc:// -> PlainPool) HTTP/2 stream 1 -> stream 3 reuse over 1 Unix stream socket
+    _ := verify_plain_grpc_pool() >>>
+
+    // 3. zookeeper.Pool persistent Jute Session reuse over 1 Unix stream socket
+    _ := verify_plain_zookeeper_pool() >>>
+
+    // 4. All 10 newly split <700-line packages
+    _ := verify_10_sub700_split_packages() >>>
+
+    println("V125_INPROC_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

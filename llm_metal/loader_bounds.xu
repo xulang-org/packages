@@ -1,0 +1,433 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#encoding/json
+#errors
+#math
+mmap #os/mmap
+#tensor
+
+pub const MAX_GGUF_TENSORS = 65536
+pub const MAX_GGUF_KV_PAIRS = 65536
+pub const MAX_GGUF_STRING_BYTES = 16777216
+pub const MAX_GGUF_ARRAY_DEPTH = 4
+pub const MAX_VOCAB_TOKENS = 1048576
+pub const MAX_BPE_MERGES = 2097152
+pub const MAX_SAFETENSORS_HEADER_BYTES = 67108864
+pub const MAX_SAFETENSORS_TENSORS = 65536
+pub const MAX_MODEL_DIM = 65536
+pub const MAX_MODEL_HIDDEN_DIM = 262144
+pub const MAX_MODEL_LAYERS = 1024
+pub const MAX_MODEL_SEQ_LEN = 262144
+pub const MAX_TENSOR_ELEMENTS = 536870912
+pub const MAX_LORA_RANK = 4096
+pub const MAX_TOKENIZE_INPUT_BYTES = 4194304
+pub const MAX_BPE_CHUNK_BYTES = 1024
+
+pub fn check_gguf_header_counts(n_tensors int, n_kv int) int {
+    if n_tensors <= 0 || n_tensors > MAX_GGUF_TENSORS {
+        >> errors.new("llm_metal.gguf: tensor count out of bounds")
+    }
+    if n_kv < 0 || n_kv > MAX_GGUF_KV_PAIRS {
+        >> errors.new("llm_metal.gguf: metadata kv count out of bounds")
+    }
+    << 0
+}
+
+pub fn check_gguf_array_count(cnt int, limit int, label string) int {
+    if cnt < 0 || cnt > limit {
+        >> errors.new("llm_metal.gguf: " + label + " count exceeds limit")
+    }
+    << 0
+}
+
+pub fn mul_tensor_dim_checked(cur int, d int) int {
+    if cur <= 0 || d <= 0 || d > MAX_TENSOR_ELEMENTS || cur > MAX_TENSOR_ELEMENTS / d {
+        >> errors.new("llm_metal: tensor element count overflow")
+    }
+    << cur * d
+}
+
+pub fn align_gguf_data_base(pos int, align_in int, total int) int {
+    $align := align_in
+    if align <= 0 { align = 32 }
+    if align > 1048576 || (align & (align - 1)) != 0 {
+        >> errors.new("llm_metal.gguf: invalid general.alignment")
+    }
+    if pos < 0 || pos > total {
+        >> errors.new("llm_metal.gguf: invalid data offset")
+    }
+    rem := pos % align
+    if rem == 0 { << pos }
+    pad := align - rem
+    if pad > total - pos {
+        >> errors.new("llm_metal.gguf: truncated data section alignment")
+    }
+    << pos + pad
+}
+
+pub fn check_model_hyperparams(dim int, hidden_dim int, n_layers int, n_heads int, n_kv_heads int,
+                               head_dim int, vocab_size int, max_seq int, rope_theta f64, eps f64) int {
+    if dim <= 0 || dim > MAX_MODEL_DIM || hidden_dim <= 0 || hidden_dim > MAX_MODEL_HIDDEN_DIM ||
+       n_layers <= 0 || n_layers > MAX_MODEL_LAYERS || n_heads <= 0 || n_heads > MAX_MODEL_DIM ||
+       n_kv_heads <= 0 || n_heads % n_kv_heads != 0 {
+        >> errors.new("llm_metal: model architecture dimensions out of bounds")
+    }
+    if head_dim <= 0 || head_dim > 4096 || (head_dim % 2) != 0 {
+        >> errors.new("llm_metal: invalid head_dim")
+    }
+    if n_heads > MAX_MODEL_HIDDEN_DIM / head_dim {
+        >> errors.new("llm_metal: q_dim exceeds limit")
+    }
+    if vocab_size <= 0 || vocab_size > MAX_VOCAB_TOKENS || vocab_size > MAX_TENSOR_ELEMENTS / dim {
+        >> errors.new("llm_metal: vocab_size or embedding table exceeds limit")
+    }
+    if hidden_dim > MAX_TENSOR_ELEMENTS / dim {
+        >> errors.new("llm_metal: ffn matrix exceeds MAX_TENSOR_ELEMENTS")
+    }
+    if max_seq <= 0 || max_seq > MAX_MODEL_SEQ_LEN {
+        >> errors.new("llm_metal: max_seq_len out of bounds")
+    }
+    if !is_finite_lm(rope_theta) || rope_theta <= 0.0 || !is_finite_lm(eps) || eps <= 0.0 {
+        >> errors.new("llm_metal: non-finite or non-positive rope_theta or eps")
+    }
+    << 0
+}
+
+pub fn check_kv_seq_bounds(max_seq int, block_size int) int {
+    if max_seq <= 0 || max_seq > MAX_MODEL_SEQ_LEN {
+        >> errors.new("llm_metal: KV cache max_seq out of bounds")
+    }
+    if block_size <= 0 || block_size > 4096 {
+        >> errors.new("llm_metal: paged KV block_size out of bounds")
+    }
+    << 0
+}
+
+fn gguf_scalar_bytes(vtype int) int {
+    if vtype == 0 || vtype == 1 || vtype == 7 { << 1 }
+    if vtype == 2 || vtype == 3 { << 2 }
+    if vtype == 4 || vtype == 5 || vtype == 6 { << 4 }
+    if vtype == 10 || vtype == 11 || vtype == 12 { << 8 }
+    << 0
+}
+
+fn gguf_mmap_read_str(mp &mmap.Mapping, pos $&int) string {
+    total := mp.len()
+    if *pos < 0 || *pos > total - 8 { >> errors.new("llm_metal.gguf: truncated string len") }
+    slen := mp.u64_le(*pos) >>>
+    *pos += 8
+    if slen < 0 || slen > MAX_GGUF_STRING_BYTES || slen > total - *pos {
+        >> errors.new("llm_metal.gguf: invalid or truncated string")
+    }
+    out := mp.string_at(*pos, slen) >>>
+    *pos += slen
+    << out
+}
+
+fn gguf_mmap_read_int(mp &mmap.Mapping, pos $&int, vtype int) int {
+    total := mp.len()
+    sb := gguf_scalar_bytes(vtype)
+    if sb <= 0 || *pos < 0 || *pos > total - sb { >> errors.new("llm_metal.gguf: truncated int kv") }
+    $v := 0
+    if vtype == 0 || vtype == 7 {
+        b := int(mp.byte_at(*pos) >>>) & 255
+        v = b
+    } else if vtype == 1 {
+        b := int(mp.byte_at(*pos) >>>) & 255
+        v = b
+        if b >= 128 { v = b - 256 }
+    } else if vtype == 2 {
+        v = mp.u16_le(*pos) >>>
+    } else if vtype == 3 {
+        u := mp.u16_le(*pos) >>>
+        v = u
+        if u >= 32768 { v = u - 65536 }
+    } else if vtype == 4 {
+        v = mp.u32_le(*pos) >>>
+    } else if vtype == 5 {
+        u := mp.u32_le(*pos) >>>
+        v = u
+        if (u & 2147483648) != 0 { v = u - 4294967296 }
+    } else if vtype == 10 || vtype == 11 {
+        v = mp.u64_le(*pos) >>>
+    }
+    *pos += sb
+    << v
+}
+
+fn gguf_mmap_read_f64(mp &mmap.Mapping, pos $&int, vtype int) f64 {
+    total := mp.len()
+    if vtype == 6 {
+        if *pos < 0 || *pos > total - 4 { >> errors.new("llm_metal.gguf: truncated f32 kv") }
+        bits := mp.u32_le(*pos) >>>
+        *pos += 4
+        << math.float32_from_bits(bits)
+    }
+    if vtype == 12 {
+        if *pos < 0 || *pos > total - 8 { >> errors.new("llm_metal.gguf: truncated f64 kv") }
+        bits := mp.u64_le(*pos) >>>
+        *pos += 8
+        << math.float64_from_bits(bits)
+    }
+    iv := gguf_mmap_read_int(mp, pos, vtype) >>>
+    << f64(iv)
+}
+
+fn gguf_mmap_skip_val_depth(mp &mmap.Mapping, pos $&int, vtype int, depth int) int {
+    if depth > MAX_GGUF_ARRAY_DEPTH {
+        >> errors.new("llm_metal.gguf: nested array depth exceeds limit")
+    }
+    total := mp.len()
+    if vtype == 8 {
+        _ := gguf_mmap_read_str(mp, pos) >>>
+        << 0
+    }
+    if vtype == 9 {
+        if *pos < 0 || *pos > total - 12 { >> errors.new("llm_metal.gguf: truncated array kv") }
+        et := mp.u32_le(*pos) >>>
+        cnt := mp.u64_le(*pos + 4) >>>
+        *pos += 12
+        _ := check_gguf_array_count(cnt, MAX_BPE_MERGES, "array") >>>
+        sb := gguf_scalar_bytes(et)
+        if sb > 0 {
+            if cnt > (total - *pos) / sb { >> errors.new("llm_metal.gguf: truncated array body") }
+            *pos += cnt * sb
+            << 0
+        }
+        $min_elem := 8
+        if et == 9 { min_elem = 12 }
+        else if et != 8 { >> errors.new("llm_metal.gguf: invalid array element type " + str(et)) }
+        if cnt > (total - *pos) / min_elem {
+            >> errors.new("llm_metal.gguf: truncated compound array body")
+        }
+        for _ in 0:cnt {
+            _ := gguf_mmap_skip_val_depth(mp, pos, et, depth + 1) >>>
+        }
+        << 0
+    }
+    sb := gguf_scalar_bytes(vtype)
+    if sb <= 0 || *pos < 0 || *pos > total - sb {
+        >> errors.new("llm_metal.gguf: invalid or truncated scalar kv")
+    }
+    *pos += sb
+    << 0
+}
+
+fn gguf_mmap_skip_val(mp &mmap.Mapping, pos $&int, vtype int) int {
+    << gguf_mmap_skip_val_depth(mp, pos, vtype, 0) >>>
+}
+
+fn gguf_find(ts &[]GgufTensorMeta, name string) int {
+    for i in 0:ts.len {
+        if ts[i].name == name { << i }
+    }
+    << -1
+}
+
+pub fn gguf_byte_size(gtype int, n_elems int) int {
+    if n_elems <= 0 || n_elems > MAX_TENSOR_ELEMENTS {
+        >> errors.new("llm_metal: invalid GGUF tensor element count")
+    }
+    if gtype == 0 { << n_elems * 4 }
+    if gtype == 1 || gtype == 30 { << n_elems * 2 }
+    if gtype == WT_Q4_0 {
+        if (n_elems & 31) != 0 { >> errors.new("llm_metal: Q4_0 tensor elements not divisible by 32") }
+        << (n_elems >> 5) * tensor.Q4_0_BYTES
+    }
+    if gtype == WT_Q5_0 {
+        if (n_elems & 31) != 0 { >> errors.new("llm_metal: Q5_0 tensor elements not divisible by 32") }
+        << (n_elems >> 5) * tensor.Q5_0_BYTES
+    }
+    if gtype == WT_Q8_0 {
+        if (n_elems & 31) != 0 { >> errors.new("llm_metal: Q8_0 tensor elements not divisible by 32") }
+        << (n_elems >> 5) * tensor.Q8_0_BYTES
+    }
+    if gtype == WT_Q4_K {
+        if (n_elems & 255) != 0 { >> errors.new("llm_metal: Q4_K tensor elements not divisible by 256") }
+        << (n_elems >> 8) * tensor.Q4_K_BYTES
+    }
+    if gtype == WT_Q5_K {
+        if (n_elems & 255) != 0 { >> errors.new("llm_metal: Q5_K tensor elements not divisible by 256") }
+        << (n_elems >> 8) * tensor.Q5_K_BYTES
+    }
+    if gtype == WT_Q6_K {
+        if (n_elems & 255) != 0 { >> errors.new("llm_metal: Q6_K tensor elements not divisible by 256") }
+        << (n_elems >> 8) * tensor.Q6_K_BYTES
+    }
+    >> errors.new("llm_metal: unsupported GGUF tensor dtype " + str(gtype))
+}
+
+fn validate_gguf_mmap(mp &mmap.Mapping) int {
+    total := mp.len()
+    if total < 24 || (mp.string_at(0, 4) >>>) != "GGUF" {
+        >> errors.new("llm_metal.gguf: invalid or truncated GGUF magic")
+    }
+    ver := mp.u32_le(4) >>>
+    if ver < 2 || ver > 3 {
+        >> errors.new("llm_metal.gguf: unsupported GGUF version " + str(ver))
+    }
+    n_tensors := mp.u64_le(8) >>>
+    n_kv := mp.u64_le(16) >>>
+    _ := check_gguf_header_counts(n_tensors, n_kv) >>>
+    $pos := 24
+    $align := 32
+    for _ in 0:n_kv {
+        k := gguf_mmap_read_str(mp, $&pos) >>>
+        if pos > total - 4 { >> errors.new("llm_metal.gguf: truncated kv type") }
+        vt := mp.u32_le(pos) >>>
+        pos += 4
+        if k == "general.alignment" {
+            a := gguf_mmap_read_int(mp, $&pos, vt) >>>
+            if a > 0 { align = a }
+        } else {
+            _ := gguf_mmap_skip_val(mp, $&pos, vt) >>>
+        }
+    }
+    $ts := []GgufTensorMeta{}
+    ts.reserve(n_tensors)
+    for _ in 0:n_tensors {
+        tname := gguf_mmap_read_str(mp, $&pos) >>>
+        if tname.len == 0 { >> errors.new("llm_metal.gguf: empty tensor name") }
+        if pos > total - 4 { >> errors.new("llm_metal.gguf: truncated ndims") }
+        nd := mp.u32_le(pos) >>>
+        pos += 4
+        if nd <= 0 || nd > 8 { >> errors.new("llm_metal.gguf: invalid tensor ndims") }
+        $dims := []int{}
+        $nelems := 1
+        for _ in 0:nd {
+            if pos > total - 8 { >> errors.new("llm_metal.gguf: truncated dim") }
+            d := mp.u64_le(pos) >>>
+            pos += 8
+            nelems = mul_tensor_dim_checked(nelems, d) >>>
+            dims.push(d)
+        }
+        if pos > total - 12 { >> errors.new("llm_metal.gguf: truncated tensor meta") }
+        gt := mp.u32_le(pos) >>>
+        off := mp.u64_le(pos + 4) >>>
+        pos += 12
+        _ := gguf_byte_size(gt, nelems) >>>
+        ts.push(GgufTensorMeta{name: ~tname, dims: ~dims, gtype: gt, n_elems: nelems, offset: off})
+    }
+    data_base := align_gguf_data_base(pos, align, total) >>>
+    for i in 0:ts.len {
+        blen := gguf_byte_size(ts[i].gtype, ts[i].n_elems) >>>
+        if ts[i].offset < 0 || ts[i].offset > total - data_base {
+            >> errors.new("llm_metal.gguf: tensor offset out of bounds for " + ts[i].name)
+        }
+        start := data_base + ts[i].offset
+        if start < 0 || blen > total - start {
+            >> errors.new("llm_metal.gguf: power-cut truncated tensor payload for " + ts[i].name)
+        }
+    }
+    << ts.len
+}
+
+pub fn validate_gguf_file(path string) int {
+    $mp := mmap.open(path + "") >>>
+    cnt := validate_gguf_mmap(&mp) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    qclose_mmap($&mp)
+    << cnt
+}
+
+fn st_dtype_elem_bytes(dt &string) int {
+    if *dt == "F32" || *dt == "I32" || *dt == "U32" { << 4 }
+    if *dt == "F16" || *dt == "BF16" || *dt == "I16" || *dt == "U16" { << 2 }
+    if *dt == "F64" || *dt == "I64" || *dt == "U64" { << 8 }
+    if *dt == "I8" || *dt == "U8" || *dt == "BOOL" { << 1 }
+    << 0
+}
+
+fn validate_safetensors_mmap(mp &mmap.Mapping) int {
+    total := mp.len()
+    if total < 8 { >> errors.new("llm_metal.safetensors: truncated header prefix") }
+    hlen := mp.u64_le(0) >>>
+    if hlen <= 0 || hlen > MAX_SAFETENSORS_HEADER_BYTES || hlen > total - 8 {
+        >> errors.new("llm_metal.safetensors: invalid or truncated header length")
+    }
+    base := 8 + hlen
+    hstr := mp.string_at(8, hlen) >>>
+    doc := json.parse_arena(&hstr)
+    root := doc.root()
+    if !doc.ok() || !doc.is_dict(root) {
+        >> errors.new("llm_metal.safetensors: corrupted JSON header")
+    }
+    $tcnt := 0
+    avail := total - base
+    $cur := doc.firsts[root]
+    for _ in 0:(doc.node_count + 1) {
+        if cur < 0 || !doc.valid_node(cur) { <- }
+        tn := cur
+        cur = doc.nexts[cur]
+        k := doc.key(tn)
+        if k == "__metadata__" {
+            if !doc.is_dict(tn) {
+                >> errors.new("llm_metal.safetensors: invalid __metadata__ object")
+            }
+            ->
+        }
+        if tcnt >= MAX_SAFETENSORS_TENSORS {
+            >> errors.new("llm_metal.safetensors: tensor count exceeds limit")
+        }
+        if !doc.is_dict(tn) {
+            >> errors.new("llm_metal.safetensors: malformed tensor entry " + k)
+        }
+        dn := doc.get(tn, &"dtype")
+        dt := doc.as_string(dn) >>>
+        eb := st_dtype_elem_bytes(&dt)
+        if eb <= 0 {
+            >> errors.new("llm_metal.safetensors: unsupported dtype " + dt + " in " + k)
+        }
+        sn := doc.get(tn, &"shape")
+        if sn < 0 || !doc.is_list(sn) {
+            >> errors.new("llm_metal.safetensors: invalid shape in " + k)
+        }
+        scnt := doc.count(sn)
+        if scnt < 0 || scnt > 8 {
+            >> errors.new("llm_metal.safetensors: invalid tensor rank in " + k)
+        }
+        $nelems := 1
+        if scnt == 0 {
+            nelems = 1
+        } else {
+            for si in 0:scnt {
+                d := doc.as_int(doc.at(sn, si)) >>>
+                if d == 0 {
+                    nelems = 0
+                } else {
+                    if d < 0 { >> errors.new("llm_metal.safetensors: negative dim in " + k) }
+                    if nelems > 0 { nelems = mul_tensor_dim_checked(nelems, d) >>> }
+                }
+            }
+        }
+        on := doc.get(tn, &"data_offsets")
+        if on < 0 || !doc.is_list(on) || doc.count(on) != 2 {
+            >> errors.new("llm_metal.safetensors: invalid data_offsets in " + k)
+        }
+        st := doc.as_int(doc.at(on, 0)) >>>
+        en := doc.as_int(doc.at(on, 1)) >>>
+        if st < 0 || en < st || en > avail {
+            >> errors.new("llm_metal.safetensors: power-cut truncated tensor " + k)
+        }
+        if nelems > (2147483647 / eb) || (en - st) != nelems * eb {
+            >> errors.new("llm_metal.safetensors: byte size mismatch in " + k)
+        }
+        tcnt += 1
+    }
+    if tcnt <= 0 {
+        >> errors.new("llm_metal.safetensors: empty tensor map")
+    }
+    << tcnt
+}
+
+pub fn validate_safetensors_file(path string) int {
+    $mp := mmap.open(path + "") >>>
+    cnt := validate_safetensors_mmap(&mp) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    qclose_mmap($&mp)
+    << cnt
+}

@@ -1,0 +1,388 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#encoding/json
+#errors
+#math
+mmap #os/mmap
+#strconv
+metal #"github.com/xulang-org/packages/metal"
+llm #"github.com/xulang-org/packages/llm_metal"
+
+pub const MAX_CONFIG_FILE_BYTES = 16777216
+
+pub struct VoiceTtsConfig {
+    pub sample_rate int
+    pub audio_token_start int
+    pub audio_token_end int
+    pub audio_eos_id int
+    pub max_audio_tokens int
+    pub has_speaker_encoder bool
+    pub spk_cfg SpeakerEncoderConfig
+    pub voc_cfg VocoderConfig
+}
+
+pub struct VoiceTtsEngine {
+    pub cfg VoiceTtsConfig
+    pub lm llm.MetalModel
+    pub spk_encs []MetalSpeakerEncoder
+    pub has_spk_enc bool
+    pub vocoder MetalVocoder
+    pub has_spk_proj bool
+    pub spk_proj_w []f32
+    pub spk_proj_b []f32
+    pub closed bool
+}
+
+fn jint(doc &json.ArenaDoc, obj int, key string, def int) int {
+    if obj < 0 || !doc.is_dict(obj) { << def }
+    n := doc.get(obj, &key)
+    if n < 0 { << def }
+    if doc.is_number(n) { << doc.as_int(n) >>> (_) { << def } }
+    if doc.is_string(n) {
+        s := doc.as_string(n) >>> (_) { << def }
+        << strconv.atoi(&s) >>> (_) { << def }
+    }
+    << def
+}
+
+fn jstr(doc &json.ArenaDoc, obj int, key string, def string) string {
+    if obj < 0 || !doc.is_dict(obj) { << def }
+    n := doc.get(obj, &key)
+    if n < 0 { << def }
+    if doc.is_string(n) { << doc.as_string(n) >>> (_) { << def } }
+    << def
+}
+
+fn jbool(doc &json.ArenaDoc, obj int, key string, def bool) bool {
+    if obj < 0 || !doc.is_dict(obj) { << def }
+    n := doc.get(obj, &key)
+    if n < 0 { << def }
+    if doc.is_bool(n) { << doc.as_bool(n) >>> (_) { << def } }
+    << def
+}
+
+fn jint_arr(doc &json.ArenaDoc, obj int, key string, def []int) []int {
+    if obj < 0 || !doc.is_dict(obj) { << def }
+    n := doc.get(obj, &key)
+    if n < 0 || !doc.is_list(n) { << def }
+    $out := []int{}
+    cnt := doc.count(n)
+    for i in 0:cnt {
+        out.push(doc.as_int(doc.at(n, i)) >>> (_) { << def })
+    }
+    << out
+}
+
+fn read_text_mmap(path string) string {
+    $mp := mmap.open(path + "") >>>
+    sz := mp.len()
+    if sz <= 0 || sz > MAX_CONFIG_FILE_BYTES {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts: config/tokenizer file size out of bounds")
+    }
+    s := mp.string_at(0, sz) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    qclose_mmap($&mp)
+    << s
+}
+
+pub fn parse_voice_tts_config(cfg_path string) VoiceTtsConfig {
+    raw := read_text_mmap(cfg_path + "") >>>
+    doc := json.parse_arena(&raw)
+    root := doc.root()
+    if !doc.ok() || !doc.is_dict(root) {
+        >> errors.new("voice_tts: invalid config.json")
+    }
+    sr := jint(&doc, root, "sample_rate", 24000)
+    ats := jint(&doc, root, "audio_token_start", 300)
+    ate := jint(&doc, root, "audio_token_end", 363)
+    aeos := jint(&doc, root, "audio_eos_id", 2)
+    max_at := jint(&doc, root, "max_audio_tokens", 200)
+    has_se := jbool(&doc, root, "has_speaker_encoder", true)
+    if sr <= 0 || sr > 384000 {
+        >> errors.new("voice_tts: invalid sample_rate")
+    }
+    if ats < 0 || ate < ats || (ate - ats + 1) > 262144 || aeos < 0 {
+        >> errors.new("voice_tts: invalid audio token range")
+    }
+    if max_at <= 0 || max_at > MAX_VOCODER_TOKENS {
+        >> errors.new("voice_tts: invalid max_audio_tokens")
+    }
+
+    se_obj := doc.get(root, &"speaker_encoder")
+    spk_cfg := SpeakerEncoderConfig{
+        in_mels: jint(&doc, se_obj, "in_mels", 80),
+        channels: jint(&doc, se_obj, "channels", 64),
+        emb_dim: jint(&doc, se_obj, "emb_dim", 64),
+        n_blocks: jint(&doc, se_obj, "n_blocks", 2),
+        kernel_size: jint(&doc, se_obj, "kernel_size", 3),
+        sample_rate: jint(&doc, se_obj, "sample_rate", sr),
+        n_fft: jint(&doc, se_obj, "n_fft", 1024),
+        hop: jint(&doc, se_obj, "hop", 256)
+    }
+    if has_se {
+        _ := validate_speaker_encoder_config(&spk_cfg) >>>
+    }
+
+    vo_obj := doc.get(root, &"vocoder")
+    voc_cfg := VocoderConfig{
+        arch: jstr(&doc, vo_obj, "arch", "vocos"),
+        sample_rate: jint(&doc, vo_obj, "sample_rate", sr),
+        codebook_size: jint(&doc, vo_obj, "codebook_size", ate - ats + 1),
+        channels: jint(&doc, vo_obj, "channels", 64),
+        n_fft: jint(&doc, vo_obj, "n_fft", 64),
+        hop: jint(&doc, vo_obj, "hop", 16),
+        n_blocks: jint(&doc, vo_obj, "n_blocks", 2),
+        kernel_size: jint(&doc, vo_obj, "kernel_size", 3),
+        ffn_mult: jint(&doc, vo_obj, "ffn_mult", 2),
+        upsample_rates: jint_arr(&doc, vo_obj, "upsample_rates", [4, 4]),
+        upsample_kernels: jint_arr(&doc, vo_obj, "upsample_kernels", [8, 8]),
+        res_kernels: jint_arr(&doc, vo_obj, "res_kernels", [3, 5])
+    }
+    _ := validate_vocoder_config(&voc_cfg) >>>
+
+    << VoiceTtsConfig{
+        sample_rate: sr, audio_token_start: ats, audio_token_end: ate,
+        audio_eos_id: aeos, max_audio_tokens: max_at, has_speaker_encoder: has_se,
+        spk_cfg: spk_cfg, voc_cfg: voc_cfg
+    }
+}
+
+pub fn (e &VoiceTtsEngine) is_closed() bool {
+    << e.closed
+}
+
+pub fn (e $&VoiceTtsEngine) close() int {
+    if e.closed { << 0 }
+    e.closed = true
+    vr := $&e.vocoder
+    _ := vr.close()
+    for i in 0:e.spk_encs.len {
+        sr := $&e.spk_encs[i]
+        _ := sr.close()
+    }
+    lr := $&e.lm
+    _ := lr.close()
+    << 0
+}
+
+fn (e $&VoiceTtsEngine) drop() {
+    _ := e.close()
+}
+
+pub fn open_dir_with_backend(model_dir string, requested_backend string) VoiceTtsEngine {
+    cfg := parse_voice_tts_config(model_dir + "/config.json") >>>
+    _ := resolve_gpu_backend(requested_backend) >>>
+    $lm := llm.load_gguf_mmap(model_dir + "/lm.gguf", 0) >>>
+    $voc := load_vocoder(model_dir + "/vocoder.safetensors", &cfg.voc_cfg) >>> (err) {
+        _ := lm.close()
+        >> err
+    }
+
+    $has_se := false
+    $spks := []MetalSpeakerEncoder{}
+    if cfg.has_speaker_encoder {
+        spk := load_speaker_encoder(model_dir + "/speaker_encoder.safetensors", &cfg.spk_cfg) >>> (err) {
+            _ := voc.close()
+            _ := lm.close()
+            >> err
+        }
+        spks.push(spk)
+        has_se = true
+    }
+
+    $has_proj := false
+    $proj_w := []f32{}
+    $proj_b := []f32{}
+    $st_proj := open_st(model_dir + "/spk_proj.safetensors") >>> (_) {
+        << VoiceTtsEngine{
+            cfg: cfg, lm: lm, spk_encs: spks, has_spk_enc: has_se,
+            vocoder: voc, has_spk_proj: false, spk_proj_w: []f32{}, spk_proj_b: []f32{}, closed: false
+        }
+    }
+    if st_proj.has("spk_proj.weight") {
+        proj_w = st_proj.read_f32_flat("spk_proj.weight", lm.cfg.dim * cfg.spk_cfg.emb_dim) >>> (err) {
+            st_proj.close()
+            for i in 0:spks.len {
+                sr := $&spks[i]
+                _ := sr.close()
+            }
+            _ := voc.close()
+            _ := lm.close()
+            >> err
+        }
+        has_proj = true
+        if st_proj.has("spk_proj.bias") {
+            proj_b = st_proj.read_f32_flat("spk_proj.bias", lm.cfg.dim) >>> (err) {
+                st_proj.close()
+                for i in 0:spks.len {
+                    sr := $&spks[i]
+                    _ := sr.close()
+                }
+                _ := voc.close()
+                _ := lm.close()
+                >> err
+            }
+        }
+    }
+    st_proj.close()
+
+    << VoiceTtsEngine{
+        cfg: cfg, lm: lm, spk_encs: spks, has_spk_enc: has_se,
+        vocoder: voc, has_spk_proj: has_proj, spk_proj_w: ~proj_w, spk_proj_b: ~proj_b, closed: false
+    }
+}
+
+pub fn open_dir(model_dir string) VoiceTtsEngine {
+    << open_dir_with_backend(model_dir, BACKEND_AUTO) >>>
+}
+
+pub fn (e &VoiceTtsEngine) enroll_pcm(pcm &[]f32, sr int) []f32 {
+    if e.closed { >> errors.new("voice_tts: engine closed") }
+    if !e.has_spk_enc || e.spk_encs.len == 0 { << []f32{} }
+    << e.spk_encs[0].encode_pcm(pcm, sr) >>>
+}
+
+fn project_speaker_emb(e &VoiceTtsEngine, spk_emb &[]f32) []f32 {
+    dim := e.lm.cfg.dim
+    if dim <= 0 { << []f32{} }
+    $out := []f32{}
+    out.resize_zero(dim)
+    if e.has_spk_proj && spk_emb.len == e.cfg.spk_cfg.emb_dim {
+        ed := spk_emb.len
+        for r in 0:dim {
+            $acc := 0.0
+            if e.spk_proj_b.len == dim { acc = f64(e.spk_proj_b[r]) }
+            off := r * ed
+            for c in 0:ed {
+                acc += f64(e.spk_proj_w[off + c]) * f64(spk_emb[c])
+            }
+            out[r] = f32(acc)
+        }
+        << out
+    }
+    slen := spk_emb.len
+    if slen > 0 {
+        for i in 0:dim {
+            out[i] = spk_emb[i % slen]
+        }
+    }
+    << out
+}
+
+pub fn (e &VoiceTtsEngine) synthesize_clause(text &string, spk_emb &[]f32, ref_tokens &[]int,
+                                            max_audio_tokens int, cfg &llm.SampleConfig) []f32 {
+    if e.closed { >> errors.new("voice_tts: engine closed") }
+    if max_audio_tokens > MAX_VOCODER_TOKENS {
+        >> errors.new("voice_tts: max_audio_tokens exceeds limit")
+    }
+    text_ids := llm.encode_text(&e.lm, text)
+    if text_ids.len == 0 && ref_tokens.len == 0 && spk_emb.len == 0 {
+        << []f32{}
+    }
+    dim := e.lm.cfg.dim
+    if dim <= 0 { >> errors.new("voice_tts: invalid language model dim") }
+    $seq_embs := []f32{}
+    $seq_len := 0
+    if spk_emb.len > 0 {
+        sp_vec := project_speaker_emb(e, spk_emb)
+        for j in 0:dim { seq_embs.push(sp_vec[j]) }
+        seq_len += 1
+    }
+    if text_ids.len > 0 {
+        tembs := llm.lookup_token_embeddings(&e.lm, &text_ids) >>>
+        for j in 0:tembs.len { seq_embs.push(tembs[j]) }
+        seq_len += text_ids.len
+    }
+    if ref_tokens.len > 0 {
+        rembs := llm.lookup_token_embeddings(&e.lm, ref_tokens) >>>
+        for j in 0:rembs.len { seq_embs.push(rembs[j]) }
+        seq_len += ref_tokens.len
+    }
+
+    $max_gen := max_audio_tokens
+    if max_gen <= 0 { max_gen = e.cfg.max_audio_tokens }
+    if max_gen <= 0 { max_gen = 128 }
+    if max_gen > MAX_VOCODER_TOKENS { max_gen = MAX_VOCODER_TOKENS }
+
+    $scfg := llm.SampleConfig{
+        temperature: cfg.temperature,
+        top_k: cfg.top_k,
+        top_p: cfg.top_p,
+        repeat_penalty: cfg.repeat_penalty,
+        seed: cfg.seed,
+        allowed_min_id: e.cfg.audio_token_start,
+        allowed_max_id: e.cfg.audio_token_end,
+        allowed_eos_id: e.cfg.audio_eos_id
+    }
+
+    $kv := llm.new_kv_cache(&e.lm, seq_len + max_gen + 2) >>>
+    $logits := llm.prefill_embeddings_logits(&e.lm, $&kv, &seq_embs, seq_len) >>> (err) {
+        _ := kv.close()
+        >> err
+    }
+
+    $recent := []int{}
+    $codec_ids := []int{}
+    for step in 0:max_gen {
+        tok := llm.sample_logits(&logits, &recent, &scfg, step)
+        if tok == e.cfg.audio_eos_id { <- }
+        cid := tok - e.cfg.audio_token_start
+        if cid >= 0 && cid < e.vocoder.cfg.codebook_size {
+            codec_ids.push(cid)
+        }
+        recent.push(tok)
+        if step + 1 < max_gen {
+            logits = llm.forward_token_logits(&e.lm, $&kv, tok) >>> (err) {
+                _ := kv.close()
+                >> err
+            }
+        }
+    }
+    _ := kv.close()
+    if codec_ids.len == 0 { << []f32{} }
+    << e.vocoder.decode_tokens(&codec_ids) >>>
+}
+
+pub fn synthesize_preview_voiceprint(text &string, f0_hz f64, tilt f64, sr int) []f32 {
+    if text.len == 0 || sr <= 0 || sr > 384000 { << []f32{} }
+    $base_f0 := f0_hz
+    if !is_finite_f64(base_f0) || base_f0 < 80.0 || base_f0 > 400.0 { base_f0 = 185.0 }
+    $safe_tilt := tilt
+    if !is_finite_f64(safe_tilt) { safe_tilt = 0.0 }
+    if safe_tilt < -4.0 { safe_tilt = -4.0 }
+    if safe_tilt > 4.0 { safe_tilt = 4.0 }
+    $n_chars := 0
+    for i in 0:text.len {
+        if ((*text)[i] & 0xC0) != 0x80 { n_chars += 1 }
+    }
+    if n_chars < 1 { n_chars = 1 }
+    if n_chars > 32 { n_chars = 32 }
+    $syl_samples := (sr * 14) / 100
+    if syl_samples < 1 { syl_samples = 1 }
+    total := n_chars * syl_samples
+    $out := []f32{}
+    out.resize_zero(total)
+    two_pi := 2.0 * 3.14159265358979323846
+    h2_w := math.exp(safe_tilt * 0.25) * 0.45
+    h3_w := math.exp(safe_tilt * 0.4) * 0.22
+    $phase := 0.0
+    syl_denom := f64(syl_samples)
+    sr_denom := f64(sr)
+    for ci in 0:n_chars {
+        pitch_mod := 1.0 + 0.08 * math.sin(f64(ci) * 1.1)
+        f0 := base_f0 * pitch_mod
+        dphi := (two_pi * f0) / sr_denom
+        base_s := ci * syl_samples
+        for j in 0:syl_samples {
+            env := math.sin((3.14159265358979323846 * f64(j)) / syl_denom)
+            sig := (math.sin(phase) + h2_w * math.sin(2.0 * phase) + h3_w * math.sin(3.0 * phase)) * 0.22 * env
+            out[base_s + j] = f32(sig)
+            phase += dphi
+            if phase > two_pi { phase -= two_pi }
+        }
+    }
+    << out
+}

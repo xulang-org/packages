@@ -1,23 +1,144 @@
 @"github.com/xulang-org/packages/mqtt"
 
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
 pub const MAX_PACKET_BYTES = 16777216
+pub const MAX_DECOMPRESSED_BYTES = 16777216
+pub const MAX_MQTT_STR_BYTES = 65535
+pub const MAX_CTRL_SKIP_PACKETS = 256
+pub const MAX_SUBSCRIBE_TOPICS = 256
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
 
 pub fn encode_u16(n int) string {
     $s := ""
-    msb := (n >> 8) & 255
-    lsb := n & 255
-    s.push_byte(msb)
-    s.push_byte(lsb)
+    s.push_byte((n >> 8) & 255)
+    s.push_byte(n & 255)
     << s
 }
 
 pub fn decode_u16(s &string, off int) int {
-    if off + 2 > s.len {
-        << 0
+    if off < 0 || off + 2 > s.len { << 0 }
+    << ((s[off] & 255) << 8) | (s[off + 1] & 255)
+}
+
+pub fn validate_mqtt_str(text &string, label string) int {
+    if text.len > MAX_MQTT_STR_BYTES {
+        >> errors.new("mqtt: " + label + " exceeds 65535 bytes")
     }
-    msb := s[off] & 255
-    lsb := s[off + 1] & 255
-    << (msb << 8) | lsb
+    for i in 0:text.len {
+        if (text[i] & 255) == 0 {
+            >> errors.new("mqtt: " + label + " contains illegal NUL byte")
+        }
+    }
+    << 0
+}
+
+pub fn validate_publish_topic(topic &string) int {
+    if topic.len == 0 || topic.len > MAX_MQTT_STR_BYTES {
+        >> errors.new("mqtt: invalid PUBLISH topic length")
+    }
+    for i in 0:topic.len {
+        b := topic[i] & 255
+        if b == 0 || b == 43 || b == 35 {
+            >> errors.new("mqtt: illegal wildcard or NUL in PUBLISH topic")
+        }
+    }
+    << 0
+}
+
+fn normalize_mqtt_encoding(encoding &string) string {
+    trimmed := strings.trim_space(encoding)
+    enc := strings.to_lower(&trimmed)
+    if enc == "" || enc == "identity" || enc == "none" { << "" }
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("mqtt: unsupported payload encoding " + (*encoding))
+}
+
+pub fn compress_payload(data &string, encoding string) string {
+    norm := normalize_mqtt_encoding(&encoding) >>>
+    if norm.len == 0 {
+        << (*data) + ""
+    }
+    if norm == ENCODING_GZIP {
+        << gzip.compress(data) >>> (err) {
+            >> errors.new("mqtt: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_LZ4 {
+        << lz4.compress(data)
+    }
+    << zstd.compress(data) >>> (err) {
+        >> errors.new("mqtt: zstd compress failed: " + err.msg())
+    }
+}
+
+pub fn (c $&Client) publish_compressed(topic string, payload string, qos int, retain bool, encoding string) int {
+    _ := validate_publish_topic(&topic) >>>
+    comp := compress_payload(&payload, encoding) >>>
+    << c.publish_opts(topic, comp, qos, retain) >>>
+}
+
+pub fn (c $&Client) publish_lz4(topic string, payload string, qos int) int {
+    << c.publish_compressed(topic, payload, qos, false, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&TlsMqttClient) publish_compressed(topic string, payload string, qos int, retain bool, encoding string) int {
+    _ := validate_publish_topic(&topic) >>>
+    comp := compress_payload(&payload, encoding) >>>
+    << c.publish_opts(topic, comp, qos, retain) >>>
+}
+
+pub fn (c $&TlsMqttClient) publish_lz4(topic string, payload string, qos int) int {
+    << c.publish_compressed(topic, payload, qos, false, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) publish_compressed(topic string, payload string, qos int, retain bool, encoding string) int {
+    _ := validate_publish_topic(&topic) >>>
+    comp := compress_payload(&payload, encoding) >>>
+    << p.publish_opts(topic, comp, qos, retain) >>>
+}
+
+pub fn (p &Pool) publish_lz4(topic string, payload string, qos int) int {
+    << p.publish_compressed(topic, payload, qos, false, ENCODING_LZ4) >>>
+}
+
+pub fn (p &TlsPool) publish_compressed(topic string, payload string, qos int, retain bool, encoding string) int {
+    _ := validate_publish_topic(&topic) >>>
+    comp := compress_payload(&payload, encoding) >>>
+    << p.publish_opts(topic, comp, qos, retain) >>>
+}
+
+pub fn (p &TlsPool) publish_lz4(topic string, payload string, qos int) int {
+    << p.publish_compressed(topic, payload, qos, false, ENCODING_LZ4) >>>
+}
+
+pub fn decompress_payload_limit(data &string, encoding string, max_bytes int) string {
+    if max_bytes < 0 {
+        >> errors.new("mqtt: negative decompression limit")
+    }
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > MAX_DECOMPRESSED_BYTES {
+        eff_max = MAX_DECOMPRESSED_BYTES
+    }
+    enc := strings.trim_space(&encoding)
+    if enc.len == 0 || strings.to_lower(&enc) == "none" {
+        if data.len > eff_max {
+            >> errors.new("mqtt: payload exceeds memory budget")
+        }
+        << (*data) + ""
+    }
+    << transport.decompress_body(&enc, data, eff_max) >>> (err) {
+        >> errors.new("mqtt: payload decompress failed: " + err.msg())
+    }
 }
 
 pub fn encode_str(text string) string {
@@ -26,17 +147,14 @@ pub fn encode_str(text string) string {
 
 pub fn encode_var_len(val int) string {
     $x := val
+    if x < 0 { x = 0 }
     $s := ""
     while true {
         $b := x % 128
         x = x / 128
-        if x > 0 {
-            b = b | 128
-        }
+        if x > 0 { b = b | 128 }
         s.push_byte(b)
-        if x <= 0 {
-            <-
-        }
+        if x <= 0 { <- }
     }
     << s
 }
@@ -60,4 +178,121 @@ pub fn encode_publish_packet(topic string, payload string, qos int, retain bool,
     $pkt := ""
     pkt.push_byte(fixed)
     << pkt + rem_len + var_hdr + payload
+}
+
+fn build_validated_connect(opts &ConnectOptions) string {
+    validate_mqtt_str(&opts.client_id, "client_id") >>>
+    validate_mqtt_str(&opts.will_topic, "will_topic") >>>
+    if opts.will_topic.len > 0 {
+        validate_publish_topic(&opts.will_topic) >>>
+    }
+    validate_mqtt_str(&opts.will_message, "will_message") >>>
+    validate_mqtt_str(&opts.username, "username") >>>
+    validate_mqtt_str(&opts.password, "password") >>>
+    if opts.will_topic.len > 0 && (opts.will_qos < 0 || opts.will_qos > 2) {
+        >> errors.new("mqtt: invalid will QoS level")
+    }
+    $connect_flags := 0
+    if opts.clean_session { connect_flags = connect_flags | 2 }
+    if opts.will_topic.len > 0 {
+        connect_flags = connect_flags | 4 | ((opts.will_qos & 3) << 3)
+        if opts.will_retain { connect_flags = connect_flags | 32 }
+    }
+    if opts.username.len > 0 { connect_flags = connect_flags | 128 }
+    if opts.password.len > 0 { connect_flags = connect_flags | 64 }
+
+    $var_hdr := encode_str("MQTT")
+    var_hdr.push_byte(4)
+    var_hdr.push_byte(connect_flags)
+    $ka := opts.keepalive
+    if ka < 0 { ka = 60 }
+    if ka > 65535 { ka = 65535 }
+    var_hdr = var_hdr + encode_u16(ka)
+
+    $payload := encode_str(opts.client_id)
+    if opts.will_topic.len > 0 {
+        payload = payload + encode_str(opts.will_topic) + encode_str(opts.will_message)
+    }
+    if opts.username.len > 0 { payload = payload + encode_str(opts.username) }
+    if opts.password.len > 0 { payload = payload + encode_str(opts.password) }
+    if var_hdr.len + payload.len > MAX_PACKET_BYTES {
+        >> errors.new("mqtt: CONNECT packet exceeds max size")
+    }
+    rem_len := encode_var_len(var_hdr.len + payload.len)
+    $pkt := ""
+    pkt.push_byte(16)
+    << pkt + rem_len + var_hdr + payload
+}
+
+fn build_validated_publish(topic &string, payload &string, qos int, retain bool, dup bool, pid int) string {
+    if qos < 0 || qos > 2 {
+        >> errors.new("mqtt: invalid QoS level: " + str(qos))
+    }
+    validate_publish_topic(topic) >>>
+    $vh_len := 2 + topic.len
+    if qos > 0 { vh_len += 2 }
+    if vh_len + payload.len > MAX_PACKET_BYTES {
+        >> errors.new("mqtt: outgoing PUBLISH packet exceeds max size")
+    }
+    << encode_publish_packet((*topic) + "", (*payload) + "", qos, retain, dup, pid)
+}
+
+fn build_validated_subscribe(pid int, topics &[]string, qoss &[]int) string {
+    if topics.len == 0 { >> errors.new("mqtt: subscribe requires at least one topic") }
+    if topics.len > MAX_SUBSCRIBE_TOPICS { >> errors.new("mqtt: subscribe topic count exceeds limit") }
+    var_hdr := encode_u16(pid)
+    $payload := ""
+    for i in 0:topics.len {
+        if topics[i].len == 0 || topics[i].len > MAX_MQTT_STR_BYTES {
+            >> errors.new("mqtt: invalid subscribe topic length")
+        }
+        validate_mqtt_str(&topics[i], "subscribe topic") >>>
+        $q := 0
+        if i < qoss.len { q = qoss[i] }
+        if q < 0 || q > 2 { >> errors.new("mqtt: invalid subscribe QoS") }
+        payload = payload + encode_str(topics[i])
+        payload.push_byte(q)
+    }
+    if var_hdr.len + payload.len > MAX_PACKET_BYTES {
+        >> errors.new("mqtt: SUBSCRIBE packet exceeds max size")
+    }
+    rem_len := encode_var_len(var_hdr.len + payload.len)
+    $pkt := ""
+    pkt.push_byte(130)
+    << pkt + rem_len + var_hdr + payload
+}
+
+fn build_validated_unsubscribe(pid int, topics &[]string) string {
+    if topics.len == 0 { >> errors.new("mqtt: unsubscribe requires at least one topic") }
+    if topics.len > MAX_SUBSCRIBE_TOPICS { >> errors.new("mqtt: unsubscribe topic count exceeds limit") }
+    var_hdr := encode_u16(pid)
+    $payload := ""
+    for i in 0:topics.len {
+        if topics[i].len == 0 || topics[i].len > MAX_MQTT_STR_BYTES {
+            >> errors.new("mqtt: invalid unsubscribe topic length")
+        }
+        validate_mqtt_str(&topics[i], "unsubscribe topic") >>>
+        payload = payload + encode_str(topics[i])
+    }
+    if var_hdr.len + payload.len > MAX_PACKET_BYTES {
+        >> errors.new("mqtt: UNSUBSCRIBE packet exceeds max size")
+    }
+    rem_len := encode_var_len(var_hdr.len + payload.len)
+    $pkt := ""
+    pkt.push_byte(162)
+    << pkt + rem_len + var_hdr + payload
+}
+
+fn parse_suback_codes(body &string, expected_topics int) []int {
+    if body.len - 2 != expected_topics {
+        >> errors.new("mqtt: SUBACK return code count mismatch")
+    }
+    $codes := []int{}
+    for j in 2:body.len {
+        rc := body[j] & 255
+        if rc == 0x80 { >> errors.new("mqtt: subscription rejected (0x80)") }
+        if rc > 2 { >> errors.new("mqtt: invalid SUBACK return code") }
+        codes.push(rc)
+    }
+    << codes
 }

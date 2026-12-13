@@ -1,0 +1,204 @@
+@"github.com/xulang-org/packages/transport"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#crypto/tls
+#errors
+#net/http
+#strings
+
+pub const ENCODING_IDENTITY = "identity"
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+pub const ACCEPT_ENCODING_ALL = "gzip, zstd, lz4"
+
+pub fn normalize_http_encoding(raw &string) string {
+    t := strings.trim_space(raw)
+    low := strings.to_lower(&t)
+    if low.len == 0 || low == "identity" { << "" }
+    if low == "gzip" || low == "x-gzip" { << ENCODING_GZIP }
+    if low == "zstd" { << ENCODING_ZSTD }
+    if low == "lz4" || low == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("transport: unsupported Content-Encoding: " + low)
+}
+
+pub fn compress_http_body_limit(plain_body &string, encoding string, max_bytes int) string {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
+    if plain_body.len > lim {
+        >> errors.new("transport: HTTP request body exceeds limit")
+    }
+    enc := normalize_http_encoding(&encoding) >>>
+    if enc.len == 0 || plain_body.len == 0 {
+        << (*plain_body) + ""
+    }
+    $out := ""
+    if enc == ENCODING_GZIP {
+        out = gzip.compress(plain_body) >>> (err) {
+            >> errors.new("transport: gzip compress failed: " + err.msg())
+        }
+    } else if enc == ENCODING_ZSTD {
+        out = zstd.compress(plain_body) >>> (err) {
+            >> errors.new("transport: zstd compress failed: " + err.msg())
+        }
+    } else {
+        out = lz4.compress(plain_body)
+    }
+    if out.len > lim {
+        >> errors.new("transport: compressed HTTP request body exceeds limit")
+    }
+    << out
+}
+
+pub fn build_http_request_compressed(method string, ep &Endpoint, path string, content_type string,
+                                     extra_headers &[]string, plain_body &string, encoding string,
+                                     keep_alive bool, max_bytes int) string {
+    if !is_valid_http_token(&method) {
+        >> errors.new("transport: invalid HTTP method")
+    }
+    _ := validate_http_host(&ep.host) >>>
+    $p := path + ""
+    if p.len == 0 {
+        if ep.path.len > 0 { p = ep.path + "" } else { p = "/" }
+    } else if (p[0] & 255) != 47 {
+        p = "/" + p
+    }
+    _ := validate_http_target(&p) >>>
+    _ := validate_header_lines(extra_headers) >>>
+    if has_header_line(extra_headers, "host") ||
+       has_header_line(extra_headers, "content-length") ||
+       has_header_line(extra_headers, "transfer-encoding") ||
+       has_header_line(extra_headers, "content-encoding") {
+        >> errors.new("transport: extra_headers cannot override framing headers")
+    }
+    enc := normalize_http_encoding(&encoding) >>>
+    wire := compress_http_body_limit(plain_body, enc + "", max_bytes) >>>
+    $raw := method + " " + p + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    if !has_header_line(extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: " + ACCEPT_ENCODING_ALL + "\r\n"
+    }
+    for i in 0:extra_headers.len {
+        raw = raw + extra_headers[i] + "\r\n"
+    }
+    if wire.len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+        $ct := content_type + ""
+        if ct.len == 0 { ct = "application/octet-stream" }
+        _ := validate_http_header_value(&ct, "Content-Type") >>>
+        if !has_header_line(extra_headers, "content-type") {
+            raw = raw + "Content-Type: " + ct + "\r\n"
+        }
+        if enc.len > 0 && wire.len > 0 {
+            raw = raw + "Content-Encoding: " + enc + "\r\n"
+        }
+        raw = raw + "Content-Length: " + str(wire.len) + "\r\n"
+    }
+    if !has_header_line(extra_headers, "connection") {
+        if keep_alive {
+            raw = raw + "Connection: keep-alive\r\n\r\n"
+        } else {
+            raw = raw + "Connection: close\r\n\r\n"
+        }
+    } else {
+        raw = raw + "\r\n"
+    }
+    if wire.len > 0 { raw = raw + wire }
+    << raw
+}
+
+pub fn build_http_request_lz4(method string, ep &Endpoint, path string, content_type string,
+                              extra_headers &[]string, plain_body &string, keep_alive bool, max_bytes int) string {
+    << build_http_request_compressed(method, ep, path, content_type, extra_headers, plain_body, ENCODING_LZ4, keep_alive, max_bytes) >>>
+}
+
+pub fn request_compressed_with_limit(ep Endpoint, cfg tls.Config, method string, path string, content_type string,
+                                     extra_headers &[]string, plain_body &string, encoding string,
+                                     timeout_ns int, max_bytes int) http.Response {
+    raw := build_http_request_compressed(method + "", &ep, path, content_type, extra_headers, plain_body, encoding, false, max_bytes) >>>
+    << request_raw_with_limit(ep, cfg, raw, method, timeout_ns, max_bytes) >>>
+}
+
+pub fn request_lz4_with_limit(ep Endpoint, cfg tls.Config, method string, path string, content_type string,
+                              extra_headers &[]string, plain_body &string, timeout_ns int, max_bytes int) http.Response {
+    << request_compressed_with_limit(ep, cfg, method, path, content_type, extra_headers, plain_body, ENCODING_LZ4, timeout_ns, max_bytes) >>>
+}
+
+pub fn (p &ConnPool) request_compressed_with_limit(method string, path string, content_type string,
+                                                   extra_headers &[]string, plain_body &string,
+                                                   encoding string, max_bytes int) http.Response {
+    if p.is_closed() { >> errors.new("transport: pool is closed") }
+    raw := build_http_request_compressed(method + "", &p.ep, path, content_type, extra_headers, plain_body, encoding, true, max_bytes) >>>
+    << p.request_with_limit(raw, method, max_bytes) >>>
+}
+
+pub fn (p &ConnPool) post_lz4_limit(path string, content_type string, extra_headers &[]string,
+                                    plain_body &string, max_bytes int) http.Response {
+    << p.request_compressed_with_limit("POST", path, content_type, extra_headers, plain_body, ENCODING_LZ4, max_bytes) >>>
+}
+
+pub fn (c &PoolCache) request_compressed_with_limit(cache_key &string, ep Endpoint, cfg tls.Config,
+                                                    method string, path string, content_type string,
+                                                    extra_headers &[]string, plain_body &string,
+                                                    encoding string, timeout_ns int, max_bytes int) http.Response {
+    if c.is_closed() { >> errors.new("transport: pool cache is closed") }
+    raw := build_http_request_compressed(method + "", &ep, path, content_type, extra_headers, plain_body, encoding, true, max_bytes) >>>
+    << c.request_with_limit(cache_key, ep, cfg, raw, method, timeout_ns, max_bytes) >>>
+}
+
+pub fn (c &PoolCache) post_lz4_limit(cache_key &string, ep Endpoint, cfg tls.Config,
+                                     path string, content_type string, extra_headers &[]string,
+                                     plain_body &string, timeout_ns int, max_bytes int) http.Response {
+    << c.request_compressed_with_limit(cache_key, ep, cfg, "POST", path, content_type, extra_headers, plain_body, ENCODING_LZ4, timeout_ns, max_bytes) >>>
+}
+
+pub fn build_http_request_stream_compressed(method string, ep &Endpoint, path string, content_type string,
+                                            extra_headers &[]string, plain_body &string, encoding string,
+                                            max_bytes int) string {
+    if has_header_line(extra_headers, "accept-encoding") {
+        >> errors.new("transport: stream extra_headers cannot override Accept-Encoding")
+    }
+    $hdrs := []string{}
+    if !has_header_line(extra_headers, "accept") {
+        hdrs.push("Accept: text/event-stream")
+    }
+    hdrs.push("Accept-Encoding: identity")
+    for i in 0:extra_headers.len {
+        hdrs.push(extra_headers[i] + "")
+    }
+    << build_http_request_compressed(method, ep, path, content_type, &hdrs, plain_body, encoding, false, max_bytes) >>>
+}
+
+pub fn build_http_request_stream_lz4(method string, ep &Endpoint, path string, content_type string,
+                                     extra_headers &[]string, plain_body &string, max_bytes int) string {
+    << build_http_request_stream_compressed(method, ep, path, content_type, extra_headers, plain_body, ENCODING_LZ4, max_bytes) >>>
+}
+
+pub fn (p &ConnPool) open_http_stream_compressed(method string, path string, content_type string,
+                                                 extra_headers &[]string, plain_body &string,
+                                                 encoding string, max_bytes int) HttpStream {
+    if p.is_closed() { >> errors.new("transport: pool is closed") }
+    raw := build_http_request_stream_compressed(method + "", &p.ep, path, content_type, extra_headers, plain_body, encoding, max_bytes) >>>
+    << p.open_http_stream(raw) >>>
+}
+
+pub fn (p &ConnPool) open_http_stream_lz4(path string, content_type string, extra_headers &[]string,
+                                          plain_body &string, max_bytes int) HttpStream {
+    << p.open_http_stream_compressed("POST", path, content_type, extra_headers, plain_body, ENCODING_LZ4, max_bytes) >>>
+}
+
+pub fn (c &PoolCache) open_http_stream_compressed(cache_key &string, ep Endpoint, cfg tls.Config,
+                                                  method string, path string, content_type string,
+                                                  extra_headers &[]string, plain_body &string,
+                                                  encoding string, timeout_ns int, max_bytes int) HttpStream {
+    if c.is_closed() { >> errors.new("transport: pool cache is closed") }
+    raw := build_http_request_stream_compressed(method + "", &ep, path, content_type, extra_headers, plain_body, encoding, max_bytes) >>>
+    << c.open_http_stream(cache_key, ep, cfg, raw, timeout_ns) >>>
+}
+
+pub fn (c &PoolCache) open_http_stream_lz4(cache_key &string, ep Endpoint, cfg tls.Config,
+                                           path string, content_type string, extra_headers &[]string,
+                                           plain_body &string, timeout_ns int, max_bytes int) HttpStream {
+    << c.open_http_stream_compressed(cache_key, ep, cfg, "POST", path, content_type, extra_headers, plain_body, ENCODING_LZ4, timeout_ns, max_bytes) >>>
+}

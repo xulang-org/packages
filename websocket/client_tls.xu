@@ -1,0 +1,405 @@
+@"github.com/xulang-org/packages/websocket"
+
+#errors
+#time
+#crypto/tls
+#crypto/rand
+#encoding/base64
+transport #github.com/xulang-org/packages/transport
+
+pub const CLOSE_INVALID_PAYLOAD = 1007
+
+fn (c &WsClient) build_tls_cfg() tls.Config {
+    << transport.build_tls_config_pem(
+        c.host + "", c.tls_server_name + "",
+        c.tls_root_ca_pem + "", c.tls_cert_pem + "", c.tls_key_pem + "",
+        c.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn apply_ws_tls_timeout(tc $&transport.Conn, timeout_ns int) {
+    if timeout_ns > 0 && tc.secure {
+        raw_tc := $&tc.tls_conn
+        _ := raw_tc.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+    }
+}
+
+fn close_ws_tls_quiet(tc $&transport.Conn) {
+    if tc.closed { << }
+    tc.closed = true
+    tc.eof = true
+    if tc.secure {
+        raw_tc := $&tc.tls_conn
+        raw_tc.close() >>> (_) { << }
+        <<
+    }
+    if tc.fd >= 0 {
+        safe_close(tc.fd)
+        tc.fd = -1
+    }
+}
+
+fn read_handshake_headers_tls(tc $&transport.Conn, timeout_ns int) string {
+    if tc.closed { >> errors.new("wss: connection closed") }
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    $resp := ""
+    while resp.len < 65536 {
+        if timeout_ns > 0 {
+            slice_ns := ws_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 {
+                >> errors.new("wss handshake read deadline exceeded")
+            }
+            apply_ws_tls_timeout(tc, slice_ns)
+        }
+        chunk := tc.read(1) >>> (err) { >> err }
+        if chunk.len == 0 { >> errors.new("wss handshake unexpected EOF") }
+        resp = resp + chunk
+        n := resp.len
+        if n >= 4 && (resp[n - 4] & 255) == 13 && (resp[n - 3] & 255) == 10 && (resp[n - 2] & 255) == 13 && (resp[n - 1] & 255) == 10 {
+            apply_ws_tls_timeout(tc, timeout_ns)
+            << resp
+        }
+    }
+    >> errors.new("wss handshake headers too large")
+}
+
+fn read_exact_secure_deadline(c $&transport.Conn, need int, timeout_ns int, deadline_ns int) string {
+    if c.closed { >> errors.new("wss: connection closed") }
+    if need < 0 || need > MAX_FRAME_BYTES {
+        close_ws_tls_quiet(c)
+        >> errors.new("wss: invalid read length")
+    }
+    if need == 0 { << "" }
+    $buf := ""
+    while buf.len < need {
+        if timeout_ns > 0 {
+            slice_ns := ws_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 {
+                close_ws_tls_quiet(c)
+                >> errors.new("wss read frame deadline exceeded")
+            }
+            apply_ws_tls_timeout(c, slice_ns)
+        }
+        chunk := c.read(need - buf.len) >>> (err) {
+            close_ws_tls_quiet(c)
+            >> err
+        }
+        if chunk.len == 0 {
+            close_ws_tls_quiet(c)
+            >> errors.new("wss read unexpected EOF")
+        }
+        buf = buf + chunk
+    }
+    << buf
+}
+
+fn write_secure_deadline(c $&transport.Conn, data string, timeout_ns int) int {
+    if c.closed { >> errors.new("wss: connection closed") }
+    if timeout_ns > 0 { apply_ws_tls_timeout(c, timeout_ns) }
+    n := c.write_all(data) >>> (err) {
+        close_ws_tls_quiet(c)
+        >> err
+    }
+    << n
+}
+
+pub fn (c WsClient) handshake_secure_with_options(tc $&transport.Conn, opts &DialOptions) FullHandshakeResult {
+    verr := validate_dial_options(&c.host, &c.path, opts)
+    if verr.len > 0 {
+        close_ws_tls_quiet(tc)
+        >> errors.new(verr)
+    }
+    nonce := rand.read(16) >>> (err) {
+        close_ws_tls_quiet(tc)
+        >> err
+    }
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    key := base64.encode_to_string(nonce)
+    req := build_handshake_request_opts(c.host, c.port, c.path, key + "", opts)
+    write_secure_deadline(tc, req, wait) >>> (err) {
+        close_ws_tls_quiet(tc)
+        >> err
+    }
+    resp := read_handshake_headers_tls(tc, wait) >>> (err) {
+        close_ws_tls_quiet(tc)
+        >> err
+    }
+    parsed := parse_handshake_response_full(resp)
+    if parsed.status_code != 101 {
+        close_ws_tls_quiet(tc)
+        >> errors.new("wss handshake rejected")
+    }
+    if parsed.accept_key != compute_accept_key(key) {
+        close_ws_tls_quiet(tc)
+        >> errors.new("wss handshake accept mismatch")
+    }
+    rerr := validate_handshake_headers_rfc6455(&parsed, opts)
+    if rerr.len > 0 {
+        close_ws_tls_quiet(tc)
+        >> errors.new(rerr)
+    }
+    << parsed
+}
+
+fn (c WsClient) dial_secure_and_read_headers(cfg tls.Config, opts &DialOptions) transport.Conn {
+    if !c.secure { >> errors.new("ws: endpoint is not wss") }
+    verr := validate_dial_options(&c.host, &c.path, opts)
+    if verr.len > 0 { >> errors.new(verr) }
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: c.path + "", secure: true}
+    $tc := transport.dial(ep, cfg, wait) >>>
+    apply_ws_tls_timeout($&tc, wait)
+    _ := c.handshake_secure_with_options($&tc, opts) >>>
+    apply_ws_tls_timeout($&tc, wait)
+    << tc
+}
+
+pub fn (c WsClient) connect_secure_config(cfg tls.Config, opts DialOptions) SecureDialResult {
+    if !c.secure { >> errors.new("ws: endpoint is not wss") }
+    verr := validate_dial_options(&c.host, &c.path, &opts)
+    if verr.len > 0 { >> errors.new(verr) }
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: c.path + "", secure: true}
+    $tc := transport.dial(ep, cfg, wait) >>>
+    apply_ws_tls_timeout($&tc, wait)
+    parsed := c.handshake_secure_with_options($&tc, &opts) >>>
+    apply_ws_tls_timeout($&tc, wait)
+    << SecureDialResult{conn: tc, protocol: parsed.protocol + "", headers: clone_ws_headers(&parsed.headers)}
+}
+
+pub fn (c WsClient) connect_secure() transport.Conn {
+    if !c.secure { >> errors.new("ws: endpoint is not wss") }
+    cfg := c.build_tls_cfg() >>>
+    opts := default_dial_options()
+    << c.dial_secure_and_read_headers(cfg, &opts) >>>
+}
+
+pub fn (c WsClient) connect_secure_opts(cfg tls.Config, opts DialOptions) transport.Conn {
+    << c.dial_secure_and_read_headers(cfg, &opts) >>>
+}
+
+pub fn (c WsClient) send_text_secure(tc $&transport.Conn, text string) bool {
+    if text.len > MAX_FRAME_BYTES || !is_valid_ws_utf8(&text) { << false }
+    write_secure_deadline(tc, build_frame(OPCODE_TEXT, text, true, true), c.timeout_ns) >>> (_) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_binary_secure(tc $&transport.Conn, data string) bool {
+    if data.len > MAX_FRAME_BYTES { << false }
+    write_secure_deadline(tc, build_frame(OPCODE_BINARY, data, true, true), c.timeout_ns) >>> (_) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_ping_secure(tc $&transport.Conn, payload string) bool {
+    if payload.len > MAX_CONTROL_PAYLOAD_BYTES { << false }
+    write_secure_deadline(tc, build_frame(OPCODE_PING, payload, true, true), c.timeout_ns) >>> (_) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_pong_secure(tc $&transport.Conn, payload string) bool {
+    if payload.len > MAX_CONTROL_PAYLOAD_BYTES { << false }
+    write_secure_deadline(tc, build_frame(OPCODE_PONG, payload, true, true), c.timeout_ns) >>> (_) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_close_secure(tc $&transport.Conn, code int, reason string) bool {
+    write_secure_deadline(tc, build_frame(OPCODE_CLOSE, build_close_payload(code, reason), true, true), c.timeout_ns) >>> (_) { << false }
+    << true
+}
+
+pub fn (c WsClient) send_fragmented_text_secure(tc $&transport.Conn, chunks []string) bool {
+    if chunks.len == 0 { << c.send_text_secure(tc, "") }
+    if chunks.len > MAX_FRAGMENT_FRAMES { << false }
+    $total := 0
+    for i in 0:chunks.len {
+        total += chunks[i].len
+        if total > MAX_FRAME_BYTES { << false }
+    }
+    for i in 0:chunks.len {
+        $op := OPCODE_CONTINUATION
+        if i == 0 { op = OPCODE_TEXT }
+        fin := i == (chunks.len - 1)
+        write_secure_deadline(tc, build_frame(op, chunks[i] + "", fin, true), c.timeout_ns) >>> (_) { << false }
+    }
+    << true
+}
+
+pub fn (c WsClient) read_frame_secure(tc $&transport.Conn) Frame {
+    $wait := c.timeout_ns
+    $deadline_ns := 0
+    if wait > 0 { deadline_ns = time.now() + wait }
+    hdr := read_exact_secure_deadline(tc, 2, wait, deadline_ns) >>>
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    herr := validate_ws_frame_header(b0, b1)
+    if herr.len > 0 {
+        close_ws_tls_quiet(tc)
+        >> errors.new(herr)
+    }
+    fin := (b0 & 128) != 0
+    opcode := b0 & 15
+    masked := (b1 & 128) != 0
+    code := b1 & 127
+    $n := code
+    if code == 126 {
+        ext := read_exact_secure_deadline(tc, 2, wait, deadline_ns) >>>
+        n = decode_ws_ext_len(126, &ext)
+    } else if code == 127 {
+        ext := read_exact_secure_deadline(tc, 8, wait, deadline_ns) >>>
+        n = decode_ws_ext_len(127, &ext)
+    }
+    if n == -1 {
+        close_ws_tls_quiet(tc)
+        >> errors.new("wss: non-minimal extended payload length")
+    }
+    if n < 0 || n > MAX_FRAME_BYTES {
+        close_ws_tls_quiet(tc)
+        >> errors.new("wss: frame exceeds max size")
+    }
+    if opcode == OPCODE_CLOSE && n == 1 {
+        close_ws_tls_quiet(tc)
+        >> errors.new("wss: invalid 1-byte close frame payload")
+    }
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mask := read_exact_secure_deadline(tc, 4, wait, deadline_ns) >>>
+        m0 = mask[0] & 255
+        m1 = mask[1] & 255
+        m2 = mask[2] & 255
+        m3 = mask[3] & 255
+    }
+    $payload := ""
+    if n > 0 { payload = read_exact_secure_deadline(tc, n, wait, deadline_ns) >>> }
+    if masked { payload = apply_mask(payload, m0, m1, m2, m3) }
+    apply_ws_tls_timeout(tc, wait)
+    if opcode == OPCODE_PING { _ := c.send_pong_secure(tc, payload) }
+    << Frame{fin: fin, opcode: opcode, masked: masked, payload: payload}
+}
+
+pub fn (c WsClient) probe_secure(tc $&transport.Conn, payload string) bool {
+    if tc.closed || tc.eof || payload.len > MAX_CONTROL_PAYLOAD_BYTES { << false }
+    if !c.send_ping_secure(tc, payload + "") { << false }
+    $steps := 0
+    while steps < 8 {
+        steps = steps + 1
+        f := c.read_frame_secure(tc) >>> (_) { << false }
+        if f.opcode == OPCODE_PONG { << true }
+        if f.opcode == OPCODE_PING { -> }
+        if f.opcode == OPCODE_CLOSE { << false }
+        << false
+    }
+    << false
+}
+
+pub fn (c WsClient) read_message_secure(tc $&transport.Conn) Message {
+    $in_frag := false
+    $frag_opcode := 0
+    $frag_count := 0
+    $ctrl_count := 0
+    $acc := ""
+    while true {
+        f := c.read_frame_secure(tc) >>>
+        if f.opcode == OPCODE_PING || f.opcode == OPCODE_PONG {
+            ctrl_count += 1
+            if ctrl_count > MAX_INTERLEAVED_CONTROL_FRAMES {
+                close_ws_tls_quiet(tc)
+                >> errors.new("wss: too many interleaved control frames")
+            }
+            ->
+        }
+        if f.opcode == OPCODE_CLOSE {
+            if f.payload.len >= 2 {
+                ci := parse_close_payload(&f.payload)
+                if !is_valid_ws_close_code(ci.code) {
+                    _ := c.send_close_secure(tc, CLOSE_PROTOCOL_ERROR, "invalid close code")
+                    close_ws_tls_quiet(tc)
+                    >> errors.new("wss: invalid wire close code: " + str(ci.code))
+                }
+                if ci.reason.len > 0 && !is_valid_ws_utf8(&ci.reason) {
+                    _ := c.send_close_secure(tc, CLOSE_INVALID_PAYLOAD, "invalid close utf-8")
+                    close_ws_tls_quiet(tc)
+                    >> errors.new("wss: invalid UTF-8 in close reason")
+                }
+                _ := c.send_close_secure(tc, ci.code, ci.reason + "")
+                close_ws_tls_quiet(tc)
+                << Message{opcode: OPCODE_CLOSE, payload: f.payload, close_code: ci.code, close_reason: ci.reason}
+            }
+            _ := c.send_close_secure(tc, 0, "")
+            close_ws_tls_quiet(tc)
+            << Message{opcode: OPCODE_CLOSE, payload: "", close_code: 0, close_reason: ""}
+        }
+        if f.opcode == OPCODE_CONTINUATION {
+            if !in_frag {
+                close_ws_tls_quiet(tc)
+                >> errors.new("wss: unexpected continuation frame")
+            }
+            frag_count += 1
+            if frag_count > MAX_FRAGMENT_FRAMES {
+                close_ws_tls_quiet(tc)
+                >> errors.new("wss: fragmented message exceeds max frame count")
+            }
+            if acc.len + f.payload.len > MAX_FRAME_BYTES {
+                close_ws_tls_quiet(tc)
+                >> errors.new("wss: message exceeds max size")
+            }
+            acc = acc + f.payload
+            if f.fin {
+                if frag_opcode == OPCODE_TEXT && !is_valid_ws_utf8(&acc) {
+                    _ := c.send_close_secure(tc, CLOSE_INVALID_PAYLOAD, "invalid utf-8")
+                    close_ws_tls_quiet(tc)
+                    >> errors.new("wss: invalid UTF-8 in text message")
+                }
+                << Message{opcode: frag_opcode, payload: acc, close_code: 0, close_reason: ""}
+            }
+            ->
+        }
+        if in_frag {
+            close_ws_tls_quiet(tc)
+            >> errors.new("wss: interleaved data frame during fragmentation")
+        }
+        if f.fin {
+            if f.opcode == OPCODE_TEXT && !is_valid_ws_utf8(&f.payload) {
+                _ := c.send_close_secure(tc, CLOSE_INVALID_PAYLOAD, "invalid utf-8")
+                close_ws_tls_quiet(tc)
+                >> errors.new("wss: invalid UTF-8 in text message")
+            }
+            << Message{opcode: f.opcode, payload: f.payload, close_code: 0, close_reason: ""}
+        }
+        in_frag = true
+        frag_opcode = f.opcode
+        frag_count = 1
+        acc = f.payload + ""
+    }
+    << Message{opcode: 0, payload: "", close_code: 0, close_reason: ""}
+}
+
+pub fn (c WsClient) read_text_secure(tc $&transport.Conn) string {
+    $skipped := 0
+    while true {
+        m := c.read_message_secure(tc) >>>
+        if m.opcode == OPCODE_TEXT { << m.payload }
+        if m.opcode == OPCODE_CLOSE {
+            >> errors.new("wss connection closed (" + str(m.close_code) + "): " + m.close_reason)
+        }
+        skipped += 1
+        if skipped > MAX_SKIPPED_MESSAGES {
+            close_ws_tls_quiet(tc)
+            >> errors.new("wss: too many non-text messages while reading text")
+        }
+    }
+    << ""
+}
+
+pub fn (c WsClient) close_secure(tc $&transport.Conn) {
+    if !tc.closed {
+        write_secure_deadline(tc, build_frame(OPCODE_CLOSE, build_close_payload(CLOSE_NORMAL, ""), true, true), c.timeout_ns) >>> (_) { << }
+    }
+    close_ws_tls_quiet(tc)
+}

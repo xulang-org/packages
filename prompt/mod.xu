@@ -1,10 +1,13 @@
 @"github.com/xulang-org/packages/prompt"
 
-#encoding/json
 #errors
 #strings
-#tensor
-openai #github.com/xulang-org/packages/openai
+
+pub const MAX_TEMPLATE_DEPTH = 64
+pub const MAX_RENDERED_PROMPT_BYTES = 4194304
+pub const MAX_REGISTRY_JSON_BYTES = 16777216
+pub const MAX_EXTRACT_INPUT_BYTES = 4194304
+pub const MAX_JSON_SCAN_CANDIDATES = 512
 
 pub struct PromptTemplate {
     pub name string
@@ -12,10 +15,6 @@ pub struct PromptTemplate {
     pub system_template string
     pub user_template string
     pub required_vars []string
-}
-
-pub struct PromptRegistry {
-    templates []PromptTemplate
 }
 
 pub struct FewShotExample {
@@ -96,6 +95,7 @@ fn find_matching_endif(src &string, after_open int) int {
             end_hdr := find_tag_from(src, "}}", next_open + 6)
             if end_hdr < 0 { << -1 }
             depth += 1
+            if depth > MAX_TEMPLATE_DEPTH { << -2 }
             pos = end_hdr + 2
         } else {
             depth -= 1
@@ -106,27 +106,56 @@ fn find_matching_endif(src &string, after_open int) int {
     << -1
 }
 
-fn preprocess_conditionals(tpl &string, vars &map[string]string) string {
-    $cur := *tpl + ""
-    for {
-        open_idx := find_tag_from(&cur, "{{#if ", 0)
-        if open_idx < 0 { <- }
-        hdr_end := find_tag_from(&cur, "}}", open_idx + 6)
-        if hdr_end < 0 { <- }
-        close_idx := find_matching_endif(&cur, hdr_end + 2)
-        if close_idx < 0 { <- }
-        var_name := cur[(open_idx + 6):hdr_end]
-        inner_raw := cur[(hdr_end + 2):close_idx]
-        $rep := ""
-        if eval_cond_truthy(vars, var_name) {
-            rep = preprocess_conditionals(&inner_raw, vars)
-        }
-        cur = cur[0:open_idx] + rep + cur[(close_idx + 7):cur.len]
+fn preprocess_conditionals_depth(tpl &string, vars &map[string]string, depth int) string {
+    if depth > MAX_TEMPLATE_DEPTH {
+        >> errors.new("prompt: conditional nesting depth exceeded")
     }
-    << cur
+    $out := ""
+    $pos := 0
+    while pos < tpl.len {
+        open_idx := find_tag_from(tpl, "{{#if ", pos)
+        if open_idx < 0 {
+            tail := (*tpl)[pos:tpl.len]
+            if out.len + tail.len > MAX_RENDERED_PROMPT_BYTES {
+                >> errors.new("prompt: rendered output exceeds max size")
+            }
+            out.push_str(tail)
+            <-
+        }
+        seg_len := open_idx - pos
+        if out.len + seg_len > MAX_RENDERED_PROMPT_BYTES {
+            >> errors.new("prompt: rendered output exceeds max size")
+        }
+        out.push_str((*tpl)[pos:open_idx])
+        hdr_end := find_tag_from(tpl, "}}", open_idx + 6)
+        if hdr_end < 0 {
+            >> errors.new("prompt: unclosed {{#if}} tag header")
+        }
+        close_idx := find_matching_endif(tpl, hdr_end + 2)
+        if close_idx == -2 {
+            >> errors.new("prompt: conditional nesting depth exceeded")
+        }
+        if close_idx < 0 {
+            >> errors.new("prompt: unclosed {{#if}} block")
+        }
+        var_name := (*tpl)[(open_idx + 6):hdr_end]
+        inner_raw := (*tpl)[(hdr_end + 2):close_idx]
+        if eval_cond_truthy(vars, var_name) {
+            rep := preprocess_conditionals_depth(&inner_raw, vars, depth + 1) >>>
+            if out.len + rep.len > MAX_RENDERED_PROMPT_BYTES {
+                >> errors.new("prompt: rendered output exceeds max size")
+            }
+            out.push_str(rep)
+        }
+        pos = close_idx + 7
+    }
+    << out
 }
 
 pub fn render_template(tpl &string, vars &map[string]string, required &[]string) string {
+    if tpl.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: template exceeds max size")
+    }
     missing_sentinel := "__xu_prompt_missing_var_sentinel__"
     for ri in 0:required.len {
         rk := required[ri] + ""
@@ -134,7 +163,7 @@ pub fn render_template(tpl &string, vars &map[string]string, required &[]string)
             >> errors.new("prompt: missing required variable: " + rk)
         }
     }
-    src := preprocess_conditionals(tpl, vars)
+    src := preprocess_conditionals_depth(tpl, vars, 0) >>>
     $out := ""
     $i := 0
     while i < src.len {
@@ -157,24 +186,33 @@ pub fn render_template(tpl &string, vars &map[string]string, required &[]string)
                     k := strings.trim_space(&left_raw)
                     def_val := strings.trim_space(&right_raw)
                     val := vars.get_or(k + "", missing_sentinel + "")
+                    $ins := def_val
                     if val != missing_sentinel && val.len > 0 {
-                        out = out + val
-                    } else {
-                        out = out + def_val
+                        ins = val
                     }
+                    if out.len + ins.len > MAX_RENDERED_PROMPT_BYTES {
+                        >> errors.new("prompt: rendered output exceeds max size")
+                    }
+                    out.push_str(ins)
                     i = close + 2
                     ->
                 }
                 k := strings.trim_space(&raw_k)
                 val := vars.get_or(k + "", missing_sentinel + "")
                 if val != missing_sentinel {
-                    out = out + val
+                    if out.len + val.len > MAX_RENDERED_PROMPT_BYTES {
+                        >> errors.new("prompt: rendered output exceeds max size")
+                    }
+                    out.push_str(val)
                     i = close + 2
                     ->
                 }
             }
         }
-        out.push_str(string_from_byte(src[i] & 255))
+        if out.len + 1 > MAX_RENDERED_PROMPT_BYTES {
+            >> errors.new("prompt: rendered output exceeds max size")
+        }
+        out.push_byte(src[i] & 255)
         i += 1
     }
     << out
@@ -190,6 +228,7 @@ fn push_unique_var(out $&[]string, v string) {
 
 pub fn extract_variables(tpl &string) []string {
     $out := []string{}
+    if tpl.len > MAX_RENDERED_PROMPT_BYTES { << out }
     $i := 0
     while i + 4 < tpl.len {
         if ((*tpl)[i] & 255) == 123 && ((*tpl)[i + 1] & 255) == 123 {
@@ -216,364 +255,4 @@ pub fn extract_variables(tpl &string) []string {
         i += 1
     }
     << out
-}
-
-pub fn new_registry() PromptRegistry {
-    << PromptRegistry{templates: []PromptTemplate{}}
-}
-
-pub fn (r $&PromptRegistry) register(t PromptTemplate) {
-    r.templates.push(~t)
-}
-
-pub fn (r &PromptRegistry) get(name &string, version &string) PromptTemplate {
-    $found := -1
-    for i in 0:r.templates.len {
-        t := &r.templates[i]
-        if t.name == *name {
-            if version.len == 0 || t.version == *version {
-                found = i
-            }
-        }
-    }
-    if found < 0 {
-        >> errors.new("prompt: template not found: " + (*name))
-    }
-    << copy_tpl(&r.templates[found])
-}
-
-pub fn (r &PromptRegistry) render_messages(name &string, version &string,
-                                          vars &map[string]string) []openai.Message {
-    t := r.get(name, version) >>>
-    $msgs := []openai.Message{}
-    if t.system_template.len > 0 {
-        sys_txt := render_template(&t.system_template, vars, &t.required_vars) >>>
-        msgs.push(openai.message("system", sys_txt))
-    }
-    if t.user_template.len > 0 {
-        usr_txt := render_template(&t.user_template, vars, &t.required_vars) >>>
-        msgs.push(openai.message("user", usr_txt))
-    }
-    << msgs
-}
-
-pub fn (r &PromptRegistry) render_prompt(name &string, version &string,
-                                        vars &map[string]string) RenderedPrompt {
-    t := r.get(name, version) >>>
-    $sys_txt := ""
-    if t.system_template.len > 0 {
-        sys_txt = render_template(&t.system_template, vars, &t.required_vars) >>>
-    }
-    $usr_txt := ""
-    if t.user_template.len > 0 {
-        usr_txt = render_template(&t.user_template, vars, &t.required_vars) >>>
-    }
-    << RenderedPrompt{system: sys_txt, user: usr_txt}
-}
-
-pub fn (r &PromptRegistry) list_versions(name &string) []string {
-    $out := []string{}
-    for i in 0:r.templates.len {
-        if r.templates[i].name == *name {
-            out.push(r.templates[i].version + "")
-        }
-    }
-    << out
-}
-
-pub fn (r $&PromptRegistry) remove(name &string, version &string) bool {
-    $kept := []PromptTemplate{}
-    $removed := false
-    for i in 0:r.templates.len {
-        t := &r.templates[i]
-        match_name := t.name == *name
-        match_ver := version.len == 0 || t.version == *version
-        if match_name && match_ver {
-            removed = true
-        } else {
-            kept.push(copy_tpl(t))
-        }
-    }
-    r.templates = ~kept
-    << removed
-}
-
-pub fn (r &PromptRegistry) to_json() string {
-    $out := "["
-    for i in 0:r.templates.len {
-        if i > 0 { out = out + "," }
-        t := &r.templates[i]
-        $reqs := "["
-        for ri in 0:t.required_vars.len {
-            if ri > 0 { reqs = reqs + "," }
-            reqs = reqs + json.quote(&t.required_vars[ri])
-        }
-        reqs = reqs + "]"
-        out = out + "{\"name\":" + json.quote(&t.name) +
-              ",\"version\":" + json.quote(&t.version) +
-              ",\"system_template\":" + json.quote(&t.system_template) +
-              ",\"user_template\":" + json.quote(&t.user_template) +
-              ",\"required_vars\":" + reqs + "}"
-    }
-    << out + "]"
-}
-
-fn prompt_json_str(doc &json.Doc, obj int, key string) string {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << "" }
-    n := doc.get(obj, key) >>> (_) { << "" }
-    if doc.is_string(n) {
-        << doc.as_string(n) >>> (_) { << "" }
-    }
-    << ""
-}
-
-fn prompt_doc_get(doc &json.Doc, obj int, key string) int {
-    << doc.get(obj, key) >>> (_) { << -1 }
-}
-
-fn prompt_doc_at(doc &json.Doc, arr int, idx int) int {
-    << doc.at(arr, idx) >>> (_) { << -1 }
-}
-
-fn prompt_doc_as_str(doc &json.Doc, node int) string {
-    << doc.as_string(node) >>> (_) { << "" }
-}
-
-pub fn registry_from_json(raw &string) PromptRegistry {
-    doc := json.parse(raw)
-    if !doc.ok() || !doc.is_list(doc.root()) {
-        >> errors.new("prompt: invalid registry JSON")
-    }
-    root := doc.root()
-    $reg := new_registry()
-    cnt := doc.count(root)
-    for i in 0:cnt {
-        item := prompt_doc_at(&doc, root, i)
-        if item < 0 || !doc.is_dict(item) { -> }
-        nm := prompt_json_str(&doc, item, "name")
-        ver := prompt_json_str(&doc, item, "version")
-        sys_tpl := prompt_json_str(&doc, item, "system_template")
-        usr_tpl := prompt_json_str(&doc, item, "user_template")
-        $reqs := []string{}
-        if doc.has(item, "required_vars") {
-            rn := prompt_doc_get(&doc, item, "required_vars")
-            if rn >= 0 && doc.is_list(rn) {
-                rc := doc.count(rn)
-                for ri in 0:rc {
-                    el := prompt_doc_at(&doc, rn, ri)
-                    if el >= 0 && doc.is_string(el) {
-                        rv := prompt_doc_as_str(&doc, el)
-                        if rv.len > 0 { reqs.push(rv) }
-                    }
-                }
-            }
-        }
-        reg.register(new_template(nm, ver, sys_tpl, usr_tpl, &reqs))
-    }
-    << reg
-}
-
-pub fn (r &PromptRegistry) list_names() []string {
-    $out := []string{}
-    for i in 0:r.templates.len {
-        nm := r.templates[i].name + ""
-        $dup := false
-        for j in 0:out.len {
-            if out[j] == nm {
-                dup = true
-                <-
-            }
-        }
-        if !dup { out.push(nm) }
-    }
-    << out
-}
-
-fn copy_f32_vec(src &[]f32) []f32 {
-    $out := []f32{}
-    out.reserve(src.len)
-    for i in 0:src.len { out.push(src[i]) }
-    << out
-}
-
-pub fn select_few_shot(examples &[]FewShotExample, query_emb &[]f32, k int) []FewShotExample {
-    $out := []FewShotExample{}
-    if k <= 0 || examples.len == 0 || query_emb.len == 0 { << out }
-    dim := query_emb.len
-    $valid := []int{}
-    $corpus := []f32{}
-    for i in 0:examples.len {
-        if examples[i].embedding.len == dim {
-            valid.push(i)
-            for d in 0:dim { corpus.push(examples[i].embedding[d]) }
-        }
-    }
-    if valid.len == 0 {
-        $lim := k
-        if lim > examples.len { lim = examples.len }
-        for i in 0:lim {
-            e := &examples[i]
-            out.push(FewShotExample{input: e.input + "", output: e.output + "", embedding: copy_f32_vec(&e.embedding)})
-        }
-        << out
-    }
-    $lim := k
-    if lim > valid.len { lim = valid.len }
-    $idx := []int{}
-    $scores := []f32{}
-    for _ in 0:lim {
-        idx.push(0)
-        scores.push(f32(0))
-    }
-    picked := tensor.topk_cosine_f32(query_emb, &corpus, valid.len, dim, lim, $&idx, $&scores)
-    for r in 0:picked {
-        vi := idx[r]
-        if vi >= 0 && vi < valid.len {
-            orig := valid[vi]
-            e := &examples[orig]
-            out.push(FewShotExample{input: e.input + "", output: e.output + "", embedding: copy_f32_vec(&e.embedding)})
-        }
-    }
-    << out
-}
-
-pub fn format_few_shot_messages(system_prompt string, examples &[]FewShotExample,
-                                user_query string) []openai.Message {
-    $msgs := []openai.Message{}
-    if system_prompt.len > 0 {
-        msgs.push(openai.message("system", system_prompt))
-    }
-    for i in 0:examples.len {
-        e := &examples[i]
-        msgs.push(openai.message("user", e.input + ""))
-        msgs.push(openai.message("assistant", e.output + ""))
-    }
-    msgs.push(openai.message("user", user_query))
-    << msgs
-}
-
-pub fn extract_json_block(raw &string) string {
-    trimmed := strings.trim_space(raw)
-    if trimmed.len > 0 {
-        d0 := json.parse(&trimmed)
-        if d0.ok() && (d0.is_dict(d0.root()) || d0.is_list(d0.root())) {
-            << trimmed
-        }
-    }
-    // Scan from first '{' or '[' and locate matching closing brace outside strings
-    for i in 0:raw.len {
-        ch := (*raw)[i] & 255
-        if ch != 123 && ch != 91 { -> }
-        $depth := 0
-        $in_str := false
-        $esc := false
-        $j := i
-        while j < raw.len {
-            c := (*raw)[j] & 255
-            if in_str {
-                if esc { esc = false }
-                else if c == 92 { esc = true }
-                else if c == 34 { in_str = false }
-            } else {
-                if c == 34 { in_str = true }
-                else if c == 123 || c == 91 { depth += 1 }
-                else if c == 125 || c == 93 {
-                    depth -= 1
-                    if depth == 0 {
-                        cand := (*raw)[i:(j + 1)]
-                        dc := json.parse(&cand)
-                        if dc.ok() && (dc.is_dict(dc.root()) || dc.is_list(dc.root())) {
-                            << cand
-                        }
-                        <-
-                    }
-                }
-            }
-            j += 1
-        }
-    }
-    >> errors.new("prompt: no valid JSON object or array found")
-}
-
-pub fn extract_all_json_blocks(raw &string) []string {
-    $out := []string{}
-    $i := 0
-    while i < raw.len {
-        ch := (*raw)[i] & 255
-        if ch != 123 && ch != 91 {
-            i += 1
-            ->
-        }
-        $depth := 0
-        $in_str := false
-        $esc := false
-        $j := i
-        $matched_end := -1
-        while j < raw.len {
-            c := (*raw)[j] & 255
-            if in_str {
-                if esc { esc = false }
-                else if c == 92 { esc = true }
-                else if c == 34 { in_str = false }
-            } else {
-                if c == 34 { in_str = true }
-                else if c == 123 || c == 91 { depth += 1 }
-                else if c == 125 || c == 93 {
-                    depth -= 1
-                    if depth == 0 {
-                        cand := (*raw)[i:(j + 1)]
-                        dc := json.parse(&cand)
-                        if dc.ok() && (dc.is_dict(dc.root()) || dc.is_list(dc.root())) {
-                            out.push(cand)
-                            matched_end = j + 1
-                        }
-                        <-
-                    }
-                }
-            }
-            j += 1
-        }
-        if matched_end > i {
-            i = matched_end
-        } else {
-            i += 1
-        }
-    }
-    << out
-}
-
-pub fn extract_code_block(raw &string, lang string) string {
-    want_lang := strings.to_lower(&strings.trim_space(&lang))
-    $pos := 0
-    while pos < raw.len {
-        open := find_tag_from(raw, "```", pos)
-        if open < 0 { <- }
-        $nl := -1
-        $k := open + 3
-        while k < raw.len {
-            if ((*raw)[k] & 255) == 10 {
-                nl = k
-                <-
-            }
-            k += 1
-        }
-        if nl < 0 { <- }
-        raw_hdr := (*raw)[(open + 3):nl]
-        hdr_trim := strings.trim_space(&raw_hdr)
-        tag := strings.to_lower(&hdr_trim)
-        close := find_tag_from(raw, "```", nl + 1)
-        if close < 0 { <- }
-        if want_lang.len == 0 || tag == want_lang {
-            $body := (*raw)[(nl + 1):close]
-            if body.len > 0 && (body[body.len - 1] & 255) == 10 {
-                body = body[0:(body.len - 1)]
-            }
-            if body.len > 0 && (body[body.len - 1] & 255) == 13 {
-                body = body[0:(body.len - 1)]
-            }
-            << body
-        }
-        pos = close + 3
-    }
-    >> errors.new("prompt: code block not found")
 }

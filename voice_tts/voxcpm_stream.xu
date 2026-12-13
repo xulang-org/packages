@@ -1,0 +1,449 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+#time
+metal #"github.com/xulang-org/packages/metal"
+
+pub struct VoxCpmStream {
+    base_kv MiniCpmKvCache
+    res_kv MiniCpmKvCache
+    cfm_ws CfmWorkspace
+    lm_hidden []f32
+    res_hidden []f32
+    prefix_feat_cond []f32
+    pred_feat_seq []f32
+    pub n_seq int
+    pub step int
+    pub min_len int
+    pub max_len int
+    n_timesteps int
+    cfg_value f64
+    rng int
+    pub done bool
+    pub closed bool
+    pub cfm_ms int
+    pub vae_ms int
+    pub lm_ms int
+}
+
+pub fn (e &VoxCpmEngine) encode_prompt_pcm(pcm &[]f32, sr int, prompt_text string) VoxCpmPromptCache {
+    if e.closed { >> errors.new("voice_tts.voxcpm: engine closed") }
+    if pcm.len <= 0 || prompt_text.len <= 0 { << empty_voxcpm_prompt() }
+    if pcm.len > MAX_AUDIO_SAMPLES || sr <= 0 {
+        >> errors.new("voice_tts.voxcpm: prompt pcm or sample rate out of bounds")
+    }
+    ps := e.patch_size
+    fd := e.feat_dim
+    hop := e.vae.hop_length
+    if ps <= 0 || fd <= 0 || hop <= 0 {
+        >> errors.new("voice_tts.voxcpm: invalid engine patch/feat/hop dimensions")
+    }
+    patch_len := ps * hop
+    if patch_len <= 0 { >> errors.new("voice_tts.voxcpm: invalid patch_len") }
+    res := resample_linear_f32(pcm, sr, e.sample_rate)
+    if res.len <= 0 { << empty_voxcpm_prompt() }
+    rem := res.len % patch_len
+    $padded := []f32{}
+    if rem != 0 {
+        pad_n := patch_len - rem
+        if pad_n + res.len > MAX_AUDIO_SAMPLES {
+            >> errors.new("voice_tts.voxcpm: padded prompt exceeds MAX_AUDIO_SAMPLES")
+        }
+        padded.resize_zero(pad_n + res.len)
+        for i in 0:res.len { padded[pad_n + i] = res[i] }
+    } else {
+        padded = ~res
+    }
+    lat := e.vae.encode(&e.dev, &padded) >>>
+    t_lat := lat.len / fd
+    n_p := t_lat / ps
+    $patches := []f32{}
+    patches.resize_zero(n_p * ps * fd)
+    for p in 0:n_p {
+        for f in 0:ps {
+            t_idx := p * ps + f
+            for d in 0:fd {
+                patches[p * (ps * fd) + f * fd + d] = lat[d * t_lat + t_idx]
+            }
+        }
+    }
+    $pc := VoxCpmPromptCache{prompt_text: prompt_text + "", patches: ~patches, n_patches: n_p, feat_embeds: []f32{}}
+    _ := e.prepare_prompt_cache($&pc) >>>
+    << pc
+}
+
+fn push_f32_slice(dst $&[]f32, src &[]f32, src_off int, n int) {
+    $i := 0
+    while i + 1 < n {
+        dst.push(src[src_off + i])
+        dst.push(src[src_off + i + 1])
+        i += 2
+    }
+    if i < n {
+        dst.push(src[src_off + i])
+    }
+}
+
+pub fn (e &VoxCpmEngine) prepare_prompt_cache(prompt $&VoxCpmPromptCache) int {
+    if e.closed { >> errors.new("voice_tts.voxcpm: engine closed") }
+    if prompt.n_patches <= 0 {
+        prompt.feat_embeds = []f32{}
+        << 0
+    }
+    need := prompt.n_patches * e.hidden
+    if prompt.feat_embeds.len == need { << 0 }
+    p_elems := e.patch_size * e.feat_dim
+    if prompt.patches.len < prompt.n_patches * p_elems {
+        >> errors.new("voice_tts.voxcpm: truncated prompt patch buffer")
+    }
+    $embs := []f32{}
+    embs.reserve(need)
+    for ai in 0:prompt.n_patches {
+        p_slice := prompt.patches[(ai * p_elems):((ai + 1) * p_elems)]
+        fe := e.feat_encoder.encode_patch(&e.dev, &p_slice, e.patch_size) >>>
+        fp := e.enc_to_lm_proj.forward_vals(&e.dev, &fe, 1) >>>
+        push_f32_slice($&embs, &fp, 0, e.hidden)
+    }
+    prompt.feat_embeds = ~embs
+    << 0
+}
+
+fn prefill_and_read_f32(dev &metal.Device, stack &MiniCpmStack, kv $&MiniCpmKvCache,
+                        vals &[]f32, rows int, cols int) []f32 {
+    $in_m := dev.matrix_f32(rows, cols) >>>
+    _ := in_m.write_f32(vals) >>> (err) { qclose_f32($&in_m)
+        >> err }
+    $out_m := stack.prefill_causal(dev, &in_m, kv) >>> (err) { qclose_f32($&in_m)
+        >> err }
+    out_v := mat_to_f32(&out_m) >>> (err) { qclose_f32($&out_m)
+        qclose_f32($&in_m)
+        >> err }
+    qclose_f32($&in_m)
+    qclose_f32($&out_m)
+    << out_v
+}
+
+fn step_and_read_f32(dev &metal.Device, stack &MiniCpmStack, kv $&MiniCpmKvCache,
+                     vals &[]f32, cols int) []f32 {
+    $in_m := dev.matrix_f32(1, cols) >>>
+    _ := in_m.write_f32(vals) >>> (err) { qclose_f32($&in_m)
+        >> err }
+    $out_m := stack.step_causal(dev, &in_m, kv) >>> (err) { qclose_f32($&in_m)
+        >> err }
+    out_v := mat_to_f32(&out_m) >>> (err) { qclose_f32($&out_m)
+        qclose_f32($&in_m)
+        >> err }
+    qclose_f32($&in_m)
+    qclose_f32($&out_m)
+    << out_v
+}
+
+pub fn (e &VoxCpmEngine) begin_synth(target_text string, prompt &VoxCpmPromptCache,
+                                     n_timesteps int, cfg_value f64, seed int) VoxCpmStream {
+    if e.closed { >> errors.new("voice_tts.voxcpm: engine closed") }
+    p_elems := e.patch_size * e.feat_dim
+    has_prompt := prompt.n_patches > 0 && prompt.prompt_text.len > 0
+    if has_prompt && prompt.patches.len < prompt.n_patches * p_elems {
+        >> errors.new("voice_tts.voxcpm: truncated prompt patch buffer")
+    }
+    $full_text := target_text + ""
+    if has_prompt { full_text = prompt.prompt_text + target_text }
+    $text_ids := e.tok.encode(full_text)
+    text_ids.push(e.audio_start_token)
+    text_len := text_ids.len
+    $audio_len := 0
+    if has_prompt { audio_len = prompt.n_patches }
+    total_t := text_len + audio_len
+    if total_t <= 0 || total_t + 2 > e.kv_max_seq {
+        >> errors.new("voice_tts.voxcpm: prompt + text exceeds kv_max_seq")
+    }
+
+    $comb := []f32{}
+    comb.reserve(total_t * e.hidden)
+    for ti in 0:text_len {
+        emb := e.model_st.read_row_f32("base_lm.embed_tokens.weight", text_ids[ti], e.hidden) >>>
+        push_f32_slice($&comb, &emb, 0, e.hidden)
+    }
+
+    $feat_embeds := []f32{}
+    feat_embeds.reserve(audio_len * e.hidden)
+    $prefix_cond := []f32{}
+    $pred_seq := []f32{}
+    $n_seq := 0
+    if audio_len > 0 {
+        if prompt.feat_embeds.len == audio_len * e.hidden {
+            push_f32_slice($&feat_embeds, &prompt.feat_embeds, 0, audio_len * e.hidden)
+            push_f32_slice($&comb, &prompt.feat_embeds, 0, audio_len * e.hidden)
+        } else {
+            for ai in 0:audio_len {
+                p_slice := prompt.patches[(ai * p_elems):((ai + 1) * p_elems)]
+                fe := e.feat_encoder.encode_patch(&e.dev, &p_slice, e.patch_size) >>>
+                fp := e.enc_to_lm_proj.forward_vals(&e.dev, &fe, 1) >>>
+                push_f32_slice($&feat_embeds, &fp, 0, e.hidden)
+                push_f32_slice($&comb, &fp, 0, e.hidden)
+            }
+        }
+        last_off := (audio_len - 1) * p_elems
+        prefix_cond.reserve(p_elems)
+        push_f32_slice($&prefix_cond, &prompt.patches, last_off, p_elems)
+        $ctx_n := 2
+        if audio_len < ctx_n { ctx_n = audio_len }
+        for ci in (audio_len - ctx_n):audio_len {
+            off := ci * p_elems
+            push_f32_slice($&pred_seq, &prompt.patches, off, p_elems)
+            n_seq += 1
+        }
+    } else {
+        prefix_cond.resize_zero(p_elems)
+    }
+
+    $base_kv := e.base_lm.alloc_kv_cache(&e.dev, e.kv_max_seq) >>>
+    $res_kv := e.residual_lm.alloc_kv_cache(&e.dev, e.kv_max_seq) >>> (err) {
+        close_minicpm_kv($&base_kv)
+        >> err
+    }
+    $enc_vals := prefill_and_read_f32(&e.dev, &e.base_lm, $&base_kv, &comb, total_t, e.hidden) >>> (err) {
+        close_minicpm_kv($&res_kv)
+        close_minicpm_kv($&base_kv)
+        >> err
+    }
+
+    $res_in := []f32{}
+    res_in.resize_zero(total_t * e.hidden)
+    for i in 0:(text_len * e.hidden) { res_in[i] = enc_vals[i] }
+    if audio_len > 0 {
+        a_in := enc_vals[(text_len * e.hidden):(total_t * e.hidden)]
+        fsq_a := e.fsq.forward_rows(&e.dev, &a_in, audio_len) >>> (err) {
+            close_minicpm_kv($&res_kv)
+            close_minicpm_kv($&base_kv)
+            >> err
+        }
+        for ai in 0:audio_len {
+            for d in 0:e.hidden {
+                gv := fsq_a[ai * e.hidden + d]
+                enc_vals[(text_len + ai) * e.hidden + d] = gv
+                res_in[(text_len + ai) * e.hidden + d] = f32(f64(gv) + f64(feat_embeds[ai * e.hidden + d]))
+            }
+        }
+    }
+
+    res_vals := prefill_and_read_f32(&e.dev, &e.residual_lm, $&res_kv, &res_in, total_t, e.hidden) >>> (err) {
+        close_minicpm_kv($&res_kv)
+        close_minicpm_kv($&base_kv)
+        >> err
+    }
+
+    last_row_off := (total_t - 1) * e.hidden
+    lm_h := enc_vals[last_row_off:(last_row_off + e.hidden)]
+    res_h := res_vals[last_row_off:(last_row_off + e.hidden)]
+
+    tgt_toks := e.tok.encode(target_text)
+    $max_l := tgt_toks.len * 6 + 10
+    if max_l < 12 { max_l = 12 }
+    if max_l > 400 { max_l = 400 }
+    if total_t + max_l > e.kv_max_seq { max_l = e.kv_max_seq - total_t }
+    $cfg := cfg_value
+    if !is_finite_f64(cfg) || cfg <= 0.0 { cfg = e.default_cfg }
+    $steps := n_timesteps
+    if steps <= 0 { steps = 10 }
+    if steps > 256 { steps = 256 }
+    $cfm_ws := e.feat_decoder.alloc_cfm_workspace(&e.dev, e.patch_size, steps) >>> (err) {
+        close_minicpm_kv($&res_kv)
+        close_minicpm_kv($&base_kv)
+        >> err
+    }
+    $rng := seed
+    if rng == 0 { rng = 20261208 }
+
+    << VoxCpmStream{
+        base_kv: base_kv, res_kv: res_kv, cfm_ws: cfm_ws, lm_hidden: ~lm_h, res_hidden: ~res_h,
+        prefix_feat_cond: ~prefix_cond, pred_feat_seq: ~pred_seq, n_seq: n_seq,
+        step: 0, min_len: 2, max_len: max_l, n_timesteps: steps, cfg_value: cfg,
+        rng: rng, done: false, closed: false, cfm_ms: 0, vae_ms: 0, lm_ms: 0
+    }
+}
+
+fn voxcpm_step_core(s $&VoxCpmStream, e $&VoxCpmEngine, decode_vae bool, lat_out $&[]f32) []f32 {
+    t_c0 := time.now() / 1000000
+    d1 := e.lm_to_dit_proj.forward_vals(&e.dev, &s.lm_hidden, 1) >>>
+    d2 := e.res_to_dit_proj.forward_vals(&e.dev, &s.res_hidden, 1) >>>
+    $dit_h := []f32{}
+    dit_h.resize_zero(e.hidden)
+    for j in 0:e.hidden { dit_h[j] = f32(f64(d1[j]) + f64(d2[j])) }
+
+    pred_feat := cfm_sample_ws(&e.dev, &e.feat_decoder, $&s.cfm_ws, &dit_h, &s.prefix_feat_cond,
+                               e.patch_size, s.cfg_value, 1.0, $&s.rng) >>>
+    s.cfm_ms += (time.now() / 1000000) - t_c0
+    p_elems := e.patch_size * e.feat_dim
+    if p_elems <= 0 { >> errors.new("voice_tts.voxcpm: invalid patch_size or feat_dim") }
+    if s.pred_feat_seq.len >= 2 * p_elems {
+        tail_off := s.pred_feat_seq.len - p_elems
+        $window := []f32{}
+        window.reserve(2 * p_elems)
+        for j in 0:p_elems { window.push(s.pred_feat_seq[tail_off + j]) }
+        for j in 0:p_elems { window.push(pred_feat[j]) }
+        s.pred_feat_seq = ~window
+    } else {
+        for j in 0:p_elems { s.pred_feat_seq.push(pred_feat[j]) }
+    }
+    s.n_seq += 1
+    for j in 0:p_elems { s.prefix_feat_cond[j] = pred_feat[j] }
+
+    $chunk := []f32{}
+    if decode_vae {
+        t_v0 := time.now() / 1000000
+        buf_patches := s.pred_feat_seq.len / p_elems
+        $ctx_k := 2
+        if buf_patches < ctx_k { ctx_k = buf_patches }
+        t_lat := ctx_k * e.patch_size
+        $lat_64 := []f32{}
+        lat_64.resize_zero(e.feat_dim * t_lat)
+        start_p := buf_patches - ctx_k
+        for k in 0:ctx_k {
+            p_off := (start_p + k) * p_elems
+            for f in 0:e.patch_size {
+                t_idx := k * e.patch_size + f
+                for d in 0:e.feat_dim {
+                    lat_64[d * t_lat + t_idx] = s.pred_feat_seq[p_off + f * e.feat_dim + d]
+                }
+            }
+        }
+        wav_full := e.vae.decode(&e.dev, &lat_64, t_lat) >>>
+        patch_samples := e.patch_size * e.vae.hop_length
+        wav_off := wav_full.len - patch_samples
+        chunk = wav_full[wav_off:wav_full.len]
+        s.vae_ms += (time.now() / 1000000) - t_v0
+    }
+
+    t_l0 := time.now() / 1000000
+    if s.step > s.min_len {
+        $sp1 := e.stop_proj.forward_vals(&e.dev, &s.lm_hidden, 1) >>>
+        for j in 0:e.hidden {
+            v := f64(sp1[j])
+            sp1[j] = f32(v / (1.0 + math.exp(-v)))
+        }
+        logits := e.stop_head.forward_vals(&e.dev, &sp1, 1) >>>
+        if logits[1] > logits[0] {
+            s.lm_ms += (time.now() / 1000000) - t_l0
+            s.done = true
+            if !decode_vae {
+                lat_out.reserve(pred_feat.len)
+                push_f32_slice(lat_out, &pred_feat, 0, pred_feat.len)
+            }
+            << chunk
+        }
+    }
+
+    fe := e.feat_encoder.encode_patch(&e.dev, &pred_feat, e.patch_size) >>>
+    curr_emb := e.enc_to_lm_proj.forward_vals(&e.dev, &fe, 1) >>>
+    lm_raw := step_and_read_f32(&e.dev, &e.base_lm, $&s.base_kv, &curr_emb, e.hidden) >>>
+    s.lm_hidden = e.fsq.forward_rows(&e.dev, &lm_raw, 1) >>>
+
+    $res_in := []f32{}
+    res_in.resize_zero(e.hidden)
+    for j in 0:e.hidden { res_in[j] = f32(f64(s.lm_hidden[j]) + f64(curr_emb[j])) }
+    s.res_hidden = step_and_read_f32(&e.dev, &e.residual_lm, $&s.res_kv, &res_in, e.hidden) >>>
+    s.lm_ms += (time.now() / 1000000) - t_l0
+
+    s.step += 1
+    if s.step >= s.max_len { s.done = true }
+    if !decode_vae {
+        lat_out.reserve(pred_feat.len)
+        push_f32_slice(lat_out, &pred_feat, 0, pred_feat.len)
+    }
+    << chunk
+}
+
+pub fn (e &VoxCpmEngine) decode_latent_batch(prev_patch &[]f32, patches &[]f32, n_patches int) []f32 {
+    if e.closed { >> errors.new("voice_tts.voxcpm: engine closed") }
+    p_elems := e.patch_size * e.feat_dim
+    if p_elems <= 0 || n_patches <= 0 || patches.len != n_patches * p_elems {
+        >> errors.new("voice_tts.voxcpm: invalid latent batch shape")
+    }
+    has_prev := prev_patch.len == p_elems
+    $total_p := n_patches
+    if has_prev { total_p += 1 }
+    t_lat := total_p * e.patch_size
+    $lat_64 := []f32{}
+    lat_64.resize_zero(e.feat_dim * t_lat)
+    for k in 0:total_p {
+        for f in 0:e.patch_size {
+            t_idx := k * e.patch_size + f
+            for d in 0:e.feat_dim {
+                $val := f32(0.0)
+                if has_prev && k == 0 {
+                    val = prev_patch[f * e.feat_dim + d]
+                } else {
+                    $pk := k
+                    if has_prev { pk = k - 1 }
+                    val = patches[pk * p_elems + f * e.feat_dim + d]
+                }
+                lat_64[d * t_lat + t_idx] = val
+            }
+        }
+    }
+    wav_full := e.vae.decode(&e.dev, &lat_64, t_lat) >>>
+    patch_samples := e.patch_size * e.vae.hop_length
+    need_out := n_patches * patch_samples
+    if wav_full.len < need_out {
+        >> errors.new("voice_tts.voxcpm: decoded batch length shorter than expected")
+    }
+    wav_off := wav_full.len - need_out
+    << wav_full[wav_off:wav_full.len]
+}
+
+pub fn (s $&VoxCpmStream) next_chunk(e $&VoxCpmEngine) []f32 {
+    if e.closed {
+        s.close()
+        >> errors.new("voice_tts.voxcpm: engine closed")
+    }
+    if s.closed || s.done { << []f32{} }
+    if s.step >= s.max_len || s.step >= MAX_SYNTH_STEPS {
+        s.done = true
+        << []f32{}
+    }
+    $dummy := []f32{}
+    out := voxcpm_step_core(s, e, true, $&dummy) >>> (err) {
+        s.close()
+        >> err
+    }
+    << out
+}
+
+pub fn (s $&VoxCpmStream) next_latent(e $&VoxCpmEngine) []f32 {
+    if e.closed {
+        s.close()
+        >> errors.new("voice_tts.voxcpm: engine closed")
+    }
+    if s.closed || s.done { << []f32{} }
+    if s.step >= s.max_len || s.step >= MAX_SYNTH_STEPS {
+        s.done = true
+        << []f32{}
+    }
+    $lat := []f32{}
+    _ := voxcpm_step_core(s, e, false, $&lat) >>> (err) {
+        s.close()
+        >> err
+    }
+    << lat
+}
+
+pub fn (s &VoxCpmStream) is_closed() bool { << s.closed }
+
+pub fn (s $&VoxCpmStream) close() {
+    if s.closed { << }
+    s.closed = true
+    s.done = true
+    close_minicpm_kv($&s.base_kv)
+    close_minicpm_kv($&s.res_kv)
+    close_cfm_workspace($&s.cfm_ws)
+    s.lm_hidden = []f32{}
+    s.res_hidden = []f32{}
+    s.prefix_feat_cond = []f32{}
+    s.pred_feat_seq = []f32{}
+}
+
+fn (s $&VoxCpmStream) drop() {
+    s.close()
+}

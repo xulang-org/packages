@@ -1,14 +1,15 @@
 @"github.com/xulang-org/packages/nacos"
 
-#net
 #net/pool
 #errors
-#strings
+#time
+transport #github.com/xulang-org/packages/transport
 
 pub struct Pool {
     pub client Client
     pub state chan pool.State
     pub max_idle int
+    plain_meta chan transport.HttpPlainMeta
 }
 
 pub fn new_pool(endpoint string, namespace string, max_idle int) Pool {
@@ -16,21 +17,100 @@ pub fn new_pool(endpoint string, namespace string, max_idle int) Pool {
 }
 
 pub fn new_pool_token(endpoint string, namespace string, access_token string, max_idle int) Pool {
-    cli := new_client_token(endpoint, namespace, access_token)
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    $cli := new_client_token(endpoint, namespace, access_token)
+    cli.tls_pool = transport.new_pool_cache(cap_val)
     ch := pool.new_state()
+    pm := transport.new_http_plain_meta()
     << Pool{
         client: cli,
         state: ch,
-        max_idle: cap_val
+        max_idle: cap_val,
+        plain_meta: pm
     }
 }
 
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.client.tls_root_ca_pem = root_ca_pem + ""
+    p.client.tls_cert_pem = cert_pem + ""
+    p.client.tls_key_pem = key_pem + ""
+    p.client.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.client.idle_connections()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.client.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.client.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.client.secure { << p.client.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.client.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.client.secure, "nacos", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.client.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("nacos: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("nacos: pool is closed")
+    }
+    ep := transport.Endpoint{scheme: "https", host: p.client.host + "", port: p.client.port, path: "", secure: true}
+    cfg := p.client.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := p.client.tls_cache_key()
+    << p.client.tls_pool.seed_conn(&ck, ep, cfg, p.timeout_ns(), mc) >>>
+}
+
+pub fn (p &Pool) get() Client {
+    << client_copy(p)
+}
+
 fn client_copy(p &Pool) Client {
-    << Client{host: strings.clone(&p.client.host), port: p.client.port, secure: p.client.secure, namespace_id: strings.clone(&p.client.namespace_id), access_token: strings.clone(&p.client.access_token)}
+    $c := p.client.clone_client()
+    c.timeout_ns = transport.sp_timeout_ns(p.plain_meta)
+    c.max_retries = transport.sp_max_retries(p.plain_meta)
+    << c
+}
+
+fn secure_client(p &Pool) Client {
+    if p.is_closed() { >> errors.new("nacos: pool is closed") }
+    << client_copy(p)
 }
 
 pub fn open_pool(endpoint string, namespace string, max_idle int) Pool {
@@ -41,279 +121,129 @@ pub fn open_pool_token(endpoint string, namespace string, access_token string, m
     << new_pool_token(endpoint, namespace, access_token, max_idle)
 }
 
-// Shares sockets and close state; clones configuration strings.
 pub fn (p &Pool) dup() Pool {
-    << Pool{client: client_copy(p), state: p.state, max_idle: p.max_idle}
-}
-
-fn sp_close_fd(fd int) {
-    if fd >= 0 { net.conn_close(fd) >>> (_) { << } }
-}
-
-fn sp_idle_has(idle &[]int, fd int) bool {
-    for i in 0:idle.len {
-        if idle[i] == fd { << true }
-    }
-    << false
-}
-
-fn sp_take(state chan pool.State) int {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        << -2
-    }
-    if st.idle.len == 0 {
-        state <- st
-        << -1
-    }
-    fd := st.idle[st.idle.len - 1]
-    $kept := []int{}
-    for i in 0:(st.idle.len - 1) {
-        kept.push(st.idle[i])
-    }
-    st.idle = kept
-    st.borrowed[fd] = true
-    state <- st
-    << fd
-}
-
-fn sp_adopt(state chan pool.State, fd int) bool {
-    if fd < 0 { << false }
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        sp_close_fd(fd)
-        << false
-    }
-    st.borrowed[fd] = true
-    state <- st
-    << true
-}
-
-fn sp_release(state chan pool.State, max_idle int, fd int, reusable bool) {
-    if fd < 0 { << }
-    $st := <-state
-    found := st.borrowed.get_or(fd, false)
-    $to_close := -1
-    if found {
-        b := $&st.borrowed
-        b.delete(fd)
-        if st.closed == 0 && reusable && st.idle.len < max_idle {
-            st.idle.push(fd)
-        } else {
-            to_close = fd
-        }
-    } else if !sp_idle_has(&st.idle, fd) {
-        to_close = fd
-    }
-    state <- st
-    if to_close >= 0 {
-        sp_close_fd(to_close)
-    }
-}
-
-fn sp_close(state chan pool.State) {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        <<
-    }
-    st.closed = 1
-    $idle_to_close := []int{}
-    for i in 0:st.idle.len {
-        idle_to_close.push(st.idle[i])
-    }
-    st.idle = []int{}
-    state <- st
-    for i in 0:idle_to_close.len {
-        sp_close_fd(idle_to_close[i])
-    }
+    << Pool{client: client_copy(p), state: p.state, max_idle: p.max_idle, plain_meta: p.plain_meta}
 }
 
 pub fn (p &Pool) get_conn() int {
-    if p.client.secure { << -1 }
-    cached := sp_take(p.state)
-    if cached == -2 { << -1 }
-    if cached >= 0 { << cached }
-    addr := p.client.host + ":" + str(p.client.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) { << -1 }
-    if !sp_adopt(p.state, fd) { << -1 }
-    << fd
+    $reused := false
+    << p.get_conn_ex($&reused)
 }
 
 pub fn (p &Pool) put_conn(fd int) {
     if p.client.secure { << }
-    sp_release(p.state, p.max_idle, fd, true)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
 }
 
 pub fn (p &Pool) discard_conn(fd int) {
     if p.client.secure { << }
-    sp_release(p.state, p.max_idle, fd, false)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
 }
 
 pub fn (p &Pool) register_instance(service string, ip string, port int, group string) bool {
+    if port < 1 || port > 65535 { << false }
+    _ := validate_nacos_ident(&service, "service") >>> (_) { << false }
+    _ := validate_nacos_ident(&ip, "ip") >>> (_) { << false }
     if p.client.secure {
+        if p.is_closed() { << false }
         c := client_copy(p)
-        result := c.register_instance(service, ip, port, group) >>> (err) { << false }
+        << c.register_instance(service, ip, port, group)
+    }
+    $stale_redials := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        c := client_copy(p)
+        result := c.register_instance_at(fd, service + "", ip + "", port, group + "", $&reusable)
+        if reusable {
+            p.put_conn(fd)
+            << result
+        }
+        p.discard_conn(fd)
+        if !result && reused && stale_redials < 2 {
+            stale_redials += 1
+            ->
+        }
         << result
     }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    result := p.client.register_instance_at(fd, service, ip, port, group, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << false
 }
 
 pub fn (p &Pool) get_instances(service string, group string) string {
+    _ := validate_nacos_ident(&service, "service") >>>
     if p.client.secure {
-        c := client_copy(p)
+        c := secure_client(p) >>>
         << c.get_instances(service, group) >>>
     }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("nacos: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.get_instances_at(fd, service, group, $&reusable) >>> (err) {
+    max_r := p.max_retries()
+    $attempt := 0
+    $stale_redials := 0
+    $last_err := ""
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 {
+            if last_err.len > 0 && !p.is_closed() { >> errors.new(last_err) }
+            >> errors.new("nacos: pool closed or dial failed")
+        }
+        $reusable := false
+        $err_msg := ""
+        res := nacos_try_get_inst_fd(p, fd, &service, &group, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
         p.discard_conn(fd)
-        >> err
+        last_err = err_msg + ""
+        if reused && stale_redials < 2 && transport.sp_is_stale_conn_err(&err_msg) {
+            stale_redials += 1
+            ->
+        }
+        if transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
     }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << ""
 }
 
 pub fn (p &Pool) deregister_instance(service string, ip string, port int, group string) bool {
+    if port < 1 || port > 65535 { << false }
+    _ := validate_nacos_ident(&service, "service") >>> (_) { << false }
+    _ := validate_nacos_ident(&ip, "ip") >>> (_) { << false }
     if p.client.secure {
+        if p.is_closed() { << false }
         c := client_copy(p)
-        result := c.deregister_instance(service, ip, port, group) >>> (err) { << false }
-        << result
+        << c.deregister_instance(service, ip, port, group)
     }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    result := p.client.deregister_instance_at(fd, service, ip, port, group, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) publish_config(data_id string, group string, content string) bool {
-    if p.client.secure {
+    $stale_redials := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
         c := client_copy(p)
-        result := c.publish_config(data_id, group, content) >>> (err) { << false }
-        << result
-    }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    result := p.client.publish_config_at(fd, data_id, group, content, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) get_config(data_id string, group string) string {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.get_config(data_id, group) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("nacos: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.get_config_at(fd, data_id, group, $&reusable) >>> (err) {
+        result := c.deregister_instance_at(fd, service + "", ip + "", port, group + "", $&reusable)
+        if reusable {
+            p.put_conn(fd)
+            << result
+        }
         p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) remove_config(data_id string, group string) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        result := c.remove_config(data_id, group) >>> (err) { << false }
+        if !result && reused && stale_redials < 2 {
+            stale_redials += 1
+            ->
+        }
         << result
     }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    result := p.client.remove_config_at(fd, data_id, group, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << false
 }
 
 pub fn (p &Pool) close() {
-    sp_close(p.state)
-}
-
-pub fn (p &Pool) publish_config_typed(data_id string, group string, content string, config_type string) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.publish_config_typed(data_id, group, content, config_type)
-    }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    res := p.client.publish_config_typed_at(fd, data_id, group, content, config_type, $&reusable)
-    if reusable && res { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << res
-}
-
-pub fn (p &Pool) listen_config(data_id string, group string, content_md5 string, timeout_ms int) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.listen_config(data_id, group, content_md5, timeout_ms) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("nacos: pool closed or dial failed") }
-    $reusable := false
-    res := p.client.listen_config_at(fd, data_id, group, content_md5, timeout_ms, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << res
-}
-
-pub fn (p &Pool) send_beat(service string, ip string, port int, group string, weight string) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.send_beat(service, ip, port, group, weight)
-    }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    res := p.client.send_beat_at(fd, service, ip, port, group, weight, $&reusable)
-    if reusable && res { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << res
-}
-
-pub fn (p &Pool) list_instances(service string, group string, healthy_only bool) []Instance {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.list_instances(service, group, healthy_only) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("nacos: pool closed or dial failed") }
-    $reusable := false
-    res := p.client.list_instances_at(fd, service, group, healthy_only, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << res
-}
-
-pub fn (p &Pool) select_healthy_instance(service string, group string) Instance {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.select_healthy_instance(service, group) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("nacos: pool closed or dial failed") }
-    $reusable := false
-    res := p.client.select_healthy_instance_at(fd, service, group, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << res
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.client.close()
 }

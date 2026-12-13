@@ -4,6 +4,7 @@
 #encoding/json
 #errors
 #strings
+transport #github.com/xulang-org/packages/transport
 
 pub struct KeyValue {
     pub key string
@@ -21,8 +22,8 @@ pub struct RangeResult {
     pub revision int
 }
 
-fn etcd_json_int(d &json.Doc, obj int, key string) int {
-    n := d.get(obj, key)
+fn etcd_json_int(d &json.ArenaDoc, obj int, key string) int {
+    n := d.get(obj, &key)
     if n < 0 { << 0 }
     if d.is_number(n) { << d.as_int(n) >>> (_) { << 0 } }
     if d.is_string(n) {
@@ -32,12 +33,14 @@ fn etcd_json_int(d &json.Doc, obj int, key string) int {
     << 0
 }
 
-fn etcd_json_b64(d &json.Doc, obj int, key string) string {
-    n := d.get(obj, key)
+fn etcd_json_b64_checked(d &json.ArenaDoc, obj int, key string) string {
+    n := d.get(obj, &key)
     if n < 0 || !d.is_string(n) { << "" }
     raw_b64 := d.as_string(n) >>> (_) { << "" }
     if raw_b64.len == 0 { << "" }
-    << base64.decode_string(raw_b64) >>> (_) { << "" }
+    << base64.decode_string(raw_b64) >>> (err) {
+        >> errors.new("etcd: base64 decode failed: " + err.msg())
+    }
 }
 
 pub fn prefix_range_end(prefix string) string {
@@ -62,6 +65,7 @@ pub fn (c $&Client) put(key string, value string) int {
 }
 
 fn (c $&Client) put_at(fd int, key string, value string, reusable $&bool) int {
+    if key.len == 0 { >> errors.new("etcd: empty key") }
     k_b64 := base64.encode_to_string(key)
     v_b64 := base64.encode_to_string(value)
     body := "{\"key\":\"" + k_b64 + "\",\"value\":\"" + v_b64 + "\"}"
@@ -78,6 +82,7 @@ pub fn (c $&Client) put_with_lease(key string, value string, lease_id int) int {
 }
 
 fn (c $&Client) put_with_lease_at(fd int, key string, value string, lease_id int, reusable $&bool) int {
+    if key.len == 0 { >> errors.new("etcd: empty key") }
     k_b64 := base64.encode_to_string(key)
     v_b64 := base64.encode_to_string(value)
     body := "{\"key\":\"" + k_b64 + "\",\"value\":\"" + v_b64 + "\",\"lease\":\"" + str(lease_id) + "\"}"
@@ -89,9 +94,11 @@ fn (c $&Client) put_with_lease_at(fd int, key string, value string, lease_id int
 }
 
 fn contains_kvs(body string) bool {
-    d := json.parse(&body)
+    d := json.parse_arena(&body)
     if d.ok() && d.is_dict(d.root()) {
-        << d.get(d.root(), "kvs") >= 0
+        k_kvs := "kvs"
+        kn := d.get(d.root(), &k_kvs)
+        << kn >= 0 && d.is_list(kn) && d.count(kn) > 0
     }
     << false
 }
@@ -102,29 +109,25 @@ pub fn (c $&Client) get(key string) string {
 }
 
 fn (c $&Client) get_at(fd int, key string, reusable $&bool) string {
+    if key.len == 0 { >> errors.new("etcd: empty key") }
     k_b64 := base64.encode_to_string(key)
     body := "{\"key\":\"" + k_b64 + "\"}"
     resp := c.request_at(fd, "/v3/kv/range", body, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("etcd: get failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    d := json.parse(&resp.body)
+    d := json.parse_arena(&resp.body)
     if !d.ok() || !d.is_dict(d.root()) {
         >> errors.new("etcd: invalid range JSON")
     }
-    kn := d.get(d.root(), "kvs")
+    k_kvs := "kvs"
+    kn := d.get(d.root(), &k_kvs)
     if kn < 0 || !d.is_list(kn) || d.count(kn) == 0 {
         >> errors.new("etcd: key not found")
     }
     item := d.at(kn, 0)
-    vn := d.get(item, "value")
-    if vn < 0 || !d.is_string(vn) { << "" }
-    v_b64 := d.as_string(vn) >>> (_) { << "" }
-    if v_b64.len == 0 { << "" }
-    raw := base64.decode_string(v_b64) >>> (err) {
-        >> errors.new("etcd: base64 decode failed: " + err.msg())
-    }
-    << raw
+    if !d.is_dict(item) { >> errors.new("etcd: invalid range KV entry JSON") }
+    << etcd_json_b64_checked(&d, item, "value") >>>
 }
 
 pub fn (c $&Client) get_range(key string, range_end string, limit int) RangeResult {
@@ -141,19 +144,24 @@ fn (c $&Client) get_range_at(fd int, key string, range_end string, limit int, re
     if resp.status_code != 200 {
         >> errors.new("etcd: get_range failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    d := json.parse(&resp.body)
+    d := json.parse_arena(&resp.body)
     if !d.ok() || !d.is_dict(d.root()) {
         >> errors.new("etcd: invalid get_range JSON")
     }
+    k_kvs := "kvs"
+    k_more := "more"
+    k_hdr := "header"
     $kvs := []KeyValue{}
-    kn := d.get(d.root(), "kvs")
+    kn := d.get(d.root(), &k_kvs)
     if kn >= 0 && d.is_list(kn) {
         for i in 0:d.count(kn) {
             item := d.at(kn, i)
             if d.is_dict(item) {
+                dec_k := etcd_json_b64_checked(&d, item, "key") >>>
+                dec_v := etcd_json_b64_checked(&d, item, "value") >>>
                 kvs.push(KeyValue{
-                    key: etcd_json_b64(&d, item, "key"),
-                    value: etcd_json_b64(&d, item, "value"),
+                    key: dec_k,
+                    value: dec_v,
                     create_revision: etcd_json_int(&d, item, "create_revision"),
                     mod_revision: etcd_json_int(&d, item, "mod_revision"),
                     version: etcd_json_int(&d, item, "version"),
@@ -164,10 +172,10 @@ fn (c $&Client) get_range_at(fd int, key string, range_end string, limit int, re
     }
     cnt := etcd_json_int(&d, d.root(), "count")
     $more := false
-    mn := d.get(d.root(), "more")
+    mn := d.get(d.root(), &k_more)
     if mn >= 0 && d.is_bool(mn) { more = d.as_bool(mn) >>> (_) { << RangeResult{kvs: kvs, count: cnt, more: false, revision: 0} } }
     $rev := 0
-    hn := d.get(d.root(), "header")
+    hn := d.get(d.root(), &k_hdr)
     if hn >= 0 && d.is_dict(hn) { rev = etcd_json_int(&d, hn, "revision") }
     << RangeResult{kvs: kvs, count: cnt, more: more, revision: rev}
 }
@@ -196,23 +204,27 @@ fn (c $&Client) delete_prefix_at(fd int, prefix string, reusable $&bool) int {
     if resp.status_code != 200 {
         >> errors.new("etcd: delete_prefix failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    d := json.parse(&resp.body)
-    if d.ok() && d.is_dict(d.root()) {
-        << etcd_json_int(&d, d.root(), "deleted")
+    d := json.parse_arena(&resp.body)
+    if !d.ok() || !d.is_dict(d.root()) {
+        >> errors.new("etcd: invalid delete_prefix JSON")
     }
-    << 0
+    << etcd_json_int(&d, d.root(), "deleted")
 }
 
 fn parse_txn_succeeded(raw &string) bool {
-    d := json.parse(raw)
+    d := json.parse_arena(raw)
     if !d.ok() || !d.is_dict(d.root()) { >> errors.new("etcd: invalid txn JSON") }
-    sn := d.get(d.root(), "succeeded")
+    k_succ := "succeeded"
+    sn := d.get(d.root(), &k_succ)
     if sn >= 0 && d.is_bool(sn) { << d.as_bool(sn) >>> (_) { << false } }
     << false
 }
 
 pub fn (c $&Client) txn_raw(txn_body_json string) string {
-    resp := c.request("/v3/kv/txn", txn_body_json) >>>
+    trimmed := strings.trim_space(&txn_body_json)
+    if trimmed.len == 0 { >> errors.new("etcd: empty txn_body_json") }
+    valid_txn := transport.validate_json_object_or_default(&trimmed, "{}", "etcd txn_body_json") >>>
+    resp := c.request("/v3/kv/txn", valid_txn) >>>
     if resp.status_code != 200 {
         >> errors.new("etcd: txn failed (" + str(resp.status_code) + "): " + resp.body)
     }
@@ -233,7 +245,7 @@ fn (c $&Client) compare_and_swap_at(fd int, key string, expected_value string, n
     if resp.status_code != 200 {
         >> errors.new("etcd: compare_and_swap failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    << parse_txn_succeeded(&resp.body)
+    << parse_txn_succeeded(&resp.body) >>>
 }
 
 pub fn (c $&Client) put_if_absent(key string, value string, lease_id int) bool {
@@ -252,7 +264,7 @@ fn (c $&Client) put_if_absent_at(fd int, key string, value string, lease_id int,
     if resp.status_code != 200 {
         >> errors.new("etcd: put_if_absent failed (" + str(resp.status_code) + "): " + resp.body)
     }
-    << parse_txn_succeeded(&resp.body)
+    << parse_txn_succeeded(&resp.body) >>>
 }
 
 pub fn (c $&Client) exists(key string) bool {
@@ -278,6 +290,7 @@ pub fn (c $&Client) delete(key string) int {
 }
 
 fn (c $&Client) delete_at(fd int, key string, reusable $&bool) int {
+    if key.len == 0 { >> errors.new("etcd: empty key") }
     k_b64 := base64.encode_to_string(key)
     body := "{\"key\":\"" + k_b64 + "\"}"
     resp := c.request_at(fd, "/v3/kv/deleterange", body, reusable) >>>

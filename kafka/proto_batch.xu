@@ -1,0 +1,429 @@
+@"github.com/xulang-org/packages/kafka"
+
+#errors
+#strings
+
+pub struct RecordHeader {
+    pub key string
+    pub value string
+}
+
+pub struct ProduceRecord {
+    pub key string
+    pub value string
+    pub headers []RecordHeader
+}
+
+pub struct FetchRecord {
+    pub offset int
+    pub timestamp int
+    pub key string
+    pub value string
+    pub headers []RecordHeader
+}
+
+pub struct BrokerInfo {
+    pub node_id int
+    pub host string
+    pub port int
+}
+
+pub struct PartitionMetadata {
+    pub partition_id int
+    pub leader int
+    pub error_code int
+}
+
+pub struct TopicMetadata {
+    pub name string
+    pub error_code int
+    pub partitions []PartitionMetadata
+}
+
+pub struct ClusterMetadata {
+    pub brokers []BrokerInfo
+    pub topics []TopicMetadata
+}
+
+pub struct CoordinatorInfo {
+    pub node_id int
+    pub host string
+    pub port int
+}
+
+struct ProtoStrRes {
+    pub val string
+    pub next int
+    pub ok bool
+}
+
+fn decode_proto_string(s &string, off int) ProtoStrRes {
+    if off < 0 || off + 2 > s.len {
+        << ProtoStrRes{val: "", next: s.len, ok: false}
+    }
+    slen := decode_i16(s, off)
+    if slen < -1 {
+        << ProtoStrRes{val: "", next: s.len, ok: false}
+    }
+    if slen <= 0 {
+        << ProtoStrRes{val: "", next: off + 2, ok: true}
+    }
+    if slen > s.len - off - 2 {
+        << ProtoStrRes{val: "", next: s.len, ok: false}
+    }
+    end := off + 2 + slen
+    << ProtoStrRes{val: s[(off + 2):end] + "", next: end, ok: true}
+}
+
+fn encode_records_blob_v2(records &[]ProduceRecord) string {
+    $records_blob := ""
+    rcount := records.len
+    $i := 0
+    while i < rcount {
+        rec := &records[i]
+        $rec_body := encode_i8(0)
+        rec_body = rec_body + encode_zigzag_i64(0)
+        rec_body = rec_body + encode_zigzag_i32(i)
+        if rec.key.len > 0 {
+            rec_body = rec_body + encode_zigzag_i32(rec.key.len) + rec.key
+        } else {
+            rec_body = rec_body + encode_zigzag_i32(-1)
+        }
+        if rec.value.len > 0 {
+            rec_body = rec_body + encode_zigzag_i32(rec.value.len) + rec.value
+        } else {
+            rec_body = rec_body + encode_zigzag_i32(-1)
+        }
+        rec_body = rec_body + encode_zigzag_i32(rec.headers.len)
+        for hi in 0:rec.headers.len {
+            h := &rec.headers[hi]
+            rec_body = rec_body + encode_zigzag_i32(h.key.len) + h.key
+            rec_body = rec_body + encode_zigzag_i32(h.value.len) + h.value
+        }
+        records_blob.push_str(encode_zigzag_i32(rec_body.len))
+        records_blob.push_str(rec_body)
+        i = i + 1
+    }
+    << records_blob
+}
+
+pub fn build_record_batch_multi(records &[]ProduceRecord) string {
+    records_blob := encode_records_blob_v2(records)
+    << assemble_record_batch(&records_blob, records.len, COMPRESSION_NONE)
+}
+
+pub fn build_record_batch_multi_compressed(records &[]ProduceRecord, codec int) string {
+    if records.len > MAX_KAFKA_BATCH_RECORDS {
+        >> errors.new("kafka: batch record count exceeds limit")
+    }
+    for i in 0:records.len {
+        if records[i].headers.len > MAX_KAFKA_RECORD_HEADERS {
+            >> errors.new("kafka: record header count exceeds limit")
+        }
+    }
+    records_blob := encode_records_blob_v2(records)
+    compressed := compress_records_payload(&records_blob, codec) >>>
+    << assemble_record_batch(&compressed, records.len, codec)
+}
+
+pub fn build_produce_batch_request(correlation_id int, client_id string, topic string, partition int, acks int, timeout_ms int, records &[]ProduceRecord) string {
+    record_batch := build_record_batch_multi(records)
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 5000 }
+    $body := encode_null_string()
+    body = body + encode_i16(acks)
+    body = body + encode_i32(tmo)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i32(record_batch.len)
+    body = body + record_batch
+    << build_request(0, 3, correlation_id, client_id, body)
+}
+
+pub fn build_produce_batch_request_compressed(correlation_id int, client_id string, topic string, partition int, acks int, timeout_ms int, records &[]ProduceRecord, codec int) string {
+    _ := validate_kafka_str(&client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 {
+        >> errors.new("kafka: negative partition " + str(partition))
+    }
+    record_batch := build_record_batch_multi_compressed(records, codec) >>>
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 5000 }
+    $body := encode_null_string()
+    body = body + encode_i16(acks)
+    body = body + encode_i32(tmo)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i32(record_batch.len)
+    body = body + record_batch
+    req := build_request(0, 3, correlation_id, client_id, body)
+    if req.len - 4 > MAX_KAFKA_FRAME_BYTES {
+        >> errors.new("kafka: produce batch frame exceeds max size")
+    }
+    << req
+}
+
+fn parse_fetch_records_core(resp string, max_decompressed_bytes int, strict bool) []FetchRecord {
+    if max_decompressed_bytes < 0 {
+        >> errors.new("kafka: negative max_decompressed_bytes")
+    }
+    $eff_limit := max_decompressed_bytes
+    if eff_limit == 0 || eff_limit > MAX_KAFKA_DECOMPRESSED_BYTES {
+        eff_limit = MAX_KAFKA_DECOMPRESSED_BYTES
+    }
+    $out := []FetchRecord{}
+    if resp.len < 12 { >> errors.new("kafka: fetch response too short") }
+    $off := 8
+    num_topics := decode_i32(&resp, off)
+    off = off + 4
+    if num_topics < 0 { >> errors.new("kafka: negative fetch topic count") }
+    if num_topics == 0 { << out }
+    if off + 2 > resp.len { >> errors.new("kafka: truncated fetch topic header") }
+    topic_len := decode_i16(&resp, off)
+    off = off + 2
+    if topic_len < -1 { >> errors.new("kafka: invalid fetch topic length") }
+    if topic_len > 0 {
+        if topic_len > resp.len - off { >> errors.new("kafka: truncated fetch topic name") }
+        off = off + topic_len
+    }
+    if off + 4 > resp.len { >> errors.new("kafka: truncated fetch partition count") }
+    num_parts := decode_i32(&resp, off)
+    off = off + 4
+    if num_parts < 0 { >> errors.new("kafka: negative fetch partition count") }
+    if num_parts == 0 { << out }
+    if off + 6 > resp.len { >> errors.new("kafka: truncated fetch partition header") }
+    _ := decode_i32(&resp, off)
+    off = off + 4
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    if err_code != 0 {
+        >> errors.new("kafka: fetch error code " + str(err_code))
+    }
+    if off + 20 > resp.len { >> errors.new("kafka: truncated fetch partition watermarks") }
+    off = off + 16
+    aborted_len := decode_i32(&resp, off)
+    off = off + 4
+    if aborted_len < -1 { >> errors.new("kafka: invalid aborted transactions count") }
+    if aborted_len > 0 {
+        if aborted_len > (resp.len - off) / 16 { >> errors.new("kafka: truncated aborted transactions") }
+        off = off + (aborted_len * 16)
+    }
+    if off + 4 > resp.len { >> errors.new("kafka: truncated fetch record set length") }
+    rec_size := decode_i32(&resp, off)
+    off = off + 4
+    if rec_size < 0 || rec_size > resp.len - off {
+        >> errors.new("kafka: invalid fetch record set size")
+    }
+    if rec_size == 0 { << out }
+
+    end_off := off + rec_size
+    $total_decompressed := 0
+    while off + 61 <= end_off {
+        base_offset := decode_i64(&resp, off)
+        batch_len := decode_i32(&resp, off + 8)
+        if batch_len < 0 { >> errors.new("kafka: negative record batch length") }
+        if batch_len < 49 || batch_len > end_off - off - 12 {
+            if strict {
+                >> errors.new("kafka: truncated or malformed record batch length " + str(batch_len))
+            }
+            <-
+        }
+        magic := resp[off + 16] & 255
+        if magic != 2 {
+            >> errors.new("kafka: unsupported record batch magic " + str(magic))
+        }
+        expected_crc := decode_i32(&resp, off + 17) & 4294967295
+        if expected_crc != 0 {
+            actual_crc := kafka_crc32c(resp[(off + 21):(off + 12 + batch_len)] + "") & 4294967295
+            if actual_crc != expected_crc {
+                >> errors.new("kafka: record batch CRC32C mismatch")
+            }
+        }
+        attrs := decode_i16(&resp, off + 21)
+        codec := attrs & 7
+        first_ts := decode_i64(&resp, off + 27)
+        records_count := decode_i32(&resp, off + 57)
+        if records_count < 0 || records_count > MAX_KAFKA_BATCH_RECORDS {
+            >> errors.new("kafka: invalid record batch count " + str(records_count))
+        }
+        raw_records := resp[(off + 61):(off + 12 + batch_len)]
+        $rec_buf := ""
+        if records_count > 0 {
+            if raw_records.len == 0 {
+                >> errors.new("kafka: empty payload for non-empty record batch")
+            }
+            rem_budget := eff_limit - total_decompressed
+            rec_buf = decompress_records_payload_limit(&raw_records, codec, rem_budget) >>> (err) {
+                em := err.msg()
+                if rem_budget <= 0 || strings.contains(&em, "exceed") || strings.contains(&em, "limit") || strings.contains(&em, "too large") {
+                    >> errors.new("kafka: total decompressed fetch records exceed limit: " + em)
+                }
+                >> err
+            }
+            total_decompressed += rec_buf.len
+        }
+
+        $roff := 0
+        $r_idx := 0
+        while r_idx < records_count && roff < rec_buf.len {
+            len_res := decode_zigzag(&rec_buf, roff)
+            if len_res.bytes_read <= 0 {
+                if strict { >> errors.new("kafka: corrupted record length varint") }
+                <-
+            }
+            roff = roff + len_res.bytes_read
+            rec_len := len_res.value
+            if rec_len <= 0 || rec_len > rec_buf.len - roff {
+                if strict { >> errors.new("kafka: truncated inner record body") }
+                <-
+            }
+            rec_end := roff + rec_len
+            roff = roff + 1
+            if roff > rec_end {
+                if strict { >> errors.new("kafka: truncated inner record attributes") }
+                <-
+            }
+            ts_res := decode_zigzag(&rec_buf, roff)
+            if ts_res.bytes_read <= 0 {
+                if strict { >> errors.new("kafka: corrupted record timestamp varint") }
+                <-
+            }
+            roff = roff + ts_res.bytes_read
+            od_res := decode_zigzag(&rec_buf, roff)
+            if od_res.bytes_read <= 0 {
+                if strict { >> errors.new("kafka: corrupted record offset delta varint") }
+                <-
+            }
+            roff = roff + od_res.bytes_read
+
+            klen_res := decode_zigzag(&rec_buf, roff)
+            if klen_res.bytes_read <= 0 {
+                if strict { >> errors.new("kafka: corrupted record key length varint") }
+                <-
+            }
+            roff = roff + klen_res.bytes_read
+            if klen_res.value < -1 || (klen_res.value > 0 && klen_res.value > rec_end - roff) {
+                if strict { >> errors.new("kafka: truncated record key bytes") }
+                <-
+            }
+            $rec_key := ""
+            if klen_res.value > 0 {
+                rec_key = rec_buf[roff:(roff + klen_res.value)] + ""
+                roff = roff + klen_res.value
+            }
+
+            vlen_res := decode_zigzag(&rec_buf, roff)
+            if vlen_res.bytes_read <= 0 {
+                if strict { >> errors.new("kafka: corrupted record value length varint") }
+                <-
+            }
+            roff = roff + vlen_res.bytes_read
+            if vlen_res.value < -1 || (vlen_res.value > 0 && vlen_res.value > rec_end - roff) {
+                if strict { >> errors.new("kafka: truncated record value bytes") }
+                <-
+            }
+            $rec_val := ""
+            if vlen_res.value > 0 {
+                rec_val = rec_buf[roff:(roff + vlen_res.value)] + ""
+                roff = roff + vlen_res.value
+            }
+
+            $hdrs := []RecordHeader{}
+            if roff < rec_end {
+                hlen_res := decode_zigzag(&rec_buf, roff)
+                if hlen_res.bytes_read <= 0 {
+                    if strict { >> errors.new("kafka: corrupted record header count varint") }
+                } else {
+                    roff = roff + hlen_res.bytes_read
+                    if hlen_res.value < 0 || hlen_res.value > MAX_KAFKA_RECORD_HEADERS {
+                        >> errors.new("kafka: invalid record header count " + str(hlen_res.value))
+                    }
+                    if hlen_res.value > (rec_end - roff) / 2 {
+                        if strict { >> errors.new("kafka: truncated record headers") }
+                    } else if hlen_res.value > 0 {
+                        for _hi in 0:hlen_res.value {
+                            if roff >= rec_end {
+                                if strict { >> errors.new("kafka: truncated record header entry") }
+                                <-
+                            }
+                            hk_len := decode_zigzag(&rec_buf, roff)
+                            if hk_len.bytes_read <= 0 {
+                                if strict { >> errors.new("kafka: corrupted header key varint") }
+                                <-
+                            }
+                            roff = roff + hk_len.bytes_read
+                            if hk_len.value < -1 || (hk_len.value > 0 && hk_len.value > rec_end - roff) {
+                                if strict { >> errors.new("kafka: truncated header key") }
+                                <-
+                            }
+                            $hk := ""
+                            if hk_len.value > 0 {
+                                hk = rec_buf[roff:(roff + hk_len.value)] + ""
+                                roff = roff + hk_len.value
+                            }
+                            hv_len := decode_zigzag(&rec_buf, roff)
+                            if hv_len.bytes_read <= 0 {
+                                if strict { >> errors.new("kafka: corrupted header value varint") }
+                                <-
+                            }
+                            roff = roff + hv_len.bytes_read
+                            if hv_len.value < -1 || (hv_len.value > 0 && hv_len.value > rec_end - roff) {
+                                if strict { >> errors.new("kafka: truncated header value") }
+                                <-
+                            }
+                            $hv := ""
+                            if hv_len.value > 0 {
+                                hv = rec_buf[roff:(roff + hv_len.value)] + ""
+                                roff = roff + hv_len.value
+                            }
+                            hdrs.push(RecordHeader{key: hk, value: hv})
+                        }
+                    }
+                }
+            }
+            out.push(FetchRecord{
+                offset: base_offset + od_res.value,
+                timestamp: first_ts + ts_res.value,
+                key: rec_key,
+                value: rec_val,
+                headers: hdrs
+            })
+            roff = rec_end
+            r_idx = r_idx + 1
+        }
+        if strict && r_idx != records_count {
+            >> errors.new("kafka: decoded record count mismatch in batch")
+        }
+        off = off + 12 + batch_len
+    }
+    if strict && off != end_off {
+        >> errors.new("kafka: trailing partial record batch bytes")
+    }
+    << out
+}
+
+pub fn parse_fetch_records_limit(resp string, max_decompressed_bytes int) []FetchRecord {
+    << parse_fetch_records_core(resp, max_decompressed_bytes, false) >>>
+}
+
+pub fn parse_fetch_records_strict(resp string, max_decompressed_bytes int) []FetchRecord {
+    << parse_fetch_records_core(resp, max_decompressed_bytes, true) >>>
+}
+
+pub fn parse_fetch_records(resp string) []FetchRecord {
+    << parse_fetch_records_core(resp, MAX_KAFKA_DECOMPRESSED_BYTES, false) >>>
+}
+
+pub fn parse_fetch_response(resp string) []string {
+    recs := parse_fetch_records(resp) >>>
+    $messages := []string{}
+    messages.reserve(recs.len)
+    for i in 0:recs.len {
+        messages.push(recs[i].value + "")
+    }
+    << messages
+}

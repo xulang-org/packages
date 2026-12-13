@@ -1,0 +1,384 @@
+@"github.com/xulang-org/packages/mqtt"
+
+#crypto/tls
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+struct MqttTlsPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    ping_on_borrow bool
+    count int
+    seq int
+}
+
+pub struct TlsPool {
+    pub host string
+    pub port int
+    pub addr string
+    pub opts ConnectOptions
+    pub max_idle int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    meta chan MqttTlsPoolMeta
+    idle_conns chan TlsMqttClient
+    idle_since chan int
+}
+
+fn copy_mqtt_opts(o &ConnectOptions) ConnectOptions {
+    << ConnectOptions{
+        client_id: o.client_id + "",
+        username: o.username + "",
+        password: o.password + "",
+        clean_session: o.clean_session,
+        keepalive: o.keepalive,
+        will_topic: o.will_topic + "",
+        will_message: o.will_message + "",
+        will_qos: o.will_qos,
+        will_retain: o.will_retain
+    }
+}
+
+fn copy_mqtt_opts_seq(o &ConnectOptions, seq int) ConnectOptions {
+    $cp := copy_mqtt_opts(o)
+    if cp.client_id.len > 0 && seq > 0 {
+        cp.client_id = cp.client_id + "_" + str(seq)
+    }
+    << cp
+}
+
+fn new_mqtt_tls_pool_base(host string, port int, opts ConnectOptions, max_idle int) TlsPool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 8 }
+    if cap_val > 4096 { cap_val = 4096 }
+    mch := chan MqttTlsPoolMeta{cap: 1}
+    mch <- MqttTlsPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: transport.DEFAULT_IDLE_TTL_NS,
+        ping_on_borrow: false,
+        count: 0,
+        seq: 0
+    }
+    cch := chan TlsMqttClient{cap: cap_val}
+    sch := chan int{cap: cap_val}
+    << TlsPool{
+        host: host + "",
+        port: port,
+        addr: host + ":" + str(port),
+        opts: opts,
+        max_idle: cap_val,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: sch
+    }
+}
+
+pub fn new_tls_pool(endpoint string, client_id string, max_idle int) TlsPool {
+    $cid := client_id + ""
+    if cid.len == 0 { cid = "xu-mqtt-tls-pool" }
+    ep := transport.parse_endpoint(endpoint, 8883) >>> (_) {
+        << new_mqtt_tls_pool_base("127.0.0.1", 8883, default_connect_options(cid), max_idle)
+    }
+    << new_mqtt_tls_pool_base(ep.host, ep.port, default_connect_options(cid), max_idle)
+}
+
+pub fn new_tls_pool_auth(endpoint string, client_id string, username string, password string, max_idle int) TlsPool {
+    $p := new_tls_pool(endpoint, client_id, max_idle)
+    p.opts.username = username + ""
+    p.opts.password = password + ""
+    << p
+}
+
+pub fn (p $&TlsPool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&TlsPool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &TlsPool) dup() TlsPool {
+    << TlsPool{
+        host: p.host + "",
+        port: p.port,
+        addr: p.addr + "",
+        opts: copy_mqtt_opts(&p.opts),
+        max_idle: p.max_idle,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+fn (p &TlsPool) build_tls_cfg() tls.Config {
+    << transport.build_tls_config_pem(
+        p.host + "", p.tls_server_name + "",
+        p.tls_root_ca_pem + "", p.tls_cert_pem + "", p.tls_key_pem + "",
+        p.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn quiet_close_mqtt_pool_cli(c $&TlsMqttClient) {
+    _ := c.disconnect() >>> (_) { << }
+}
+
+fn quiet_close_mqtt_tconn(c $&transport.Conn) {
+    _ := c.close() >>> (_) { << }
+}
+
+pub fn (p &TlsPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &TlsPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &TlsPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &TlsPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &TlsPool) evict_expired() int {
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    kept_c := chan TlsMqttClient{cap: total}
+    kept_s := chan int{cap: total}
+    dead_c := chan TlsMqttClient{cap: total}
+    $kept_n := 0
+    $dead_n := 0
+    for _ in 0:total {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        if cand.tls.conn.closed || cand.tls.conn.eof || (now_ns - since) > m.idle_ttl_ns {
+            dead_c <- cand
+            dead_n = dead_n + 1
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    m.count = kept_n
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    p.meta <- m
+    for _ in 0:dead_n {
+        $item := <-dead_c
+        quiet_close_mqtt_pool_cli($&item)
+    }
+    << dead_n
+}
+
+fn (p &TlsPool) next_tls_seq() int {
+    $m := <-p.meta
+    m.seq = m.seq + 1
+    s := m.seq
+    p.meta <- m
+    << s
+}
+
+pub fn (p &TlsPool) seed_conn(conn transport.Conn) int {
+    $tc := conn
+    if p.is_closed() {
+        quiet_close_mqtt_tconn($&tc)
+        >> errors.new("mqtt: TlsPool is closed")
+    }
+    seq := p.next_tls_seq()
+    mc := tls_mqtt_from_conn(tc, p.host + "", p.port, copy_mqtt_opts_seq(&p.opts, seq)) >>>
+    p.put(mc)
+    << 0
+}
+
+fn (p &TlsPool) get_tracked(reused_out $&bool) TlsMqttClient {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("mqtt: TlsPool is closed")
+        }
+        if m.count == 0 {
+            m.seq = m.seq + 1
+            seq := m.seq
+            p.meta <- m
+            cfg := p.build_tls_cfg() >>>
+            << tls_connect_mqtt("tls://" + p.addr, copy_mqtt_opts_seq(&p.opts, seq), cfg) >>>
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if cand.tls.conn.closed || cand.tls.conn.eof || expired {
+            quiet_close_mqtt_pool_cli($&cand)
+            ->
+        }
+        if need_probe && !cand.ping() {
+            quiet_close_mqtt_tconn($&cand.tls.conn)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
+    >> errors.new("mqtt: TlsPool acquire failed")
+}
+
+pub fn (p &TlsPool) get() TlsMqttClient {
+    $reused := false
+    << p.get_tracked($&reused) >>>
+}
+
+pub fn (p &TlsPool) put(c TlsMqttClient) {
+    $mc := c
+    if mc.tls.conn.closed || mc.tls.conn.eof {
+        quiet_close_mqtt_pool_cli($&mc)
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        quiet_close_mqtt_pool_cli($&mc)
+        <<
+    }
+    p.idle_conns <- mc
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) close() int {
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        << 0
+    }
+    rem := m.count
+    m.count = 0
+    m.closed = true
+    if rem <= 0 {
+        p.meta <- m
+        << 0
+    }
+    dead_c := chan TlsMqttClient{cap: rem}
+    for _ in 0:rem {
+        dead_c <- (<-p.idle_conns)
+        _ := <-p.idle_since
+    }
+    p.meta <- m
+    for _ in 0:rem {
+        $item := <-dead_c
+        quiet_close_mqtt_pool_cli($&item)
+    }
+    << rem
+}
+
+pub fn (p &TlsPool) ping() bool {
+    $reused := false
+    $c := p.get_tracked($&reused) >>> (_) { << false }
+    if c.ping() {
+        p.put(c)
+        << true
+    }
+    quiet_close_mqtt_tconn($&c.tls.conn)
+    if !reused || p.is_closed() {
+        << false
+    }
+    $c2 := p.get() >>> (_) { << false }
+    if c2.ping() {
+        p.put(c2)
+        << true
+    }
+    quiet_close_mqtt_tconn($&c2.tls.conn)
+    << false
+}
+
+pub fn (p &TlsPool) publish(topic string, payload string) int {
+    << p.publish_opts(topic, payload, 0, false) >>>
+}
+
+pub fn (p &TlsPool) publish_opts(topic string, payload string, qos int, retain bool) int {
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.publish_opts(topic + "", payload + "", qos, retain) >>> (err) {
+        if !c.is_closed() {
+            p.put(c)
+            >> err
+        }
+        if !(reused && !p.is_closed()) {
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.publish_opts(topic + "", payload + "", qos, retain) >>> (err2) {
+            if !c2.is_closed() {
+                p.put(c2)
+                >> err2
+            }
+            quiet_close_mqtt_tconn($&c2.tls.conn)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}

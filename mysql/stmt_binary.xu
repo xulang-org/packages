@@ -1,0 +1,381 @@
+@"github.com/xulang-org/packages/mysql"
+
+#database/sql/driver
+#math
+#time
+
+fn pad6(n int) string {
+    $s := str(n)
+    while s.len < 6 { s = "0" + s }
+    << s
+}
+
+fn format_bin_datetime(payload &string, off int, is_date_only bool) ReadResult {
+    if off < 0 || off >= payload.len { << ReadResult{data: "", err: "mysql: truncated binary datetime"} }
+    dlen := payload[off] & 255
+    start := off + 1
+    if dlen > payload.len - start { << ReadResult{data: "", err: "mysql: malformed binary datetime"} }
+    if dlen == 0 {
+        if is_date_only { << ReadResult{data: "0000-00-00", err: ""} }
+        << ReadResult{data: "0000-00-00 00:00:00", err: ""}
+    }
+    if dlen != 4 && dlen != 7 && dlen != 11 {
+        << ReadResult{data: "", err: "mysql: malformed binary datetime length"}
+    }
+    yr := le16_at(payload, start)
+    mo := (*payload)[start + 2] & 255
+    dy := (*payload)[start + 3] & 255
+    $out := pad4(yr) + "-" + pad2(mo) + "-" + pad2(dy)
+    if dlen >= 7 {
+        hr := (*payload)[start + 4] & 255
+        mn := (*payload)[start + 5] & 255
+        sc := (*payload)[start + 6] & 255
+        out = out + " " + pad2(hr) + ":" + pad2(mn) + ":" + pad2(sc)
+    } else if !is_date_only {
+        out = out + " 00:00:00"
+    }
+    if dlen == 11 {
+        us := le32_at(payload, start + 7)
+        if us > 0 { out = out + "." + pad6(us) }
+    }
+    << ReadResult{data: out, err: ""}
+}
+
+fn format_bin_time(payload &string, off int) ReadResult {
+    if off < 0 || off >= payload.len { << ReadResult{data: "", err: "mysql: truncated binary time"} }
+    tlen := payload[off] & 255
+    start := off + 1
+    if tlen > payload.len - start { << ReadResult{data: "", err: "mysql: malformed binary time"} }
+    if tlen == 0 { << ReadResult{data: "00:00:00", err: ""} }
+    if tlen != 8 && tlen != 12 { << ReadResult{data: "", err: "mysql: malformed binary time length"} }
+    neg := (*payload)[start] & 255
+    days := le32_at(payload, start + 1)
+    if days < 0 || days > 1000000 { << ReadResult{data: "", err: "mysql: malformed binary time days"} }
+    hr := ((*payload)[start + 5] & 255) + days * 24
+    mn := (*payload)[start + 6] & 255
+    sc := (*payload)[start + 7] & 255
+    $out := ""
+    if neg != 0 { out = "-" }
+    out = out + pad2(hr) + ":" + pad2(mn) + ":" + pad2(sc)
+    if tlen == 12 {
+        us := le32_at(payload, start + 8)
+        if us > 0 { out = out + "." + pad6(us) }
+    }
+    << ReadResult{data: out, err: ""}
+}
+
+fn is_arg_null(args &[]driver.NamedValue, i int) bool {
+    if args[i].value is int { << false }
+    if args[i].value is string { << false }
+    if args[i].value is bool { << false }
+    if args[i].value is f64 { << false }
+    if args[i].value is time.Time { << false }
+    if args[i].value is []u8 { << false }
+    << true
+}
+
+fn encode_stmt_execute(stmt_id int, num_params int, args []driver.NamedValue) string {
+    $pkt := string_from_byte(23) + le32(stmt_id) + string_from_byte(0) + le32(1)
+    if num_params == 0 { << pkt }
+    bm_len := (num_params + 7) / 8
+    $bm := []int{}
+    for k in 0:bm_len { bm.push(0) }
+    for i in 0:num_params {
+        if is_arg_null(&args, i) {
+            byte_idx := i / 8
+            bit_idx := i % 8
+            bm[byte_idx] = bm[byte_idx] | (1 << bit_idx)
+        }
+    }
+    for k in 0:bm_len { pkt.push_byte(bm[k] & 255) }
+    pkt.push_byte(1)
+    $types := ""
+    $vals := ""
+    for i in 0:num_params {
+        if args[i].value is int {
+            x := args[i].value as int
+            types.push_byte(8)
+            types.push_byte(0)
+            vals = vals + le64(x)
+        } else if args[i].value is bool {
+            x := args[i].value as bool
+            types.push_byte(1)
+            types.push_byte(0)
+            if x { vals.push_byte(1) } else { vals.push_byte(0) }
+        } else if args[i].value is f64 {
+            x := args[i].value as f64
+            types.push_byte(5)
+            types.push_byte(0)
+            vals = vals + le64(math.float64_bits(x))
+        } else if args[i].value is string {
+            x := args[i].value as string
+            types.push_byte(253)
+            types.push_byte(0)
+            vals = vals + encode_lenenc_str(x)
+        } else if args[i].value is []u8 {
+            bs := args[i].value as []u8
+            $raw := ""
+            for k in 0:bs.len { raw.push_byte(int(bs[k]) & 255) }
+            types.push_byte(252)
+            types.push_byte(0)
+            vals = vals + encode_lenenc_str(raw)
+        } else if args[i].value is time.Time {
+            t := args[i].value as time.Time
+            types.push_byte(12)
+            types.push_byte(0)
+            vals.push_byte(7)
+            vals = vals + le16(t.year())
+            vals.push_byte(t.month() & 255)
+            vals.push_byte(t.day() & 255)
+            vals.push_byte(t.hour() & 255)
+            vals.push_byte(t.minute() & 255)
+            vals.push_byte(t.second() & 255)
+        } else {
+            types.push_byte(6)
+            types.push_byte(0)
+        }
+    }
+    << pkt + types + vals
+}
+
+fn parse_binary_result(s $&MysqlState, first string) QueryResult {
+    if first.len == 0 {
+        $q := empty_query()
+        q.err = "mysql: empty response"
+        << q
+    }
+    tag := first[0] & 255
+    if tag == 0 { << parse_ok(first) }
+    if tag == 255 {
+        $q := empty_query()
+        q.err = err_text(first)
+        << q
+    }
+    cnt := read_len(&first, 0)
+    if cnt.err.len > 0 || cnt.null != 0 || cnt.n <= 0 || cnt.n > 4096 || cnt.next != first.len {
+        $q := empty_query()
+        q.err = "mysql: malformed result set"
+        << q
+    }
+    $qr := empty_query()
+    qr.ncols = cnt.n
+    $kinds := []int{}
+    $flags := []int{}
+    $total_bytes := 0
+    for i in 0:cnt.n {
+        p := recv_packet_state(s)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        d := parse_coldef(p.payload)
+        if d.kind < 0 {
+            qr.err = "mysql: malformed column definition"
+            << qr
+        }
+        total_bytes += d.name.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        qr.columns.push(d.name)
+        kinds.push(d.kind)
+        flags.push(d.flags)
+    }
+    eof := recv_packet_state(s)
+    if eof.err.len > 0 {
+        qr.err = eof.err
+        << qr
+    }
+    eof_payload := eof.payload
+    if !is_eof(&eof_payload) {
+        if eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
+            qr.err = err_text(eof_payload)
+            << qr
+        }
+        qr.err = "mysql: expected EOF packet after column definitions"
+        << qr
+    }
+    bm_len := (cnt.n + 7 + 2) / 8
+    $done := false
+    while !done {
+        p := recv_packet_state(s)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if is_eof(&p.payload) {
+            if p.payload.len >= 5 {
+                sf := le16_at(&p.payload, 3)
+                if sf >= 0 { qr.status_flags = sf }
+            }
+            done = true
+            ->
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        total_bytes += p.payload.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        if p.payload.len < 1 + bm_len || (p.payload[0] & 255) != 0 {
+            qr.err = "mysql: malformed binary row"
+            << qr
+        }
+        $off := 1 + bm_len
+        for i in 0:cnt.n {
+            bm_byte := p.payload[1 + ((i + 2) / 8)] & 255
+            bm_bit := 1 << ((i + 2) % 8)
+            if (bm_byte & bm_bit) != 0 {
+                qr.cells.push("n:")
+                ->
+            }
+            kind := kinds[i]
+            unsigned := (flags[i] & 32) != 0
+            if kind == 1 {
+                if 1 > p.payload.len - off {
+                    qr.err = "mysql: truncated binary tiny"
+                    << qr
+                }
+                v := p.payload[off] & 255
+                off += 1
+                if unsigned { qr.cells.push("i:" + str(v)) }
+                else { qr.cells.push("i:" + str(sign_extend_i8(v))) }
+            } else if kind == 2 || kind == 13 {
+                if 2 > p.payload.len - off {
+                    qr.err = "mysql: truncated binary short"
+                    << qr
+                }
+                v := le16_at(&p.payload, off)
+                off += 2
+                if unsigned || kind == 13 { qr.cells.push("i:" + str(v)) }
+                else { qr.cells.push("i:" + str(sign_extend_i16(v))) }
+            } else if kind == 3 || kind == 9 {
+                if 4 > p.payload.len - off {
+                    qr.err = "mysql: truncated binary long"
+                    << qr
+                }
+                v := le32_at(&p.payload, off)
+                off += 4
+                if unsigned { qr.cells.push("i:" + str(v)) }
+                else { qr.cells.push("i:" + str(sign_extend_i32(v))) }
+            } else if kind == 8 {
+                if 8 > p.payload.len - off {
+                    qr.err = "mysql: truncated binary longlong"
+                    << qr
+                }
+                v := le64_at(&p.payload, off)
+                off += 8
+                qr.cells.push("i:" + str(v))
+            } else if kind == 4 {
+                if 4 > p.payload.len - off {
+                    qr.err = "mysql: truncated binary float"
+                    << qr
+                }
+                bits := le32_at(&p.payload, off)
+                off += 4
+                qr.cells.push("f:" + format_mysql_f64(math.float32_from_bits(bits)))
+            } else if kind == 5 {
+                if 8 > p.payload.len - off {
+                    qr.err = "mysql: truncated binary double"
+                    << qr
+                }
+                bits := le64_at(&p.payload, off)
+                off += 8
+                qr.cells.push("f:" + format_mysql_f64(math.float64_from_bits(bits)))
+            } else if kind == 7 || kind == 10 || kind == 12 {
+                if off >= p.payload.len {
+                    qr.err = "mysql: truncated binary date"
+                    << qr
+                }
+                dlen := p.payload[off] & 255
+                dt := format_bin_datetime(&p.payload, off, kind == 10)
+                if dt.err.len > 0 {
+                    qr.err = dt.err
+                    << qr
+                }
+                off += 1 + dlen
+                qr.cells.push("s:" + dt.data)
+            } else if kind == 11 {
+                if off >= p.payload.len {
+                    qr.err = "mysql: truncated binary time"
+                    << qr
+                }
+                tlen := p.payload[off] & 255
+                tm := format_bin_time(&p.payload, off)
+                if tm.err.len > 0 {
+                    qr.err = tm.err
+                    << qr
+                }
+                off += 1 + tlen
+                qr.cells.push("s:" + tm.data)
+            } else {
+                r := read_len(&p.payload, off)
+                if r.err.len > 0 {
+                    qr.err = r.err
+                    << qr
+                }
+                off = r.next
+                if r.null != 0 {
+                    qr.cells.push("n:")
+                } else {
+                    if r.n < 0 || r.n > p.payload.len - off {
+                        qr.err = "mysql: malformed binary string"
+                        << qr
+                    }
+                    val := p.payload[off:off + r.n]
+                    off += r.n
+                    if kind == 0 || kind == 246 {
+                        qr.cells.push("f:" + val)
+                    } else if kind == 249 || kind == 250 || kind == 251 || kind == 252 || kind == 255 {
+                        $bs := []u8{}
+                        for k in 0:val.len { bs.push(u8(val[k] & 255)) }
+                        qr.cells.push(driver.encode_value(bs))
+                    } else {
+                        qr.cells.push("s:" + val)
+                    }
+                }
+            }
+        }
+        if off != p.payload.len {
+            qr.err = "mysql: trailing binary row bytes"
+            << qr
+        }
+    }
+    << qr
+}
+
+fn stmt_execute_state(s $&MysqlState, stmt_id int, num_params int, args []driver.NamedValue) QueryResult {
+    if args.len != num_params {
+        $qr := empty_query()
+        qr.err = "mysql: prepared parameter count mismatch"
+        << qr
+    }
+    pkt := encode_stmt_execute(stmt_id, num_params, args)
+    e := send_packet_state(s, 0, pkt)
+    if e.len > 0 {
+        $qr := empty_query()
+        qr.err = e
+        if is_mysql_desync_err(&qr.err) { abort_mysql_state(s) }
+        << qr
+    }
+    p := recv_packet_state(s)
+    if p.err.len > 0 {
+        $qr := empty_query()
+        qr.err = p.err
+        abort_mysql_state(s)
+        << qr
+    }
+    qr := parse_binary_result(s, p.payload)
+    if qr.err.len > 0 && is_mysql_desync_err(&qr.err) {
+        abort_mysql_state(s)
+    }
+    << qr
+}

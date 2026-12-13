@@ -1,12 +1,18 @@
 @"github.com/xulang-org/packages/rabbitmq"
 
-#net
 #errors
-#strings
 #time
 
-// Connection Pool for RabbitMQ AMQP 0-9-1.
-// Manages reusable TCP client connections and channels via scalar channel.
+const RMQ_DEFAULT_IDLE_TTL_NS = 60000000000
+
+struct RmqPlainPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    ping_on_borrow bool
+    count int
+}
+
 pub struct Pool {
     pub host string
     pub port int
@@ -15,13 +21,15 @@ pub struct Pool {
     pub vhost string
     pub idle chan int
     pub max_idle int
+    meta chan RmqPlainPoolMeta
+    idle_conns chan Client
+    idle_since chan int
 }
 
 pub fn new_pool(host string, port int, user string, password string, vhost string, max_idle int) Pool {
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     $h := host
     if h.len == 0 {
         h = "127.0.0.1"
@@ -43,6 +51,16 @@ pub fn new_pool(host string, port int, user string, password string, vhost strin
         vh = "/"
     }
     ch := chan int{cap: cap_val}
+    mch := chan RmqPlainPoolMeta{cap: 1}
+    mch <- RmqPlainPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: RMQ_DEFAULT_IDLE_TTL_NS,
+        ping_on_borrow: false,
+        count: 0
+    }
+    cch := chan Client{cap: cap_val}
+    sch := chan int{cap: cap_val}
     << Pool{
         host: h,
         port: p,
@@ -50,18 +68,159 @@ pub fn new_pool(host string, port int, user string, password string, vhost strin
         password: pwd,
         vhost: vh,
         idle: ch,
-        max_idle: cap_val
+        max_idle: cap_val,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: sch
     }
 }
 
-pub fn open_pool(host string, port int, user string, password string, vhost string, max_idle int) Pool {
-    << new_pool(host, port, user, password, vhost, max_idle)
+pub fn open_pool(host string, port int, user string, secret string, vhost string, max_idle int) Pool {
+    << new_pool(host, port, user, secret, vhost, max_idle)
 }
 
-pub fn (p &Pool) get() Client {
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        host: p.host + "",
+        port: p.port,
+        user: p.user + "",
+        password: p.password + "",
+        vhost: p.vhost + "",
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &Pool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &Pool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &Pool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    kept_c := chan Client{cap: total}
+    kept_s := chan int{cap: total}
+    $kept_n := 0
+    for _ in 0:total {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        if cand.fd < 0 || (now_ns - since) > m.idle_ttl_ns {
+            to_close.push(cand.fd)
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    m.count = kept_n
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        safe_close(to_close[i])
+    }
+    << to_close.len
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("rabbitmq: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("rabbitmq: Pool is closed")
+    }
+    c := connect_from_fd(fd, p.host + "", p.port, p.user + "", p.password + "", p.vhost + "") >>>
+    p.put(c)
+    << 0
+}
+
+fn (p &Pool) get_tracked(reused_out $&bool) Client {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("rabbitmq: Pool is closed")
+        }
+        if m.count == 0 {
+            p.meta <- m
+            <-
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if cand.fd < 0 || expired {
+            safe_close(cand.fd)
+            ->
+        }
+        if need_probe && !cand.ping() {
+            safe_close(cand.fd)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
     select {
         fd := <-p.idle {
             if fd >= 0 {
+                if p.is_closed() {
+                    safe_close(fd)
+                    >> errors.new("rabbitmq: Pool is closed")
+                }
+                *reused_out = true
                 << Client{
                     fd: fd,
                     host: p.host + "",
@@ -73,17 +232,18 @@ pub fn (p &Pool) get() Client {
                 }
             }
         }
-        else {
-            $c := connect(p.host + "", p.port, p.user + "", p.password + "", p.vhost + "") >>>
-            << c
-        }
+        else {}
     }
-    $c := connect(p.host + "", p.port, p.user + "", p.password + "", p.vhost + "") >>>
-    << c
+    << connect(p.host + "", p.port, p.user + "", p.password + "", p.vhost + "") >>>
+}
+
+pub fn (p &Pool) get() Client {
+    $reused := false
+    << p.get_tracked($&reused) >>>
 }
 
 pub fn (p &Pool) get_conn() int {
-    $c := p.get() >>> (err) {
+    $c := p.get() >>> (_) {
         << -1
     }
     << c.fd
@@ -93,140 +253,55 @@ pub fn (p &Pool) put_conn(fd int) {
     if fd < 0 {
         <<
     }
-    select {
-        p.idle <- fd {
-            <<
-        }
-        else {
-            safe_close(fd)
-        }
-    }
+    p.put(Client{
+        fd: fd,
+        host: p.host + "",
+        port: p.port,
+        user: p.user + "",
+        password: p.password + "",
+        vhost: p.vhost + "",
+        channel_id: 1
+    })
 }
 
 pub fn (p &Pool) put(c Client) {
-    p.put_conn(c.fd)
+    if c.fd < 0 {
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        safe_close(c.fd)
+        <<
+    }
+    p.idle_conns <- c
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
 }
 
-pub fn (p &Pool) declare_queue(queue_name string, durable bool) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.declare_queue(queue_name, durable) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) publish(exchange_name string, routing_key string, body string) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.publish(exchange_name, routing_key, body) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) get_message(queue_name string, auto_ack bool) string {
-    $attempts := 0
-    while attempts < 5 {
-        attempts = attempts + 1
-        $c := p.get() >>>
-        fd := c.fd
-        res := c.get(queue_name, auto_ack) >>> (err) {
-            safe_close(fd)
-            >> err
-        }
-        p.put_conn(fd)
-        if res.len > 0 {
-            << res
-        }
-        if attempts < 5 {
-            time.sleep(50000000) // 50ms
-        }
-    }
-    << ""
-}
-
-pub fn (p &Pool) ping() bool {
-    $c := p.get() >>> (err) {
-        << false
-    }
-    fd := c.fd
-    ok := c.ping()
-    if ok { p.put_conn(fd) } else { safe_close(fd) }
-    << ok
-}
-
-pub fn (p &Pool) declare_exchange(exchange_name string, exchange_type string, durable bool) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.declare_exchange(exchange_name, exchange_type, durable) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) bind_queue(queue_name string, exchange_name string, routing_key string) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.bind_queue(queue_name, exchange_name, routing_key) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) publish_props(exchange_name string, routing_key string, body string, props PublishProperties, mandatory bool) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.publish_props(exchange_name, routing_key, body, props, mandatory) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) get_delivery(queue_name string, auto_ack bool) Delivery {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.get_delivery(queue_name, auto_ack) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) purge_queue(queue_name string) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.purge_queue(queue_name) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) delete_queue(queue_name string, if_unused bool, if_empty bool) int {
-    $c := p.get() >>>
-    fd := c.fd
-    res := c.delete_queue(queue_name, if_unused, if_empty) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
+fn (p &Pool) can_redial_stale(reused bool, c &Client, err_msg &string) bool {
+    << reused && c.is_closed() && !is_amqp_server_close_err(err_msg) && !p.is_closed()
 }
 
 pub fn (p &Pool) close() {
+    $to_close := []int{}
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        for _ in 0:rem {
+            item := <-p.idle_conns
+            _ := <-p.idle_since
+            to_close.push(item.fd)
+        }
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        safe_close(to_close[i])
+    }
     $done := false
     while !done {
         select {

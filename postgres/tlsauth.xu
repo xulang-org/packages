@@ -1,12 +1,12 @@
 @"github.com/xulang-org/packages/postgres"
 
 #crypto/md5
+#crypto/pbkdf2
 #crypto/rand
 #crypto/sha256
 #crypto/hmac
 #crypto/subtle
 #encoding/base64
-#encoding/hex
 #strconv
 #strings
 transport #github.com/xulang-org/packages/transport
@@ -17,13 +17,8 @@ fn md5_password_tls(user string, pass string, salt string) string {
     << "md5" + second
 }
 
-fn raw_hash_hex_tls(hexs string) string {
-    raw := hex.decode_string(hexs) >>> (err) { << "" }
-    << raw
-}
-
 fn hmac_raw_tls(key string, data string) string {
-    << raw_hash_hex_tls(hmac.sum256(&key, &data))
+    << hmac.sum256_bytes(&key, &data)
 }
 
 fn scram_attr_tls(msg &string, key string) string {
@@ -37,16 +32,7 @@ fn scram_attr_tls(msg &string, key string) string {
 }
 
 fn pbkdf2_sha256_tls(password string, salt string, rounds int) string {
-    $msg := salt + string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(1)
-    $u := hmac_raw_tls(password + "", msg)
-    $out := u + ""
-    $i := 1
-    while i < rounds {
-        u = hmac_raw_tls(password + "", u)
-        out = xor_raw_tls(out, u)
-        i += 1
-    }
-    << out
+    << pbkdf2.key_sha256(&password, &salt, rounds, 32) >>> (_) { << "" }
 }
 
 fn xor_raw_tls(a string, b string) string {
@@ -55,6 +41,7 @@ fn xor_raw_tls(a string, b string) string {
 }
 
 fn scram_auth_tls(tc $&transport.Conn, cfg &Config, initial_body string) string {
+    if initial_body.len <= 4 { << "postgres: malformed SCRAM mechanism list" }
     mech := cstring(&initial_body, 4)
     if mech.err.len > 0 { << mech.err }
     if !strings.contains(&initial_body, "SCRAM-SHA-256") { << "postgres: server does not offer SCRAM-SHA-256" }
@@ -68,7 +55,8 @@ fn scram_auth_tls(tc $&transport.Conn, cfg &Config, initial_body string) string 
     if e.len > 0 { << e }
     p := recv_packet_tls(tc)
     if p.err.len > 0 { << p.err }
-    if p.typ != 82 || be32_at(&p.body, 0) != 11 { << "postgres: malformed SCRAM continue" }
+    if p.typ == 69 { << error_text(p.body) }
+    if p.typ != 82 || p.body.len <= 4 || be32_at(&p.body, 0) != 11 { << "postgres: malformed SCRAM continue" }
     server_first := p.body[4:p.body.len] + ""
     snonce := scram_attr_tls(&server_first, "r")
     salt64 := scram_attr_tls(&server_first, "s")
@@ -79,7 +67,7 @@ fn scram_auth_tls(tc $&transport.Conn, cfg &Config, initial_body string) string 
     salt := base64.decode_raw(salt64) >>> (err) { << err.msg() }
     salted := pbkdf2_sha256_tls(cfg.password, salt, rounds)
     client_key := hmac_raw_tls(salted + "", "Client Key")
-    stored_key := raw_hash_hex_tls(sha256.sum256(client_key + ""))
+    stored_key := sha256.sum256_bytes(client_key + "")
     final_without := "c=biws,r=" + snonce
     auth_message := bare + "," + server_first + "," + final_without
     sig := hmac_raw_tls(stored_key, auth_message + "")
@@ -89,7 +77,7 @@ fn scram_auth_tls(tc $&transport.Conn, cfg &Config, initial_body string) string 
     if e2.len > 0 { << e2 }
     p2 := recv_packet_tls(tc)
     if p2.err.len > 0 { << p2.err }
-    if p2.typ != 82 || be32_at(&p2.body, 0) != 12 {
+    if p2.typ != 82 || p2.body.len <= 4 || be32_at(&p2.body, 0) != 12 {
         if p2.typ == 69 { << error_text(p2.body) }
         << "postgres: malformed SCRAM final " + str(p2.typ) + ":" + str(be32_at(&p2.body, 0))
     }
@@ -109,11 +97,15 @@ fn startup_tls(tc $&transport.Conn, cfg &Config) string {
     e := write_all_tls(tc, frame)
     if e.len > 0 { << e }
     $auth_done := 0
+    $auth_steps := 0
     while auth_done == 0 {
+        auth_steps += 1
+        if auth_steps > 64 { << "postgres: startup authentication exceeded max packet steps" }
         p := recv_packet_tls(tc)
         if p.err.len > 0 { << p.err }
         if p.typ == 69 { << error_text(p.body) }
         if p.typ == 82 {
+            if p.body.len < 4 { << "postgres: malformed Authentication message" }
             code := be32_at(&p.body, 0)
             if code == 0 { auth_done = 1 }
             else if code == 3 {
@@ -129,10 +121,8 @@ fn startup_tls(tc $&transport.Conn, cfg &Config) string {
                 if e4.len > 0 { << e4 }
             } else { << "postgres: unsupported authentication method" }
         }
-        if p.typ == 90 { auth_done = 1 }
+        if p.typ == 90 { << "" }
     }
-    // ReadyForQuery is sent after AuthenticationOk. ParameterStatus and
-    // BackendKeyData may appear before it and are intentionally ignored.
     for i in 0:64 {
         p := recv_packet_tls(tc)
         if p.err.len > 0 { << p.err }

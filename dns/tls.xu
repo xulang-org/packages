@@ -2,12 +2,14 @@
 
 #crypto/tls
 #errors
+#time
 transport #github.com/xulang-org/packages/transport
 
 pub struct TlsClient {
     pub conn transport.Conn
     pub host string
     pub port int
+    pub io_timeout_ns int
 }
 
 pub fn tls_connect(endpoint string, default_port int) TlsClient {
@@ -17,32 +19,91 @@ pub fn tls_connect(endpoint string, default_port int) TlsClient {
     << tls_connect_config(raw + "", default_port, cfg) >>>
 }
 
-pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+pub fn tls_connect_config_timeout(endpoint string, default_port int, cfg tls.Config, timeout_ns int) TlsClient {
     $ep := transport.parse_endpoint(endpoint, default_port) >>>
     ep.scheme = "tls"
     ep.secure = true
     host := ep.host + ""
     port := ep.port
-    tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
-    << TlsClient{conn: tc, host: host, port: port}
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_DNS_TIMEOUT_NS }
+    tc := transport.dial(ep, cfg, wait) >>>
+    << TlsClient{conn: tc, host: host, port: port, io_timeout_ns: wait}
+}
+
+pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+    << tls_connect_config_timeout(endpoint, default_port, cfg, DEFAULT_DNS_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port, io_timeout_ns: DEFAULT_DNS_TIMEOUT_NS}
+}
+
+pub fn (c $&TlsClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.io_timeout_ns = ns }
+}
+
+fn (c &TlsClient) effective_timeout_ns() int {
+    if c.io_timeout_ns <= 0 { << DEFAULT_DNS_TIMEOUT_NS }
+    << c.io_timeout_ns
+}
+
+fn (c $&TlsClient) apply_abs_deadline(deadline_ns int) {
+    if deadline_ns <= 0 || c.conn.closed { << }
+    if c.conn.secure {
+        $tc := $&c.conn
+        $tls_c := $&tc.tls_conn
+        _ := tls_c.set_deadline(deadline_ns) >>> (_) { << }
+    }
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
+    $tc := $&c.conn
+    _ := tc.close() >>> (_) { << }
 }
 
 pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("dns: TLS client is closed") }
     $tc := $&c.conn
-    << tc.write_all(data) >>>
+    << tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> errors.new("dns tls write failed: " + err.msg())
+    }
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("dns: TLS client is closed") }
     $tc := $&c.conn
-    << tc.read(max) >>>
+    << tc.read(max) >>> (err) {
+        c.abort_conn()
+        >> errors.new("dns tls read failed: " + err.msg())
+    }
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("dns: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("dns: TLS client is closed") }
+    if need < 0 || need > MAX_DNS_PACKET_BYTES {
+        c.abort_conn()
+        >> errors.new("dns: invalid TLS read length")
+    }
     $out := ""
     while out.len < need {
         part := c.read(need - out.len) >>>
-        if part.len == 0 { >> errors.new("dns: TLS connection closed") }
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("dns: TLS connection closed (unexpected EOF)")
+        }
         out = out + part
     }
     << out
@@ -72,21 +133,40 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
 }
 
 pub fn (c $&TlsClient) query(domain string, qtype int) DnsResponse {
+    if c.conn.closed { >> errors.new("dns: TLS client is closed") }
+    if !validate_domain(&domain) {
+        >> errors.new("dns tls: invalid domain name")
+    }
     tx_id := gen_tx_id()
     pkt := build_query_packet(tx_id, domain, qtype)
+    if pkt.len > MAX_DNS_PACKET_BYTES {
+        >> errors.new("dns tls: query packet exceeds maximum size")
+    }
+    c.apply_abs_deadline(time.now() + c.effective_timeout_ns())
     tcp_query := string_from_byte((pkt.len >> 8) & 255) + string_from_byte(pkt.len & 255) + pkt
     c.write_all(tcp_query) >>>
     l_hdr := c.read_exact(2) >>>
     resp_len := ((l_hdr[0] & 255) << 8) | (l_hdr[1] & 255)
-    if resp_len <= 0 || resp_len > 65535 {
+    if resp_len < MIN_DNS_PACKET_BYTES || resp_len > MAX_DNS_PACKET_BYTES {
+        c.abort_conn()
         >> errors.new("dns tls: invalid response length " + str(resp_len))
     }
     resp_pkt := c.read_exact(resp_len) >>>
-    resp := parse_response(resp_pkt) >>>
+    resp := parse_response(resp_pkt) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
     if resp.tx_id != tx_id {
+        c.abort_conn()
         >> errors.new("dns tls: transaction ID mismatch")
     }
     << resp
+}
+
+pub fn (c $&TlsClient) ping() bool {
+    if c.conn.closed || c.conn.eof { << false }
+    resp := c.query(".", TYPE_NS) >>> (_) { << false }
+    << resp.rcode == RCODE_NOERROR
 }
 
 pub fn (c $&TlsClient) resolve_a(domain string) []string {

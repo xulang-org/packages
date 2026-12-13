@@ -1,0 +1,223 @@
+@"github.com/xulang-org/packages/gpu"
+
+#errors
+#ffi
+#math
+#time
+
+pub const MAX_MATRIX_DIM = 262144
+pub const MAX_MATRIX_ELEMENTS = 536870912
+pub const MAX_GPU_BUFFER_BYTES = 2147483648
+pub const MAX_LORA_RANK = 4096
+
+const GPU_SLOT_KEY = "github.com/xulang-org/packages/gpu"
+
+struct GpuDevState {
+    id int
+    closed bool
+    teardown_done bool
+    inflight int
+    waiters int
+    drain_ch chan int
+    close_waiters []chan int
+}
+
+fn next_gpu_dev_id() int {
+    unsafe {
+        p := ffi.process_slot_get_or_alloc(&GPU_SLOT_KEY, 16)
+        if ffi.is_null(p) {
+            id := time.now()
+            if id <= 0 { << 1 }
+            << id
+        }
+        seq_addr := ffi.offset(p, 0)
+        for {
+            cur := atomic_load(seq_addr)
+            nxt := cur + 1
+            if atomic_cas(seq_addr, cur, nxt) {
+                << nxt
+            }
+        }
+    }
+    << 1
+}
+
+fn new_gpu_dev_state() chan GpuDevState {
+    id := next_gpu_dev_id()
+    dch := chan int{cap: 4}
+    ch := chan GpuDevState{cap: 1}
+    ch <- GpuDevState{
+        id: id, closed: false, teardown_done: false,
+        inflight: 0, waiters: 0, drain_ch: dch, close_waiters: []chan int{}
+    }
+    << ch
+}
+
+fn gpu_dev_id_of(ch chan GpuDevState) int {
+    st := <-ch
+    id := st.id
+    ch <- st
+    << id
+}
+
+fn gpu_dev_is_closed(ch chan GpuDevState) bool {
+    st := <-ch
+    closed := st.closed
+    ch <- st
+    << closed
+}
+
+fn gpu_dev_inflight(ch chan GpuDevState) int {
+    st := <-ch
+    n := st.inflight
+    ch <- st
+    << n
+}
+
+fn gpu_dev_pin(ch chan GpuDevState) int {
+    $st := <-ch
+    if st.closed {
+        ch <- st
+        >> errors.new("gpu: device closed")
+    }
+    st.inflight += 1
+    ch <- st
+    << 0
+}
+
+fn gpu_dev_unpin(ch chan GpuDevState) {
+    $st := <-ch
+    if st.inflight > 0 { st.inflight -= 1 }
+    $wake := 0
+    dch := st.drain_ch
+    if st.closed && st.inflight == 0 && st.waiters > 0 {
+        wake = st.waiters
+        st.waiters = 0
+    }
+    ch <- st
+    for _ in 0:wake {
+        dch <- 1
+    }
+}
+
+// Returns 1 for the primary closer that must tear down native handles,
+// or 0 for secondary concurrent callers after waiting for teardown completion.
+fn gpu_dev_begin_close(ch chan GpuDevState) int {
+    $st := <-ch
+    dch := st.drain_ch
+    if st.closed {
+        done := st.teardown_done
+        $wch := chan int{cap: 1}
+        if !done {
+            st.close_waiters.push(wch)
+        }
+        ch <- st
+        if !done {
+            _ := <-wch
+        }
+        << 0
+    }
+    st.closed = true
+    $need_wait := false
+    if st.inflight > 0 {
+        st.waiters += 1
+        need_wait = true
+    }
+    ch <- st
+    if need_wait {
+        _ := <-dch
+    }
+    << 1
+}
+
+fn gpu_dev_finish_close(ch chan GpuDevState) {
+    $st := <-ch
+    st.teardown_done = true
+    waiters := ~st.close_waiters
+    st.close_waiters = []chan int{}
+    ch <- st
+    for i in 0:waiters.len {
+        waiters[i] <- 1
+    }
+}
+
+pub fn check_f32_matrix_dims(rows int, columns int) int {
+    if rows < 0 || columns < 0 {
+        >> errors.new("gpu: negative dimensions")
+    }
+    if rows > MAX_MATRIX_DIM || columns > MAX_MATRIX_DIM {
+        >> errors.new("gpu: matrix dimension exceeds MAX_MATRIX_DIM")
+    }
+    if rows > 0 && columns > MAX_MATRIX_ELEMENTS / rows {
+        >> errors.new("gpu: matrix element count exceeds MAX_MATRIX_ELEMENTS")
+    }
+    << rows * columns
+}
+
+pub fn check_quant_matrix_dims(rows int, columns int, block_cols int, block_bytes int) int {
+    if rows <= 0 || columns <= 0 || block_cols <= 0 || columns % block_cols != 0 {
+        >> errors.new("gpu: invalid quantized matrix dimensions")
+    }
+    if rows > MAX_MATRIX_DIM || columns > MAX_MATRIX_DIM {
+        >> errors.new("gpu: quantized matrix dimension exceeds MAX_MATRIX_DIM")
+    }
+    if columns > MAX_MATRIX_ELEMENTS / rows {
+        >> errors.new("gpu: quantized matrix element count exceeds MAX_MATRIX_ELEMENTS")
+    }
+    blocks_per_row := columns / block_cols
+    if block_bytes <= 0 || blocks_per_row > (MAX_GPU_BUFFER_BYTES / block_bytes) / rows {
+        >> errors.new("gpu: quantized matrix byte size exceeds MAX_GPU_BUFFER_BYTES")
+    }
+    << rows * blocks_per_row * block_bytes
+}
+
+pub fn check_finite_f32_values(values &[]f32) int {
+    for i in 0:values.len {
+        v := f64(values[i])
+        if !(v == v && v - v == 0.0) {
+            >> errors.new("gpu: non-finite f32 value at index " + str(i))
+        }
+    }
+    << 0
+}
+
+pub fn check_finite_f32_bits(bits &[]int) int {
+    for i in 0:bits.len {
+        exp := (bits[i] >> 23) & 255
+        if exp == 255 {
+            >> errors.new("gpu: non-finite f32 bits at index " + str(i))
+        }
+    }
+    << 0
+}
+
+pub fn (m &F32Matrix) copy_row_f32(row int, out $&[]f32) int {
+    ensure_f32_live(m) >>>
+    if row < 0 || row >= m.n_rows {
+        >> errors.new("gpu: row index out of bounds")
+    }
+    cols := m.n_cols
+    if out.len != cols {
+        >> errors.new("gpu: copy_row_f32 length mismatch")
+    }
+    if cols == 0 { << 0 }
+    if m.backend == BACKEND_CPU {
+        off := row * cols
+        unsafe {
+            p := ffi.f32_mut_ptr(out)
+            for j in 0:cols {
+                ffi.write_u32(p, j * 4, u32(m.cpu_bits[off + j]))
+            }
+        }
+        << 0
+    }
+    if m.n_rows == 1 {
+        << m.copy_f32(out) >>>
+    }
+    all := m.to_f32() >>>
+    off := row * cols
+    for j in 0:cols {
+        out[j] = all[off + j]
+    }
+    << 0
+}

@@ -1,0 +1,446 @@
+@main
+
+#encoding/json
+#errors
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+gql #"github.com/xulang-org/packages/graphql"
+mcp #"github.com/xulang-org/packages/mcp"
+oa #"github.com/xulang-org/packages/oauth2"
+openai #"github.com/xulang-org/packages/openai"
+transport #"github.com/xulang-org/packages/transport"
+
+fn mk_ctrl_str() string {
+    $s := "task"
+    s.push_byte(10)
+    s.push_str("bad")
+    << s
+}
+
+fn mk_long_str(n int) string {
+    $s := ""
+    for _ in 0:n {
+        s.push_byte(97)
+    }
+    << s
+}
+
+fn expect_oa_token_err(fn_code int, cfg &oa.Config) bool {
+    if fn_code == 1 {
+        _ := oa.exchange_code(cfg, "code1", "") >>> (_) { << true }
+        << false
+    }
+    if fn_code == 2 {
+        _ := oa.client_credentials(cfg) >>> (_) { << true }
+        << false
+    }
+    if fn_code == 3 {
+        _ := oa.refresh_token(cfg, "rt1") >>> (_) { << true }
+        << false
+    }
+    if fn_code == 4 {
+        _ := oa.poll_device_token(cfg, "dc1", 10, 2) >>> (_) { << true }
+        << false
+    }
+    if fn_code == 5 {
+        _ := oa.revoke_token(cfg, "tok1", "") >>> (_) { << true }
+        << false
+    }
+    if fn_code == 6 {
+        _ := oa.introspect_token(cfg, "tok1") >>> (_) { << true }
+        << false
+    }
+    if fn_code == 7 {
+        _ := oa.fetch_jwks_with_config(cfg, "http://example.invalid/jwks") >>> (_) { << true }
+        << false
+    }
+    << false
+}
+
+fn expect_oa_bad_pkce(cfg &oa.Config, verifier string) bool {
+    _ := oa.exchange_code(cfg, "code1", verifier) >>> (_) { << true }
+    << false
+}
+
+fn expect_oa_bad_poll_attempts(cfg &oa.Config) bool {
+    _ := oa.poll_device_token(cfg, "dc1", 5, oa.MAX_DEVICE_POLL_ATTEMPTS + 1) >>> (_) { << true }
+    << false
+}
+
+fn test_oauth2_bounds_and_close() int {
+    pk := oa.generate_pkce() >>>
+    if !oa.is_valid_pkce_verifier(&pk.verifier) {
+        eprintln("valid generated PKCE rejected")
+        << 10
+    }
+    short_v := "too_short_verifier"
+    long_v := mk_long_str(129)
+    bad_ch_v := mk_long_str(43) + "$"
+    if oa.is_valid_pkce_verifier(&short_v) || oa.is_valid_pkce_verifier(&long_v) || oa.is_valid_pkce_verifier(&bad_ch_v) {
+        eprintln("invalid PKCE verifier accepted")
+        << 11
+    }
+
+    $cfg := oa.new_config("cid", "csec", "http://example.invalid/oauth/token")
+    cfg.revoke_url = "http://example.invalid/oauth/revoke"
+    cfg.introspect_url = "http://example.invalid/oauth/introspect"
+    cfg.device_auth_url = "http://example.invalid/oauth/device"
+    if !expect_oa_bad_pkce(&cfg, short_v) || !expect_oa_bad_poll_attempts(&cfg) {
+        eprintln("oauth2 parameter bounds did not fail fast")
+        << 12
+    }
+
+    // Basic auth client_id with ':' must fail fast before dialing
+    $colon_cfg := oa.new_config("bad:id", "sec", "http://example.invalid/oauth/token")
+    if !expect_oa_token_err(2, &colon_cfg) {
+        eprintln("oauth2 client_id with colon not rejected")
+        << 13
+    }
+    _ := colon_cfg.close()
+
+    cloned := cfg.clone_config()
+    ts := oa.new_client_credentials_source(cfg.clone_config(), 30)
+    _ := cfg.close()
+    if !cfg.is_closed() || !cloned.is_closed() || !ts.is_closed() {
+        eprintln("oauth2 close state did not propagate across shared PoolCache")
+        << 14
+    }
+    if cfg.probe_http() || ts.probe_http() {
+        eprintln("oauth2 probe_http returned true after close")
+        << 15
+    }
+    for code in 1:8 {
+        if !expect_oa_token_err(code, &cfg) {
+            eprintln("oauth2 closed config allowed call " + str(code))
+            << 16
+        }
+    }
+    << 0
+}
+
+fn local_gql_engine(payload &string) string {
+    doc := json.parse_arena(payload)
+    if !doc.ok() {
+        << "{\"errors\":[{\"message\":\"bad json\"}]}"
+    }
+    root := doc.root()
+    if doc.is_list(root) {
+        cnt := doc.count(root)
+        $arr := "["
+        for i in 0:cnt {
+            if i > 0 { arr = arr + "," }
+            item := doc.at(root, i)
+            q := transport.arena_str_or(&doc, item, "query", "")
+            if strings.contains(&q, "errField") {
+                arr = arr + "{\"errors\":[{\"message\":\"field errField blocked\"}]}"
+            } else {
+                arr = arr + "{\"data\":{\"idx\":" + str(i) + "}}"
+            }
+        }
+        << arr + "]"
+    }
+    q := transport.arena_str_or(&doc, root, "query", "")
+    if strings.contains(&q, "__schema") {
+        << "{\"data\":{\"__schema\":{\"queryType\":{\"name\":\"Query\"},\"types\":[{\"name\":\"Sensor\",\"kind\":\"OBJECT\"}]}}}"
+    }
+    op := transport.arena_str_or(&doc, root, "operationName", "default")
+    << "{\"data\":{\"ok\":true,\"op\":" + json.quote(&op) + "}}"
+}
+
+fn expect_gql_err(c &gql.Client, q string, vars string) bool {
+    _ := c.query(q, vars) >>> (_) { << true }
+    << false
+}
+
+fn expect_gql_sub_err(c &gql.Client) bool {
+    req := gql.new_request("subscription { tick }")
+    _ := c.subscribe("", &req) >>> (_) { << true }
+    << false
+}
+
+fn expect_gql_batch_err(c &gql.Client, reqs &[]gql.Request) bool {
+    _ := c.batch_execute(reqs) >>> (_) { << true }
+    << false
+}
+
+fn test_graphql_local_and_bounds() int {
+    $lc := gql.new_local_client(local_gql_engine)
+    if !lc.is_local() || lc.is_closed() || !lc.probe_http() {
+        eprintln("graphql local client state mismatch")
+        << 20
+    }
+    r1 := lc.query_named("query ReadSensor($id: Int) { sensor }", "ReadSensor", "{\"id\":7}") >>>
+    if r1.has_errors() || !strings.contains(&r1.data_json, "\"ReadSensor\"") {
+        eprintln("graphql local query_named failed: " + r1.data_json)
+        << 21
+    }
+    greq := gql.new_request("{ status }")
+    rg := lc.query_get(&greq) >>>
+    if rg.has_errors() || !strings.contains(&rg.data_json, "\"ok\":true") {
+        eprintln("graphql local query_get failed")
+        << 22
+    }
+    ir := lc.introspect_types() >>>
+    if !strings.contains(&ir.data_json, "\"Sensor\"") {
+        eprintln("graphql local introspect failed")
+        << 23
+    }
+    b_reqs := [gql.new_request("{ a }"), gql.new_request("{ errField }")]
+    bres := lc.batch_execute(&b_reqs) >>>
+    if bres.len != 2 || bres[0].has_errors() || !bres[1].has_errors() {
+        eprintln("graphql local batch_execute mismatch")
+        << 24
+    }
+    // Empty query, non-object variables, WebSocket on local client, and oversized batch
+    if !expect_gql_err(&lc, "   ", "") || !expect_gql_err(&lc, "{ a }", "[1,2]") || !expect_gql_sub_err(&lc) {
+        eprintln("graphql validation bounds did not reject bad input")
+        << 25
+    }
+    $too_many := []gql.Request{}
+    for _ in 0:(gql.MAX_GRAPHQL_BATCH_SIZE + 1) {
+        too_many.push(gql.new_request("{ x }"))
+    }
+    if !expect_gql_batch_err(&lc, &too_many) {
+        eprintln("graphql MAX_GRAPHQL_BATCH_SIZE did not reject oversized batch")
+        << 26
+    }
+
+    lc_clone := lc.clone_client()
+    _ := lc.close()
+    if !lc.is_closed() || !lc_clone.is_closed() || lc.probe_http() || !expect_gql_err(&lc_clone, "{ ok }", "") {
+        eprintln("graphql post-close latch failed")
+        << 27
+    }
+    << 0
+}
+
+fn mcp_echo_tool(args_json &string) mcp.ToolResult {
+    doc := json.parse_arena(args_json)
+    val := transport.arena_str_or(&doc, doc.root(), "msg", "none")
+    << mcp.text_result("echo:" + val)
+}
+
+fn mcp_read_cfg(uri &string) string {
+    << "cfg_for=" + (*uri)
+}
+
+fn mcp_read_sensor_tmpl(uri &string, vars_json &string) string {
+    _ := uri
+    << "vars=" + (*vars_json)
+}
+
+fn mcp_prompt_fn(args_json &string) string {
+    << "prompt_args=" + (*args_json)
+}
+
+fn mcp_complete_fn(ref_json &string, arg_name &string, arg_val &string) []string {
+    _ := ref_json
+    << [(*arg_name) + ":" + (*arg_val) + "1", (*arg_name) + ":" + (*arg_val) + "2"]
+}
+
+fn expect_mcp_bad_tool_args(c $&mcp.Client, tname string, args string) bool {
+    _ := c.call_tool(tname, args) >>> (_) { << true }
+    << false
+}
+
+fn expect_mcp_bad_level(c $&mcp.Client, lvl string) bool {
+    _ := c.set_logging_level(lvl) >>> (_) { << true }
+    << false
+}
+
+fn expect_mcp_closed_list(c $&mcp.Client) bool {
+    _ := c.list_tools() >>> (_) { << true }
+    << false
+}
+
+fn mock_agent_using_inproc_mcp(req &openai.ChatRequest) openai.ChatResponse {
+    $has_tool_res := false
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "tool" {
+            has_tool_res = true
+        }
+    }
+    if !has_tool_res {
+        tcs := [openai.ToolCall{
+            id: "call_1",
+            kind: "function",
+            name: "echo_box",
+            arguments: "{\"msg\":\"mcu\"}"
+        }]
+        << openai.ChatResponse{
+            id: "r1",
+            model: req.model + "",
+            content: "",
+            reasoning_content: "",
+            finish_reason: "tool_calls",
+            tool_calls: ~tcs,
+            usage: openai.Usage{prompt_tokens: 4, completion_tokens: 4, total_tokens: 8, cached_tokens: 0, reasoning_tokens: 0}
+        }
+    }
+    << openai.ChatResponse{
+        id: "r2",
+        model: req.model + "",
+        content: "done_from_mcp",
+        reasoning_content: "",
+        finish_reason: "stop",
+        tool_calls: []openai.ToolCall{},
+        usage: openai.Usage{prompt_tokens: 6, completion_tokens: 3, total_tokens: 9, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn test_mcp_inproc_and_bounds() int {
+    $srv := mcp.new_server("edge-mcp", "1.44.0")
+    srv.add_tool("echo_box", "Echo message", "{\"type\":\"object\"}", mcp_echo_tool)
+    srv.add_resource("mem://boot", "boot", "Boot config", "text/plain", mcp_read_cfg)
+    srv.add_resource_template_handler("sensor://{id}/temp", "sensor", "Sensor temp", "application/json", mcp_read_sensor_tmpl)
+    srv.add_prompt("diag", "Diagnostic prompt", "[]", mcp_prompt_fn)
+    srv.set_completion_handler(mcp_complete_fn)
+
+    $mc := mcp.new_inproc_client(srv.dup())
+    if !mc.is_local() || mc.is_closed() || !mc.probe_http() {
+        eprintln("mcp inproc client initial state mismatch")
+        << 30
+    }
+    _ := mc.initialize() >>>
+    if mc.server_name != "edge-mcp" || !mc.ping() {
+        eprintln("mcp inproc initialize/ping mismatch: " + mc.server_name)
+        << 31
+    }
+    tools := mc.list_tools() >>>
+    if tools.len != 1 || tools[0].name != "echo_box" {
+        eprintln("mcp inproc list_tools mismatch")
+        << 32
+    }
+    tr := mc.call_tool("echo_box", "{\"msg\":\"hal\"}") >>>
+    if tr.is_error || tr.content.len != 1 || tr.content[0].text != "echo:hal" {
+        eprintln("mcp inproc call_tool mismatch")
+        << 33
+    }
+    rtxt := mc.read_resource("mem://boot") >>>
+    ttxt := mc.read_resource("sensor://42/temp") >>>
+    ptxt := mc.get_prompt("diag", "{\"slot\":1}") >>>
+    comps := mc.complete("ref/prompt", "diag", "slot", "s") >>>
+    _ := mc.set_logging_level("warning") >>>
+    if rtxt != "cfg_for=mem://boot" || !strings.contains(&ttxt, "\"42\"") || !strings.contains(&ptxt, "\"slot\":1") || comps.len != 2 {
+        eprintln("mcp inproc resource/template/prompt/complete mismatch")
+        << 34
+    }
+    if !expect_mcp_bad_tool_args($&mc, "", "{}") ||
+       !expect_mcp_bad_tool_args($&mc, "echo_box", "[1,2,3]") ||
+       !expect_mcp_bad_level($&mc, "invalid_lvl") {
+        eprintln("mcp outbound argument/level validation failed")
+        << 35
+    }
+
+    // Verify agent.new_local_agent + run_with_mcp works seamlessly with zero-socket mcp.new_inproc_client
+    $ag := agent.new_local_agent("edge-llm", mock_agent_using_inproc_mcp)
+    $mc_for_ag := mc.clone_client()
+    ag_res := ag.run_with_mcp("check sensor", $&mc_for_ag) >>>
+    if ag_res.content != "done_from_mcp" {
+        eprintln("agent + inproc mcp integration failed: " + ag_res.content)
+        << 36
+    }
+
+    _ := mc.close_session() >>>
+    $mc_clone := mc.clone_client()
+    _ := mc.close()
+    if !mc.is_closed() || !mc_clone.is_closed() || mc.probe_http() || mc_clone.ping() || !expect_mcp_closed_list($&mc_clone) {
+        eprintln("mcp post-close latch failed")
+        << 37
+    }
+    _ := srv.close()
+    << 0
+}
+
+fn a2a_sync_worker(tid &string, inp &string) string {
+    << "handled[" + (*tid) + "]:" + (*inp)
+}
+
+fn a2a_stream_worker(tid &string, inp &string, ch chan a2a.StreamChunk) string {
+    _ := tid
+    ch <- a2a.StreamChunk{text: "part1:", done: false}
+    ch <- a2a.StreamChunk{text: (*inp) + "", done: false}
+    << "part1:" + (*inp)
+}
+
+fn expect_a2a_err_send(c &a2a.Client, tid string) bool {
+    _ := c.send_task(tid, "hi") >>> (_) { << true }
+    << false
+}
+
+fn expect_a2a_err_get(c &a2a.Client, tid string) bool {
+    _ := c.get_task(tid) >>> (_) { << true }
+    << false
+}
+
+fn test_a2a_inproc_stream_and_bounds() int {
+    $card := a2a.new_agent_card("edge-a2a", "Embedded A2A Worker", "local://edge", "1.44.0")
+    card.add_skill("diag", "Diagnostics", "Run local hardware check")
+    $srv := a2a.new_server(card, a2a_sync_worker)
+    srv.set_stream_handler(a2a_stream_worker)
+
+    ac := a2a.new_inproc_client(srv.dup())
+    if !ac.is_local() || ac.is_closed() || !ac.probe_http() {
+        eprintln("a2a inproc client initial state mismatch")
+        << 40
+    }
+    got_card := ac.discover() >>>
+    if got_card.name != "edge-a2a" || got_card.skills.len != 1 {
+        eprintln("a2a inproc discover mismatch")
+        << 41
+    }
+    t1 := ac.send_task("t_sync_1", "ping") >>>
+    t1_get := ac.get_task("t_sync_1") >>>
+    if t1.state != "completed" || t1.output != "handled[t_sync_1]:ping" || t1_get.output != t1.output {
+        eprintln("a2a inproc send/get mismatch: " + t1.output)
+        << 42
+    }
+    evs := ac.send_task_stream("t_stream_1", "imu") >>>
+    if evs.len < 3 || evs[evs.len - 1].state != "completed" || evs[evs.len - 1].output != "part1:imu" {
+        eprintln("a2a inproc stream mismatch, len=" + str(evs.len))
+        << 43
+    }
+    all_tasks := ac.list_tasks() >>>
+    tc := ac.cancel_task("t_sync_1") >>>
+    if all_tasks.len != 2 || tc.state != "canceled" {
+        eprintln("a2a inproc list/cancel mismatch")
+        << 44
+    }
+
+    bad_tid := mk_ctrl_str()
+    huge_tid := mk_long_str(a2a.MAX_TASK_ID_BYTES + 1)
+    if !expect_a2a_err_send(&ac, bad_tid) || !expect_a2a_err_send(&ac, huge_tid) || !expect_a2a_err_get(&ac, "") {
+        eprintln("a2a task_id bounds did not reject invalid ids")
+        << 45
+    }
+
+    ac_clone := ac.clone_client()
+    _ := ac.close()
+    if !ac.is_closed() || !ac_clone.is_closed() || ac.probe_http() || !expect_a2a_err_send(&ac_clone, "t_after_close") {
+        eprintln("a2a post-close latch failed")
+        << 46
+    }
+    _ := srv.close()
+    << 0
+}
+
+fn run() int {
+    rc1 := test_oauth2_bounds_and_close()
+    if rc1 != 0 { << rc1 }
+    rc2 := test_graphql_local_and_bounds()
+    if rc2 != 0 { << rc2 }
+    rc3 := test_mcp_inproc_and_bounds()
+    if rc3 != 0 { << rc3 }
+    rc4 := test_a2a_inproc_stream_and_bounds()
+    if rc4 != 0 { << rc4 }
+    println("V144_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("v144_b error: " + err.msg())
+        << 1
+    }
+}

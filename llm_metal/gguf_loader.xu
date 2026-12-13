@@ -1,0 +1,417 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+mmap #os/mmap
+metal #"github.com/xulang-org/packages/metal"
+fn upload_f32_mmap(dev &metal.Device, f32_mats $&[]metal.F32Matrix, mp &mmap.Mapping, start int, rows int, cols int) int {
+    n := rows * cols
+    $vals := []f32{}
+    vals.resize_zero(n)
+    _ := mp.read_f32_slice_le(start, $&vals, 0, n) >>>
+    $mat := dev.matrix_f32(rows, cols) >>>
+    _ := mat.write_f32(&vals) >>> (err) {
+        qclose_f32($&mat)
+        >> err
+    }
+    idx := f32_mats.len
+    f32_mats.push(mat)
+    << idx
+}
+
+fn upload_gguf_mmap_matrix(m $&MetalModel, mp &mmap.Mapping, data_base int, t &GgufTensorMeta, rows int, cols int) GpuWeightRef {
+    expected_elems := mul_tensor_dim_checked(rows, cols) >>>
+    if t.n_elems != expected_elems {
+        >> errors.new("llm_metal.gguf: shape mismatch for " + t.name + " (got " + str(t.n_elems) + ", expected " + str(expected_elems) + ")")
+    }
+    blen := gguf_byte_size(t.gtype, t.n_elems) >>>
+    if t.offset < 0 || t.offset > mp.len() - data_base {
+        >> errors.new("llm_metal.gguf: tensor offset out of bounds for " + t.name)
+    }
+    start := data_base + t.offset
+    if start < 0 || blen > mp.len() - start {
+        >> errors.new("llm_metal.gguf: truncated tensor " + t.name)
+    }
+    if t.gtype == 0 {
+        idx := upload_f32_mmap(&m.dev, $&m.f32_mats, mp, start, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    slice := mp.string_at(start, blen) >>>
+    << upload_gguf_slice(m, &slice, t.gtype, &t.name, rows, cols) >>>
+}
+
+fn upload_gguf_mmap_vec(m $&MetalModel, mp &mmap.Mapping, data_base int, t &GgufTensorMeta, cols int) int {
+    if t.gtype == 0 || t.gtype == 1 || t.gtype == 30 {
+        r := upload_gguf_mmap_matrix(m, mp, data_base, t, 1, cols) >>>
+        << r.idx
+    }
+    if t.n_elems != cols {
+        >> errors.new("llm_metal.gguf: shape mismatch for " + t.name + " (got " + str(t.n_elems) + ", expected " + str(cols) + ")")
+    }
+    blen := gguf_byte_size(t.gtype, t.n_elems) >>>
+    if t.offset < 0 || t.offset > mp.len() - data_base {
+        >> errors.new("llm_metal.gguf: tensor offset out of bounds for " + t.name)
+    }
+    start := data_base + t.offset
+    if start < 0 || blen > mp.len() - start {
+        >> errors.new("llm_metal.gguf: truncated tensor " + t.name)
+    }
+    raw := mp.string_at(start, blen) >>>
+    mat := dequant_to_f32_mat(&m.dev, &raw, t.gtype, 1, cols) >>>
+    idx := m.f32_mats.len
+    m.f32_mats.push(mat)
+    << idx
+}
+
+fn gguf_mmap_req_matrix(m $&MetalModel, mp &mmap.Mapping, data_base int, ts &[]GgufTensorMeta, name string, rows int, cols int) GpuWeightRef {
+    ti := gguf_find(ts, "" + name)
+    if ti < 0 { >> errors.new("llm_metal.gguf: missing tensor " + name) }
+    << upload_gguf_mmap_matrix(m, mp, data_base, &ts[ti], rows, cols) >>>
+}
+
+fn gguf_mmap_req_vec(m $&MetalModel, mp &mmap.Mapping, data_base int, ts &[]GgufTensorMeta, name string, cols int) int {
+    ti := gguf_find(ts, "" + name)
+    if ti < 0 { >> errors.new("llm_metal.gguf: missing tensor " + name) }
+    << upload_gguf_mmap_vec(m, mp, data_base, &ts[ti], cols) >>>
+}
+
+fn gguf_mmap_opt_vec(m $&MetalModel, mp &mmap.Mapping, data_base int, ts &[]GgufTensorMeta, name string, cols int) int {
+    ti := gguf_find(ts, "" + name)
+    if ti < 0 { << -1 }
+    << upload_gguf_mmap_vec(m, mp, data_base, &ts[ti], cols) >>>
+}
+
+fn load_gguf_from_mmap(mp &mmap.Mapping, max_seq_override int) MetalModel {
+    _ := validate_gguf_mmap(mp) >>>
+    if !metal.available() { >> errors.new("llm_metal: Metal GPU unavailable") }
+    total := mp.len()
+    ver := mp.u32_le(4) >>>
+    if ver < 2 || ver > 3 { >> errors.new("llm_metal.gguf: unsupported version " + str(ver)) }
+    n_tensors := mp.u64_le(8) >>>
+    n_kv := mp.u64_le(16) >>>
+    _ := check_gguf_header_counts(n_tensors, n_kv) >>>
+    $pos := 24
+    $align := 32
+    $arch := "llama"
+    $dim := 0
+    $hidden_dim := 0
+    $n_layers := 0
+    $n_heads := 0
+    $n_kv_heads := 0
+    $key_len := 0
+    $max_seq := 512
+    $rope_theta := 10000.0
+    $rope_interleaved := false
+    $eps := 0.00001
+    $bos_id := 1
+    $eos_id := 2
+    $tok_model := ""
+    $chat_template := ""
+    $vocab := []string{}
+    $merges := []string{}
+
+    for _ in 0:n_kv {
+        k := gguf_mmap_read_str(mp, $&pos) >>>
+        if pos + 4 > total { >> errors.new("llm_metal.gguf: truncated kv type") }
+        vt := mp.u32_le(pos) >>>
+        pos += 4
+        if k == "general.architecture" && vt == 8 {
+            arch = gguf_mmap_read_str(mp, $&pos) >>>
+        } else if k == "general.alignment" {
+            a := gguf_mmap_read_int(mp, $&pos, vt) >>>
+            if a > 0 { align = a }
+        } else if k == arch + ".embedding_length" {
+            dim = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".feed_forward_length" {
+            hidden_dim = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".block_count" {
+            n_layers = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".attention.head_count" {
+            n_heads = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".attention.head_count_kv" {
+            n_kv_heads = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".attention.key_length" {
+            key_len = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".context_length" {
+            max_seq = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == arch + ".rope.freq_base" {
+            rope_theta = gguf_mmap_read_f64(mp, $&pos, vt) >>>
+        } else if k == arch + ".rope.interleaved" {
+            rope_interleaved = (gguf_mmap_read_int(mp, $&pos, vt) >>>) != 0
+        } else if k == arch + ".attention.layer_norm_rms_epsilon" {
+            eps = gguf_mmap_read_f64(mp, $&pos, vt) >>>
+        } else if k == "tokenizer.ggml.bos_token_id" {
+            bos_id = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == "tokenizer.ggml.eos_token_id" {
+            eos_id = gguf_mmap_read_int(mp, $&pos, vt) >>>
+        } else if k == "tokenizer.ggml.model" && vt == 8 {
+            tok_model = gguf_mmap_read_str(mp, $&pos) >>>
+        } else if k == "tokenizer.chat_template" && vt == 8 {
+            chat_template = gguf_mmap_read_str(mp, $&pos) >>>
+        } else if k == "tokenizer.ggml.tokens" && vt == 9 {
+            if pos + 12 > total { >> errors.new("llm_metal.gguf: truncated tokens array") }
+            et := mp.u32_le(pos) >>>
+            cnt := mp.u64_le(pos + 4) >>>
+            pos += 12
+            if et != 8 { >> errors.new("llm_metal.gguf: expected string tokens") }
+            _ := check_gguf_array_count(cnt, MAX_VOCAB_TOKENS, "tokens") >>>
+            vocab.reserve(cnt)
+            for _ in 0:cnt {
+                tok := gguf_mmap_read_str(mp, $&pos) >>>
+                vocab.push(~tok)
+            }
+        } else if k == "tokenizer.ggml.merges" && vt == 9 {
+            if pos + 12 > total { >> errors.new("llm_metal.gguf: truncated merges array") }
+            et := mp.u32_le(pos) >>>
+            cnt := mp.u64_le(pos + 4) >>>
+            pos += 12
+            if et != 8 { >> errors.new("llm_metal.gguf: expected string merges") }
+            _ := check_gguf_array_count(cnt, MAX_BPE_MERGES, "merges") >>>
+            merges.reserve(cnt)
+            for _ in 0:cnt {
+                mg := gguf_mmap_read_str(mp, $&pos) >>>
+                merges.push(~mg)
+            }
+        } else {
+            gguf_mmap_skip_val(mp, $&pos, vt) >>>
+        }
+    }
+
+    $ts := []GgufTensorMeta{}
+    ts.reserve(n_tensors)
+    for _ in 0:n_tensors {
+        tname := gguf_mmap_read_str(mp, $&pos) >>>
+        if pos + 4 > total { >> errors.new("llm_metal.gguf: truncated ndims") }
+        nd := mp.u32_le(pos) >>>
+        pos += 4
+        if nd <= 0 || nd > 8 { >> errors.new("llm_metal.gguf: invalid tensor ndims") }
+        $dims := []int{}
+        $nelems := 1
+        for _ in 0:nd {
+            if pos + 8 > total { >> errors.new("llm_metal.gguf: truncated dim") }
+            d := mp.u64_le(pos) >>>
+            pos += 8
+            if d <= 0 { >> errors.new("llm_metal.gguf: invalid tensor dim") }
+            dims.push(d)
+            nelems = mul_tensor_dim_checked(nelems, d) >>>
+        }
+        if pos + 12 > total { >> errors.new("llm_metal.gguf: truncated tensor meta") }
+        gt := mp.u32_le(pos) >>>
+        off := mp.u64_le(pos + 4) >>>
+        pos += 12
+        ts.push(GgufTensorMeta{name: ~tname, dims: ~dims, gtype: gt, n_elems: nelems, offset: off})
+    }
+    data_base := align_gguf_data_base(pos, align, total) >>>
+    if max_seq_override > 0 { max_seq = max_seq_override }
+    if n_kv_heads <= 0 { n_kv_heads = n_heads }
+    if dim <= 0 || hidden_dim <= 0 || n_layers <= 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || (key_len <= 0 && dim % n_heads != 0) {
+        >> errors.new("llm_metal.gguf: invalid model metadata")
+    }
+    $head_dim := dim / n_heads
+    if key_len > 0 { head_dim = key_len }
+    if head_dim <= 0 || head_dim % 2 != 0 { >> errors.new("llm_metal.gguf: invalid head_dim") }
+
+    emb_i := gguf_find(&ts, "token_embd.weight")
+    if emb_i < 0 { >> errors.new("llm_metal.gguf: missing token_embd.weight") }
+    vocab_size := vocab.len
+    $vsz := vocab_size
+    if vsz <= 0 { vsz = ts[emb_i].n_elems / dim }
+    _ := check_model_hyperparams(dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vsz, max_seq, rope_theta, eps) >>>
+    q_dim := n_heads * head_dim
+    kv_dim := n_kv_heads * head_dim
+    if ts[emb_i].n_elems != vsz * dim {
+        >> errors.new("llm_metal.gguf: token_embd.weight shape mismatch")
+    }
+    emb_blen := gguf_byte_size(ts[emb_i].gtype, ts[emb_i].n_elems) >>>
+    if ts[emb_i].offset < 0 || ts[emb_i].offset > total - data_base {
+        >> errors.new("llm_metal.gguf: truncated token_embd.weight")
+    }
+    emb_start := data_base + ts[emb_i].offset
+    if emb_start < 0 || emb_blen > total - emb_start {
+        >> errors.new("llm_metal.gguf: truncated token_embd.weight")
+    }
+    qadvise_seq(mp)
+    emb_raw := mp.string_at(emb_start, emb_blen) >>>
+    $dev := metal.open() >>>
+    $emb_mat := dequant_to_f32_mat(&dev, &emb_raw, ts[emb_i].gtype, vsz, dim) >>> (err) {
+        qclose_dev($&dev)
+        >> err
+    }
+
+    $vocab_map := map[string]int{}
+    for vi in 0:vocab.len {
+        vocab_map[vocab[vi]] = vi
+    }
+    $bpe_merges := map[string]int{}
+    for mi in 0:merges.len {
+        bpe_merges[merges[mi]] = mi
+    }
+    $is_gpt2_tok := tok_model == "gpt2" || tok_model == "bpe"
+    if !is_gpt2_tok && vocab_map.get_or("Ġthe", -1) >= 0 { is_gpt2_tok = true }
+    if !is_gpt2_tok && vocab_map.get_or("Ċ", -1) >= 0 && merges.len > 0 { is_gpt2_tok = true }
+    tmpl_kind := detect_chat_template_kind(&chat_template, &vocab_map)
+    $eos_ids := []int{}
+    push_unique_id($&eos_ids, eos_id)
+    eos_cands := ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>", "<|end_of_text|>"]
+    for ei in 0:eos_cands.len {
+        push_unique_id($&eos_ids, vocab_map.get_or(eos_cands[ei], -1))
+    }
+
+    out_i := gguf_find(&ts, "output.weight")
+    tied := out_i < 0
+    cfg := MetalConfig{
+        arch: arch, dim: dim, hidden_dim: hidden_dim, n_layers: n_layers,
+        n_heads: n_heads, n_kv_heads: n_kv_heads, vocab_size: vsz, max_seq_len: max_seq,
+        head_dim: head_dim, q_dim: q_dim, kv_dim: kv_dim, rope_theta: rope_theta,
+        rope_interleaved: rope_interleaved, eps: eps, tied_output: tied,
+        bos_id: bos_id, eos_id: eos_id,
+        tok_model: tok_model, is_gpt2_tok: is_gpt2_tok,
+        chat_template: chat_template, chat_template_kind: tmpl_kind, eos_ids: ~eos_ids
+    }
+
+    $model := MetalModel{
+        dev: dev, cfg: cfg, vocab: ~vocab, vocab_map: ~vocab_map, bpe_merges: ~bpe_merges, embed_table: emb_mat,
+        norm_idx: -1, lm_head: GpuWeightRef{kind: WT_F32, idx: 0, rows: vsz, cols: dim},
+        layers: []MetalLayerWeights{}, f32_mats: []metal.F32Matrix{},
+        q4_mats: []metal.Q4Matrix{}, q5_mats: []metal.Q5Matrix{}, q8_mats: []metal.Q8Matrix{},
+        q4k_mats: []metal.Q4KMatrix{}, q5k_mats: []metal.Q5KMatrix{}, q6k_mats: []metal.Q6KMatrix{},
+        state_ch: new_model_state(), drain_ch: new_drain_ch(), closed: false
+    }
+
+    model.norm_idx = gguf_mmap_req_vec($&model, mp, data_base, &ts, "output_norm.weight", dim) >>> (err) {
+        qclose_model($&model)
+        >> err
+    }
+    if tied {
+        model.lm_head = upload_gguf_mmap_matrix($&model, mp, data_base, &ts[emb_i], vsz, dim) >>> (err) {
+            qclose_model($&model)
+            >> err
+        }
+    } else {
+        model.lm_head = upload_gguf_mmap_matrix($&model, mp, data_base, &ts[out_i], vsz, dim) >>> (err) {
+            qclose_model($&model)
+            >> err
+        }
+    }
+
+    model.layers.reserve(n_layers)
+    for l in 0:n_layers {
+        lp := "blk." + str(l) + "."
+        an := gguf_mmap_req_vec($&model, mp, data_base, &ts, lp + "attn_norm.weight", dim) >>> (err) { _ := model.close()
+        >> err }
+        wq := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "attn_q.weight", q_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wk := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "attn_k.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wv := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "attn_v.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wo := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "attn_output.weight", dim, q_dim) >>> (err) { _ := model.close()
+        >> err }
+        bq := gguf_mmap_opt_vec($&model, mp, data_base, &ts, lp + "attn_q.bias", q_dim) >>> (err) { _ := model.close()
+        >> err }
+        bk := gguf_mmap_opt_vec($&model, mp, data_base, &ts, lp + "attn_k.bias", kv_dim) >>> (err) { _ := model.close()
+        >> err }
+        bv := gguf_mmap_opt_vec($&model, mp, data_base, &ts, lp + "attn_v.bias", kv_dim) >>> (err) { _ := model.close()
+        >> err }
+        qn := gguf_mmap_opt_vec($&model, mp, data_base, &ts, lp + "attn_q_norm.weight", head_dim) >>> (err) { _ := model.close()
+        >> err }
+        kn := gguf_mmap_opt_vec($&model, mp, data_base, &ts, lp + "attn_k_norm.weight", head_dim) >>> (err) { _ := model.close()
+        >> err }
+        fnm := gguf_mmap_req_vec($&model, mp, data_base, &ts, lp + "ffn_norm.weight", dim) >>> (err) { _ := model.close()
+        >> err }
+        wg := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "ffn_gate.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wu := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "ffn_up.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wd := gguf_mmap_req_matrix($&model, mp, data_base, &ts, lp + "ffn_down.weight", dim, hidden_dim) >>> (err) { _ := model.close()
+        >> err }
+        model.layers.push(MetalLayerWeights{
+            attn_norm_idx: an, wq: wq, wk: wk, wv: wv, wo: wo,
+            bq_idx: bq, bk_idx: bk, bv_idx: bv, q_norm_idx: qn, k_norm_idx: kn,
+            ffn_norm_idx: fnm, wg: wg, wu: wu, wd: wd
+        })
+    }
+    << model
+}
+
+pub fn load_gguf_mmap(path string, max_seq_override int) MetalModel {
+    $mp := mmap.open(path + "") >>>
+    model := load_gguf_from_mmap(&mp, max_seq_override) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    qclose_mmap($&mp)
+    << model
+}
+
+pub fn load_gguf(path string, max_seq_override int) MetalModel {
+    << load_gguf_mmap(path, max_seq_override) >>>
+}
+
+
+pub fn (m $&MetalModel) close() int {
+    $st := <-m.state_ch
+    tch := st.teardown_ch
+    if st.closed {
+        m.closed = true
+        done := st.teardown_done
+        if !done {
+            st.close_waiters += 1
+        }
+        m.state_ch <- st
+        if !done {
+            _ := <-tch
+        }
+        << 0
+    }
+    st.closed = true
+    m.closed = true
+    $need_wait := false
+    if st.inflight > 0 {
+        st.waiters += 1
+        need_wait = true
+    }
+    m.state_ch <- st
+    if need_wait {
+        _ := <-m.drain_ch
+    }
+    qclose_f32($&m.embed_table)
+    for i in 0:m.f32_mats.len {
+        el := $&m.f32_mats[i]
+        qclose_f32(el)
+    }
+    for i in 0:m.q4_mats.len {
+        el := $&m.q4_mats[i]
+        qclose_q4(el)
+    }
+    for i in 0:m.q5_mats.len {
+        el := $&m.q5_mats[i]
+        qclose_q5(el)
+    }
+    for i in 0:m.q8_mats.len {
+        el := $&m.q8_mats[i]
+        qclose_q8(el)
+    }
+    for i in 0:m.q4k_mats.len {
+        el := $&m.q4k_mats[i]
+        qclose_q4k(el)
+    }
+    for i in 0:m.q5k_mats.len {
+        el := $&m.q5k_mats[i]
+        qclose_q5k(el)
+    }
+    for i in 0:m.q6k_mats.len {
+        el := $&m.q6k_mats[i]
+        qclose_q6k(el)
+    }
+    qclose_dev($&m.dev)
+    $st2 := <-m.state_ch
+    st2.teardown_done = true
+    cw := st2.close_waiters
+    st2.close_waiters = 0
+    tch2 := st2.teardown_ch
+    m.state_ch <- st2
+    for _ in 0:cw {
+        tch2 <- 1
+    }
+    << 0
+}

@@ -1,0 +1,1032 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+#time
+cassandra #"github.com/xulang-org/packages/cassandra"
+dns #"github.com/xulang-org/packages/dns"
+grpc #"github.com/xulang-org/packages/grpc"
+kafka #"github.com/xulang-org/packages/kafka"
+memcached #"github.com/xulang-org/packages/memcached"
+mongodb #"github.com/xulang-org/packages/mongodb"
+mqtt #"github.com/xulang-org/packages/mqtt"
+nats #"github.com/xulang-org/packages/nats"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+redis #"github.com/xulang-org/packages/redis"
+smtp #"github.com/xulang-org/packages/smtp"
+transport #"github.com/xulang-org/packages/transport"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn quiet_close_pipe(pc $&net.PipeConn) {
+    _ := pc.close() >>> (_) { << }
+}
+
+fn read_exact_srv(sconn $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := sconn.read(need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn read_crlf_srv(sconn $&tls.Conn, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := sconn.read(4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn tls_handshake_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, hs_done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    _ := tls.server_pipe(pc, &scfg) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    hs_done <- 1
+}
+
+fn make_dead_tconn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) transport.Conn {
+    $pp := net.pipe()
+    hs_done := chan int{cap: 1}
+    xu tls_handshake_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", hs_done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    if (<-hs_done) != 1 { >> errors.new("tls_handshake_srv failed") }
+    quiet_close_pipe($&pp.c2)
+    << transport.Conn{fd: -1, tls_conn: cc, secure: true, closed: false, eof: false, buf: ""}
+}
+
+// 1. Redis mTLS server: PING -> +PONG, GET k1 -> $4 v130
+fn redis_live_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    b1 := sconn.read(256) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !strings.contains(&b1, "PING") {
+        done <- 0
+        <<
+    }
+    pong := "+PONG\r\n"
+    _ := sconn.write(&pong) >>> (_) {
+        done <- 0
+        <<
+    }
+    b2 := sconn.read(256) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !strings.contains(&b2, "GET") {
+        done <- 0
+        <<
+    }
+    val := "$4\r\nv130\r\n"
+    _ := sconn.write(&val) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 2. MongoDB mTLS servers (dead after hello; live answers hello -> ping -> insert)
+fn build_mongo_reply(response_to int, doc_bytes string) string {
+    total_len := 16 + 4 + 1 + doc_bytes.len
+    $pkt := mongodb.encode_i32(total_len)
+    pkt = pkt + mongodb.encode_i32(300 + response_to) + mongodb.encode_i32(response_to)
+    pkt = pkt + mongodb.encode_i32(2013) + mongodb.encode_i32(0)
+    pkt.push_byte(0)
+    << pkt + doc_bytes
+}
+
+fn mongo_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $steps := 1
+    if live { steps = 3 }
+    for _ in 0:steps {
+        hdr := read_exact_srv($&sconn, 16)
+        if hdr.len != 16 {
+            done <- 0
+            <<
+        }
+        mlen := mongodb.decode_i32(&hdr, 0)
+        req_id := mongodb.decode_i32(&hdr, 4)
+        _ := read_exact_srv($&sconn, mlen - 16)
+        rep := build_mongo_reply(req_id, mongodb.build_doc(mongodb.bson_int32("n", 1) + mongodb.bson_double("ok", 1.0)))
+        _ := sconn.write(&rep) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 3. Cassandra mTLS servers (dead after READY; live answers READY -> OPTIONS/SUPPORTED -> QUERY/VOID)
+fn build_cass_frame(opcode int, stream int, body string) string {
+    $hdr := ""
+    hdr.push_byte(132)
+    hdr.push_byte(0)
+    hdr.push_byte((stream >> 8) & 255)
+    hdr.push_byte(stream & 255)
+    hdr.push_byte(opcode & 255)
+    blen := body.len
+    hdr.push_byte((blen >> 24) & 255)
+    hdr.push_byte((blen >> 16) & 255)
+    hdr.push_byte((blen >> 8) & 255)
+    hdr.push_byte(blen & 255)
+    << hdr + body
+}
+
+fn read_cass_srv(sconn $&tls.Conn) cassandra.Frame {
+    hdr := read_exact_srv(sconn, 9)
+    if hdr.len != 9 { << cassandra.Frame{version: 0, flags: 0, stream: 0, opcode: -1, body: ""} }
+    stream := ((hdr[2] & 255) << 8) | (hdr[3] & 255)
+    opcode := hdr[4] & 255
+    blen := ((hdr[5] & 255) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $body := ""
+    if blen > 0 { body = read_exact_srv(sconn, blen) }
+    << cassandra.Frame{version: 132, flags: 0, stream: stream, opcode: opcode, body: body}
+}
+
+fn cass_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    f0 := read_cass_srv($&sconn)
+    if f0.opcode != cassandra.OPCODE_STARTUP {
+        done <- 0
+        <<
+    }
+    rdy := build_cass_frame(cassandra.OPCODE_READY, f0.stream, "")
+    _ := sconn.write(&rdy) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !live {
+        done <- 1
+        <<
+    }
+    f1 := read_cass_srv($&sconn)
+    if f1.opcode != cassandra.OPCODE_OPTIONS {
+        done <- 0
+        <<
+    }
+    sup := build_cass_frame(cassandra.OPCODE_SUPPORTED, f1.stream, string_from_byte(0) + string_from_byte(0))
+    _ := sconn.write(&sup) >>> (_) {
+        done <- 0
+        <<
+    }
+    f2 := read_cass_srv($&sconn)
+    if f2.opcode != cassandra.OPCODE_QUERY {
+        done <- 0
+        <<
+    }
+    $vbody := ""
+    vbody.push_byte(0)
+    vbody.push_byte(0)
+    vbody.push_byte(0)
+    vbody.push_byte(cassandra.RESULT_KIND_VOID)
+    void_f := build_cass_frame(cassandra.OPCODE_RESULT, f2.stream, vbody)
+    _ := sconn.write(&void_f) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 4. Memcached mTLS servers (bad server replies ERROR to version; live replies VERSION + VALUE)
+fn mc_err_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    cmd := read_crlf_srv($&sconn, $&buf)
+    if cmd != "version" {
+        done <- 0
+        <<
+    }
+    err_line := "ERROR\r\n"
+    _ := sconn.write(&err_line) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn mc_live_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    if read_crlf_srv($&sconn, $&buf) != "version" {
+        done <- 0
+        <<
+    }
+    v_ok := "VERSION 1.6.30\r\n"
+    _ := sconn.write(&v_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_crlf_srv($&sconn, $&buf) != "get k1" {
+        done <- 0
+        <<
+    }
+    g_ok := "VALUE k1 0 4\r\nm130\r\nEND\r\n"
+    _ := sconn.write(&g_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 5. Kafka mTLS live server: ApiVersions(18) -> Produce(0)
+fn kafka_live_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    for step in 0:2 {
+        lh := read_exact_srv($&sconn, 4)
+        if lh.len != 4 {
+            done <- 0
+            <<
+        }
+        fl := kafka.decode_i32(&lh, 0)
+        body := read_exact_srv($&sconn, fl)
+        api_key := kafka.decode_i16(&body, 0)
+        corr := body[4:8] + ""
+        $rb := ""
+        if step == 0 {
+            if api_key != 18 {
+                done <- 0
+                <<
+            }
+            rb = corr + kafka.encode_i16(0)
+        } else {
+            if api_key != 0 {
+                done <- 0
+                <<
+            }
+            rb = corr + kafka.encode_i32(1) + kafka.encode_string("ev") +
+                kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0) +
+                kafka.encode_i64(130) + kafka.encode_i64(0)
+        }
+        pkt := kafka.encode_i32(rb.len) + rb
+        _ := sconn.write(&pkt) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 6. NATS mTLS server (dead after INFO/CONNECT/PING; live also answers PING -> PUB)
+fn nats_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    info := "INFO {\"server_id\":\"xu\",\"headers\":true}\r\n"
+    _ := sconn.write(&info) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    _ := read_crlf_srv($&sconn, $&buf)
+    if read_crlf_srv($&sconn, $&buf) != "PING" {
+        done <- 0
+        <<
+    }
+    pong := "PONG\r\n"
+    _ := sconn.write(&pong) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !live {
+        done <- 1
+        <<
+    }
+    if read_crlf_srv($&sconn, $&buf) != "PING" {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&pong) >>> (_) {
+        done <- 0
+        <<
+    }
+    pub_ln := read_crlf_srv($&sconn, $&buf)
+    if pub_ln != "PUB t.v130 2" {
+        done <- 0
+        <<
+    }
+    _ := read_crlf_srv($&sconn, $&buf)
+    done <- 1
+}
+
+// 7. RabbitMQ mTLS server (dead after handshake; live answers Channel.Flow(20,20)->Flow-Ok(20,21) + Publish)
+fn read_rmq_tls(sconn $&tls.Conn) rabbitmq.Frame {
+    hdr := read_exact_srv(sconn, 7)
+    if hdr.len != 7 { << rabbitmq.Frame{frame_type: -1, channel: 0, payload: ""} }
+    ftype := hdr[0] & 255
+    ch := ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    sz := ((hdr[3] & 255) << 24) | ((hdr[4] & 255) << 16) | ((hdr[5] & 255) << 8) | (hdr[6] & 255)
+    $payload := ""
+    if sz > 0 { payload = read_exact_srv(sconn, sz) }
+    eb := read_exact_srv(sconn, 1)
+    if eb.len != 1 || (eb[0] & 255) != rabbitmq.FRAME_END { << rabbitmq.Frame{frame_type: -1, channel: 0, payload: ""} }
+    << rabbitmq.Frame{frame_type: ftype, channel: ch, payload: payload}
+}
+
+fn rmq_tls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_exact_srv($&sconn, 8).len != 8 {
+        done <- 0
+        <<
+    }
+    st_pkt := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 10, string_from_byte(0) + string_from_byte(9)))
+    _ := sconn.write(&st_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_rmq_tls($&sconn)
+    $ta := ""
+    ta.push_byte(0)
+    ta.push_byte(16)
+    ta.push_byte(0)
+    ta.push_byte(2)
+    ta.push_byte(0)
+    ta.push_byte(0)
+    ta.push_byte(0)
+    ta.push_byte(60)
+    tn_pkt := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 30, ta))
+    _ := sconn.write(&tn_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_rmq_tls($&sconn)
+    _ := read_rmq_tls($&sconn)
+    op_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 41, string_from_byte(0)))
+    _ := sconn.write(&op_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_rmq_tls($&sconn)
+    ch_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 11, string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)))
+    _ := sconn.write(&ch_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !live {
+        done <- 1
+        <<
+    }
+    fp := read_rmq_tls($&sconn)
+    cls := ((fp.payload[0] & 255) << 8) | (fp.payload[1] & 255)
+    mth := ((fp.payload[2] & 255) << 8) | (fp.payload[3] & 255)
+    if cls != rabbitmq.CLASS_CHANNEL || mth != 20 {
+        done <- 0
+        <<
+    }
+    fl_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 21, string_from_byte(1)))
+    _ := sconn.write(&fl_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_rmq_tls($&sconn)
+    _ := read_rmq_tls($&sconn)
+    fb := read_rmq_tls($&sconn)
+    if fb.payload != "amqps-130" {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 8. MQTT mTLS server (dead after CONNACK; live answers PINGREQ->PINGRESP + QoS1 PUBLISH->PUBACK)
+fn mqtt_tls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    ch := read_exact_srv($&sconn, 2)
+    if ch.len != 2 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_srv($&sconn, ch[1] & 127)
+    $ack := ""
+    ack.push_byte(32)
+    ack.push_byte(2)
+    ack.push_byte(0)
+    ack.push_byte(0)
+    _ := sconn.write(&ack) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !live {
+        done <- 1
+        <<
+    }
+    pp := read_exact_srv($&sconn, 2)
+    if pp.len != 2 || (pp[0] & 255) != 192 {
+        done <- 0
+        <<
+    }
+    $pr := ""
+    pr.push_byte(208)
+    pr.push_byte(0)
+    _ := sconn.write(&pr) >>> (_) {
+        done <- 0
+        <<
+    }
+    ph := read_exact_srv($&sconn, 2)
+    pb := read_exact_srv($&sconn, ph[1] & 127)
+    tl := ((pb[0] & 255) << 8) | (pb[1] & 255)
+    $pa := ""
+    pa.push_byte(64)
+    pa.push_byte(2)
+    pa.push_byte(pb[2 + tl] & 255)
+    pa.push_byte(pb[3 + tl] & 255)
+    _ := sconn.write(&pa) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 9. SMTP mTLS server (dead after 220/EHLO; live answers NOOP borrow probe + NOOP pool.ping + QUIT)
+fn smtp_tls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    g := "220 smtp.xu.local ESMTP\r\n"
+    _ := sconn.write(&g) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    _ := read_crlf_srv($&sconn, $&buf)
+    ok := "250 OK\r\n"
+    _ := sconn.write(&ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !live {
+        done <- 1
+        <<
+    }
+    if read_crlf_srv($&sconn, $&buf) != "NOOP" {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_crlf_srv($&sconn, $&buf) != "NOOP" {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_crlf_srv($&sconn, $&buf) == "QUIT" {
+        bye := "221 Bye\r\n"
+        _ := sconn.write(&bye) >>> (_) {
+            done <- 1
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 10. DNS DoT mTLS live server: root NS ping -> resolve_a
+fn dns_tls_live_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    for step in 0:2 {
+        lh := read_exact_srv($&sconn, 2)
+        if lh.len != 2 {
+            done <- 0
+            <<
+        }
+        ql := ((lh[0] & 255) << 8) | (lh[1] & 255)
+        qp := read_exact_srv($&sconn, ql)
+        $rp := qp[0:2] + ""
+        rp.push_byte(129)
+        rp.push_byte(128)
+        rp.push_byte(0)
+        rp.push_byte(1)
+        rp.push_byte(0)
+        if step == 0 { rp.push_byte(0) } else { rp.push_byte(1) }
+        rp.push_byte(0)
+        rp.push_byte(0)
+        rp.push_byte(0)
+        rp.push_byte(0)
+        rp = rp + qp[12:qp.len]
+        if step == 1 {
+            rp.push_byte(192)
+            rp.push_byte(12)
+            rp.push_byte(0)
+            rp.push_byte(1)
+            rp.push_byte(0)
+            rp.push_byte(1)
+            rp.push_byte(0)
+            rp.push_byte(0)
+            rp.push_byte(0)
+            rp.push_byte(60)
+            rp.push_byte(0)
+            rp.push_byte(4)
+            rp.push_byte(10)
+            rp.push_byte(30)
+            rp.push_byte(0)
+            rp.push_byte(2)
+        }
+        wire := string_from_byte((rp.len >> 8) & 255) + string_from_byte(rp.len & 255) + rp
+        _ := sconn.write(&wire) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 11. gRPC grpcs:// mTLS server (dead after preface; live answers FRAME_PING + unary stream 1)
+fn hpack_lit(name string, val string) string {
+    $b := ""
+    b.push_byte(0)
+    b.push_byte(name.len & 127)
+    b = b + name
+    b.push_byte(val.len & 127)
+    b = b + val
+    << b
+}
+
+fn read_h2_tls_srv(sconn $&tls.Conn) grpc.H2Frame {
+    hdr := read_exact_srv(sconn, 9)
+    if hdr.len != 9 { << grpc.H2Frame{length: -1, frame_type: -1, flags: 0, stream_id: 0, payload: ""} }
+    fl := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    ft := hdr[3] & 255
+    fg := hdr[4] & 255
+    sid := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $pay := ""
+    if fl > 0 { pay = read_exact_srv(sconn, fl) }
+    << grpc.H2Frame{length: fl, frame_type: ft, flags: fg, stream_id: sid, payload: pay}
+}
+
+fn grpc_tls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_exact_srv($&sconn, grpc.H2_CLIENT_PREFACE.len) != grpc.H2_CLIENT_PREFACE {
+        done <- 0
+        <<
+    }
+    if read_h2_tls_srv($&sconn).frame_type != grpc.FRAME_SETTINGS {
+        done <- 0
+        <<
+    }
+    sf := grpc.build_settings_frame(false)
+    _ := sconn.write(&sf) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_h2_tls_srv($&sconn)
+    if !live {
+        done <- 1
+        <<
+    }
+    $got_ping := false
+    while !got_ping {
+        f := read_h2_tls_srv($&sconn)
+        if f.length < 0 {
+            done <- 0
+            <<
+        }
+        if f.frame_type == grpc.FRAME_SETTINGS { -> }
+        if f.frame_type == grpc.FRAME_PING && f.stream_id == 0 && f.length == 8 {
+            ack := grpc.encode_h2_header(8, grpc.FRAME_PING, grpc.FLAG_ACK, 0) + f.payload
+            _ := sconn.write(&ack) >>> (_) {
+                done <- 0
+                <<
+            }
+            got_ping = true
+        } else {
+            done <- 0
+            <<
+        }
+    }
+    for {
+        f := read_h2_tls_srv($&sconn)
+        if f.length < 0 {
+            done <- 0
+            <<
+        }
+        if f.frame_type == grpc.FRAME_DATA && (f.flags & grpc.FLAG_END_STREAM) != 0 { <- }
+    }
+    $hb := ""
+    hb.push_byte(136)
+    hb = hb + hpack_lit("content-type", "application/grpc")
+    hf := grpc.encode_h2_header(hb.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, 1) + hb
+    _ := sconn.write(&hf) >>> (_) {
+        done <- 0
+        <<
+    }
+    df := grpc.build_data_frame(1, grpc.build_grpc_message(grpc.encode_string_field(1, "grpcs-v130")), false)
+    _ := sconn.write(&df) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_h2_tls_srv($&sconn)
+    _ := read_h2_tls_srv($&sconn)
+    tb := hpack_lit("grpc-status", "0") + hpack_lit("grpc-message", "ok")
+    tf := grpc.encode_h2_header(tb.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, 1) + tb
+    _ := sconn.write(&tf) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 12. ZooKeeper mTLS server (dead after Connect; live answers OP_PING + OP_GET_DATA)
+fn zk_tls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, live bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    clh := read_exact_srv($&sconn, 4)
+    if clh.len != 4 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_srv($&sconn, zookeeper.zk_dec_i32(&clh, 0))
+    cb := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(130) + zookeeper.zk_enc_str("pw16bytes0000000")
+    cw := zookeeper.zk_enc_i32(cb.len) + cb
+    _ := sconn.write(&cw) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !live {
+        done <- 1
+        <<
+    }
+    for step in 0:2 {
+        lh := read_exact_srv($&sconn, 4)
+        if lh.len != 4 {
+            done <- 0
+            <<
+        }
+        fb := read_exact_srv($&sconn, zookeeper.zk_dec_i32(&lh, 0))
+        xid := zookeeper.zk_dec_i32(&fb, 0)
+        op := zookeeper.zk_dec_i32(&fb, 4)
+        $rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(50 + step) + zookeeper.zk_enc_i32(0)
+        if step == 0 {
+            if op != zookeeper.OP_PING {
+                done <- 0
+                <<
+            }
+        } else {
+            if op != zookeeper.OP_GET_DATA {
+                done <- 0
+                <<
+            }
+            $st := zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1)
+            st = st + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0)
+            st = st + zookeeper.zk_enc_i64(0) + zookeeper.zk_enc_i32(6) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+            rb = rb + zookeeper.zk_enc_str("zk-130") + st
+        }
+        rw := zookeeper.zk_enc_i32(rb.len) + rb
+        _ := sconn.write(&rw) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    // 1. redis.TlsPool: active mTLS TTL eviction + dead->live ping_on_borrow failover
+    $rpool := redis.new_tls_pool("tls://localhost:6380", 4)
+    rpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := rpool.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    rpool.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if rpool.evict_expired() != 1 || rpool.idle_count() != 0 { >> errors.new("redis.TlsPool evict_expired failed") }
+    rpool.set_idle_ttl_ns(60000000000)
+    _ := rpool.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    rp_live := net.pipe()
+    r_done := chan int{cap: 1}
+    xu redis_live_srv(rp_live.c2, sc_txt + "", sk_txt + "", ca_txt + "", r_done)
+    rcc := tls.client_pipe(rp_live.c1, &ccfg) >>>
+    _ := rpool.seed_conn(transport.Conn{fd: -1, tls_conn: rcc, secure: true, closed: false, eof: false, buf: ""}) >>>
+    rpool.set_ping_on_borrow(true)
+    if rpool.dup().get_val("k1") >>> != "v130" || rpool.idle_count() != 1 || (<-r_done) != 1 {
+        >> errors.new("redis.TlsPool ping_on_borrow failover failed")
+    }
+    _ := rpool.close()
+
+    // 2. mongodb.TlsPool: dead->live ping_on_borrow failover
+    $mpool := mongodb.new_tls_pool("tls://localhost:27017", 4)
+    $mp_d := net.pipe()
+    mp_l := net.pipe()
+    m_done := chan int{cap: 2}
+    xu mongo_srv(mp_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, m_done)
+    xu mongo_srv(mp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, m_done)
+    _ := mpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(mp_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-m_done) != 1 { >> errors.new("mongodb dead srv handshake failed") }
+    quiet_close_pipe($&mp_d.c2)
+    _ := mpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(mp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    mpool.set_ping_on_borrow(true)
+    _ := mpool.dup().insert_one("db", "ev", mongodb.build_doc(mongodb.bson_string("k", "v"))) >>>
+    if mpool.idle_count() != 1 || (<-m_done) != 1 { >> errors.new("mongodb.TlsPool ping_on_borrow failed") }
+    _ := mpool.close()
+
+    // 3. cassandra.TlsPool: dead->live OPTIONS ping_on_borrow failover
+    $cpool := cassandra.new_tls_pool("tls://localhost:9042", "", 4)
+    $cp_d := net.pipe()
+    cp_l := net.pipe()
+    c_done := chan int{cap: 2}
+    xu cass_srv(cp_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, c_done)
+    xu cass_srv(cp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, c_done)
+    _ := cpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(cp_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-c_done) != 1 { >> errors.new("cassandra dead srv handshake failed") }
+    quiet_close_pipe($&cp_d.c2)
+    _ := cpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(cp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    cpool.set_ping_on_borrow(true)
+    if cpool.dup().execute("INSERT INTO kv (k) VALUES ('1');") >>> != "VOID" || cpool.idle_count() != 1 || (<-c_done) != 1 {
+        >> errors.new("cassandra.TlsPool ping_on_borrow failed")
+    }
+    _ := cpool.close()
+
+    // 4. memcached.TlsPool: ERROR-on-version session evicted -> live session returns "m130"
+    $mcpool := memcached.new_tls_pool("tls://localhost:11211", 4)
+    mcp_e := net.pipe()
+    mcp_l := net.pipe()
+    mc_done := chan int{cap: 2}
+    xu mc_err_srv(mcp_e.c2, sc_txt + "", sk_txt + "", ca_txt + "", mc_done)
+    xu mc_live_srv(mcp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", mc_done)
+    _ := mcpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(mcp_e.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    _ := mcpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(mcp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    mcpool.set_ping_on_borrow(true)
+    if mcpool.dup().get_val("k1") >>> != "m130" || mcpool.idle_count() != 1 || (<-mc_done) != 1 || (<-mc_done) != 1 {
+        >> errors.new("memcached.TlsPool ERROR rejection & ping_on_borrow failed")
+    }
+    _ := mcpool.close()
+
+    // 5. kafka.TlsPool: dead->live ApiVersions ping_on_borrow failover
+    $kpool := kafka.new_tls_pool("tls://localhost:9093", "xu-k", 4)
+    _ := kpool.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    kp_l := net.pipe()
+    k_done := chan int{cap: 1}
+    xu kafka_live_srv(kp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", k_done)
+    _ := kpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(kp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    kpool.set_ping_on_borrow(true)
+    if kpool.dup().produce("ev", 0, "msg") >>> != 130 || kpool.idle_count() != 1 || (<-k_done) != 1 {
+        >> errors.new("kafka.TlsPool ping_on_borrow failed")
+    }
+    _ := kpool.close()
+
+    // 6. nats.TlsPool: dead->live PING/PONG ping_on_borrow failover
+    $npool := nats.new_tls_pool("tls://localhost:4222", 4)
+    $np_d := net.pipe()
+    np_l := net.pipe()
+    n_done := chan int{cap: 2}
+    xu nats_srv(np_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, n_done)
+    xu nats_srv(np_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, n_done)
+    _ := npool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(np_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-n_done) != 1 { >> errors.new("nats dead srv handshake failed") }
+    quiet_close_pipe($&np_d.c2)
+    _ := npool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(np_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    npool.set_ping_on_borrow(true)
+    _ := npool.dup().publish("t.v130", "hi") >>>
+    if npool.idle_count() != 1 || (<-n_done) != 1 { >> errors.new("nats.TlsPool ping_on_borrow failed") }
+    _ := npool.close()
+
+    // 7. rabbitmq.TlsPool: dead->live Channel.Flow ping_on_borrow failover
+    $rmqpool := rabbitmq.new_tls_pool("tls://localhost:5671", 4)
+    $rmq_d := net.pipe()
+    rmq_l := net.pipe()
+    rmq_done := chan int{cap: 2}
+    xu rmq_tls_srv(rmq_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, rmq_done)
+    xu rmq_tls_srv(rmq_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, rmq_done)
+    _ := rmqpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(rmq_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-rmq_done) != 1 { >> errors.new("rabbitmq dead srv handshake failed") }
+    quiet_close_pipe($&rmq_d.c2)
+    _ := rmqpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(rmq_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    rmqpool.set_ping_on_borrow(true)
+    _ := rmqpool.dup().publish("", "q", "amqps-130") >>>
+    if rmqpool.idle_count() != 1 || (<-rmq_done) != 1 { >> errors.new("rabbitmq.TlsPool ping_on_borrow failed") }
+    _ := rmqpool.close()
+
+    // 8. mqtt.TlsPool: dead->live PINGREQ/PINGRESP ping_on_borrow failover
+    $mqpool := mqtt.new_tls_pool("tls://localhost:8883", "xu-mq", 4)
+    $mq_d := net.pipe()
+    mq_l := net.pipe()
+    mq_done := chan int{cap: 2}
+    xu mqtt_tls_srv(mq_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, mq_done)
+    xu mqtt_tls_srv(mq_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, mq_done)
+    _ := mqpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(mq_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-mq_done) != 1 { >> errors.new("mqtt dead srv handshake failed") }
+    quiet_close_pipe($&mq_d.c2)
+    _ := mqpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(mq_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    mqpool.set_ping_on_borrow(true)
+    _ := mqpool.dup().publish_opts("iot/t", "ok", 1, false) >>>
+    if mqpool.idle_count() != 1 || (<-mq_done) != 1 { >> errors.new("mqtt.TlsPool ping_on_borrow failed") }
+    _ := mqpool.close()
+
+    // 9. smtp.TlsPool: dead->live NOOP ping_on_borrow + TlsPool.ping()
+    $spool := smtp.new_tls_pool("tls://localhost:465", "xu.local", 4)
+    $sp_d := net.pipe()
+    sp_l := net.pipe()
+    s_done := chan int{cap: 2}
+    xu smtp_tls_srv(sp_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, s_done)
+    xu smtp_tls_srv(sp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, s_done)
+    _ := spool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(sp_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-s_done) != 1 { >> errors.new("smtp dead srv handshake failed") }
+    quiet_close_pipe($&sp_d.c2)
+    _ := spool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(sp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    spool.set_ping_on_borrow(true)
+    if !spool.dup().ping() || spool.idle_count() != 1 { >> errors.new("smtp.TlsPool ping_on_borrow/ping failed") }
+    _ := spool.close()
+    if (<-s_done) != 1 { >> errors.new("smtp.TlsPool server teardown failed") }
+
+    // 10. dns.TlsPool: dead->live DoT root NS tx_id ping_on_borrow failover
+    $dpool := dns.new_tls_pool("tls://localhost:853", 4)
+    _ := dpool.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    dp_l := net.pipe()
+    d_done := chan int{cap: 1}
+    xu dns_tls_live_srv(dp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", d_done)
+    _ := dpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(dp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    dpool.set_ping_on_borrow(true)
+    dips := dpool.dup().resolve_a("dot.xu.local") >>>
+    if dips.len != 1 || dips[0] != "10.30.0.2" || dpool.idle_count() != 1 || (<-d_done) != 1 {
+        >> errors.new("dns.TlsPool ping_on_borrow failed")
+    }
+    _ := dpool.close()
+
+    // 11. grpc.Pool (grpcs:// -> TlsPool): active TTL eviction + dead->live HTTP/2 FRAME_PING failover
+    $gpool := grpc.open_pool("grpcs://localhost:9000", 4)
+    $gp_ttl := net.pipe()
+    $gp_d := net.pipe()
+    gp_l := net.pipe()
+    g_done := chan int{cap: 3}
+    xu grpc_tls_srv(gp_ttl.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, g_done)
+    _ := gpool.seed_tls_conn(tls.client_pipe(gp_ttl.c1, &ccfg) >>>) >>>
+    if (<-g_done) != 1 { >> errors.new("grpc ttl srv handshake failed") }
+    quiet_close_pipe($&gp_ttl.c2)
+    gpool.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if gpool.evict_expired() != 1 || gpool.idle_count() != 0 {
+        >> errors.new("grpc.Pool grpcs:// evict_expired failed")
+    }
+    gpool.set_idle_ttl_ns(60000000000)
+    xu grpc_tls_srv(gp_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, g_done)
+    xu grpc_tls_srv(gp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, g_done)
+    _ := gpool.seed_tls_conn(tls.client_pipe(gp_d.c1, &ccfg) >>>) >>>
+    if (<-g_done) != 1 { >> errors.new("grpc dead srv handshake failed") }
+    quiet_close_pipe($&gp_d.c2)
+    _ := gpool.seed_tls_conn(tls.client_pipe(gp_l.c1, &ccfg) >>>) >>>
+    gpool.set_ping_on_borrow(true)
+    gr := gpool.dup().call_unary("/demo.Svc/Echo", grpc.encode_string_field(1, "go")) >>>
+    if gr.status != 0 || grpc.get_string_field(gr.payload, 1) != "grpcs-v130" || gpool.idle_count() != 1 ||
+       (<-g_done) != 1 {
+        >> errors.new("grpc.Pool grpcs:// FRAME_PING ping_on_borrow failed")
+    }
+    gpool.close()
+
+    // 12. zookeeper.TlsPool: dead->live Jute OP_PING ping_on_borrow failover
+    $zpool := zookeeper.new_tls_pool("tls://localhost:2281", 4)
+    $zp_d := net.pipe()
+    zp_l := net.pipe()
+    z_done := chan int{cap: 2}
+    xu zk_tls_srv(zp_d.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, z_done)
+    xu zk_tls_srv(zp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, z_done)
+    _ := zpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(zp_d.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if (<-z_done) != 1 { >> errors.new("zookeeper dead srv handshake failed") }
+    quiet_close_pipe($&zp_d.c2)
+    _ := zpool.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(zp_l.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    zpool.set_ping_on_borrow(true)
+    znd := zpool.dup().get_data("/cfg") >>>
+    if znd.data != "zk-130" || zpool.idle_count() != 1 || (<-z_done) != 1 {
+        >> errors.new("zookeeper.TlsPool OP_PING ping_on_borrow failed")
+    }
+    _ := zpool.close()
+
+    println("V130_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -1,0 +1,415 @@
+@main
+#errors
+#net
+#os
+#strconv
+#strings
+#time
+graphql #"github.com/xulang-org/packages/graphql"
+qdrant #"github.com/xulang-org/packages/qdrant"
+rag #"github.com/xulang-org/packages/rag"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn parse_clen_fd(hdrs &string) int {
+    lines := strings.split(hdrs, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "content-length:") {
+            raw := strings.trim_space(&ln[15:ln.len])
+            << strconv.atoi(&raw) >>> (_) { << 0 }
+        }
+    }
+    << 0
+}
+
+fn read_http_fd(sfd int, buf $&string) string {
+    while !strings.contains(buf, "\r\n\r\n") {
+        ch := net.conn_read(sfd, 2048) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    hend := strings.index_of(buf, "\r\n\r\n")
+    hdrs := (*buf)[0:hend] + ""
+    total := hend + 4 + parse_clen_fd(&hdrs)
+    while (*buf).len < total {
+        ch := net.conn_read(sfd, 2048) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    msg := (*buf)[0:total] + ""
+    if total < (*buf).len { *buf = (*buf)[total:(*buf).len] + "" } else { *buf = "" }
+    << msg
+}
+
+// 1. rag.PgVectorPool: open_pgvector_pool_with_ttl, ping_on_borrow, upsert_batch BEGIN err_bad_conn retry & evict_expired
+fn pg_be16(v int) string { << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn pg_be32(v int) string {
+    << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+fn pg_be32_at(s &string, off int) int {
+    << (((*s)[off] & 255) << 24) | (((*s)[off + 1] & 255) << 16) | (((*s)[off + 2] & 255) << 8) | ((*s)[off + 3] & 255)
+}
+fn pg_pkt(typ int, body string) string { << string_from_byte(typ & 255) + pg_be32(body.len + 4) + body }
+
+fn pg_accept_startup(sfd int) bool {
+    lh := read_exact_fd(sfd, 4)
+    if lh.len != 4 { << false }
+    slen := pg_be32_at(&lh, 0)
+    if slen < 8 { << false }
+    _ := read_exact_fd(sfd, slen - 4)
+    << write_all_fd(sfd, pg_pkt(82, pg_be32(0)) + pg_pkt(90, "I"))
+}
+
+fn pg_vector_srv(ln net.Listener, done chan int) {
+    // Conn 1: answers initial ping ("SELECT 1"), then drops immediately when BEGIN arrives
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd1) {
+        done <- 0
+        <<
+    }
+    h1 := read_exact_fd(sfd1, 5)
+    if h1.len != 5 || (h1[0] & 255) != 81 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_fd(sfd1, pg_be32_at(&h1, 1) - 4)
+    if !write_all_fd(sfd1, pg_pkt(67, "SELECT 1" + string_from_byte(0)) + pg_pkt(90, "I")) {
+        done <- 0
+        <<
+    }
+    // Read BEGIN on stale pooled conn 1 and close immediately to trigger driver.err_bad_conn()
+    hb := read_exact_fd(sfd1, 5)
+    if hb.len == 5 {
+        _ := read_exact_fd(sfd1, pg_be32_at(&hb, 1) - 4)
+    }
+    _ := sc1.close() >>> (_) { << }
+
+    // Conn 2: redialed by pgv_begin_retry inside upsert_batch -> BEGIN -> Parse/Bind/Exec/Sync -> COMMIT -> ping -> evict Terminate 'X'
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd2) {
+        done <- 0
+        <<
+    }
+    $got_term := 0
+    for {
+        hd := read_exact_fd(sfd2, 5)
+        if hd.len != 5 { <- }
+        kind := hd[0] & 255
+        if kind == 88 {
+            got_term = 1
+            <-
+        }
+        blen := pg_be32_at(&hd, 1) - 4
+        body := read_exact_fd(sfd2, blen)
+        if kind == 81 {
+            if !write_all_fd(sfd2, pg_pkt(67, "OK" + string_from_byte(0)) + pg_pkt(90, "I")) { <- }
+        } else if kind == 83 {
+            _ := body
+            rep := pg_pkt(49, "") + pg_pkt(50, "") + pg_pkt(67, "INSERT 0 1" + string_from_byte(0)) + pg_pkt(90, "T")
+            if !write_all_fd(sfd2, rep) { <- }
+        }
+    }
+    done <- got_term
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_pgvector_pool_ttl_and_retry() int {
+    sp := "./v132_pgv.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu pg_vector_srv(ln, done)
+
+    $pool := rag.open_pgvector_pool_with_ttl("host=" + sp + " user=u1 dbname=d1 sslmode=disable timeout=250ms", "vec_v132", 2, "cosine", 4, 2, 60000000000, 120000000000) >>>
+    if pool.idle_ttl_ns() != 60000000000 || pool.max_lifetime_ns() != 120000000000 || pool.ping_on_borrow() || pool.is_closed() {
+        >> errors.new("PgVectorPool initial metadata mismatch")
+    }
+    _ := pool.ping() >>>
+    if pool.idle_connections() != 1 {
+        >> errors.new("PgVectorPool expected 1 warm idle conn")
+    }
+    // Stale BEGIN single-retry on upsert_batch (ping_on_borrow=false so BEGIN hits dropped conn 1 directly)
+    chunks := [rag.Chunk{id: "c1", doc_id: "d1", text: "hello pgv", source: "a.md", metadata_json: "{}", embedding: [f32(1.0), f32(0.0)]}]
+    up_n := pool.dup().upsert_batch(&chunks) >>>
+    if up_n != 1 || pool.idle_connections() != 1 {
+        >> errors.new("PgVectorPool upsert_batch stale BEGIN retry failed: " + str(up_n))
+    }
+    // Enable ping_on_borrow and verify active TTL eviction sends Terminate 'X'
+    pool.set_ping_on_borrow(true)
+    if !pool.ping_on_borrow() { >> errors.new("PgVectorPool set_ping_on_borrow failed") }
+    pool.set_idle_ttl_ns(1000000)
+    time.sleep(4000000)
+    if pool.evict_expired() != 1 || pool.idle_connections() != 0 || (<-done) != 1 {
+        >> errors.new("PgVectorPool evict_expired did not close expired idle conn cleanly")
+    }
+    _ := pool.close() >>>
+    if !pool.is_closed() || !expect_pgv_closed_err(&pool) {
+        >> errors.new("PgVectorPool post-close ping must fail")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn expect_pgv_closed_err(pool &rag.PgVectorPool) bool {
+    _ := pool.ping() >>> (_) { << true }
+    << false
+}
+
+// 2. rag.QdrantVectorStore & qdrant.Pool plaintext: TTL eviction + HEAD /healthz ping_on_borrow dead->live failover
+fn qdrant_plain_srv(ln net.Listener, done chan int) {
+    // First conn closes immediately (stale pooled fd)
+    $sc_dead := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sc_dead.close() >>> (_) { << }
+
+    // Second conn answers HEAD /healthz -> 200, then PUT upsert -> 200, then HEAD /healthz -> 200, then POST search -> 200
+    $sc_live := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc_live.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    hok := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    r1 := read_http_fd(sfd, $&buf)
+    if !strings.has_prefix(&r1, "HEAD /healthz ") || !write_all_fd(sfd, hok) {
+        done <- 0
+        <<
+    }
+    r2 := read_http_fd(sfd, $&buf)
+    if !strings.has_prefix(&r2, "PUT /collections/docs_v132/points") {
+        done <- 0
+        <<
+    }
+    up_ok := "{\"result\":{\"status\":\"completed\"}}"
+    if !write_all_fd(sfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(up_ok.len) + "\r\nConnection: keep-alive\r\n\r\n" + up_ok) {
+        done <- 0
+        <<
+    }
+    r3 := read_http_fd(sfd, $&buf)
+    if !strings.has_prefix(&r3, "HEAD /healthz ") || !write_all_fd(sfd, hok) {
+        done <- 0
+        <<
+    }
+    r4 := read_http_fd(sfd, $&buf)
+    if !strings.has_prefix(&r4, "POST /collections/docs_v132/points/search") {
+        done <- 0
+        <<
+    }
+    s_ok := "{\"result\":[{\"id\":7,\"score\":0.95,\"payload\":{\"chunk_id\":\"q7\",\"doc_id\":\"d7\",\"text\":\"qdrant-plain-132\",\"source\":\"q.md\",\"metadata\":{\"k\":1}}}]}"
+    if !write_all_fd(sfd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(s_ok.len) + "\r\nConnection: keep-alive\r\n\r\n" + s_ok) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    time.sleep(20000000)
+    _ := sc_live.close() >>> (_) { << }
+}
+
+fn verify_qdrant_store_plaintext() int {
+    sp := "./v132_qd_plain.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu qdrant_plain_srv(ln, done)
+
+    $qs := rag.open_qdrant_store_pool("http://127.0.0.1:6333", "qk-132", "docs_v132", 2, 4) >>>
+    qs.set_timeout_ns(2000000000)
+    qs.set_max_retries(1)
+    qs.set_ping_on_borrow(true)
+    if qs.timeout_ns() != 2000000000 || qs.max_retries() != 1 || !qs.ping_on_borrow() {
+        >> errors.new("QdrantVectorStore setter/getter mismatch")
+    }
+    c_dead := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    c_live := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    time.sleep(5000000)
+    _ := qs.seed_fd(c_dead.descriptor() >>>) >>>
+    _ := qs.seed_fd(c_live.descriptor() >>>) >>>
+
+    ch := rag.Chunk{id: "q7", doc_id: "d7", text: "qdrant-plain-132", source: "q.md", metadata_json: "{\"k\":1}", embedding: [f32(1.0), f32(0.0)]}
+    $qs_dup := qs.dup()
+    if !qs_dup.upsert_chunk(7, &ch) {
+        >> errors.new("QdrantVectorStore plaintext ping_on_borrow upsert_chunk failed")
+    }
+    hits := qs.search(&[1.0, 0.0], 2) >>>
+    if hits.len != 1 || hits[0].chunk.id != "q7" || hits[0].chunk.text != "qdrant-plain-132" || (<-done) != 1 {
+        >> errors.new("QdrantVectorStore plaintext search failed")
+    }
+    qs.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if qs.evict_expired() != 1 || qs.idle_connections() != 0 {
+        >> errors.new("QdrantVectorStore plaintext evict_expired failed")
+    }
+    _ := qs.close()
+    if !qs.is_closed() || qs.ensure_collection("Cosine") {
+        >> errors.new("QdrantVectorStore post-close guard failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 3. graphql.subscribe_on_pool over plaintext websocket.WsPool (Ping/Pong borrow probe + graphql-transport-ws)
+fn ws_read_frame_fd(sfd int) websocket.Frame {
+    hdr := read_exact_fd(sfd, 2)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    masked := (b1 & 128) != 0
+    n := b1 & 127
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_fd(sfd, 4)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_fd(sfd, n)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: b0 & 15, masked: masked, payload: pl}
+}
+
+fn gql_ws_plain_srv(ln net.Listener, done chan int) {
+    $sc_dead := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sc_dead.close() >>> (_) { << }
+
+    $sc_live := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc_live.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    // 1) WsPool borrow probe PING -> PONG
+    fp := ws_read_frame_fd(sfd)
+    if fp.opcode != websocket.OPCODE_PING || !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_PONG, fp.payload, true, false)) {
+        done <- 0
+        <<
+    }
+    // 2) graphql-transport-ws connection_init -> connection_ack
+    f_init := ws_read_frame_fd(sfd)
+    if !strings.contains(&f_init.payload, "connection_init") ||
+       !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_TEXT, "{\"type\":\"connection_ack\"}", true, false)) {
+        done <- 0
+        <<
+    }
+    // 3) subscribe -> Subscription.ping() PING/PONG -> next -> complete
+    f_sub := ws_read_frame_fd(sfd)
+    if !strings.contains(&f_sub.payload, "\"subscribe\"") {
+        done <- 0
+        <<
+    }
+    fp2 := ws_read_frame_fd(sfd)
+    if fp2.opcode != websocket.OPCODE_PING || !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_PONG, fp2.payload, true, false)) {
+        done <- 0
+        <<
+    }
+    ev_next := "{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"tick\":132}}}"
+    ev_comp := "{\"id\":\"1\",\"type\":\"complete\"}"
+    if !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_TEXT, ev_next, true, false)) ||
+       !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_TEXT, ev_comp, true, false)) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    time.sleep(10000000)
+    _ := sc_live.close() >>> (_) { << }
+}
+
+fn verify_graphql_ws_pool_plain() int {
+    sp := "./v132_gql_ws.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu gql_ws_plain_srv(ln, done)
+
+    c_dead := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    c_live := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    time.sleep(5000000)
+
+    $wsp := websocket.open_pool("ws://localhost:8080/graphql", 4)
+    wsp.set_ping_on_borrow(true)
+    wsp.set_timeout_ns(350000000)
+    _ := wsp.seed_fd(c_dead.descriptor() >>>) >>>
+    _ := wsp.seed_fd(c_live.descriptor() >>>) >>>
+
+    sreq := graphql.new_request("subscription { tick }")
+    $sub := graphql.subscribe_on_pool(&wsp, "{\"token\":\"t132\"}", &sreq) >>>
+    if sub.timeout_ns() != 350000000 || !sub.ping() {
+        >> errors.new("Subscription timeout_ns or ping() failed")
+    }
+    ev1 := sub.next_event()
+    ev2 := sub.next_event()
+    if ev1.kind != "next" || !strings.contains(&ev1.data_json, "132") || ev2.kind != "complete" || !ev2.done || (<-done) != 1 {
+        >> errors.new("graphql.subscribe_on_pool event stream mismatch: " + ev1.kind + " " + ev1.data_json)
+    }
+    sub.close()
+    wsp.close()
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_pgvector_pool_ttl_and_retry() >>>
+    _ := verify_qdrant_store_plaintext() >>>
+    _ := verify_graphql_ws_pool_plain() >>>
+    println("V132_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

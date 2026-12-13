@@ -3,6 +3,7 @@
 #crypto/tls
 #errors
 #strconv
+#time
 transport #github.com/xulang-org/packages/transport
 
 pub struct TlsClient {
@@ -10,48 +11,118 @@ pub struct TlsClient {
     pub host string
     pub port int
     pub buf string
+    pub io_timeout_ns int
 }
 
-pub fn tls_connect(endpoint string, default_port int) TlsClient {
-    raw := endpoint + ""
-    ep := transport.parse_endpoint(raw + "", default_port) >>>
-    cfg := tls.new_config(ep.host + "")
-    << tls_connect_config(raw + "", default_port, cfg) >>>
-}
-
-pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+pub fn tls_connect_config_timeout(endpoint string, default_port int, cfg tls.Config, timeout_ns int) TlsClient {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_REDIS_TIMEOUT_NS }
     $ep := transport.parse_endpoint(endpoint, default_port) >>>
     ep.scheme = "tls"
     ep.secure = true
     host := ep.host + ""
     port := ep.port
-    tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
-    << TlsClient{conn: tc, host: host, port: port, buf: ""}
+    tc := transport.dial(ep, cfg, wait) >>>
+    << TlsClient{conn: tc, host: host, port: port, buf: "", io_timeout_ns: wait}
+}
+
+pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+    << tls_connect_config_timeout(endpoint, default_port, cfg, DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_timeout(endpoint string, default_port int, timeout_ns int) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := tls.new_config(ep.host + "")
+    << tls_connect_config_timeout(raw + "", default_port, cfg, timeout_ns) >>>
+}
+
+pub fn tls_connect(endpoint string, default_port int) TlsClient {
+    << tls_connect_timeout(endpoint, default_port, DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port, buf: "", io_timeout_ns: DEFAULT_REDIS_TIMEOUT_NS}
+}
+
+pub fn (c $&TlsClient) set_timeout_ns(timeout_ns int) {
+    if timeout_ns > 0 {
+        c.io_timeout_ns = timeout_ns
+    }
+}
+
+pub fn (c &TlsClient) timeout_ns() int {
+    if c.io_timeout_ns > 0 { << c.io_timeout_ns }
+    << DEFAULT_REDIS_TIMEOUT_NS
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
+    $tc := $&c.conn
+    if !tc.closed {
+        _ := tc.close() >>> (_) { << }
+    }
+    c.buf = ""
+}
+
+fn (c $&TlsClient) apply_deadline_ns(deadline_ns int) {
+    if c.conn.closed { << }
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    _ := tls_c.set_deadline(deadline_ns) >>> (_) { << }
 }
 
 pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
     $tc := $&c.conn
-    << tc.write_all(data) >>>
+    n := tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> errors.new("redis: TLS write failed: " + err.msg())
+    }
+    << n
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
     $tc := $&c.conn
     << tc.read(max) >>>
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("redis: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
+    if need < 0 || need > transport.MAX_MESSAGE_BYTES {
+        c.abort_conn()
+        >> errors.new("redis: invalid TLS read length")
+    }
     $out := ""
     while out.len < need {
-        part := c.read(need - out.len) >>>
-        if part.len == 0 { >> errors.new("redis: TLS connection closed") }
+        part := c.read(need - out.len) >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("redis: TLS connection closed")
+        }
         out = out + part
     }
     << out
 }
 
 pub fn (c $&TlsClient) close() int {
+    c.buf = ""
     $tc := $&c.conn
+    if tc.closed { << 0 }
     << tc.close() >>>
 }
 
@@ -74,21 +145,32 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
 }
 
 fn (c $&TlsClient) fill() int {
+    if c.conn.closed { >> errors.new("redis: TLS connection closed") }
     chunk := c.read(4096) >>> (err) {
+        c.abort_conn()
         >> errors.new("redis: TLS read error: " + err.msg())
     }
     if chunk.len == 0 {
+        c.abort_conn()
         >> errors.new("redis: TLS connection closed")
     }
-    if c.buf.len + chunk.len > 16777216 { >> errors.new("redis: response size limit exceeded") }
+    if c.buf.len + chunk.len > MAX_BUF_BYTES {
+        c.abort_conn()
+        >> errors.new("redis: response size limit exceeded")
+    }
     c.buf = c.buf + chunk
     << chunk.len
 }
 
 pub fn (c $&TlsClient) read_line() string {
+    $scan_off := 0
     while true {
-        idx := find_crlf(&c.buf)
+        idx := find_crlf_from(&c.buf, scan_off)
         if idx >= 0 {
+            if idx > MAX_LINE_BYTES {
+                c.abort_conn()
+                >> errors.new("redis: response line exceeds limit")
+            }
             line := c.buf[0:idx]
             if idx + 2 < c.buf.len {
                 c.buf = c.buf[(idx + 2):c.buf.len]
@@ -97,13 +179,24 @@ pub fn (c $&TlsClient) read_line() string {
             }
             << line
         }
+        if c.buf.len > MAX_LINE_BYTES {
+            c.abort_conn()
+            >> errors.new("redis: response line exceeds limit")
+        }
+        if c.buf.len > 0 {
+            scan_off = c.buf.len - 1
+        }
         c.fill() >>>
     }
     << ""
 }
 
 pub fn (c $&TlsClient) read_bytes(n int) string {
-    if n <= 0 { << "" }
+    if n < 0 || n > MAX_RESP_BYTES {
+        c.abort_conn()
+        >> errors.new("redis: invalid bulk length")
+    }
+    if n == 0 { << "" }
     while c.buf.len < n {
         c.fill() >>>
     }
@@ -116,12 +209,32 @@ pub fn (c $&TlsClient) read_bytes(n int) string {
     << res
 }
 
+fn (c $&TlsClient) read_value_in_deadline() Value {
+    v := c.read_value_depth(0) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << v
+}
+
+pub fn (c $&TlsClient) read_value_timeout(timeout_ns int) Value {
+    $wait := timeout_ns
+    if wait <= 0 { wait = c.timeout_ns() }
+    c.apply_deadline_ns(time.now() + wait)
+    v := c.read_value_in_deadline() >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    << v
+}
+
 pub fn (c $&TlsClient) read_value() Value {
-    << c.read_value_depth(0) >>>
+    << c.read_value_timeout(c.timeout_ns()) >>>
 }
 
 fn (c $&TlsClient) read_value_depth(depth int) Value {
-    if depth > 64 { >> errors.new("redis: response nesting limit exceeded") }
+    if depth > MAX_RESP_DEPTH { >> errors.new("redis: response nesting limit exceeded") }
     line := c.read_line() >>>
     if line.len == 0 { >> errors.new("redis: empty response") }
     prefix := line[0] & 255
@@ -134,7 +247,7 @@ fn (c $&TlsClient) read_value_depth(depth int) Value {
     else if prefix == 36 || prefix == 33 || prefix == 61 {
         n := parse_int(text) >>>
         if n == -1 && prefix == 36 { << nil_value() }
-        if n < 0 || n > 16777216 { >> errors.new("redis: invalid bulk length") }
+        if n < 0 || n > MAX_RESP_BYTES { >> errors.new("redis: invalid bulk length") }
         data := c.read_bytes(n) >>>
         tail := c.read_bytes(2) >>>
         if tail != "\r\n" { >> errors.new("redis: bad bulk CRLF") }
@@ -148,18 +261,21 @@ fn (c $&TlsClient) read_value_depth(depth int) Value {
     } else if prefix == 42 || prefix == 37 || prefix == 126 || prefix == 62 {
         count := parse_int(text) >>>
         if count == -1 && prefix == 42 { << nil_value() }
-        if count < 0 || count > 100000 { >> errors.new("redis: invalid aggregate count") }
+        if count < 0 || count > MAX_AGGREGATE_ELEMS { >> errors.new("redis: invalid aggregate count") }
         $typ := TYPE_ARR
         $total := count
-        if prefix == 37 { typ = TYPE_MAP
-            total = count * 2 }
+        if prefix == 37 {
+            typ = TYPE_MAP
+            total = count * 2
+        }
+        if total > MAX_AGGREGATE_ELEMS { >> errors.new("redis: invalid aggregate count") }
         if prefix == 126 { typ = TYPE_SET }
         if prefix == 62 { typ = TYPE_PUSH }
         $strings_only := []string{}
         for i in 0:total {
             elem := c.read_value_depth(depth + 1) >>>
             raw = raw + elem.raw
-            if raw.len > 16777216 { >> errors.new("redis: response size limit exceeded") }
+            if raw.len > MAX_BUF_BYTES { >> errors.new("redis: response size limit exceeded") }
             if elem.typ == TYPE_STR { strings_only.push(elem.str_val + "") }
         }
         v = arr_value(strings_only)
@@ -189,10 +305,27 @@ fn (c $&TlsClient) read_value_depth(depth int) Value {
     << v
 }
 
-pub fn (c $&TlsClient) do(args []string) Value {
+pub fn (c $&TlsClient) do_timeout(args []string, timeout_ns int) Value {
+    if args.len == 0 { >> errors.new("redis: empty command args") }
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = c.timeout_ns() }
+    c.apply_deadline_ns(time.now() + wait)
     raw := encode_cmd(args)
-    c.write_all(raw) >>>
-    << c.read_value() >>>
+    _ := c.write_all(raw) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    v := c.read_value_in_deadline() >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    << v
+}
+
+pub fn (c $&TlsClient) do(args []string) Value {
+    << c.do_timeout(args, c.timeout_ns()) >>>
 }
 
 pub fn (c $&TlsClient) ping() string {
@@ -212,6 +345,7 @@ pub fn (c $&TlsClient) auth_user(username string, password string) string {
 }
 
 pub fn (c $&TlsClient) select_db(index int) string {
+    if index < 0 { >> errors.new("redis: negative database index") }
     v := c.do(["SELECT", str(index)]) >>>
     << v.as_string() >>>
 }
@@ -226,22 +360,53 @@ pub fn (c $&TlsClient) set(key string, val string) string {
     << v.as_string() >>>
 }
 
+pub fn (c $&TlsClient) set_ex(key string, seconds int, val string) string {
+    if seconds <= 0 { >> errors.new("redis: set_ex seconds must be positive") }
+    v := c.do(["SETEX", key, str(seconds), val]) >>>
+    << v.as_string() >>>
+}
+
 pub fn (c $&TlsClient) del(key string) int {
     v := c.do(["DEL", key]) >>>
     << v.as_int() >>>
 }
 
-pub fn (c $&TlsClient) exec_pipeline(p $&Pipeline) []Value {
-    if p.count == 0 { << []Value{} }
-    c.write_all(p.raw) >>>
-    $results := []Value{}
-    for j in 0:p.count {
-        val := c.read_value() >>>
-        results.push(val)
-    }
+pub fn (c $&TlsClient) incr(key string) int {
+    v := c.do(["INCR", key]) >>>
+    << v.as_int() >>>
+}
+
+pub fn (c $&TlsClient) exec_pipeline_timeout(p $&Pipeline, timeout_ns int) []Value {
+    raw := p.raw + ""
+    cnt := p.count
     p.raw = ""
     p.count = 0
+    if cnt == 0 { << []Value{} }
+    if cnt > MAX_PIPELINE_COMMANDS || raw.len > MAX_PIPELINE_BYTES {
+        >> errors.new("redis: pipeline exceeds safety limit")
+    }
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = c.timeout_ns() }
+    c.apply_deadline_ns(time.now() + wait)
+    _ := c.write_all(raw) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    $results := []Value{}
+    for j in 0:cnt {
+        val := c.read_value_in_deadline() >>> (err) {
+            c.apply_deadline_ns(0)
+            >> err
+        }
+        results.push(val)
+    }
+    c.apply_deadline_ns(0)
     << results
+}
+
+pub fn (c $&TlsClient) exec_pipeline(p $&Pipeline) []Value {
+    << c.exec_pipeline_timeout(p, c.timeout_ns()) >>>
 }
 
 pub fn (c $&TlsClient) publish(channel string, message string) int {
@@ -250,19 +415,38 @@ pub fn (c $&TlsClient) publish(channel string, message string) int {
 }
 
 pub fn (c $&TlsClient) subscribe(channels []string) []PubSubMessage {
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
     if channels.len == 0 { << []PubSubMessage{} }
     $args := ["SUBSCRIBE"]
     for i in 0:channels.len { args.push(channels[i]) }
-    c.write_all(encode_cmd(args)) >>>
+    wait := c.timeout_ns()
+    c.apply_deadline_ns(time.now() + wait)
+    _ := c.write_all(encode_cmd(args)) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
     $out := []PubSubMessage{}
     for i in 0:channels.len {
-        v := c.read_value() >>>
-        out.push(parse_pubsub_value(&v) >>>)
+        v := c.read_value_in_deadline() >>> (err) {
+            c.apply_deadline_ns(0)
+            >> err
+        }
+        msg := parse_pubsub_value(&v) >>> (err) {
+            c.apply_deadline_ns(0)
+            >> err
+        }
+        out.push(msg)
     }
+    c.apply_deadline_ns(0)
     << out
 }
 
-pub fn (c $&TlsClient) read_message() PubSubMessage {
-    v := c.read_value() >>>
+pub fn (c $&TlsClient) read_message_timeout(timeout_ns int) PubSubMessage {
+    if c.conn.closed { >> errors.new("redis: TLS client closed") }
+    v := c.read_value_timeout(timeout_ns) >>>
     << parse_pubsub_value(&v) >>>
+}
+
+pub fn (c $&TlsClient) read_message() PubSubMessage {
+    << c.read_message_timeout(c.timeout_ns()) >>>
 }

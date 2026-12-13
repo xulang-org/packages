@@ -1,0 +1,216 @@
+@"github.com/xulang-org/packages/rag"
+
+#errors
+
+pub const MAX_RRF_SOURCES = 32
+pub const DEFAULT_RRF_K = 60
+
+fn fusion_hit_key(ch &Chunk) string {
+    if ch.id.len > 0 { << "id:" + ch.id }
+    if ch.doc_id.len > 0 { << "doc:" + ch.doc_id + ":" + ch.text }
+    << "txt:" + ch.text
+}
+
+fn clone_fusion_chunk(ch &Chunk) Chunk {
+    $emb := []f32{}
+    if ch.embedding.len > 0 {
+        emb.reserve(ch.embedding.len)
+        for i in 0:ch.embedding.len {
+            emb.push(ch.embedding[i])
+        }
+    }
+    $meta := ch.metadata_json + ""
+    if meta.len == 0 { meta = "{}" }
+    << Chunk{
+        id: ch.id + "",
+        doc_id: ch.doc_id + "",
+        text: ch.text + "",
+        source: ch.source + "",
+        metadata_json: meta,
+        embedding: emb
+    }
+}
+
+fn enrich_fused_chunk(dst $&Chunk, incoming &Chunk) {
+    if dst.doc_id.len == 0 && incoming.doc_id.len > 0 {
+        dst.doc_id = incoming.doc_id + ""
+    }
+    if dst.text.len == 0 && incoming.text.len > 0 {
+        dst.text = incoming.text + ""
+    }
+    if dst.source.len == 0 && incoming.source.len > 0 {
+        dst.source = incoming.source + ""
+    }
+    if (dst.metadata_json.len == 0 || dst.metadata_json == "{}") &&
+       incoming.metadata_json.len > 0 && incoming.metadata_json != "{}" {
+        dst.metadata_json = incoming.metadata_json + ""
+    }
+}
+
+fn ascii_lex_less(a &string, b &string) bool {
+    $lim := a.len
+    if b.len < lim { lim = b.len }
+    for i in 0:lim {
+        ab := (*a)[i] & 255
+        bb := (*b)[i] & 255
+        if ab < bb { << true }
+        if ab > bb { << false }
+    }
+    << a.len < b.len
+}
+
+fn sort_and_trim_fused_hits(items &[]SearchHit, top_k int) []SearchHit {
+    $buf := []SearchHit{}
+    buf.reserve(items.len)
+    for i in 0:items.len {
+        buf.push(SearchHit{chunk: clone_fusion_chunk(&items[i].chunk), score: items[i].score})
+    }
+    $i := 1
+    while i < buf.len {
+        cur := SearchHit{chunk: clone_fusion_chunk(&buf[i].chunk), score: buf[i].score}
+        $j := i - 1
+        while j >= 0 {
+            $swap := false
+            if cur.score > buf[j].score {
+                swap = true
+            } else if cur.score == buf[j].score && ascii_lex_less(&cur.chunk.id, &buf[j].chunk.id) {
+                swap = true
+            }
+            if !swap { <- }
+            buf[j + 1] = SearchHit{chunk: clone_fusion_chunk(&buf[j].chunk), score: buf[j].score}
+            j = j - 1
+        }
+        buf[j + 1] = cur
+        i = i + 1
+    }
+    $limit := top_k
+    if limit > buf.len { limit = buf.len }
+    $out := []SearchHit{}
+    out.reserve(limit)
+    for idx in 0:limit {
+        out.push(SearchHit{chunk: clone_fusion_chunk(&buf[idx].chunk), score: buf[idx].score})
+    }
+    << out
+}
+
+pub fn min_max_normalize_hits(hits &[]SearchHit) []SearchHit {
+    if hits.len == 0 { << []SearchHit{} }
+    if hits.len > MAX_RAG_CHUNKS {
+        >> errors.new("rag: normalize hits exceed MAX_RAG_CHUNKS")
+    }
+    $min_s := hits[0].score
+    $max_s := hits[0].score
+    for i in 0:hits.len {
+        sc := hits[i].score
+        if !rag_is_finite_f64(sc) {
+            >> errors.new("rag: non-finite score in normalize hits")
+        }
+        if sc < min_s { min_s = sc }
+        if sc > max_s { max_s = sc }
+    }
+    span := max_s - min_s
+    $out := []SearchHit{}
+    out.reserve(hits.len)
+    for i in 0:hits.len {
+        $norm := 1.0
+        if span > 0.0 {
+            norm = (hits[i].score - min_s) / span
+        } else if max_s <= 0.0 {
+            norm = 0.0
+        }
+        out.push(SearchHit{chunk: clone_fusion_chunk(&hits[i].chunk), score: norm})
+    }
+    << out
+}
+
+pub fn fuse_search_hits_rrf(sources &[][]SearchHit, top_k int, rrf_k int) []SearchHit {
+    if sources.len > MAX_RRF_SOURCES {
+        >> errors.new("rag: rrf sources exceed MAX_RRF_SOURCES")
+    }
+    if top_k > MAX_RAG_CHUNKS {
+        >> errors.new("rag: rrf top_k exceeds MAX_RAG_CHUNKS")
+    }
+    if top_k <= 0 || sources.len == 0 { << []SearchHit{} }
+    $k := rrf_k
+    if k <= 0 { k = DEFAULT_RRF_K }
+    $idx_map := map[string]int{}
+    $merged := []SearchHit{}
+    for s_idx in 0:sources.len {
+        src := &sources[s_idx]
+        if src.len > MAX_RAG_CHUNKS {
+            >> errors.new("rag: rrf source hits exceed MAX_RAG_CHUNKS")
+        }
+        $seen_in_source := map[string]bool{}
+        $rank := 0
+        for h_idx in 0:src.len {
+            hit := &src[h_idx]
+            if !rag_is_finite_f64(hit.score) {
+                >> errors.new("rag: non-finite score in rrf source")
+            }
+            key := fusion_hit_key(&hit.chunk)
+            if seen_in_source.get_or(key, false) { -> }
+            seen_in_source[key + ""] = true
+            rank = rank + 1
+            contrib := 1.0 / f64(k + rank)
+            pos_existing := idx_map.get_or(key, -1)
+            if pos_existing >= 0 {
+                merged[pos_existing].score = merged[pos_existing].score + contrib
+                enrich_fused_chunk($&merged[pos_existing].chunk, &hit.chunk)
+            } else {
+                pos := merged.len
+                idx_map[key + ""] = pos
+                merged.push(SearchHit{chunk: clone_fusion_chunk(&hit.chunk), score: contrib})
+            }
+        }
+    }
+    << sort_and_trim_fused_hits(&merged, top_k)
+}
+
+pub fn fuse_weighted_hits(sources &[][]SearchHit, weights &[]f64, top_k int) []SearchHit {
+    if sources.len != weights.len {
+        >> errors.new("rag: weighted fusion sources and weights length mismatch")
+    }
+    if sources.len > MAX_RRF_SOURCES {
+        >> errors.new("rag: weighted fusion sources exceed MAX_RRF_SOURCES")
+    }
+    if top_k > MAX_RAG_CHUNKS {
+        >> errors.new("rag: weighted fusion top_k exceeds MAX_RAG_CHUNKS")
+    }
+    if top_k <= 0 || sources.len == 0 { << []SearchHit{} }
+    for w_idx in 0:weights.len {
+        w := weights[w_idx]
+        if !rag_is_finite_f64(w) || w < 0.0 {
+            >> errors.new("rag: invalid weight in fuse_weighted_hits")
+        }
+    }
+    $idx_map := map[string]int{}
+    $merged := []SearchHit{}
+    for s_idx in 0:sources.len {
+        w := weights[s_idx]
+        src := &sources[s_idx]
+        if src.len > MAX_RAG_CHUNKS {
+            >> errors.new("rag: weighted fusion source hits exceed MAX_RAG_CHUNKS")
+        }
+        $seen_in_source := map[string]bool{}
+        for h_idx in 0:src.len {
+            hit := &src[h_idx]
+            if !rag_is_finite_f64(hit.score) {
+                >> errors.new("rag: non-finite score in weighted fusion source")
+            }
+            key := fusion_hit_key(&hit.chunk)
+            if seen_in_source.get_or(key, false) { -> }
+            seen_in_source[key + ""] = true
+            contrib := w * hit.score
+            pos_existing := idx_map.get_or(key, -1)
+            if pos_existing >= 0 {
+                merged[pos_existing].score = merged[pos_existing].score + contrib
+                enrich_fused_chunk($&merged[pos_existing].chunk, &hit.chunk)
+            } else {
+                pos := merged.len
+                idx_map[key + ""] = pos
+                merged.push(SearchHit{chunk: clone_fusion_chunk(&hit.chunk), score: contrib})
+            }
+        }
+    }
+    << sort_and_trim_fused_hits(&merged, top_k)
+}

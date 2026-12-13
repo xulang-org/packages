@@ -1,0 +1,328 @@
+@main
+#errors
+#ffi
+#math
+#net
+#os
+#time
+gpu #"github.com/xulang-org/packages/gpu"
+metal #"github.com/xulang-org/packages/metal"
+transport #"github.com/xulang-org/packages/transport"
+tts #"github.com/xulang-org/packages/voice_tts"
+ws #"github.com/xulang-org/packages/websocket"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v162_d: " + msg) }
+    << 0
+}
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+
+fn expect_closed_read_into_err(r $&tts.AudioRingBuffer, dst $&[]f32) bool {
+    _ := r.read_into_f32(dst, 8) >>> (_) { << true }
+    << false
+}
+
+fn expect_closed_shared_read_into_err(s &tts.SharedAudioRingBuffer, dst $&[]f32) bool {
+    _ := s.read_into_f32(dst, 8) >>> (_) { << true }
+    << false
+}
+
+fn test_audio_ring_2span_wraparound_and_zero_alloc_dma_loop() int {
+    fmt := tts.AudioStreamFormat{
+        platform: tts.PLATFORM_EMBEDDED,
+        sample_rate: 24000,
+        channels: 1,
+        frame_samples: 16,
+        pcm_format: tts.PCM_FORMAT_F32LE
+    }
+    $ring := tts.new_audio_ring_buffer(fmt, 4) >>>
+    _ := assert_ok(ring.capacity_samples() == 64, "ring capacity 64 samples") >>>
+
+    // Advance head to offset 52 so next 24-sample write wraps 12 samples at tail + 12 samples at 0
+    $seed := []f32{}
+    for i in 0:52 { seed.push(f32(f64(i) * 0.01)) }
+    _ := ring.write_f32(&seed) >>>
+    $reuse_buf := []f32{}
+    reuse_buf.resize_zero(52)
+    got_seed := ring.read_into_f32($&reuse_buf, 52) >>>
+    _ := assert_ok(got_seed == 52 && ring.available_samples() == 0, "seed drained to head=52") >>>
+
+    nan32 := f32(math.nan())
+    $wrap_in := []f32{}
+    for i in 0:24 {
+        if i == 15 {
+            wrap_in.push(nan32)
+        } else {
+            wrap_in.push(f32(f64(i + 1) * 0.02))
+        }
+    }
+    _ := ring.write_f32(&wrap_in) >>>
+    $cb_buf := []f32{}
+    cb_buf.resize_zero(24)
+    n_wrap := ring.read_into_f32($&cb_buf, 24) >>>
+    _ := assert_ok(n_wrap == 24 && ring.available_samples() == 0, "2-span wraparound read_into_f32") >>>
+    for i in 0:24 {
+        $want := f64(i + 1) * 0.02
+        if i == 15 { want = 0.0 }
+        _ := assert_ok(math.abs(f64(cb_buf[i]) - want) < 0.0001, "wraparound sample fidelity at " + str(i)) >>>
+    }
+
+    // 512-iteration steady-state DMA callback throughput benchmark reusing single 16-sample slice
+    $dma_in := []f32{}
+    for i in 0:16 { dma_in.push(f32(0.5 * math.sin(f64(i) * 0.3))) }
+    $dma_out := []f32{}
+    dma_out.resize_zero(16)
+    t0 := time.now()
+    for _ in 0:512 {
+        _ := ring.write_f32(&dma_in) >>>
+        nr := ring.read_into_f32($&dma_out, 16) >>>
+        _ := assert_ok(nr == 16 && dma_out.len == 16, "steady-state zero-alloc DMA frame") >>>
+    }
+    dt_ms := (time.now() - t0) / 1000000
+    _ := assert_ok(dt_ms < 500 && ring.total_written_samples() == 52 + 24 + 512 * 16 && ring.total_read_samples() == ring.total_written_samples(), "DMA ring conservation & latency") >>>
+    _ := ring.close() >>>
+    _ := assert_ok(expect_closed_read_into_err($&ring, $&dma_out), "closed ring rejects read_into_f32") >>>
+    << 0
+}
+
+fn ws_pcm_lz4_echo_peer(fd int, done chan int) {
+    cli := ws.new_client("ws://localhost:18088/pcm")
+    $frames := 0
+    while true {
+        pcm_raw := cli.read_lz4_limit(fd, 65536) >>> (_) { <- }
+        comp := ws.compress_payload_lz4(&pcm_raw) >>> (_) { <- }
+        if !write_all_fd(fd, ws.build_frame(ws.OPCODE_BINARY, comp, true, false)) { <- }
+        frames += 1
+    }
+    close_fd_q(fd)
+    done <- frames
+}
+
+fn vocoder_synth_producer(sring tts.SharedAudioRingBuffer, backend_name string, n_steps int, done chan int) {
+    $dev := gpu.open_backend(backend_name + "") >>> (_) {
+        done <- 0
+        <<
+    }
+    // Latent [1, 16] -> ConvTranspose1d (k=4, s=4, pad=0) -> [1, 64] -> Snake -> Tanh -> 64 PCM samples/step
+    $x := dev.matrix_f32(1, 16) >>> (_) {
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $w := dev.matrix_f32(1, 4) >>> (_) {
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $b := dev.matrix_f32(1, 1) >>> (_) {
+        _ := w.close()
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $a := dev.matrix_f32(1, 1) >>> (_) {
+        _ := b.close()
+        _ := w.close()
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $bt := dev.matrix_f32(1, 1) >>> (_) {
+        _ := a.close()
+        _ := b.close()
+        _ := w.close()
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $d_ct := dev.matrix_f32(1, 64) >>> (_) {
+        _ := bt.close()
+        _ := a.close()
+        _ := b.close()
+        _ := w.close()
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $d_sn := dev.matrix_f32(1, 64) >>> (_) {
+        _ := d_ct.close()
+        _ := bt.close()
+        _ := a.close()
+        _ := b.close()
+        _ := w.close()
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    $d_th := dev.matrix_f32(1, 64) >>> (_) {
+        _ := d_sn.close()
+        _ := d_ct.close()
+        _ := bt.close()
+        _ := a.close()
+        _ := b.close()
+        _ := w.close()
+        _ := x.close()
+        _ := dev.close()
+        done <- 0
+        <<
+    }
+    wv := [f32(0.35), f32(0.25), f32(-0.15), f32(0.10)]
+    bv := [f32(0.02)]
+    av := [f32(1.2)]
+    btv := [f32(0.9)]
+    _ := w.write_f32(&wv) >>> (_) { done <- 0
+        << }
+    _ := b.write_f32(&bv) >>> (_) { done <- 0
+        << }
+    _ := a.write_f32(&av) >>> (_) { done <- 0
+        << }
+    _ := bt.write_f32(&btv) >>> (_) { done <- 0
+        << }
+
+    $pcm_row := []f32{}
+    pcm_row.resize_zero(64)
+    $produced := 0
+    for step in 0:n_steps {
+        $xv := []f32{}
+        for i in 0:16 {
+            xv.push(f32(0.4 * math.sin(f64(step * 5 + i) * 0.25)))
+        }
+        _ := x.write_f32(&xv) >>> (_) { <- }
+        _ := gpu.conv_transpose1d_f32($&dev, $&d_ct, &x, &w, &b, 4, 4, 0, 0, 1) >>> (_) { <- }
+        _ := gpu.snake_f32($&dev, $&d_sn, &d_ct, &a, &bt) >>> (_) { <- }
+        _ := gpu.tanh_f32($&dev, $&d_th, &d_sn) >>> (_) { <- }
+        _ := d_th.copy_row_f32(0, $&pcm_row) >>> (_) { <- }
+        nw := sring.write_f32(&pcm_row) >>> (_) { <- }
+        produced += nw
+    }
+    _ := d_th.close()
+    _ := d_sn.close()
+    _ := d_ct.close()
+    _ := bt.close()
+    _ := a.close()
+    _ := b.close()
+    _ := w.close()
+    _ := x.close()
+    _ := dev.close()
+    done <- produced
+}
+
+fn test_cross_module_gpu_vocoder_to_ring_to_ws_lz4_to_mel() int {
+    $live0 := 0
+    $bname := "cpu"
+    if metal.available() {
+        live0 = metal.live_handles()
+        bname = "metal"
+    }
+    fmt := tts.AudioStreamFormat{
+        platform: tts.PLATFORM_SERVER,
+        sample_rate: 16000,
+        channels: 1,
+        frame_samples: 64,
+        pcm_format: tts.PCM_FORMAT_S16LE
+    }
+    sring := tts.new_shared_audio_ring_buffer(fmt, 32) >>>
+
+    $wsp := ws.open_pool("ws://no-redial.invalid:18088/pcm", 4)
+    wsp.set_ping_on_borrow(true)
+    _ := wsp.seed_fd(closed_local_fd() >>>) >>>
+    wpr := make_pair() >>>
+    wdone := chan int{cap: 1}
+    xu ws_pcm_lz4_echo_peer(wpr[1], wdone)
+    _ := wsp.seed_fd(wpr[0]) >>>
+
+    pdone := chan int{cap: 1}
+    xu vocoder_synth_producer(sring.dup(), bname + "", 8, pdone)
+
+    $dma_buf := []f32{}
+    dma_buf.resize_zero(64)
+    $all_rx_pcm := []f32{}
+    $sent_frames := 0
+    $guard := 0
+    while all_rx_pcm.len < 512 && guard < 400 {
+        guard += 1
+        if sring.available_samples() >= 64 {
+            nr := sring.read_into_f32($&dma_buf, 64) >>>
+            _ := assert_ok(nr == 64, "zero-alloc SharedAudioRingBuffer.read_into_f32 == 64") >>>
+            s16 := tts.pcm_f32_to_s16le(&dma_buf) >>>
+            echoed_s16 := wsp.roundtrip_lz4_limit(s16 + "", 65536) >>>
+            dec_pcm := tts.pcm_s16le_to_f32(&echoed_s16) >>>
+            for i in 0:dec_pcm.len {
+                all_rx_pcm.push(dec_pcm[i])
+            }
+            sent_frames += 1
+        } else {
+            time.sleep(2000000)
+        }
+    }
+    prod_total := <-pdone
+    wsp.close()
+    peer_frames := <-wdone
+    _ := assert_ok(prod_total == 512 && sent_frames == 8 && peer_frames == 8 && all_rx_pcm.len == 512 && sring.dropped_samples() == 0, "end-to-end GPU vocoder -> SharedAudioRingBuffer -> WsPool LZ4 -> 512 PCM samples") >>>
+
+    $mel_frames := 0
+    mel := tts.log_mel_f32(&all_rx_pcm, 16000, 256, 64, 40, $&mel_frames)
+    _ := assert_ok(mel_frames > 0 && mel.len == 40 * mel_frames, "Whisper log_mel_f32 extracted valid Mel spectrogram") >>>
+    for i in 0:mel.len {
+        _ := assert_ok(tts.is_finite_f64(f64(mel[i])), "Mel bin finite") >>>
+    }
+
+    _ := sring.close()
+    _ := assert_ok(expect_closed_shared_read_into_err(&sring, $&dma_buf), "closed SharedAudioRingBuffer rejects read_into_f32") >>>
+    if bname == "metal" {
+        _ := assert_ok(metal.live_handles() == live0, "metal live_handles zero leak delta after vocoder stream") >>>
+    }
+    << 0
+}
+
+fn run_all() int {
+    _ := test_audio_ring_2span_wraparound_and_zero_alloc_dma_loop() >>>
+    _ := test_cross_module_gpu_vocoder_to_ring_to_ws_lz4_to_mel() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v162_d: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v162_voice_ring_stream_pipeline_d")
+    << 0
+}

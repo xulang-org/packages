@@ -1,0 +1,135 @@
+@main
+#errors
+llm_metal #"github.com/xulang-org/packages/llm_metal"
+metal #"github.com/xulang-org/packages/metal"
+
+fn expect_load_err(path string) bool {
+    _ := llm_metal.load_model_mmap(path + "", 16) >>> (_) { << true }
+    << false
+}
+
+fn expect_tok_err(m &llm_metal.MetalModel, kv $&llm_metal.MetalKVCache, tok int) bool {
+    _ := llm_metal.forward_token_argmax(m, kv, tok) >>> (_) { << true }
+    << false
+}
+
+fn expect_shared_tok_err(s &llm_metal.SharedMetalModel, kv $&llm_metal.MetalKVCache, tok int) bool {
+    _ := s.forward_token_argmax(kv, tok) >>> (_) { << true }
+    << false
+}
+
+fn expect_prefill_err(m &llm_metal.MetalModel, kv $&llm_metal.MetalKVCache, toks &[]int) bool {
+    _ := llm_metal.prefill_tokens(m, kv, toks) >>> (_) { << true }
+    << false
+}
+
+fn expect_paged_tok_err(m &llm_metal.MetalModel, kv $&llm_metal.MetalPagedKVCache, tok int) bool {
+    _ := llm_metal.forward_token_paged_argmax(m, kv, tok) >>> (_) { << true }
+    << false
+}
+
+fn expect_lora_step_err(m &llm_metal.MetalModel, l $&llm_metal.MetalLoRA, inp &[]int, tgt &[]int, lr f64, wd f64) bool {
+    _ := llm_metal.train_lora_step(m, l, inp, tgt, lr, wd) >>> (_) { << true }
+    << false
+}
+
+fn concurrent_infer_worker(sh llm_metal.SharedMetalModel, steps int, done_ch chan int) {
+    $kv := sh.new_kv_cache(16) >>> (_) {
+        done_ch <- 0
+        <<
+    }
+    for s in 0:steps {
+        _ := sh.forward_token_argmax($&kv, s & 3) >>> (_) {
+            _ := kv.close()
+            done_ch <- 0
+            <<
+        }
+    }
+    if kv.pos != steps {
+        _ := kv.close()
+        done_ch <- 0
+        <<
+    }
+    _ := kv.close()
+    done_ch <- 1
+}
+
+fn run() int {
+    if !metal.available() {
+        println("V136_PART_B_OK")
+        << 0
+    }
+    base_live := metal.live_handles()
+
+    if !expect_load_err("./v136_bad_bf16.safetensors") ||
+       !expect_load_err("./v136_bad_dim.gguf") ||
+       metal.live_handles() != base_live {
+        >> errors.new("llm_metal malformed loader pre-check failed or leaked handles")
+    }
+
+    $mst := llm_metal.load_safetensors_mmap("./v136_ok_bf16.safetensors", 16) >>>
+    $kv_st := llm_metal.new_kv_cache(&mst, 16) >>>
+    $pkv_st := llm_metal.new_paged_kv_cache(&mst, 16, 4) >>>
+    $lora_st := llm_metal.new_lora(&mst, 2, 4.0) >>>
+
+    if !expect_tok_err(&mst, $&kv_st, -1) || !expect_tok_err(&mst, $&kv_st, 8) || kv_st.pos != 0 {
+        >> errors.new("llm_metal decode token bounds check failed")
+    }
+    if !expect_prefill_err(&mst, $&kv_st, &[1, 9]) || kv_st.pos != 0 {
+        >> errors.new("llm_metal prefill token bounds check mutated kv.pos")
+    }
+    if !expect_paged_tok_err(&mst, $&pkv_st, 8) || pkv_st.pos != 0 {
+        >> errors.new("llm_metal paged decode token bounds check failed")
+    }
+    if !expect_lora_step_err(&mst, $&lora_st, &[1, 2], &[2, 8], 0.05, 0.0) ||
+       !expect_lora_step_err(&mst, $&lora_st, &[1, 8], &[2, 3], 0.05, 0.0) ||
+       !expect_lora_step_err(&mst, $&lora_st, &[1, 2], &[2, 3], -0.01, 0.0) ||
+       lora_st.step != 0 {
+        >> errors.new("llm_metal train_lora_step bounds check mutated lora.step")
+    }
+
+    $sh := llm_metal.share_model(mst)
+    done_ch := chan int{cap: 4}
+    for _ in 0:4 {
+        xu concurrent_infer_worker(sh.dup(), 4, done_ch)
+    }
+    for _ in 0:4 {
+        if (<-done_ch) != 1 {
+            >> errors.new("llm_metal concurrent coroutine worker failed")
+        }
+    }
+    if sh.inflight_count() != 0 {
+        >> errors.new("llm_metal inflight_count non-zero after workers drained")
+    }
+
+    // Parent-before-child close: close SharedMetalModel BEFORE kv_st, pkv_st, lora_st!
+    sh_dup := sh.dup()
+    _ := sh.close()
+    _ := sh.close()
+    if !sh.is_closed() || !sh_dup.is_closed() || !expect_shared_tok_err(&sh_dup, $&kv_st, 1) {
+        >> errors.new("llm_metal parent-before-child close failed to block decode")
+    }
+    _ := kv_st.close()
+    _ := pkv_st.close()
+    _ := lora_st.close()
+
+    $mg := llm_metal.load_gguf_mmap("./v136_ok_q5_q8vec.gguf", 16) >>>
+    gen := llm_metal.generate(&mg, &[0, 1], 2) >>>
+    if gen.len != 2 {
+        >> errors.new("llm_metal Q5_0 + Q8_0-vec GGUF generate length mismatch")
+    }
+    _ := mg.close()
+
+    if metal.live_handles() != base_live {
+        >> errors.new("llm_metal leaked Metal handles: live=" + str(metal.live_handles()) + " base=" + str(base_live))
+    }
+    println("V136_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

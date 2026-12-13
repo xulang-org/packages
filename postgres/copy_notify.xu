@@ -1,0 +1,391 @@
+@"github.com/xulang-org/packages/postgres"
+
+#database/sql/driver
+#errors
+
+fn pg_has_nul_byte(s &string) bool {
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 { << true }
+    }
+    << false
+}
+
+fn sync_pg_ready_tx(s $&PgState, body &string) {
+    if body.len >= 1 {
+        st := body[0] & 255
+        if st == 84 || st == 69 {
+            s.tx = 1
+        } else if st == 73 {
+            s.tx = 0
+        }
+    }
+}
+
+fn copy_from_state(s $&PgState, copy_sql &string, rows &[]string) int {
+    e := send_state(s, 81, (*copy_sql) + string_from_byte(0))
+    if e.len > 0 {
+        if e != "postgres: outgoing packet exceeds maximum size" { abort_pg_state(s) }
+        >> errors.new(e)
+    }
+    $in_copy := 0
+    while in_copy == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 71 {
+            in_copy = 1
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            msg := error_text(p.body)
+            derr := drain_to_ready(s)
+            if derr.len > 0 && is_pg_conn_err(&derr) { abort_pg_state(s) }
+            >> errors.new(msg)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx(s, &p.body)
+            >> errors.new("postgres: query did not enter COPY IN mode")
+        }
+    }
+    for i in 0:rows.len {
+        we := send_state(s, 100, rows[i] + "")
+        if we.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(we)
+        }
+    }
+    de := send_state(s, 99, "")
+    if de.len > 0 {
+        abort_pg_state(s)
+        >> errors.new(de)
+    }
+    $affected := 0
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 67 {
+            tag := cstring(&p.body, 0)
+            if tag.err.len == 0 { affected = command_rows(tag.data) }
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            err_msg = error_text(p.body)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx(s, &p.body)
+            done = 1
+        }
+    }
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << affected
+}
+
+pub fn (c PgConn) copy_from(copy_sql string, rows []string) int {
+    if pg_has_nul_byte(&copy_sql) {
+        >> errors.new("postgres: COPY SQL contains NUL byte")
+    }
+    for i in 0:rows.len {
+        if rows[i].len + 5 > MAX_PG_PACKET_BYTES {
+            >> errors.new("postgres: COPY IN row exceeds maximum packet size")
+        }
+    }
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, 0)
+    affected := copy_from_state($&s, &copy_sql, &rows) >>> (err) {
+        end_pg_op_deadline($&s, prev)
+        put_st(&c, s)
+        >> err
+    }
+    end_pg_op_deadline($&s, prev)
+    put_st(&c, s)
+    << affected
+}
+
+fn copy_to_stream_state(s $&PgState, copy_sql &string, eff_max int, on_chunk fn(string) bool) int {
+    e := send_state(s, 81, (*copy_sql) + string_from_byte(0))
+    if e.len > 0 {
+        if e != "postgres: outgoing packet exceeds maximum size" { abort_pg_state(s) }
+        >> errors.new(e)
+    }
+    $in_copy := 0
+    while in_copy == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 72 {
+            in_copy = 1
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            msg := error_text(p.body)
+            derr := drain_to_ready(s)
+            if derr.len > 0 && is_pg_conn_err(&derr) { abort_pg_state(s) }
+            >> errors.new(msg)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx(s, &p.body)
+            >> errors.new("postgres: query did not enter COPY OUT mode")
+        }
+    }
+    $total_bytes := 0
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 100 {
+            total_bytes += p.body.len
+            if total_bytes > eff_max {
+                abort_pg_state(s)
+                >> errors.new("postgres: COPY OUT exceeds maximum size")
+            }
+            keep_going := on_chunk(p.body + "")
+            if !keep_going {
+                abort_pg_state(s)
+                << total_bytes
+            }
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            err_msg = error_text(p.body)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx(s, &p.body)
+            done = 1
+        }
+    }
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << total_bytes
+}
+
+pub fn (c PgConn) copy_to_stream(copy_sql string, max_bytes int, on_chunk fn(string) bool) int {
+    if pg_has_nul_byte(&copy_sql) {
+        >> errors.new("postgres: COPY SQL contains NUL byte")
+    }
+    if max_bytes < 0 {
+        >> errors.new("postgres: negative COPY OUT memory budget")
+    }
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > MAX_PG_RESULT_BYTES {
+        eff_max = MAX_PG_RESULT_BYTES
+    }
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, 0)
+    total_bytes := copy_to_stream_state($&s, &copy_sql, eff_max, on_chunk) >>> (err) {
+        end_pg_op_deadline($&s, prev)
+        put_st(&c, s)
+        >> err
+    }
+    end_pg_op_deadline($&s, prev)
+    put_st(&c, s)
+    << total_bytes
+}
+
+fn copy_to_all_state(s $&PgState, copy_sql &string) []string {
+    e := send_state(s, 81, (*copy_sql) + string_from_byte(0))
+    if e.len > 0 {
+        if e != "postgres: outgoing packet exceeds maximum size" { abort_pg_state(s) }
+        >> errors.new(e)
+    }
+    $in_copy := 0
+    while in_copy == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 72 {
+            in_copy = 1
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            msg := error_text(p.body)
+            derr := drain_to_ready(s)
+            if derr.len > 0 && is_pg_conn_err(&derr) { abort_pg_state(s) }
+            >> errors.new(msg)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx(s, &p.body)
+            >> errors.new("postgres: query did not enter COPY OUT mode")
+        }
+    }
+    $chunks := []string{}
+    $total_bytes := 0
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 100 {
+            total_bytes += p.body.len
+            if total_bytes > MAX_PG_RESULT_BYTES {
+                abort_pg_state(s)
+                >> errors.new("postgres: COPY OUT exceeds maximum size")
+            }
+            chunks.push(p.body + "")
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            err_msg = error_text(p.body)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx(s, &p.body)
+            done = 1
+        }
+    }
+    if err_msg.len > 0 { >> errors.new(err_msg) }
+    << chunks
+}
+
+pub fn (c PgConn) copy_to(copy_sql string) []string {
+    if pg_has_nul_byte(&copy_sql) {
+        >> errors.new("postgres: COPY SQL contains NUL byte")
+    }
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, 0)
+    chunks := copy_to_all_state($&s, &copy_sql) >>> (err) {
+        end_pg_op_deadline($&s, prev)
+        put_st(&c, s)
+        >> err
+    }
+    end_pg_op_deadline($&s, prev)
+    put_st(&c, s)
+    << chunks
+}
+
+pub fn (c PgConn) listen(channel string) int {
+    if !is_valid_pg_ident(&channel) {
+        >> errors.new("postgres: invalid LISTEN channel identifier")
+    }
+    res := c.exec("LISTEN " + channel, []driver.NamedValue{})
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << 0
+}
+
+pub fn (c PgConn) unlisten(channel string) int {
+    if channel != "*" && !is_valid_pg_ident(&channel) {
+        >> errors.new("postgres: invalid UNLISTEN channel identifier")
+    }
+    res := c.exec("UNLISTEN " + channel, []driver.NamedValue{})
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << 0
+}
+
+pub fn (c PgConn) notify(channel string, payload string) int {
+    args := [
+        driver.NamedValue{name: "", ordinal: 1, value: channel},
+        driver.NamedValue{name: "", ordinal: 2, value: payload}
+    ]
+    res := c.exec("SELECT pg_notify($1, $2)", args)
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << 0
+}
+
+pub fn (c PgConn) drain_notifications() []Notification {
+    $s := take_st(&c)
+    $out := []Notification{}
+    for i in 0:s.notifications.len {
+        n := s.notifications[i]
+        out.push(Notification{pid: n.pid, channel: n.channel + "", payload: n.payload + ""})
+    }
+    s.notifications = []Notification{}
+    put_st(&c, s)
+    << out
+}
+
+fn wait_notification_state(s $&PgState) Notification {
+    $skipped := 0
+    while skipped < 256 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            abort_pg_state(s)
+            >> errors.new(p.err)
+        }
+        if p.typ == 65 {
+            << parse_notification(&p.body)
+        }
+        if p.typ == 69 {
+            pe := parse_pg_error(p.body + "")
+            if pe.severity == "FATAL" || pe.severity == "PANIC" { abort_pg_state(s) }
+            >> errors.new(error_text(p.body))
+        }
+        if p.typ == 78 || p.typ == 83 {
+            skipped += 1
+            ->
+        }
+        abort_pg_state(s)
+        >> errors.new("postgres: unexpected frame while awaiting notification: " + str(p.typ))
+    }
+    abort_pg_state(s)
+    >> errors.new("postgres: too many asynchronous frames while awaiting notification")
+}
+
+pub fn (c PgConn) wait_notification() Notification {
+    $s := take_st(&c)
+    if s.notifications.len > 0 {
+        first := s.notifications[0]
+        res := Notification{pid: first.pid, channel: first.channel + "", payload: first.payload + ""}
+        $rest := []Notification{}
+        for i in 1:s.notifications.len {
+            n := s.notifications[i]
+            rest.push(Notification{pid: n.pid, channel: n.channel + "", payload: n.payload + ""})
+        }
+        s.notifications = rest
+        put_st(&c, s)
+        << res
+    }
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        >> errors.new(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        >> errors.new("sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, 0)
+    n := wait_notification_state($&s) >>> (err) {
+        end_pg_op_deadline($&s, prev)
+        put_st(&c, s)
+        >> err
+    }
+    end_pg_op_deadline($&s, prev)
+    put_st(&c, s)
+    << n
+}

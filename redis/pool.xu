@@ -2,6 +2,19 @@
 
 #errors
 #net
+#time
+transport #github.com/xulang-org/packages/transport
+
+const REDIS_DEFAULT_IDLE_TTL_NS = 60000000000
+
+struct RedisPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    io_timeout_ns int
+    ping_on_borrow bool
+    count int
+}
 
 pub struct Pool {
     pub addr string
@@ -10,6 +23,9 @@ pub struct Pool {
     pub db int
     pub idle chan int
     pub max_idle int
+    meta chan RedisPoolMeta
+    idle_conns chan Client
+    idle_since chan int
 }
 
 fn safe_close(fd int) {
@@ -20,79 +36,285 @@ fn safe_close(fd int) {
     }
 }
 
-pub fn new_pool(addr string, max_idle int) Pool {
+fn probe_redis_plain(c $&Client, timeout_ns int) bool {
+    if c.fd < 0 || c.buf.len > 0 { << false }
+    v := c.do_timeout(["PING"], timeout_ns) >>> (_) { << false }
+    pong := v.as_string() >>> (_) { << false }
+    << pong == "PONG" && c.fd >= 0 && c.buf.len == 0
+}
+
+fn new_redis_pool_base(addr string, username string, auth string, db int, max_idle int) Pool {
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     ch := chan int{cap: cap_val}
-    << Pool{addr: addr, username: "", auth: "", db: 0, idle: ch, max_idle: cap_val}
+    mch := chan RedisPoolMeta{cap: 1}
+    mch <- RedisPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: REDIS_DEFAULT_IDLE_TTL_NS,
+        io_timeout_ns: DEFAULT_REDIS_TIMEOUT_NS,
+        ping_on_borrow: false,
+        count: 0
+    }
+    cch := chan Client{cap: cap_val}
+    sch := chan int{cap: cap_val}
+    << Pool{
+        addr: addr + "",
+        username: username + "",
+        auth: auth + "",
+        db: db,
+        idle: ch,
+        max_idle: cap_val,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: sch
+    }
+}
+
+pub fn new_pool(addr string, max_idle int) Pool {
+    << new_redis_pool_base(addr, "", "", 0, max_idle)
+}
+
+pub fn open_pool(addr string, max_idle int) Pool {
+    << new_pool(addr, max_idle)
 }
 
 pub fn new_pool_auth(addr string, auth string, max_idle int) Pool {
-    $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
-    ch := chan int{cap: cap_val}
-    << Pool{addr: addr, username: "", auth: auth, db: 0, idle: ch, max_idle: cap_val}
+    << new_redis_pool_base(addr, "", auth, 0, max_idle)
 }
 
 pub fn new_pool_auth_user(addr string, username string, auth string, max_idle int) Pool {
-    $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
-    ch := chan int{cap: cap_val}
-    << Pool{addr: addr, username: username, auth: auth, db: 0, idle: ch, max_idle: cap_val}
+    << new_redis_pool_base(addr, username, auth, 0, max_idle)
 }
 
 pub fn new_pool_url(raw string, max_idle int) Pool {
     opt := parse_url(raw)
-    $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
-    ch := chan int{cap: cap_val}
-    << Pool{addr: opt.addr, username: opt.username, auth: opt.password, db: opt.db, idle: ch, max_idle: cap_val}
+    << new_redis_pool_base(opt.addr, opt.username, opt.password, opt.db, max_idle)
 }
 
-fn (p &Pool) dial_and_init() Client {
-    $c := dial(p.addr) >>>
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        addr: p.addr + "",
+        username: p.username + "",
+        auth: p.auth + "",
+        db: p.db,
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &Pool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &Pool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &Pool) set_timeout_ns(timeout_ns int) {
+    $m := <-p.meta
+    if timeout_ns > 0 {
+        m.io_timeout_ns = timeout_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &Pool) timeout_ns() int {
+    m := <-p.meta
+    wait := m.io_timeout_ns
+    p.meta <- m
+    if wait > 0 { << wait }
+    << DEFAULT_REDIS_TIMEOUT_NS
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &Pool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    kept_c := chan Client{cap: total}
+    kept_s := chan int{cap: total}
+    $kept_n := 0
+    for _ in 0:total {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        if cand.fd < 0 || cand.buf.len > 0 || (now_ns - since) > m.idle_ttl_ns {
+            to_close.push(cand.fd)
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    m.count = kept_n
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        safe_close(to_close[i])
+    }
+    << to_close.len
+}
+
+fn (p &Pool) init_session(c $&Client, timeout_ns int) int {
+    if p.db < 0 {
+        safe_close(c.fd)
+        c.fd = -1
+        >> errors.new("redis: negative database index")
+    }
     if p.auth.len > 0 {
+        $args := ["AUTH", p.auth + ""]
         if p.username.len > 0 {
-            _ := c.auth_user(p.username, p.auth) >>> (err) {
-                safe_close(c.fd)
-                >> err
-            }
-        } else {
-            _ := c.auth(p.auth) >>> (err) {
-                safe_close(c.fd)
-                >> err
-            }
+            args = ["AUTH", p.username + "", p.auth + ""]
+        }
+        v := c.do_timeout(args, timeout_ns) >>> (err) {
+            safe_close(c.fd)
+            c.fd = -1
+            >> err
+        }
+        _ := v.as_string() >>> (err) {
+            safe_close(c.fd)
+            c.fd = -1
+            >> err
         }
     }
     if p.db > 0 {
-        _ := c.select_db(p.db) >>> (err) {
+        v := c.do_timeout(["SELECT", str(p.db)], timeout_ns) >>> (err) {
             safe_close(c.fd)
+            c.fd = -1
             >> err
         }
+        _ := v.as_string() >>> (err) {
+            safe_close(c.fd)
+            c.fd = -1
+            >> err
+        }
+    }
+    << 0
+}
+
+fn (p &Pool) dial_and_init(timeout_ns int) Client {
+    if p.is_closed() { >> errors.new("redis: Pool is closed") }
+    $c := dial_timeout(p.addr + "", timeout_ns) >>>
+    _ := p.init_session($&c, timeout_ns) >>>
+    if p.is_closed() {
+        safe_close(c.fd)
+        >> errors.new("redis: Pool is closed")
     }
     << c
 }
 
-pub fn (p &Pool) get() Client {
+pub fn (p &Pool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("redis: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("redis: Pool is closed")
+    }
+    transport.enable_fd_nosigpipe(fd)
+    $c := Client{fd: fd, buf: "", addr: p.addr + ""}
+    _ := p.init_session($&c, p.timeout_ns()) >>>
+    p.put(c)
+    << 0
+}
+
+fn (p &Pool) get_ex(from_idle $&bool) Client {
+    *from_idle = false
+    $dial_wait := DEFAULT_REDIS_TIMEOUT_NS
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("redis: Pool is closed")
+        }
+        if m.io_timeout_ns > 0 { dial_wait = m.io_timeout_ns }
+        if m.count == 0 {
+            p.meta <- m
+            <-
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if cand.fd < 0 || cand.buf.len > 0 || expired {
+            safe_close(cand.fd)
+            ->
+        }
+        transport.enable_fd_nosigpipe(cand.fd)
+        if need_probe && !probe_redis_plain($&cand, dial_wait) {
+            safe_close(cand.fd)
+            ->
+        }
+        *from_idle = true
+        << cand
+    }
     select {
         fd := <-p.idle {
             if fd >= 0 {
-                << Client{fd: fd, buf: "", addr: p.addr}
+                if p.is_closed() {
+                    safe_close(fd)
+                    >> errors.new("redis: Pool is closed")
+                }
+                transport.enable_fd_nosigpipe(fd)
+                *from_idle = true
+                << Client{fd: fd, buf: "", addr: p.addr + ""}
             }
         }
-        else {
-            << p.dial_and_init() >>>
-        }
+        else {}
     }
-    << p.dial_and_init() >>>
+    << p.dial_and_init(dial_wait) >>>
+}
+
+pub fn (p &Pool) get() Client {
+    $from_idle := false
+    << p.get_ex($&from_idle) >>>
 }
 
 pub fn (p &Pool) put(c Client) {
@@ -103,17 +325,36 @@ pub fn (p &Pool) put(c Client) {
         safe_close(c.fd)
         <<
     }
-    select {
-        p.idle <- c.fd {
-            <<
-        }
-        else {
-            safe_close(c.fd)
-        }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        safe_close(c.fd)
+        <<
     }
+    p.idle_conns <- c
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
 }
 
 pub fn (p &Pool) close() {
+    $to_close := []int{}
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        for _ in 0:rem {
+            item := <-p.idle_conns
+            _ := <-p.idle_since
+            to_close.push(item.fd)
+        }
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        safe_close(to_close[i])
+    }
     $done := false
     while !done {
         select {
@@ -126,4 +367,65 @@ pub fn (p &Pool) close() {
             }
         }
     }
+}
+
+pub fn (p &Pool) do(args []string) Value {
+    if args.len == 0 { >> errors.new("redis: empty command args") }
+    wait := p.timeout_ns()
+    cmd := args[0] + ""
+    $from_idle := false
+    $c := p.get_ex($&from_idle) >>>
+    $args_first := []string{}
+    for i in 0:args.len { args_first.push(args[i] + "") }
+    val := c.do_timeout(args_first, wait) >>> (err) {
+        em := err.msg()
+        safe_close(c.fd)
+        can_retry := from_idle && !p.is_closed() &&
+            ((is_redis_readonly_cmd(&cmd) && is_redis_retriable_stale_read_err(&em)) ||
+             is_redis_retriable_prewrite_err(&em))
+        if can_retry {
+            $fi2 := false
+            $c2 := p.get_ex($&fi2) >>>
+            val2 := c2.do_timeout(args, wait) >>> (err2) {
+                safe_close(c2.fd)
+                >> err2
+            }
+            p.put(c2)
+            << val2
+        }
+        >> err
+    }
+    p.put(c)
+    << val
+}
+
+pub fn (p &Pool) ping() string {
+    v := p.do(["PING"]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (p &Pool) get_val(key string) string {
+    v := p.do(["GET", key]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (p &Pool) set_val(key string, val string) string {
+    v := p.do(["SET", key, val]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (p &Pool) set_ex(key string, seconds int, val string) string {
+    if seconds <= 0 { >> errors.new("redis: set_ex seconds must be positive") }
+    v := p.do(["SETEX", key, str(seconds), val]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (p &Pool) del_key(key string) int {
+    v := p.do(["DEL", key]) >>>
+    << v.as_int() >>>
+}
+
+pub fn (p &Pool) incr(key string) int {
+    v := p.do(["INCR", key]) >>>
+    << v.as_int() >>>
 }

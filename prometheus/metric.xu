@@ -1,10 +1,11 @@
 @"github.com/xulang-org/packages/prometheus"
 
-#errors
 #math
+#sort
 #strconv
 #strings
 
+pub const MAX_METRIC_SERIES = 16384
 const MAX_SUMMARY_SAMPLES = 4096
 
 const DEFAULT_BUCKETS [11]f64 = [11]f64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0}
@@ -32,37 +33,16 @@ struct GaugeSample {
     pub is_raw bool
 }
 
-struct HistogramSeries {
-    pub label_str string
-    pub counts []int
-    pub count int
-    pub sum f64
-}
-
-struct SummarySeries {
-    pub label_str string
-    pub values []f64
-    pub next_idx int
-    pub count int
-    pub sum f64
-}
-
 struct CounterState {
     pub samples []FloatSample
+    pub max_series int
+    pub dropped_series int
 }
 
 struct GaugeState {
     pub samples []GaugeSample
-}
-
-struct HistogramState {
-    pub buckets []f64
-    pub series []HistogramSeries
-}
-
-struct SummaryState {
-    pub quantiles []f64
-    pub series []SummarySeries
+    pub max_series int
+    pub dropped_series int
 }
 
 pub struct Counter {
@@ -77,16 +57,20 @@ pub struct Gauge {
     state chan GaugeState
 }
 
-pub struct Histogram {
-    pub name string
-    pub help string
-    state chan HistogramState
-}
-
-pub struct Summary {
-    pub name string
-    pub help string
-    state chan SummaryState
+fn sanitize_metric_ident(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        valid := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 58
+        if valid {
+            if out.len == 0 && b >= 48 && b <= 57 { out.push_byte(95) }
+            out.push_byte(b)
+        } else if b > 32 && b != 123 && b != 125 && b != 34 && b != 92 && b != 35 && b != 61 && b != 44 {
+            out.push_byte(95)
+        }
+    }
+    if out.len == 0 { << "unnamed_metric" }
+    << out
 }
 
 fn escape_help(s &string) string {
@@ -95,6 +79,7 @@ fn escape_help(s &string) string {
         b := (*s)[i] & 255
         if b == 92 { out.push_str("\\\\") }
         else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
         else { out.push_byte(b) }
     }
     << out
@@ -107,6 +92,7 @@ fn escape_label_value(s &string) string {
         if b == 92 { out.push_str("\\\\") }
         else if b == 34 { out.push_str("\\\"") }
         else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
         else { out.push_byte(b) }
     }
     << out
@@ -123,30 +109,59 @@ fn format_prom_f64(v f64) string {
     << strconv.format_float(v, 103, -1) >>> (_) { << "0" }
 }
 
-fn sort_labels(labels &[]Label) []Label {
-    $sorted := []Label{}
-    for i in 0:labels.len {
-        sorted.push(Label{name: labels[i].name + "", value: labels[i].value + ""})
-    }
-    $i := 1
-    while i < sorted.len {
-        key := sorted[i]
-        $j := i - 1
-        while j >= 0 && strings.compare(&sorted[j].name, &key.name) > 0 {
-            sorted[j + 1] = sorted[j]
-            j -= 1
+fn sanitize_raw_gauge_val(raw &string, parsed_num f64) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { << format_prom_f64(parsed_num) }
+    for i in 0:trimmed.len {
+        b := trimmed[i] & 255
+        if b <= 32 || b >= 127 || b == 35 {
+            << format_prom_f64(parsed_num)
         }
-        sorted[j + 1] = key
-        i += 1
     }
-    << sorted
+    if trimmed == "NaN" || trimmed == "+Inf" || trimmed == "-Inf" {
+        << trimmed
+    }
+    if trimmed == "Inf" || trimmed == "+inf" || trimmed == "inf" {
+        << "+Inf"
+    }
+    if trimmed == "-inf" {
+        << "-Inf"
+    }
+    _ := strconv.parse_float(&trimmed) >>> (_) {
+        << format_prom_f64(parsed_num)
+    }
+    << trimmed
 }
 
-fn format_labels(labels &[]Label) string {
-    if labels.len == 0 {
-        << ""
+fn sort_labels_filtered(labels &[]Label, excluded_key &string) []Label {
+    $dedup := []Label{}
+    for i in 0:labels.len {
+        k := sanitize_metric_ident(&labels[i].name)
+        if excluded_key.len > 0 && k == *excluded_key { -> }
+        $replaced := false
+        for di in 0:dedup.len {
+            if dedup[di].name == k {
+                dedup[di].value = labels[i].value + ""
+                replaced = true
+                <-
+            }
+        }
+        if !replaced {
+            dedup.push(Label{name: k, value: labels[i].value + ""})
+        }
     }
-    sorted := sort_labels(labels)
+    sort.pdq_slice_func($&dedup, label_name_less)
+    << dedup
+}
+
+fn label_name_less(a Label, b Label) bool {
+    << strings.compare(&a.name, &b.name) < 0
+}
+
+fn format_labels_excluding(labels &[]Label, reserved_key string) string {
+    if labels.len == 0 { << "" }
+    sorted := sort_labels_filtered(labels, &reserved_key)
+    if sorted.len == 0 { << "" }
     $out := "{"
     for i in 0:sorted.len {
         if i > 0 { out.push_str(",") }
@@ -157,6 +172,10 @@ fn format_labels(labels &[]Label) string {
     }
     out.push_str("}")
     << out
+}
+
+fn format_labels(labels &[]Label) string {
+    << format_labels_excluding(labels, "")
 }
 
 fn append_extra_label(base_label_str &string, key string, val string) string {
@@ -170,94 +189,14 @@ fn append_extra_label(base_label_str &string, key string, val string) string {
 
 pub fn new_counter(name string, help string) Counter {
     ch := chan CounterState{cap: 1}
-    ch <- CounterState{samples: []FloatSample{}}
-    << Counter{
-        name: name,
-        help: help,
-        state: ch
-    }
+    ch <- CounterState{samples: []FloatSample{}, max_series: MAX_METRIC_SERIES, dropped_series: 0}
+    << Counter{name: sanitize_metric_ident(&name), help: help, state: ch}
 }
 
 pub fn new_gauge(name string, help string) Gauge {
     ch := chan GaugeState{cap: 1}
-    ch <- GaugeState{samples: []GaugeSample{}}
-    << Gauge{
-        name: name,
-        help: help,
-        state: ch
-    }
-}
-
-pub fn default_buckets() []f64 {
-    $out := []f64{}
-    for i in 0:11 { out.push(DEFAULT_BUCKETS[i]) }
-    << out
-}
-
-pub fn new_histogram(name string, help string, buckets []f64) Histogram {
-    $src := []f64{}
-    if buckets.len == 0 {
-        for i in 0:11 { src.push(DEFAULT_BUCKETS[i]) }
-    } else {
-        for i in 0:buckets.len {
-            if !math.is_nan(buckets[i]) && !math.is_inf(buckets[i]) {
-                src.push(buckets[i])
-            }
-        }
-    }
-    $i := 1
-    while i < src.len {
-        k := src[i]
-        $j := i - 1
-        while j >= 0 && src[j] > k {
-            src[j + 1] = src[j]
-            j -= 1
-        }
-        src[j + 1] = k
-        i += 1
-    }
-    $dedup := []f64{}
-    for bi in 0:src.len {
-        if dedup.len == 0 || src[bi] != dedup[dedup.len - 1] {
-            dedup.push(src[bi])
-        }
-    }
-    ch := chan HistogramState{cap: 1}
-    ch <- HistogramState{buckets: ~dedup, series: []HistogramSeries{}}
-    << Histogram{name: name, help: help, state: ch}
-}
-
-pub fn default_quantiles() []f64 {
-    $out := []f64{}
-    for i in 0:3 { out.push(DEFAULT_QUANTILES[i]) }
-    << out
-}
-
-pub fn new_summary(name string, help string, quantiles []f64) Summary {
-    $qs := []f64{}
-    if quantiles.len == 0 {
-        for i in 0:3 { qs.push(DEFAULT_QUANTILES[i]) }
-    } else {
-        for i in 0:quantiles.len {
-            if quantiles[i] >= 0.0 && quantiles[i] <= 1.0 {
-                qs.push(quantiles[i])
-            }
-        }
-    }
-    $i := 1
-    while i < qs.len {
-        k := qs[i]
-        $j := i - 1
-        while j >= 0 && qs[j] > k {
-            qs[j + 1] = qs[j]
-            j -= 1
-        }
-        qs[j + 1] = k
-        i += 1
-    }
-    ch := chan SummaryState{cap: 1}
-    ch <- SummaryState{quantiles: ~qs, series: []SummarySeries{}}
-    << Summary{name: name, help: help, state: ch}
+    ch <- GaugeState{samples: []GaugeSample{}, max_series: MAX_METRIC_SERIES, dropped_series: 0}
+    << Gauge{name: sanitize_metric_ident(&name), help: help, state: ch}
 }
 
 pub fn (c &Counter) dup() Counter {
@@ -268,12 +207,34 @@ pub fn (g &Gauge) dup() Gauge {
     << Gauge{name: g.name + "", help: g.help + "", state: g.state}
 }
 
-pub fn (h &Histogram) dup() Histogram {
-    << Histogram{name: h.name + "", help: h.help + "", state: h.state}
+pub fn (c &Counter) set_max_series(limit int) {
+    $lim := limit
+    if lim <= 0 || lim > MAX_METRIC_SERIES { lim = MAX_METRIC_SERIES }
+    $st := <-c.state
+    st.max_series = lim
+    c.state <- st
 }
 
-pub fn (s &Summary) dup() Summary {
-    << Summary{name: s.name + "", help: s.help + "", state: s.state}
+pub fn (c &Counter) dropped_series() int {
+    st := <-c.state
+    n := st.dropped_series
+    c.state <- st
+    << n
+}
+
+pub fn (g &Gauge) set_max_series(limit int) {
+    $lim := limit
+    if lim <= 0 || lim > MAX_METRIC_SERIES { lim = MAX_METRIC_SERIES }
+    $st := <-g.state
+    st.max_series = lim
+    g.state <- st
+}
+
+pub fn (g &Gauge) dropped_series() int {
+    st := <-g.state
+    n := st.dropped_series
+    g.state <- st
+    << n
 }
 
 pub fn (c $&Counter) inc() {
@@ -295,7 +256,7 @@ pub fn (c $&Counter) inc_labels(labels []Label, delta int) {
 }
 
 pub fn (c $&Counter) inc_labels_f64(labels []Label, delta f64) {
-    if delta < 0.0 || math.is_nan(delta) {
+    if delta < 0.0 || math.is_nan(delta) || math.is_inf(delta) {
         <<
     }
     lbl_str := format_labels(&labels)
@@ -309,7 +270,11 @@ pub fn (c $&Counter) inc_labels_f64(labels []Label, delta f64) {
         }
     }
     if !found {
-        st.samples.push(FloatSample{label_str: lbl_str, value: delta})
+        if st.samples.len < st.max_series {
+            st.samples.push(FloatSample{label_str: lbl_str, value: delta})
+        } else {
+            st.dropped_series += 1
+        }
     }
     c.state <- st
 }
@@ -326,19 +291,24 @@ fn parse_f64_or(s &string, def f64) f64 {
 pub fn (g $&Gauge) set_labels(labels []Label, val string) {
     lbl_str := format_labels(&labels)
     num := parse_f64_or(&val, 0.0)
+    safe_raw := sanitize_raw_gauge_val(&val, num)
     $st := <-g.state
     $found := false
     for i in 0:st.samples.len {
         if st.samples[i].label_str == lbl_str {
             st.samples[i].value = num
-            st.samples[i].raw_str = val + ""
+            st.samples[i].raw_str = safe_raw + ""
             st.samples[i].is_raw = true
             found = true
             <-
         }
     }
     if !found {
-        st.samples.push(GaugeSample{label_str: lbl_str, value: num, raw_str: val + "", is_raw: true})
+        if st.samples.len < st.max_series {
+            st.samples.push(GaugeSample{label_str: lbl_str, value: num, raw_str: safe_raw + "", is_raw: true})
+        } else {
+            st.dropped_series += 1
+        }
     }
     g.state <- st
 }
@@ -362,7 +332,11 @@ pub fn (g $&Gauge) set_labels_f64(labels []Label, val f64) {
         }
     }
     if !found {
-        st.samples.push(GaugeSample{label_str: lbl_str, value: val, raw_str: "", is_raw: false})
+        if st.samples.len < st.max_series {
+            st.samples.push(GaugeSample{label_str: lbl_str, value: val, raw_str: "", is_raw: false})
+        } else {
+            st.dropped_series += 1
+        }
     }
     g.state <- st
 }
@@ -376,6 +350,7 @@ pub fn (g $&Gauge) add(delta f64) {
 pub fn (g $&Gauge) sub(delta f64) { g.add(-delta) }
 
 pub fn (g $&Gauge) add_labels(labels []Label, delta f64) {
+    if math.is_nan(delta) || math.is_inf(delta) { << }
     lbl_str := format_labels(&labels)
     $st := <-g.state
     $found := false
@@ -389,73 +364,13 @@ pub fn (g $&Gauge) add_labels(labels []Label, delta f64) {
         }
     }
     if !found {
-        st.samples.push(GaugeSample{label_str: lbl_str, value: delta, raw_str: "", is_raw: false})
+        if st.samples.len < st.max_series {
+            st.samples.push(GaugeSample{label_str: lbl_str, value: delta, raw_str: "", is_raw: false})
+        } else {
+            st.dropped_series += 1
+        }
     }
     g.state <- st
-}
-
-pub fn (h $&Histogram) observe(v f64) {
-    empty_lbls := []Label{}
-    h.observe_labels(empty_lbls, v)
-}
-
-pub fn (h $&Histogram) observe_labels(labels []Label, v f64) {
-    if math.is_nan(v) { << }
-    lbl_str := format_labels(&labels)
-    $st := <-h.state
-    $idx := -1
-    for i in 0:st.series.len {
-        if st.series[i].label_str == lbl_str {
-            idx = i
-            <-
-        }
-    }
-    if idx < 0 {
-        $cts := []int{}
-        for _ in 0:st.buckets.len { cts.push(0) }
-        st.series.push(HistogramSeries{label_str: lbl_str, counts: ~cts, count: 0, sum: 0.0})
-        idx = st.series.len - 1
-    }
-    st.series[idx].count += 1
-    st.series[idx].sum += v
-    for bi in 0:st.buckets.len {
-        if v <= st.buckets[bi] {
-            st.series[idx].counts[bi] += 1
-        }
-    }
-    h.state <- st
-}
-
-pub fn (s $&Summary) observe(v f64) {
-    empty_lbls := []Label{}
-    s.observe_labels(empty_lbls, v)
-}
-
-pub fn (s $&Summary) observe_labels(labels []Label, v f64) {
-    if math.is_nan(v) { << }
-    lbl_str := format_labels(&labels)
-    $st := <-s.state
-    $idx := -1
-    for i in 0:st.series.len {
-        if st.series[i].label_str == lbl_str {
-            idx = i
-            <-
-        }
-    }
-    if idx < 0 {
-        st.series.push(SummarySeries{label_str: lbl_str, values: []f64{}, next_idx: 0, count: 0, sum: 0.0})
-        idx = st.series.len - 1
-    }
-    st.series[idx].count += 1
-    st.series[idx].sum += v
-    if st.series[idx].values.len < MAX_SUMMARY_SAMPLES {
-        st.series[idx].values.push(v)
-    } else {
-        nx := st.series[idx].next_idx
-        st.series[idx].values[nx] = v
-        st.series[idx].next_idx = (nx + 1) % MAX_SUMMARY_SAMPLES
-    }
-    s.state <- st
 }
 
 pub fn (c Counter) format() string {
@@ -480,73 +395,5 @@ pub fn (g Gauge) format() string {
         out.push_str(g.name + st.samples[i].label_str + " " + vstr + "\n")
     }
     g.state <- st
-    << out
-}
-
-pub fn (h Histogram) format() string {
-    st := <-h.state
-    $out := "# HELP " + h.name + " " + escape_help(&h.help) + "\n"
-    out.push_str("# TYPE " + h.name + " histogram\n")
-    for i in 0:st.series.len {
-        sr := &st.series[i]
-        for bi in 0:st.buckets.len {
-            lbl := append_extra_label(&sr.label_str, "le", format_prom_f64(st.buckets[bi]))
-            out.push_str(h.name + "_bucket" + lbl + " " + str(sr.counts[bi]) + "\n")
-        }
-        inf_lbl := append_extra_label(&sr.label_str, "le", "+Inf")
-        out.push_str(h.name + "_bucket" + inf_lbl + " " + str(sr.count) + "\n")
-        out.push_str(h.name + "_sum" + sr.label_str + " " + format_prom_f64(sr.sum) + "\n")
-        out.push_str(h.name + "_count" + sr.label_str + " " + str(sr.count) + "\n")
-    }
-    h.state <- st
-    << out
-}
-
-fn sort_f64s(src &[]f64) []f64 {
-    $a := []f64{}
-    for i in 0:src.len { a.push(src[i]) }
-    $i := 1
-    while i < a.len {
-        k := a[i]
-        $j := i - 1
-        while j >= 0 && a[j] > k {
-            a[j + 1] = a[j]
-            j -= 1
-        }
-        a[j + 1] = k
-        i += 1
-    }
-    << a
-}
-
-fn compute_quantile(sorted &[]f64, q f64) f64 {
-    if sorted.len == 0 { << 0.0 }
-    if sorted.len == 1 { << sorted[0] }
-    if q <= 0.0 { << sorted[0] }
-    if q >= 1.0 { << sorted[sorted.len - 1] }
-    rank := q * f64(sorted.len - 1)
-    lo := int(rank)
-    hi := lo + 1
-    if hi >= sorted.len { << sorted[lo] }
-    frac := rank - f64(lo)
-    << sorted[lo] + frac * (sorted[hi] - sorted[lo])
-}
-
-pub fn (s Summary) format() string {
-    st := <-s.state
-    $out := "# HELP " + s.name + " " + escape_help(&s.help) + "\n"
-    out.push_str("# TYPE " + s.name + " summary\n")
-    for i in 0:st.series.len {
-        sr := &st.series[i]
-        sorted := sort_f64s(&sr.values)
-        for qi in 0:st.quantiles.len {
-            qv := compute_quantile(&sorted, st.quantiles[qi])
-            lbl := append_extra_label(&sr.label_str, "quantile", format_prom_f64(st.quantiles[qi]))
-            out.push_str(s.name + lbl + " " + format_prom_f64(qv) + "\n")
-        }
-        out.push_str(s.name + "_sum" + sr.label_str + " " + format_prom_f64(sr.sum) + "\n")
-        out.push_str(s.name + "_count" + sr.label_str + " " + str(sr.count) + "\n")
-    }
-    s.state <- st
     << out
 }

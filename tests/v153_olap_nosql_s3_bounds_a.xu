@@ -1,0 +1,495 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+cassandra #"github.com/xulang-org/packages/cassandra"
+ch #"github.com/xulang-org/packages/clickhouse"
+influx #"github.com/xulang-org/packages/influxdb"
+mongo #"github.com/xulang-org/packages/mongodb"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(262144))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+        }
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v153_a: " + msg) }
+    << 0
+}
+fn read_quiet_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn write_maybe_drip(fd int, resp &string, drip_ms int) bool {
+    if drip_ms <= 0 { << write_all_fd(fd, (*resp) + "") }
+    for k in 0:resp.len {
+        time.sleep(drip_ms * 1000000)
+        if !write_all_fd(fd, (*resp)[k:k + 1]) { << false }
+    }
+    << true
+}
+fn read_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := read_quiet_fd(fd, 4096)
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn http_resp(code_line string, ctype string, body string) string {
+    << "HTTP/1.1 " + code_line + "\r\nContent-Type: " + ctype + "\r\nContent-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+}
+fn steps_peer(fd int, is_http bool, steps []string, drip_ms int, done chan int) {
+    for i in 0:steps.len {
+        $req := ""
+        if is_http { req = read_http_req_fd(fd) } else { req = read_quiet_fd(fd, 4096) }
+        if req.len == 0 || steps[i].len == 0 { <- }
+        if !write_maybe_drip(fd, &steps[i], drip_ms) { <- }
+    }
+    _ := read_quiet_fd(fd, 64)
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_http_steps(steps []string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu steps_peer(pr[1], true, steps, drip_ms, done)
+    << pr[0]
+}
+fn spawn_raw_steps(steps []string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu steps_peer(pr[1], false, steps, drip_ms, done)
+    << pr[0]
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn mongo_wrap_reply(req &string, doc string) string {
+    $req_id := mongo.encode_i32(1)
+    if req.len >= 8 { req_id = (*req)[4:8] + "" }
+    << mongo.encode_i32(21 + doc.len) + mongo.encode_i32(77) + req_id + mongo.encode_i32(mongo.OP_MSG) + mongo.encode_i32(0) + string_from_byte(0) + doc
+}
+fn tls_peer_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, resp string, is_mongo bool, stale bool) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    if stale {
+        $mpc := pc
+        _ := mpc.close()
+        << 1
+    }
+    req := sc.read(4096) >>>
+    if resp.len > 0 && req.len > 0 {
+        $out := resp
+        if is_mongo { out = mongo_wrap_reply(&req, resp) }
+        _ := sc.write(&out) >>>
+    } else {
+        $mpc := pc
+        _ := mpc.close()
+    }
+    << 1
+}
+fn tls_peer_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, resp string, is_mongo bool, stale bool, done chan int) {
+    rc := tls_peer_run(pc, sc_txt, sk_txt, ca_txt, resp, is_mongo, stale) >>> (_) {
+        $mpc := pc
+        _ := mpc.close()
+        done <- 0
+        <<
+    }
+    done <- rc
+}
+fn spawn_mtls_conn(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, resp string, is_mongo bool, stale bool, done chan int) transport.Conn {
+    tp := net.pipe()
+    xu tls_peer_srv(tp.c2, sc_txt, sk_txt, ca_txt, resp, is_mongo, stale, done)
+    raw_c := tls.client_pipe(tp.c1, ccfg) >>>
+    tc := transport.from_tls(raw_c)
+    if stale { _ := <-done }
+    << tc
+}
+fn expect_ch_ins_err(p &ch.Pool, tbl string, rows []string) string {
+    _ := p.insert_json_each_row(tbl, rows) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_ch_qjson_err(p &ch.Pool, q string) string {
+    _ := p.query_json(q) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_ch_exec_err(p &ch.Pool, q string) string {
+    _ := p.exec(q) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_inf_w_err(p &influx.Pool, raw string) string {
+    _ := p.write_raw(raw) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_inf_flux_err(p &influx.Pool, q string) string {
+    _ := p.query_flux_records(q) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_s3_get_err(p &s3.Pool, b string, k string) string {
+    _ := p.get_object(b, k) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_s3_copy_err(p &s3.Pool) string {
+    _ := p.copy_object("bkt-a", "k1", "bkt-a", "k2") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_s3_mpu_err(p &s3.Pool) string {
+    _ := p.create_multipart_upload("bkt-a", "big.bin", "application/octet-stream") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mg_find_err(p &mongo.Pool, db string, col string) string {
+    _ := p.find_one(db, col, "") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mg_ins_err(p &mongo.Pool) string {
+    _ := p.insert_one("app", "items", mongo.bson_string("k", "v")) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mg_tls_ins_err(p &mongo.TlsPool) string {
+    _ := p.insert_one("app", "items", mongo.bson_string("k", "v")) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_cql_q_err(p &cassandra.Pool, q string) string {
+    _ := p.query(q) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_cql_exec_err(p &cassandra.Pool, q string) string {
+    _ := p.execute(q) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_cql_batch_err(p &cassandra.Pool) string {
+    empty_b := []cassandra.BatchQuery{}
+    _ := p.batch(cassandra.BATCH_LOGGED, &empty_b, cassandra.CONSISTENCY_ONE) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_cql_tls_exec_err(p &cassandra.TlsPool, q string) string {
+    _ := p.execute(q) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_ch_influx_s3_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d_c1 := chan int{cap: 1}
+    d_c2 := chan int{cap: 1}
+    d_c3 := chan int{cap: 1}
+    $cp := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    _ := cp.seed_fd(spawn_http_steps([
+        http_resp("400 Bad Request", "text/plain", "Code: 62. Syntax error"),
+        http_resp("200 OK", "application/json", "{\"meta\":[{\"name\":\"x\",\"type\":\"Int32\"}],\"data\":[{\"x\":7}],\"rows\":1}"),
+        http_resp("200 OK", "application/json", "{\"rows\":1}")
+    ], 0, d_c1) >>>) >>>
+    _ := cp.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(expect_ch_ins_err(&cp, "bad/tbl", ["{\"x\":1}"]).len > 0 && expect_ch_ins_err(&cp, "events", ["123"]).len > 0 && cp.idle_count() == 2, "clickhouse pre-borrow checks must not touch sockets") >>>
+    assert_ok(strings.contains(&expect_ch_qjson_err(&cp, "SELECT bad"), "400") && cp.idle_count() == 1, "clickhouse stale failover + 400 must preserve socket") >>>
+    jok := cp.query_json("SELECT 7 AS x") >>>
+    assert_ok(jok.meta.len == 1 && jok.data.len == 1 && cp.idle_count() == 1, "clickhouse reused socket query_json failed") >>>
+    assert_ok(strings.contains(&expect_ch_qjson_err(&cp, "SELECT broken"), "meta") && cp.idle_count() == 0, "clickhouse HTTP 200 missing meta/data arrays must error and evict") >>>
+    cp.close()
+    _ := <-d_c1
+    $cp2 := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    _ := cp2.seed_fd(closed_local_fd() >>>) >>>
+    _ := cp2.seed_fd(spawn_http_steps([""], 0, d_c2) >>>) >>>
+    ceof := expect_ch_exec_err(&cp2, "INSERT INTO events VALUES (1)")
+    _ := <-d_c2
+    assert_ok(ceof.len > 0 && cp2.idle_count() == 1, "clickhouse mutating exec post-write EOF must not replay: " + ceof) >>>
+    cp2.close()
+    $cp3 := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    cp3.set_timeout_ns(90000000)
+    _ := cp3.seed_fd(spawn_http_steps([http_resp("200 OK", "text/plain", "1234567890")], 25, d_c3) >>>) >>>
+    t0 := time.now()
+    cdrip := expect_ch_exec_err(&cp3, "SELECT 1")
+    cel := time.now() - t0
+    _ := <-d_c3
+    assert_ok(cdrip.len > 0 && cel < 1500000000 && cp3.idle_count() == 0, "clickhouse slow-drip must hit monotonic deadline: " + cdrip) >>>
+    cp3.close()
+    d_i1 := chan int{cap: 1}
+    d_i2 := chan int{cap: 1}
+    $ip := influx.new_pool("http://no-redial.invalid:8086", "tok", "org1", "bkt1", 4)
+    flux_ok := ",result,table,_value,_field,_measurement\r\n,_result,0,42.5,temp,sensor\r\n\r\n"
+    _ := ip.seed_fd(spawn_http_steps([
+        http_resp("200 OK", "text/csv", ",error,reference\r\n,flux runtime boom,99\r\n"),
+        http_resp("200 OK", "text/csv", flux_ok)
+    ], 0, d_i1) >>>) >>>
+    _ := ip.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(expect_inf_w_err(&ip, "   ").len > 0 && ip.idle_count() == 2, "influxdb empty write pre-borrow check must not touch sockets") >>>
+    ferr := expect_inf_flux_err(&ip, "from(bucket:\"bkt1\")")
+    assert_ok(strings.contains(&ferr, "flux runtime boom") && ip.idle_count() == 1, "influxdb HTTP 200 inline Flux error table must fail: " + ferr) >>>
+    frecs := ip.query_flux_records("from(bucket:\"bkt1\") |> limit(n:1)") >>>
+    assert_ok(frecs.len == 1 && frecs[0].get("_value") == "42.5" && ip.idle_count() == 1, "influxdb reused socket Flux parse failed") >>>
+    ip.close()
+    _ := <-d_i1
+    $ip2 := influx.new_pool("http://no-redial.invalid:8086", "tok", "org1", "bkt1", 4)
+    _ := ip2.seed_fd(closed_local_fd() >>>) >>>
+    _ := ip2.seed_fd(spawn_http_steps([""], 0, d_i2) >>>) >>>
+    ieof := expect_inf_w_err(&ip2, "cpu host=a,val=1i")
+    _ := <-d_i2
+    assert_ok(ieof.len > 0 && ip2.idle_count() == 1, "influxdb server-timestamped write post-write EOF must not replay: " + ieof) >>>
+    ip2.close()
+    d_s1 := chan int{cap: 1}
+    d_s2 := chan int{cap: 1}
+    $sp := s3.new_pool("http://no-redial.invalid:9000", "ak", "sk", "us-east-1", 4)
+    _ := sp.seed_fd(spawn_http_steps([
+        http_resp("404 Not Found", "application/xml", "<Error><Code>NoSuchKey</Code></Error>"),
+        http_resp("200 OK", "text/plain", "s3-body-153"),
+        http_resp("200 OK", "application/xml", "<?xml version=\"1.0\"?><Error><Code>InternalError</Code><Message>copy stalled</Message></Error>")
+    ], 0, d_s1) >>>) >>>
+    _ := sp.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(expect_s3_get_err(&sp, "Bad_Bucket", "k1").len > 0 && sp.idle_count() == 2, "s3 invalid bucket pre-borrow check must not touch sockets") >>>
+    assert_ok(strings.contains(&expect_s3_get_err(&sp, "bkt-a", "missing"), "404") && sp.idle_count() == 1, "s3 stale failover + 404 must preserve socket") >>>
+    sbody := sp.get_object("bkt-a", "ok.txt") >>>
+    assert_ok(sbody == "s3-body-153" && sp.idle_count() == 1, "s3 reused socket get_object failed: " + sbody) >>>
+    assert_ok(strings.contains(&expect_s3_copy_err(&sp), "InternalError") && sp.idle_count() == 1, "s3 HTTP 200 <Error> on copy_object must fail explicitly") >>>
+    sp.close()
+    _ := <-d_s1
+    $sp2 := s3.new_pool("http://no-redial.invalid:9000", "ak", "sk", "us-east-1", 4)
+    _ := sp2.seed_fd(closed_local_fd() >>>) >>>
+    _ := sp2.seed_fd(spawn_http_steps([""], 0, d_s2) >>>) >>>
+    seof := expect_s3_mpu_err(&sp2)
+    _ := <-d_s2
+    assert_ok(seof.len > 0 && sp2.idle_count() == 1, "s3 create_multipart_upload post-write EOF must not replay: " + seof) >>>
+    sp2.close()
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    td_s := chan int{cap: 1}
+    td_l := chan int{cap: 1}
+    tc_s := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", false, true, td_s) >>>
+    tc_l := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", http_resp("200 OK", "text/plain", "s3-mtls-ok"), false, false, td_l) >>>
+    $stp := s3.new_pool("https://localhost:9443", "ak", "sk", "us-east-1", 4)
+    stp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := stp.seed_tls_conn(tc_s) >>>
+    _ := stp.seed_tls_conn(tc_l) >>>
+    ms3 := stp.get_object("bkt-a", "tls.txt") >>>
+    assert_ok(ms3 == "s3-mtls-ok" && stp.idle_count() == 1 && (<-td_l) == 1, "s3 HTTPS mTLS half-open failover failed") >>>
+    stp.close()
+    << 0
+}
+fn mongo_find_ok_doc(val string) string {
+    item := mongo.build_doc(mongo.bson_string("v", val))
+    arr := mongo.bson_array_from_docs(&[item])
+    cur := mongo.build_doc(mongo.bson_int64("id", 0) + mongo.bson_string("ns", "app.items") + mongo.bson_array("firstBatch", arr))
+    << mongo.build_doc(mongo.bson_int32("ok", 1) + mongo.bson_doc("cursor", cur))
+}
+fn mongo_err_doc(msg string) string { << mongo.build_doc(mongo.bson_int32("ok", 0) + mongo.bson_string("errmsg", msg)) }
+fn mongo_steps_peer(fd int, docs []string, raw_override string, drip_ms int, done chan int) {
+    for i in 0:docs.len {
+        req := read_quiet_fd(fd, 4096)
+        if req.len == 0 { <- }
+        $resp := ""
+        if raw_override.len > 0 { resp = raw_override }
+        else if docs[i].len > 0 { resp = mongo_wrap_reply(&req, docs[i]) }
+        if resp.len == 0 || !write_maybe_drip(fd, &resp, drip_ms) { <- }
+    }
+    _ := read_quiet_fd(fd, 64)
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_mongo_fd(docs []string, raw_override string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu mongo_steps_peer(pr[1], docs, raw_override, drip_ms, done)
+    << pr[0]
+}
+fn cql_resp_frame(flags int, stream int, opcode int, body string) string {
+    << string_from_byte(132) + string_from_byte(flags) + cassandra.encode_u16(stream) + string_from_byte(opcode) + cassandra.encode_u32(body.len) + body
+}
+fn cql_rows_one(val string) string {
+    body := cassandra.encode_u32(cassandra.RESULT_KIND_ROWS) + cassandra.encode_u32(1) + cassandra.encode_u32(1) +
+        cassandra.encode_u16(2) + "ks" + cassandra.encode_u16(3) + "tbl" + cassandra.encode_u16(1) + "v" +
+        cassandra.encode_u16(cassandra.TYPE_VARCHAR) + cassandra.encode_u32(1) + cassandra.encode_u32(val.len) + val
+    << cql_resp_frame(0, 1, cassandra.OPCODE_RESULT, body)
+}
+fn cql_err_frame(code int, msg string) string {
+    << cql_resp_frame(0, 1, cassandra.OPCODE_ERROR, cassandra.encode_u32(code) + cassandra.encode_u16(msg.len) + msg)
+}
+fn test_mongo_cassandra_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d_m1 := chan int{cap: 1}
+    d_m2 := chan int{cap: 1}
+    d_m3 := chan int{cap: 1}
+    d_m4 := chan int{cap: 1}
+    $mp := mongo.new_pool("no-redial.invalid:27017", 4)
+    mp.put_conn(closed_local_fd() >>>)
+    mp.put_conn(spawn_mongo_fd([mongo_err_doc("ns missing"), mongo_find_ok_doc("mg-153")], "", 0, d_m1) >>>)
+    assert_ok(expect_mg_find_err(&mp, "bad.db", "items").len > 0 && expect_mg_find_err(&mp, "app", "$bad").len > 0 && mp.idle_count() == 2, "mongodb pre-borrow ns checks must not touch sockets") >>>
+    assert_ok(strings.contains(&expect_mg_find_err(&mp, "app", "missing"), "ns missing") && mp.idle_count() == 1, "mongodb stale failover + command error must preserve socket") >>>
+    mdoc := mp.find_one("app", "items", "") >>>
+    assert_ok(mongo.find_bson_string(mdoc, "v") == "mg-153" && mp.idle_count() == 1, "mongodb reused socket find_one failed") >>>
+    mp.close()
+    _ := <-d_m1
+    $mp2 := mongo.new_pool("no-redial.invalid:27017", 4)
+    mp2.put_conn(spawn_mongo_fd([""], "", 0, d_m2) >>>)
+    mp2.put_conn(closed_local_fd() >>>)
+    meof := expect_mg_ins_err(&mp2)
+    _ := <-d_m2
+    assert_ok(meof.len > 0 && mp2.idle_count() == 1, "mongodb Pool.insert_one post-write EOF must not replay: " + meof) >>>
+    mp2.close()
+    bad_comp := mongo.encode_i32(26) + mongo.encode_i32(1) + mongo.encode_i32(1) + mongo.encode_i32(mongo.OP_COMPRESSED) + mongo.encode_i32(mongo.OP_MSG) + mongo.encode_i32(-5) + string_from_byte(3) + "x"
+    $mp3 := mongo.new_pool("no-redial.invalid:27017", 4)
+    mp3.set_timeout_ns(90000000)
+    mp3.put_conn(spawn_mongo_fd(["x"], bad_comp, 0, d_m3) >>>)
+    assert_ok(strings.contains(&expect_mg_find_err(&mp3, "app", "items"), "OP_COMPRESSED") && mp3.idle_count() == 0, "mongodb malformed OP_COMPRESSED must abort and evict") >>>
+    _ := <-d_m3
+    mp3.put_conn(spawn_mongo_fd([mongo_find_ok_doc("slow")], "", 18, d_m4) >>>)
+    t0 := time.now()
+    mdrip := expect_mg_find_err(&mp3, "app", "items")
+    mel := time.now() - t0
+    _ := <-d_m4
+    assert_ok(mdrip.len > 0 && mel < 1500000000 && mp3.idle_count() == 0, "mongodb slow-drip OP_MSG must hit cumulative deadline: " + mdrip) >>>
+    mp3.close()
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    mtd_s := chan int{cap: 1}
+    mtd_l := chan int{cap: 1}
+    mtd_e := chan int{cap: 1}
+    mtd_f := chan int{cap: 1}
+    mtc_s := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", true, true, mtd_s) >>>
+    mtc_l := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", mongo_find_ok_doc("mg-tls-ok"), true, false, mtd_l) >>>
+    mtc_e := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", true, false, mtd_e) >>>
+    mtc_f := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", true, true, mtd_f) >>>
+    $mtpool := mongo.new_tls_pool("tls://localhost:27017", 4)
+    mtpool.put(mongo.tls_from_conn(mtc_s, "localhost", 27017))
+    mtpool.put(mongo.tls_from_conn(mtc_l, "localhost", 27017))
+    mtdoc := mtpool.find_one("app", "items", "") >>>
+    assert_ok(mongo.find_bson_string(mtdoc, "v") == "mg-tls-ok" && mtpool.idle_count() == 1 && (<-mtd_l) == 1, "mongodb TlsPool mTLS failover failed") >>>
+    _ := mtpool.close()
+    $mtpool2 := mongo.new_tls_pool("tls://localhost:27017", 4)
+    mtpool2.put(mongo.tls_from_conn(mtc_e, "localhost", 27017))
+    mtpool2.put(mongo.tls_from_conn(mtc_f, "localhost", 27017))
+    mteof := expect_mg_tls_ins_err(&mtpool2)
+    _ := <-mtd_e
+    assert_ok(mteof.len > 0 && mtpool2.idle_count() == 1, "mongodb TlsPool.insert_one post-write EOF must not replay: " + mteof) >>>
+    _ := mtpool2.close()
+    d_k1 := chan int{cap: 1}
+    d_k2 := chan int{cap: 1}
+    d_k3 := chan int{cap: 1}
+    d_k4 := chan int{cap: 1}
+    $kp := cassandra.new_pool("no-redial.invalid:9042", "ks", 4)
+    kp.put_conn(closed_local_fd() >>>)
+    kp.put_conn(spawn_raw_steps([cql_err_frame(8192, "bad cql"), cql_rows_one("cql-153")], 0, d_k1) >>>)
+    assert_ok(expect_cql_exec_err(&kp, "   ").len > 0 && expect_cql_batch_err(&kp).len > 0 && kp.idle_count() == 2, "cassandra pre-borrow checks must not touch sockets") >>>
+    assert_ok(strings.contains(&expect_cql_q_err(&kp, "SELECT bad"), "cql error") && kp.idle_count() == 1, "cassandra stale failover + cql error must preserve socket") >>>
+    krr := kp.query("SELECT v FROM ks.tbl") >>>
+    assert_ok(krr.rows.len == 1 && krr.rows[0][0] == "cql-153" && kp.idle_count() == 1, "cassandra reused socket query failed") >>>
+    kp.close()
+    _ := <-d_k1
+    $kp2 := cassandra.new_pool("no-redial.invalid:9042", "ks", 4)
+    kp2.put_conn(spawn_raw_steps([""], 0, d_k2) >>>)
+    kp2.put_conn(closed_local_fd() >>>)
+    keof := expect_cql_exec_err(&kp2, "INSERT INTO ks.tbl (v) VALUES ('a')")
+    _ := <-d_k2
+    assert_ok(keof.len > 0 && kp2.idle_count() == 1, "cassandra Pool.execute INSERT post-write EOF must not replay: " + keof) >>>
+    kp2.close()
+    $kp3 := cassandra.new_pool("no-redial.invalid:9042", "ks", 4)
+    kp3.set_timeout_ns(90000000)
+    kp3.put_conn(spawn_raw_steps([cql_resp_frame(1, 1, cassandra.OPCODE_RESULT, cassandra.encode_u32(cassandra.RESULT_KIND_VOID))], 0, d_k3) >>>)
+    assert_ok(strings.contains(&expect_cql_q_err(&kp3, "SELECT 1"), "compressed") && kp3.idle_count() == 0, "cassandra unsolicited compressed flag must abort and evict") >>>
+    _ := <-d_k3
+    kp3.put_conn(spawn_raw_steps([cql_rows_one("slow-cql")], 18, d_k4) >>>)
+    kt0 := time.now()
+    kdrip := expect_cql_q_err(&kp3, "SELECT v FROM ks.tbl")
+    kel := time.now() - kt0
+    _ := <-d_k4
+    assert_ok(kdrip.len > 0 && kel < 1500000000 && kp3.idle_count() == 0, "cassandra slow-drip frame must hit cumulative deadline: " + kdrip) >>>
+    kp3.close()
+    ctd_s := chan int{cap: 1}
+    ctd_l := chan int{cap: 1}
+    ctd_e := chan int{cap: 1}
+    ctd_f := chan int{cap: 1}
+    ctc_s := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", false, true, ctd_s) >>>
+    ctc_l := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", cql_rows_one("cql-tls-ok"), false, false, ctd_l) >>>
+    ctc_e := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", false, false, ctd_e) >>>
+    ctc_f := spawn_mtls_conn(&ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "", false, true, ctd_f) >>>
+    $ktpool := cassandra.new_tls_pool("tls://localhost:9042", "ks", 4)
+    ktpool.put(cassandra.tls_from_conn(ctc_s, "localhost", 9042))
+    ktpool.put(cassandra.tls_from_conn(ctc_l, "localhost", 9042))
+    ktrr := ktpool.query("SELECT v FROM ks.tbl") >>>
+    assert_ok(ktrr.rows.len == 1 && ktrr.rows[0][0] == "cql-tls-ok" && ktpool.idle_count() == 1 && (<-ctd_l) == 1, "cassandra TlsPool mTLS failover failed") >>>
+    _ := ktpool.close()
+    $ktpool2 := cassandra.new_tls_pool("tls://localhost:9042", "ks", 4)
+    ktpool2.put(cassandra.tls_from_conn(ctc_e, "localhost", 9042))
+    ktpool2.put(cassandra.tls_from_conn(ctc_f, "localhost", 9042))
+    kteof := expect_cql_tls_exec_err(&ktpool2, "INSERT INTO ks.tbl (v) VALUES ('x')")
+    _ := <-ctd_e
+    assert_ok(kteof.len > 0 && ktpool2.idle_count() == 1, "cassandra TlsPool.execute INSERT post-write EOF must not replay: " + kteof) >>>
+    _ := ktpool2.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    _ := test_ch_influx_s3_bounds(ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_mongo_cassandra_bounds(ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v153_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v153_olap_nosql_s3_bounds_a")
+    << 0
+}

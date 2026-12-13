@@ -1,0 +1,284 @@
+@"github.com/xulang-org/packages/prompt"
+
+#encoding/json
+#errors
+openai #github.com/xulang-org/packages/openai
+transport #github.com/xulang-org/packages/transport
+
+struct PromptRegistryState {
+    templates []PromptTemplate
+    max_templates int
+    closed bool
+}
+
+pub struct PromptRegistry {
+    state_ch chan PromptRegistryState
+}
+
+pub fn new_registry() PromptRegistry {
+    ch := chan PromptRegistryState{cap: 1}
+    ch <- PromptRegistryState{templates: []PromptTemplate{}, max_templates: 4096, closed: false}
+    << PromptRegistry{state_ch: ch}
+}
+
+pub fn (r &PromptRegistry) dup() PromptRegistry {
+    << PromptRegistry{state_ch: r.state_ch}
+}
+
+pub fn (r &PromptRegistry) is_closed() bool {
+    st := <-r.state_ch
+    cl := st.closed
+    r.state_ch <- st
+    << cl
+}
+
+pub fn (r &PromptRegistry) close() int {
+    $st := <-r.state_ch
+    st.closed = true
+    st.templates = []PromptTemplate{}
+    r.state_ch <- st
+    << 0
+}
+
+pub fn (r &PromptRegistry) len() int {
+    st := <-r.state_ch
+    n := st.templates.len
+    r.state_ch <- st
+    << n
+}
+
+pub fn (r &PromptRegistry) set_max_templates(limit int) {
+    $lim := limit
+    if lim < 0 { lim = 0 }
+    $st := <-r.state_ch
+    if st.closed {
+        r.state_ch <- st
+        <<
+    }
+    st.max_templates = lim
+    if lim > 0 && st.templates.len > lim {
+        start := st.templates.len - lim
+        $kept := []PromptTemplate{}
+        for i in start:st.templates.len {
+            kept.push(copy_tpl(&st.templates[i]))
+        }
+        st.templates = ~kept
+    }
+    r.state_ch <- st
+}
+
+pub fn (r &PromptRegistry) register(t PromptTemplate) {
+    if t.system_template.len > MAX_RENDERED_PROMPT_BYTES || t.user_template.len > MAX_RENDERED_PROMPT_BYTES {
+        <<
+    }
+    $st := <-r.state_ch
+    if st.closed {
+        r.state_ch <- st
+        <<
+    }
+    for i in 0:st.templates.len {
+        if st.templates[i].name == t.name && st.templates[i].version == t.version {
+            st.templates[i] = copy_tpl(&t)
+            r.state_ch <- st
+            <<
+        }
+    }
+    if st.max_templates > 0 && st.templates.len >= st.max_templates && st.templates.len > 0 {
+        $kept := []PromptTemplate{}
+        for i in 1:st.templates.len {
+            kept.push(copy_tpl(&st.templates[i]))
+        }
+        st.templates = ~kept
+    }
+    st.templates.push(copy_tpl(&t))
+    r.state_ch <- st
+}
+
+pub fn (r &PromptRegistry) get(name &string, version &string) PromptTemplate {
+    st := <-r.state_ch
+    if st.closed {
+        r.state_ch <- st
+        >> errors.new("prompt: registry is closed")
+    }
+    $found := -1
+    for i in 0:st.templates.len {
+        t := &st.templates[i]
+        if t.name == *name {
+            if version.len == 0 || t.version == *version {
+                found = i
+            }
+        }
+    }
+    if found < 0 {
+        r.state_ch <- st
+        >> errors.new("prompt: template not found: " + (*name))
+    }
+    res := copy_tpl(&st.templates[found])
+    r.state_ch <- st
+    << res
+}
+
+pub fn (r &PromptRegistry) render_messages(name &string, version &string,
+                                          vars &map[string]string) []openai.Message {
+    t := r.get(name, version) >>>
+    $msgs := []openai.Message{}
+    if t.system_template.len > 0 {
+        sys_txt := render_template(&t.system_template, vars, &t.required_vars) >>>
+        msgs.push(openai.message("system", sys_txt))
+    }
+    if t.user_template.len > 0 {
+        usr_txt := render_template(&t.user_template, vars, &t.required_vars) >>>
+        msgs.push(openai.message("user", usr_txt))
+    }
+    << msgs
+}
+
+pub fn (r &PromptRegistry) render_prompt(name &string, version &string,
+                                        vars &map[string]string) RenderedPrompt {
+    t := r.get(name, version) >>>
+    $sys_txt := ""
+    if t.system_template.len > 0 {
+        sys_txt = render_template(&t.system_template, vars, &t.required_vars) >>>
+    }
+    $usr_txt := ""
+    if t.user_template.len > 0 {
+        usr_txt = render_template(&t.user_template, vars, &t.required_vars) >>>
+    }
+    << RenderedPrompt{system: sys_txt, user: usr_txt}
+}
+
+pub fn (r &PromptRegistry) list_versions(name &string) []string {
+    st := <-r.state_ch
+    $out := []string{}
+    if !st.closed {
+        for i in 0:st.templates.len {
+            if st.templates[i].name == *name {
+                out.push(st.templates[i].version + "")
+            }
+        }
+    }
+    r.state_ch <- st
+    << out
+}
+
+pub fn (r &PromptRegistry) remove(name &string, version &string) bool {
+    $st := <-r.state_ch
+    if st.closed {
+        r.state_ch <- st
+        << false
+    }
+    $kept := []PromptTemplate{}
+    $removed := false
+    for i in 0:st.templates.len {
+        t := &st.templates[i]
+        match_name := t.name == *name
+        match_ver := version.len == 0 || t.version == *version
+        if match_name && match_ver {
+            removed = true
+        } else {
+            kept.push(copy_tpl(t))
+        }
+    }
+    st.templates = ~kept
+    r.state_ch <- st
+    << removed
+}
+
+pub fn (r &PromptRegistry) to_json() string {
+    st := <-r.state_ch
+    $out := "["
+    for i in 0:st.templates.len {
+        if i > 0 { out.push_str(",") }
+        t := &st.templates[i]
+        $reqs := "["
+        for ri in 0:t.required_vars.len {
+            if ri > 0 { reqs.push_str(",") }
+            reqs.push_str(json.quote(&t.required_vars[ri]))
+        }
+        reqs.push_str("]")
+        out.push_str("{\"name\":" + json.quote(&t.name) +
+              ",\"version\":" + json.quote(&t.version) +
+              ",\"system_template\":" + json.quote(&t.system_template) +
+              ",\"user_template\":" + json.quote(&t.user_template) +
+              ",\"required_vars\":" + reqs + "}")
+    }
+    r.state_ch <- st
+    out.push_str("]")
+    << out
+}
+
+fn prompt_json_str(doc &json.ArenaDoc, obj int, key string) string {
+    << transport.arena_str_or(doc, obj, key, "")
+}
+
+fn prompt_doc_get(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn prompt_doc_at(doc &json.ArenaDoc, arr int, idx int) int {
+    << doc.at(arr, idx)
+}
+
+fn prompt_doc_as_str(doc &json.ArenaDoc, node int) string {
+    << doc.as_string(node) >>> (_) { << "" }
+}
+
+pub fn registry_from_json(raw &string) PromptRegistry {
+    if raw.len > MAX_REGISTRY_JSON_BYTES {
+        >> errors.new("prompt: registry JSON exceeds max size")
+    }
+    doc := json.parse_arena(raw)
+    if !doc.ok() || !doc.is_list(doc.root()) {
+        >> errors.new("prompt: invalid registry JSON")
+    }
+    root := doc.root()
+    $reg := new_registry()
+    cnt := doc.count(root)
+    for i in 0:cnt {
+        item := prompt_doc_at(&doc, root, i)
+        if item < 0 || !doc.is_dict(item) { -> }
+        nm := prompt_json_str(&doc, item, "name")
+        ver := prompt_json_str(&doc, item, "version")
+        sys_tpl := prompt_json_str(&doc, item, "system_template")
+        usr_tpl := prompt_json_str(&doc, item, "user_template")
+        if sys_tpl.len > MAX_RENDERED_PROMPT_BYTES || usr_tpl.len > MAX_RENDERED_PROMPT_BYTES {
+            >> errors.new("prompt: template in registry JSON exceeds max size")
+        }
+        $reqs := []string{}
+        if transport.arena_has(&doc, item, "required_vars") {
+            rn := prompt_doc_get(&doc, item, "required_vars")
+            if rn >= 0 && doc.is_list(rn) {
+                rc := doc.count(rn)
+                for ri in 0:rc {
+                    el := prompt_doc_at(&doc, rn, ri)
+                    if el >= 0 && doc.is_string(el) {
+                        rv := prompt_doc_as_str(&doc, el)
+                        if rv.len > 0 { reqs.push(rv) }
+                    }
+                }
+            }
+        }
+        reg.register(new_template(nm, ver, sys_tpl, usr_tpl, &reqs))
+    }
+    << reg
+}
+
+pub fn (r &PromptRegistry) list_names() []string {
+    st := <-r.state_ch
+    $out := []string{}
+    if !st.closed {
+        for i in 0:st.templates.len {
+            nm := st.templates[i].name + ""
+            $dup := false
+            for j in 0:out.len {
+                if out[j] == nm {
+                    dup = true
+                    <-
+                }
+            }
+            if !dup { out.push(nm) }
+        }
+    }
+    r.state_ch <- st
+    << out
+}

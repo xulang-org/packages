@@ -1,0 +1,214 @@
+@"github.com/xulang-org/packages/s3"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#crypto/md5
+#encoding/base64
+#encoding/hex
+#errors
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_s3_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("s3: unsupported content encoding: " + raw)
+}
+
+pub fn compress_object_payload(data &string, encoding string) string {
+    if data.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    norm := normalize_s3_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(data) >>> (err) {
+            >> errors.new("s3: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(data) >>> (err) {
+            >> errors.new("s3: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(data)
+}
+
+pub fn decompress_object_limit(data &string, encoding string, max_bytes int) string {
+    if max_bytes < 0 { >> errors.new("s3: negative decompression limit") }
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > transport.MAX_LARGE_MESSAGE_BYTES {
+        eff_max = transport.MAX_LARGE_MESSAGE_BYTES
+    }
+    enc := strings.trim_space(&encoding)
+    if enc.len == 0 || strings.to_lower(&enc) == "none" {
+        if data.len > eff_max { >> errors.new("s3: object exceeds memory budget") }
+        << (*data) + ""
+    }
+    << transport.decompress_body(&enc, data, eff_max) >>> (err) {
+        >> errors.new("s3: object decompress failed: " + err.msg())
+    }
+}
+
+fn (c $&Client) put_object_compressed_wire_at(fd int, path string, comp_body string, content_type string, norm_enc string, reusable $&bool) string {
+    $ct := content_type
+    if ct.len == 0 { ct = "application/octet-stream" }
+    md5_hex := strings.to_lower(&md5.sum(comp_body + ""))
+    md5_raw := hex.decode_string(md5_hex + "") >>> (_) { >> errors.new("s3: md5 decode failed") }
+    md5_b64 := base64.encode_to_string(md5_raw)
+    resp := c.request_ex_at(fd, "PUT", path, "", comp_body, ct, ["Content-Encoding", "Content-MD5"], [norm_enc, md5_b64], reusable) >>>
+    if resp.status_code != 200 && resp.status_code != 204 {
+        >> errors.new("s3: put_object_compressed failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    raw_etag := header_value_ci(&resp.headers, "etag")
+    clean_et := strip_etag_quotes(raw_etag + "")
+    if is_plain_md5_hex32(&clean_et) && clean_et != md5_hex {
+        >> errors.new("s3: ETag MD5 integrity mismatch: expected " + md5_hex + ", got " + clean_et)
+    }
+    << raw_etag
+}
+
+pub fn (c $&Client) put_object_compressed(bucket string, key string, data string, content_type string, encoding string) string {
+    path := s3_bucket_key_path(&bucket, &key) >>>
+    norm := normalize_s3_encoding(encoding) >>>
+    comp_body := compress_object_payload(&data, norm + "") >>>
+    $reusable := false
+    << c.put_object_compressed_wire_at(-1, path, comp_body, content_type, norm, $&reusable) >>>
+}
+
+pub fn (c $&Client) put_object_lz4(bucket string, key string, data string, content_type string) string {
+    << c.put_object_compressed(bucket, key, data, content_type, ENCODING_LZ4) >>>
+}
+
+fn (c $&Client) get_object_limit_on_fd(fd int, path string, eff_max int, reusable $&bool) string {
+    *reusable = false
+    if c.is_closed() { >> errors.new("s3: client is closed") }
+    empty_ct := ""
+    empty_names := ["Accept-Encoding"]
+    empty_vals := ["gzip, zstd, lz4"]
+    _ := c.validate_s3_headers(&empty_ct, &empty_names, &empty_vals) >>>
+    req := c.build_request_ex("GET", path, "", "", "", empty_names, empty_vals, "")
+    $fd_keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, "GET", eff_max, c.effective_timeout_ns(), $&fd_keep) >>>
+    *reusable = fd_keep && resp.status_code >= 200 && resp.status_code < 500 && resp.reusable("GET")
+    if resp.status_code != 200 {
+        >> errors.new("s3: get_object_limit failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) get_object_limit(bucket string, key string, max_bytes int) string {
+    if c.is_closed() { >> errors.new("s3: client is closed") }
+    if max_bytes < 0 { >> errors.new("s3: negative max_bytes") }
+    path := s3_bucket_key_path(&bucket, &key) >>>
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > transport.MAX_LARGE_MESSAGE_BYTES {
+        eff_max = transport.MAX_LARGE_MESSAGE_BYTES
+    }
+    if c.secure {
+        empty_ct := ""
+        names := ["Accept-Encoding"]
+        vals := ["gzip, zstd, lz4"]
+        _ := c.validate_s3_headers(&empty_ct, &names, &vals) >>>
+        ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+        cfg := c.build_tls_config() >>>
+        req := c.build_request_ex("GET", path, "", "", "", names, vals, "")
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        ck := s3_tls_cache_key(c)
+        resp := c.tls_pool.request_with_limit(&ck, ep, cfg, req, "GET", c.effective_timeout_ns(), eff_max) >>> (err) {
+            >> errors.new("s3: TLS request failed: " + err.msg())
+        }
+        if resp.status_code != 200 {
+            >> errors.new("s3: get_object_limit failed with status " + str(resp.status_code) + ": " + resp.body)
+        }
+        << resp.body
+    }
+    resp := c.request_ex("GET", path, "", "", "", ["Accept-Encoding"], ["gzip, zstd, lz4"]) >>>
+    if resp.status_code != 200 {
+        >> errors.new("s3: get_object_limit failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    if resp.body.len > eff_max {
+        >> errors.new("s3: object exceeds memory budget")
+    }
+    << resp.body
+}
+
+pub fn (p &Pool) put_object_compressed(bucket string, key string, data string, content_type string, encoding string) string {
+    path := s3_bucket_key_path(&bucket, &key) >>>
+    norm := normalize_s3_encoding(encoding) >>>
+    comp_body := compress_object_payload(&data, norm + "") >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.put_object_compressed(bucket, key, data, content_type, norm) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        et := c.put_object_compressed_wire_at(fd, path + "", comp_body + "", content_type + "", norm + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << et
+    }
+    << ""
+}
+
+pub fn (p &Pool) put_object_lz4(bucket string, key string, data string, content_type string) string {
+    << p.put_object_compressed(bucket, key, data, content_type, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) get_object_limit(bucket string, key string, max_bytes int) string {
+    if max_bytes < 0 { >> errors.new("s3: negative max_bytes") }
+    path := s3_bucket_key_path(&bucket, &key) >>>
+    $eff_max := max_bytes
+    if eff_max == 0 || eff_max > transport.MAX_LARGE_MESSAGE_BYTES {
+        eff_max = transport.MAX_LARGE_MESSAGE_BYTES
+    }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.get_object_limit(bucket, key, eff_max) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        body := c.get_object_limit_on_fd(fd, path + "", eff_max, $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << body
+    }
+    << ""
+}

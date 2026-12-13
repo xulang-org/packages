@@ -1,0 +1,208 @@
+@"github.com/xulang-org/packages/graphql"
+
+#errors
+#net/http
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub const MAX_GRAPHQL_QUERY_BYTES = 4194304
+pub const MAX_GRAPHQL_BATCH_SIZE = 256
+
+pub fn new_local_client(handler fn(&string) string) Client {
+    << Client{
+        endpoint: "",
+        bearer_token: "",
+        headers: []string{},
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        insecure_skip_verify: false,
+        root_ca_pem: "",
+        server_name: "",
+        cert_pem: "",
+        key_pem: "",
+        local_handler: handler,
+        use_local: true,
+        pool: transport.new_pool_cache(1)
+    }
+}
+
+pub fn (c $&Client) set_local_handler(handler fn(&string) string) {
+    c.local_handler = handler
+    c.use_local = true
+}
+
+pub fn (c &Client) is_local() bool {
+    << c.use_local
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.pool.is_closed()
+}
+
+fn gql_call_local_raw(c &Client, payload &string) string {
+    h := c.local_handler
+    << h(payload)
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Client) set_server_name(name string) {
+    c.server_name = name + ""
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.server_name = name + ""
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.pool.ping_on_borrow()
+}
+
+pub fn (c &Client) seed_conn(conn transport.Conn) int {
+    if c.is_closed() {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("graphql: client is closed")
+    }
+    if c.use_local {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("graphql: cannot seed connection on local client")
+    }
+    raw_ep := c.endpoint + ""
+    def_port := gql_default_port(&raw_ep)
+    ep := transport.parse_endpoint(raw_ep + "", def_port) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    ck := gql_cache_key(c, &ep)
+    tcfg := gql_tls_cfg(c, &ep.host)
+    << c.pool.seed_conn(&ck, ep, tcfg, c.effective_timeout_ns(), conn) >>>
+}
+
+pub fn (c &Client) probe_http() bool {
+    if c.is_closed() { << false }
+    if c.use_local { << true }
+    raw_ep := c.endpoint + ""
+    def_port := gql_default_port(&raw_ep)
+    ep := transport.parse_endpoint(raw_ep + "", def_port) >>> (_) { << false }
+    ck := gql_cache_key(c, &ep)
+    tcfg := gql_tls_cfg(c, &ep.host)
+    << c.pool.probe_http(&ck, ep, tcfg, c.effective_timeout_ns())
+}
+
+pub fn (c &Client) ping() bool {
+    << c.probe_http()
+}
+
+fn gql_try_pooled(c &Client, ck &string, ep &transport.Endpoint, raw &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    tcfg := gql_tls_cfg(c, &ep_copy.host)
+    << c.pool.request_timeout(ck, ep_copy, tcfg, *raw + "", *method + "", wait) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn gql_request_pooled_retry(c &Client, ck &string, ep &transport.Endpoint, raw &string, method string) http.Response {
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := gql_try_pooled(c, ck, ep, raw, &method, wait, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp
+        }
+        retriable := err_msg.len > 0 || resp.status_code == 429 || resp.status_code >= 500
+        if retriable && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 {
+            >> errors.new(err_msg)
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+pub fn (c &Client) ws_endpoint() string {
+    u := c.endpoint + ""
+    if strings.has_prefix(&u, "wss://") || strings.has_prefix(&u, "ws://") {
+        << u
+    }
+    if strings.has_prefix(&u, "https://") {
+        << "wss://" + u[8:u.len]
+    }
+    if strings.has_prefix(&u, "http://") {
+        << "ws://" + u[7:u.len]
+    }
+    << "ws://" + u
+}
+
+fn (c &Client) merged_ws_headers() []string {
+    $out := []string{}
+    if c.bearer_token.len > 0 && !transport.has_header_line(&c.headers, "authorization") {
+        out.push("Authorization: Bearer " + c.bearer_token)
+    }
+    for i in 0:c.headers.len {
+        out.push(c.headers[i] + "")
+    }
+    << out
+}
+
+pub fn (c &Client) subscribe_url(ws_url string, init_payload_json string, req &Request) Subscription {
+    if c.is_closed() {
+        >> errors.new("graphql: client is closed")
+    }
+    if c.use_local {
+        >> errors.new("graphql: WebSocket subscription requires network transport")
+    }
+    $u := ws_url + ""
+    if u.len == 0 { u = c.ws_endpoint() }
+    hdrs := c.merged_ws_headers()
+    ws_tmp := gql_ws_client_for(u + "", c.effective_timeout_ns())
+    tcfg := gql_tls_cfg(c, &ws_tmp.host)
+    << subscribe_with_options(u, tcfg, true, &hdrs, init_payload_json, req, c.effective_timeout_ns(), c.max_retries) >>>
+}
+
+pub fn (c &Client) subscribe(init_payload_json string, req &Request) Subscription {
+    << c.subscribe_url(c.ws_endpoint(), init_payload_json, req) >>>
+}

@@ -1,0 +1,407 @@
+@"github.com/xulang-org/packages/s3"
+
+#crypto/md5
+#encoding/base64
+#encoding/hex
+#errors
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+fn strip_etag_quotes(raw string) string {
+    $s := strings.trim_space(&raw)
+    if s.len >= 2 && (s[0] & 255) == 34 && (s[s.len - 1] & 255) == 34 {
+        s = s[1:(s.len - 1)]
+    }
+    << strings.to_lower(&s)
+}
+
+fn is_plain_md5_hex32(s &string) bool {
+    if s.len != 32 { << false }
+    for i in 0:32 {
+        c := (*s)[i] & 255
+        is_num := c >= 48 && c <= 57
+        is_hex := (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        if !is_num && !is_hex { << false }
+    }
+    << true
+}
+
+fn (c $&Client) put_object_checked_at(fd int, bucket string, key string, data string, content_type string, reusable $&bool) string {
+    path := s3_bucket_key_path(&bucket, &key) >>>
+    $ct := content_type
+    if ct.len == 0 { ct = "application/octet-stream" }
+    md5_hex := strings.to_lower(&md5.sum(data + ""))
+    md5_raw := hex.decode_string(md5_hex + "") >>> (_) { >> errors.new("s3: md5 decode failed") }
+    md5_b64 := base64.encode_to_string(md5_raw)
+    resp := c.request_ex_at(fd, "PUT", path, "", data, ct, ["Content-MD5"], [md5_b64], reusable) >>>
+    if resp.status_code != 200 && resp.status_code != 204 {
+        >> errors.new("s3: put_object_checked failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    raw_etag := header_value_ci(&resp.headers, "etag")
+    clean_et := strip_etag_quotes(raw_etag + "")
+    if is_plain_md5_hex32(&clean_et) && clean_et != md5_hex {
+        >> errors.new("s3: ETag MD5 integrity mismatch: expected " + md5_hex + ", got " + clean_et)
+    }
+    << raw_etag
+}
+
+pub fn (c $&Client) put_object_checked(bucket string, key string, data string, content_type string) string {
+    $reusable := false
+    << c.put_object_checked_at(-1, bucket, key, data, content_type, $&reusable) >>>
+}
+
+pub fn (c $&Client) get_object_stream(bucket string, key string, chunk_bytes int, max_total_bytes int, on_chunk fn(string) bool) int {
+    if chunk_bytes <= 0 || chunk_bytes > transport.MAX_LARGE_MESSAGE_BYTES {
+        >> errors.new("s3: invalid stream chunk_bytes")
+    }
+    if max_total_bytes < 0 {
+        >> errors.new("s3: negative stream max_total_bytes")
+    }
+    $eff_max := max_total_bytes
+    if eff_max == 0 || eff_max > transport.MAX_LARGE_MESSAGE_BYTES {
+        eff_max = transport.MAX_LARGE_MESSAGE_BYTES
+    }
+    meta := c.head_object(bucket + "", key + "") >>>
+    if meta.size < 0 { >> errors.new("s3: negative object size in HEAD metadata") }
+    if meta.size > eff_max {
+        >> errors.new("s3: object size exceeds stream memory budget")
+    }
+    if meta.size == 0 { << 0 }
+    $off := 0
+    $delivered := 0
+    while off < meta.size {
+        $end := off + chunk_bytes - 1
+        if end >= meta.size { end = meta.size - 1 }
+        expected := end - off + 1
+        part := c.get_object_range(bucket + "", key + "", off, end) >>>
+        if part.len == 0 || part.len > expected {
+            >> errors.new("s3: unexpected range chunk size")
+        }
+        delivered += part.len
+        if delivered > eff_max {
+            >> errors.new("s3: streamed bytes exceed memory budget")
+        }
+        off += part.len
+        if !on_chunk(part) {
+            << delivered
+        }
+    }
+    << delivered
+}
+
+pub fn (p &Pool) put_object_checked(bucket string, key string, data string, content_type string) string {
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if data.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.put_object_checked(bucket, key, data, content_type) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        et := c.put_object_checked_at(fd, bucket + "", key + "", data + "", content_type + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << et
+    }
+    << ""
+}
+
+pub fn (p &Pool) get_object_range(bucket string, key string, start int, end int) string {
+    if start < 0 { >> errors.new("s3: negative byte range start") }
+    if end >= 0 && end < start { >> errors.new("s3: invalid byte range: end < start") }
+    if end >= start && (end - start + 1) > transport.MAX_LARGE_MESSAGE_BYTES {
+        >> errors.new("s3: requested byte range exceeds max size")
+    }
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.get_object_range(bucket, key, start, end) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        part := c.get_object_range_at(fd, bucket + "", key + "", start, end, $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << part
+    }
+    << ""
+}
+
+pub fn (p &Pool) get_object_stream(bucket string, key string, chunk_bytes int, max_total_bytes int, on_chunk fn(string) bool) int {
+    if chunk_bytes <= 0 || chunk_bytes > transport.MAX_LARGE_MESSAGE_BYTES {
+        >> errors.new("s3: invalid stream chunk_bytes")
+    }
+    if max_total_bytes < 0 {
+        >> errors.new("s3: negative stream max_total_bytes")
+    }
+    $eff_max := max_total_bytes
+    if eff_max == 0 || eff_max > transport.MAX_LARGE_MESSAGE_BYTES {
+        eff_max = transport.MAX_LARGE_MESSAGE_BYTES
+    }
+    meta := p.head_object(bucket + "", key + "") >>>
+    if meta.size < 0 { >> errors.new("s3: negative object size in HEAD metadata") }
+    if meta.size > eff_max {
+        >> errors.new("s3: object size exceeds stream memory budget")
+    }
+    if meta.size == 0 { << 0 }
+    $off := 0
+    $delivered := 0
+    while off < meta.size {
+        $end := off + chunk_bytes - 1
+        if end >= meta.size { end = meta.size - 1 }
+        expected := end - off + 1
+        part := p.get_object_range(bucket + "", key + "", off, end) >>>
+        if part.len == 0 || part.len > expected {
+            >> errors.new("s3: unexpected range chunk size")
+        }
+        delivered += part.len
+        if delivered > eff_max {
+            >> errors.new("s3: streamed bytes exceed memory budget")
+        }
+        off += part.len
+        if !on_chunk(part) {
+            << delivered
+        }
+    }
+    << delivered
+}
+
+pub fn (p &Pool) copy_object(src_bucket string, src_key string, dst_bucket string, dst_key string) string {
+    _ := s3_bucket_key_path(&src_bucket, &src_key) >>>
+    _ := s3_bucket_key_path(&dst_bucket, &dst_key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.copy_object(src_bucket, src_key, dst_bucket, dst_key) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        et := c.copy_object_at(fd, src_bucket + "", src_key + "", dst_bucket + "", dst_key + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << et
+    }
+    << ""
+}
+
+pub fn (p &Pool) delete_objects(bucket string, keys []string) int {
+    _ := validate_s3_bucket(&bucket) >>>
+    if keys.len > MAX_DELETE_BATCH_KEYS { >> errors.new("s3: delete_objects batch exceeds max keys") }
+    for i in 0:keys.len { _ := validate_s3_object_key(&keys[i]) >>> }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.delete_objects(bucket, keys) >>>
+    }
+    if keys.len == 0 {
+        if p.is_closed() { >> errors.new("s3: pool is closed") }
+        << 0
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        cnt := c.delete_objects_at(fd, bucket + "", ~keys, $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << cnt
+    }
+    << 0
+}
+
+pub fn (p &Pool) create_multipart_upload(bucket string, key string, content_type string) string {
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.create_multipart_upload(bucket, key, content_type) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        uid := c.create_multipart_upload_at(fd, bucket + "", key + "", content_type + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && s3_is_prewrite_stale_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << uid
+    }
+    << ""
+}
+
+pub fn (p &Pool) upload_part(bucket string, key string, upload_id string, part_number int, data string) string {
+    if part_number < 1 || part_number > 10000 { >> errors.new("s3: part_number must be between 1 and 10000") }
+    _ := transport.validate_url_query_value(&upload_id, "upload_id") >>>
+    if upload_id.len == 0 { >> errors.new("s3: empty upload_id") }
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if data.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.upload_part(bucket, key, upload_id, part_number, data) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        et := c.upload_part_at(fd, bucket + "", key + "", upload_id + "", part_number, data + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << et
+    }
+    << ""
+}
+
+pub fn (p &Pool) complete_multipart_upload(bucket string, key string, upload_id string, parts []CompletedPart) string {
+    if parts.len == 0 || parts.len > 10000 { >> errors.new("s3: invalid multipart parts count") }
+    _ := transport.validate_url_query_value(&upload_id, "upload_id") >>>
+    if upload_id.len == 0 { >> errors.new("s3: empty upload_id") }
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.complete_multipart_upload(bucket, key, upload_id, parts) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        et := c.complete_multipart_upload_at(fd, bucket + "", key + "", upload_id + "", ~parts, $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << et
+    }
+    << ""
+}
+
+pub fn (p &Pool) abort_multipart_upload(bucket string, key string, upload_id string) int {
+    _ := transport.validate_url_query_value(&upload_id, "upload_id") >>>
+    if upload_id.len == 0 { >> errors.new("s3: empty upload_id") }
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.abort_multipart_upload(bucket, key, upload_id) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        res := c.abort_multipart_upload_at(fd, bucket + "", key + "", upload_id + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << res
+    }
+    << 0
+}

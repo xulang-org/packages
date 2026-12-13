@@ -1,0 +1,245 @@
+@"github.com/xulang-org/packages/agent"
+
+#compress/lz4
+#errors
+#os
+#strings
+openai #github.com/xulang-org/packages/openai
+rag #github.com/xulang-org/packages/rag
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+
+fn eff_agent_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_CHECKPOINT_BYTES {
+        >> errors.new("agent: invalid LZ4 checkpoint max_bytes")
+    }
+    << max_bytes
+}
+
+pub fn compress_checkpoint_lz4(raw &string) string {
+    if raw.len > MAX_CHECKPOINT_BYTES {
+        >> errors.new("agent: checkpoint payload exceeds MAX_CHECKPOINT_BYTES")
+    }
+    << lz4.compress(raw) >>>
+}
+
+pub fn decompress_checkpoint_lz4_limit(data &string, max_bytes int) string {
+    lim := eff_agent_lz4_max(max_bytes) >>>
+    if data.len == 0 {
+        >> errors.new("agent: empty LZ4 checkpoint payload")
+    }
+    if data.len > MAX_CHECKPOINT_BYTES + 65536 {
+        >> errors.new("agent: compressed LZ4 checkpoint exceeds max size")
+    }
+    << transport.lz4_decompress_limit(data, lim) >>>
+}
+
+pub fn decompress_checkpoint_lz4(data &string) string {
+    << decompress_checkpoint_lz4_limit(data, MAX_CHECKPOINT_BYTES) >>>
+}
+
+fn next_mem_id_for_store(st &rag.MemoryStore) int {
+    $nid := st.len() + 1
+    for i in 0:st.chunks.len {
+        cid := st.chunks[i].id + ""
+        if strings.has_prefix(&cid, "mem_") && cid.len > 4 {
+            num_s := cid[4:cid.len]
+            parsed := ag_parse_int_or(&num_s, 0)
+            if parsed >= nid {
+                nid = parsed + 1
+            }
+        }
+    }
+    << nid
+}
+
+pub fn (m &AgentMemory) encode_lz4() string {
+    if m.store.is_closed() {
+        >> errors.new("agent: AgentMemory is closed")
+    }
+    << m.store.encode_lz4() >>>
+}
+
+pub fn decode_memory_lz4_limit(data &string, max_bytes int) AgentMemory {
+    st := rag.decode_store_lz4_limit(data, max_bytes) >>>
+    nid := next_mem_id_for_store(&st)
+    << AgentMemory{store: ~st, next_id: nid}
+}
+
+pub fn decode_memory_lz4(data &string) AgentMemory {
+    << decode_memory_lz4_limit(data, rag.MAX_RAG_JSON_BYTES) >>>
+}
+
+pub fn (m &AgentMemory) save_lz4(path string) int {
+    if m.store.is_closed() {
+        >> errors.new("agent: AgentMemory is closed")
+    }
+    << m.store.save_lz4(path) >>>
+}
+
+pub fn load_memory_lz4_limit(path string, max_bytes int) AgentMemory {
+    st := rag.load_lz4_limit(path, max_bytes) >>>
+    nid := next_mem_id_for_store(&st)
+    << AgentMemory{store: ~st, next_id: nid}
+}
+
+pub fn load_memory_lz4(path string) AgentMemory {
+    << load_memory_lz4_limit(path, rag.MAX_RAG_JSON_BYTES) >>>
+}
+
+pub fn load_memory_lz4_recoverable_limit(path string, max_bytes int) AgentMemory {
+    st := rag.load_lz4_recoverable_limit(path, max_bytes) >>>
+    nid := next_mem_id_for_store(&st)
+    << AgentMemory{store: ~st, next_id: nid}
+}
+
+pub fn load_memory_lz4_recoverable(path string) AgentMemory {
+    << load_memory_lz4_recoverable_limit(path, rag.MAX_RAG_JSON_BYTES) >>>
+}
+
+pub fn (s &Session) encode_checkpoint_lz4() string {
+    if s.is_closed() {
+        >> errors.new("agent: session is closed")
+    }
+    js := session_to_checkpoint_json(s) >>>
+    << compress_checkpoint_lz4(&js) >>>
+}
+
+pub fn decode_session_checkpoint_lz4_limit(agent Agent, data &string, max_bytes int) Session {
+    js := decompress_checkpoint_lz4_limit(data, max_bytes) >>>
+    << parse_session_checkpoint_str(agent, &js) >>>
+}
+
+pub fn decode_session_checkpoint_lz4(agent Agent, data &string) Session {
+    << decode_session_checkpoint_lz4_limit(agent, data, MAX_CHECKPOINT_BYTES) >>>
+}
+
+pub fn (s &Session) save_checkpoint_lz4(path string) int {
+    if s.is_closed() {
+        >> errors.new("agent: session is closed")
+    }
+    _ := transport.validate_persist_path(&path) >>>
+    comp := s.encode_checkpoint_lz4() >>>
+    _ := transport.atomic_write_file(path + "", &comp, MAX_CHECKPOINT_BYTES + 65536) >>>
+    << s.messages.len
+}
+
+pub fn load_session_checkpoint_lz4_limit(agent Agent, path string, max_bytes int) Session {
+    lim := eff_agent_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    raw := os.read(path + "") >>>
+    << decode_session_checkpoint_lz4_limit(agent, &raw, lim) >>>
+}
+
+pub fn load_session_checkpoint_lz4(agent Agent, path string) Session {
+    << load_session_checkpoint_lz4_limit(agent, path, MAX_CHECKPOINT_BYTES) >>>
+}
+
+fn try_load_sess_msgs_lz4_cand(cand string, lim int, ok_out $&bool) []openai.Message {
+    *ok_out = false
+    raw := os.read(cand + "") >>> (_) { << []openai.Message{} }
+    js := decompress_checkpoint_lz4_limit(&raw, lim) >>> (_) { << []openai.Message{} }
+    msgs := parse_session_messages_str(&js) >>> (_) { << []openai.Message{} }
+    *ok_out = true
+    << msgs
+}
+
+pub fn load_session_checkpoint_lz4_recoverable_limit(agent Agent, path string, max_bytes int) Session {
+    lim := eff_agent_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    $ok := false
+    primary := try_load_sess_msgs_lz4_cand(path + "", lim, $&ok)
+    if ok {
+        transport.cleanup_stale_persist_tmp(path + "")
+        << Session{agent: agent, messages: ~primary, closed: false}
+    }
+    tmp_m := try_load_sess_msgs_lz4_cand(path + ".tmp", lim, $&ok)
+    if ok {
+        sess := Session{agent: agent, messages: ~tmp_m, closed: false}
+        _ := sess.save_checkpoint_lz4(path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << sess
+    }
+    bak_m := try_load_sess_msgs_lz4_cand(path + ".bak", lim, $&ok)
+    if ok {
+        sess := Session{agent: agent, messages: ~bak_m, closed: false}
+        _ := sess.save_checkpoint_lz4(path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << sess
+    }
+    >> errors.new("agent: unable to recover corrupted or missing LZ4 session checkpoint: " + path)
+}
+
+pub fn load_session_checkpoint_lz4_recoverable(agent Agent, path string) Session {
+    << load_session_checkpoint_lz4_recoverable_limit(agent, path, MAX_CHECKPOINT_BYTES) >>>
+}
+
+pub fn encode_graph_checkpoint_lz4(ckpt &GraphCheckpoint) string {
+    js := graph_checkpoint_to_json(ckpt) >>>
+    << compress_checkpoint_lz4(&js) >>>
+}
+
+pub fn decode_graph_checkpoint_lz4_limit(data &string, max_bytes int) GraphCheckpoint {
+    js := decompress_checkpoint_lz4_limit(data, max_bytes) >>>
+    << parse_graph_checkpoint_str(&js) >>>
+}
+
+pub fn decode_graph_checkpoint_lz4(data &string) GraphCheckpoint {
+    << decode_graph_checkpoint_lz4_limit(data, MAX_CHECKPOINT_BYTES) >>>
+}
+
+pub fn save_graph_checkpoint_lz4(ckpt &GraphCheckpoint, path string) int {
+    _ := transport.validate_persist_path(&path) >>>
+    comp := encode_graph_checkpoint_lz4(ckpt) >>>
+    _ := transport.atomic_write_file(path + "", &comp, MAX_CHECKPOINT_BYTES + 65536) >>>
+    << ckpt.steps.len
+}
+
+pub fn load_graph_checkpoint_lz4_limit(path string, max_bytes int) GraphCheckpoint {
+    lim := eff_agent_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    raw := os.read(path + "") >>>
+    << decode_graph_checkpoint_lz4_limit(&raw, lim) >>>
+}
+
+pub fn load_graph_checkpoint_lz4(path string) GraphCheckpoint {
+    << load_graph_checkpoint_lz4_limit(path, MAX_CHECKPOINT_BYTES) >>>
+}
+
+fn try_load_graph_ckpt_lz4_cand(cand string, lim int, ok_out $&bool) GraphCheckpoint {
+    *ok_out = false
+    ck := load_graph_checkpoint_lz4_limit(cand + "", lim) >>> (_) {
+        << GraphCheckpoint{next_node: "", state: "", last_node: "", steps: []GraphStep{}}
+    }
+    *ok_out = true
+    << ck
+}
+
+pub fn load_graph_checkpoint_lz4_recoverable_limit(path string, max_bytes int) GraphCheckpoint {
+    lim := eff_agent_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    $ok := false
+    primary := try_load_graph_ckpt_lz4_cand(path + "", lim, $&ok)
+    if ok {
+        transport.cleanup_stale_persist_tmp(path + "")
+        << primary
+    }
+    tmp_c := try_load_graph_ckpt_lz4_cand(path + ".tmp", lim, $&ok)
+    if ok {
+        _ := save_graph_checkpoint_lz4(&tmp_c, path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << tmp_c
+    }
+    bak_c := try_load_graph_ckpt_lz4_cand(path + ".bak", lim, $&ok)
+    if ok {
+        _ := save_graph_checkpoint_lz4(&bak_c, path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << bak_c
+    }
+    >> errors.new("agent: unable to recover corrupted or missing LZ4 StateGraph checkpoint: " + path)
+}
+
+pub fn load_graph_checkpoint_lz4_recoverable(path string) GraphCheckpoint {
+    << load_graph_checkpoint_lz4_recoverable_limit(path, MAX_CHECKPOINT_BYTES) >>>
+}

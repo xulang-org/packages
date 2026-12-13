@@ -1,0 +1,164 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+pub fn format_chat_prefix(m &MetalModel, system_prompt &string) string {
+    if system_prompt.len == 0 { << "" }
+    k := m.cfg.chat_template_kind
+    if k == TEMPLATE_CHATML {
+        << "<|im_start|>system\n" + *system_prompt + "<|im_end|>\n"
+    }
+    if k == TEMPLATE_LLAMA3 {
+        << "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n" + *system_prompt + "<|eot_id|>"
+    }
+    if k == TEMPLATE_GEMMA {
+        << "<start_of_turn>user\n" + *system_prompt + "\n"
+    }
+    if k == TEMPLATE_MISTRAL {
+        << "[INST] " + *system_prompt + "\n"
+    }
+    << *system_prompt + "\n"
+}
+
+pub fn format_chat_turn_delta(m &MetalModel, user_prompt &string, has_system_prefix bool) string {
+    k := m.cfg.chat_template_kind
+    if k == TEMPLATE_CHATML {
+        << "<|im_start|>user\n" + *user_prompt + "<|im_end|>\n<|im_start|>assistant\n"
+    }
+    if k == TEMPLATE_LLAMA3 {
+        $pre := ""
+        if !has_system_prefix { pre = "<|begin_of_text|>" }
+        << pre + "<|start_header_id|>user<|end_header_id|>\n\n" + *user_prompt + "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    }
+    if k == TEMPLATE_GEMMA {
+        if has_system_prefix {
+            << *user_prompt + "<end_of_turn>\n<start_of_turn>model\n"
+        }
+        << "<start_of_turn>user\n" + *user_prompt + "<end_of_turn>\n<start_of_turn>model\n"
+    }
+    if k == TEMPLATE_MISTRAL {
+        if has_system_prefix {
+            << *user_prompt + " [/INST]"
+        }
+        << "[INST] " + *user_prompt + " [/INST]"
+    }
+    << *user_prompt
+}
+
+pub fn format_chat_prompt(m &MetalModel, system_prompt &string, user_prompt &string) string {
+    pre := format_chat_prefix(m, system_prompt)
+    delta := format_chat_turn_delta(m, user_prompt, system_prompt.len > 0)
+    << pre + delta
+}
+
+fn utf8_seq_need(b0 int) int {
+    if b0 < 0x80 { << 1 }
+    if b0 >= 0xC2 && b0 <= 0xDF { << 2 }
+    if b0 >= 0xE0 && b0 <= 0xEF { << 3 }
+    if b0 >= 0xF0 && b0 <= 0xF4 { << 4 }
+    << 0
+}
+
+fn utf8_valid_b1(b0 int, b1 int) bool {
+    if (b1 & 0xC0) != 0x80 { << false }
+    if b0 == 0xE0 && b1 < 0xA0 { << false }
+    if b0 == 0xED && b1 > 0x9F { << false }
+    if b0 == 0xF0 && b1 < 0x90 { << false }
+    if b0 == 0xF4 && b1 > 0x8F { << false }
+    << true
+}
+
+pub fn is_valid_utf8_piece(s &string) bool {
+    $i := 0
+    n := s.len
+    while i < n {
+        b0 := (*s)[i] & 255
+        need := utf8_seq_need(b0)
+        if need == 0 || i + need > n { << false }
+        if need >= 2 && !utf8_valid_b1(b0, (*s)[i + 1] & 255) { << false }
+        if need >= 3 && (((*s)[i + 2] & 0xC0) != 0x80) { << false }
+        if need == 4 && (((*s)[i + 3] & 0xC0) != 0x80) { << false }
+        i += need
+    }
+    << true
+}
+
+fn append_utf8_fffd(out $&string) {
+    out.push_byte(239)
+    out.push_byte(191)
+    out.push_byte(189)
+}
+
+pub struct Utf8StreamDecoder {
+    buf []u8
+}
+
+pub fn new_utf8_stream_decoder() Utf8StreamDecoder {
+    << Utf8StreamDecoder{buf: []u8{}}
+}
+
+pub fn (d &Utf8StreamDecoder) pending_bytes() int {
+    << d.buf.len
+}
+
+pub fn (d $&Utf8StreamDecoder) push(piece &string) string {
+    if piece.len == 0 { << "" }
+    if d.buf.len == 0 && is_valid_utf8_piece(piece) {
+        << (*piece) + ""
+    }
+    for i in 0:piece.len {
+        d.buf.push(u8((*piece)[i] & 255))
+    }
+    $out := ""
+    $i := 0
+    n := d.buf.len
+    while i < n {
+        b0 := int(d.buf[i]) & 255
+        need := utf8_seq_need(b0)
+        if need == 1 {
+            out.push_byte(b0)
+            i += 1
+            ->
+        }
+        if need == 0 {
+            append_utf8_fffd($&out)
+            i += 1
+            ->
+        }
+        avail := n - i
+        if avail >= 2 && !utf8_valid_b1(b0, int(d.buf[i + 1]) & 255) {
+            append_utf8_fffd($&out)
+            i += 1
+            ->
+        }
+        if need >= 3 && avail >= 3 && ((int(d.buf[i + 2]) & 0xC0) != 0x80) {
+            append_utf8_fffd($&out)
+            i += 2
+            ->
+        }
+        if need == 4 && avail >= 4 && ((int(d.buf[i + 3]) & 0xC0) != 0x80) {
+            append_utf8_fffd($&out)
+            i += 3
+            ->
+        }
+        if avail < need {
+            <-
+        }
+        for k in 0:need {
+            out.push_byte(int(d.buf[i + k]) & 255)
+        }
+        i += need
+    }
+    $rem := []u8{}
+    for k in i:n {
+        rem.push(d.buf[k])
+    }
+    d.buf = ~rem
+    << out
+}
+
+pub fn (d $&Utf8StreamDecoder) flush() string {
+    if d.buf.len == 0 { << "" }
+    d.buf = []u8{}
+    $out := ""
+    append_utf8_fffd($&out)
+    << out
+}

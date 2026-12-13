@@ -1,7 +1,17 @@
 @"github.com/xulang-org/packages/postgres"
 
 #net
+#os
 #strings
+transport #github.com/xulang-org/packages/transport
+
+pub const DEFAULT_PG_WIRE_TIMEOUT_NS = 10000000000
+const MAX_PG_PACKET_BYTES = 16777216
+const MAX_PG_RESULT_BYTES = 67108864
+const MAX_PG_NOTIFICATIONS = 1024
+const PG_TX_IDLE = 73
+const PG_TX_ACTIVE = 84
+const PG_TX_FAILED = 69
 
 struct ReadResult {
     pub data string
@@ -21,10 +31,12 @@ struct QueryResult {
     pub last_id int
     pub rows_affected int
     pub err string
+    pub desync int
+    pub tx_status int
 }
 
 fn empty_query() QueryResult {
-    << QueryResult{columns: []string{}, cells: []string{}, ncols: 0, last_id: 0, rows_affected: 0, err: ""}
+    << QueryResult{columns: []string{}, cells: []string{}, ncols: 0, last_id: 0, rows_affected: 0, err: "", desync: 0, tx_status: PG_TX_IDLE}
 }
 
 fn be16(v int) string {
@@ -48,47 +60,186 @@ fn be32_at(s &string, off int) int {
 // DataRow lengths are signed Int32. OIDs and other unsigned fields keep
 // using be32_at so values with the high bit set remain intact.
 fn be_i32_at(s &string, off int) int {
+    if off < 0 || off + 3 >= s.len { << -2 }
     n := be32_at(s, off)
     if n >= 2147483648 { << n - 4294967296 }
     << n
 }
 
-fn read_exact(fd int, n int) ReadResult {
-    if n < 0 || n > 16777216 { << ReadResult{data: "", err: "postgres: invalid packet length"} }
+fn is_pg_conn_err(msg &string) bool {
+    if extract_sqlstate(msg).len > 0 && !strings.contains(msg, "FATAL:") && !strings.contains(msg, "PANIC:") {
+        << false
+    }
+    low := strings.to_lower(msg)
+    << strings.contains(msg, "postgres: connection") ||
+       strings.contains(msg, "postgres: write failed") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "reset by peer") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor") ||
+       strings.contains(&low, "timeout") ||
+       strings.contains(&low, "timed out") ||
+       strings.contains(&low, "deadline exceeded") ||
+       strings.contains(msg, "EOF")
+}
+
+pub fn is_pg_prewrite_err(msg &string) bool {
+    if !strings.has_prefix(msg, "postgres: write failed:") { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "timeout") || strings.contains(&low, "timed out") || strings.contains(&low, "deadline") {
+        << false
+    }
+    << true
+}
+
+pub fn is_pg_stale_read_err(msg &string) bool {
+    if is_pg_prewrite_err(msg) { << true }
+    if !is_pg_conn_err(msg) { << false }
+    if extract_sqlstate(msg).len > 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "timeout") || strings.contains(&low, "timed out") || strings.contains(&low, "deadline") {
+        << false
+    }
+    << true
+}
+
+fn pg_skip_sql_prefix(q &string) int {
+    $i := 0
+    while i < q.len {
+        b := q[i] & 255
+        if b <= 32 {
+            i += 1
+            ->
+        }
+        if b == 45 && i + 1 < q.len && (q[i + 1] & 255) == 45 {
+            i += 2
+            while i < q.len && (q[i] & 255) != 10 { i += 1 }
+            ->
+        }
+        if b == 47 && i + 1 < q.len && (q[i + 1] & 255) == 42 {
+            i += 2
+            while i + 1 < q.len {
+                if (q[i] & 255) == 42 && (q[i + 1] & 255) == 47 {
+                    i += 2
+                    <-
+                }
+                i += 1
+            }
+            ->
+        }
+        <-
+    }
+    << i
+}
+
+pub fn is_pg_readonly_sql(q &string) bool {
+    start := pg_skip_sql_prefix(q)
+    if start >= q.len { << false }
+    $end := start
+    while end < q.len {
+        b := q[end] & 255
+        if b <= 32 || b == 59 || b == 40 { <- }
+        end += 1
+    }
+    if end <= start { << false }
+    kw_raw := (*q)[start:end]
+    kw := strings.to_upper(&kw_raw)
+    if kw == "SHOW" || kw == "VALUES" || kw == "TABLE" { << true }
+    up := strings.to_upper(q)
+    if kw == "EXPLAIN" {
+        << !strings.contains(&up, "ANALYZE")
+    }
+    if kw == "SELECT" {
+        << !strings.contains(&up, "NEXTVAL(") && !strings.contains(&up, "SETVAL(")
+    }
+    if kw == "WITH" {
+        << !strings.contains(&up, "INSERT ") && !strings.contains(&up, "UPDATE ") &&
+           !strings.contains(&up, "DELETE ") && !strings.contains(&up, "MERGE ")
+    }
+    << false
+}
+
+fn read_exact_deadline(fd int, n int, timeout_ns int, deadline_ns int) ReadResult {
+    if fd < 0 { << ReadResult{data: "", err: "postgres: connection closed"} }
+    if n < 0 || n > MAX_PG_PACKET_BYTES { << ReadResult{data: "", err: "postgres: invalid packet length"} }
     $out := ""
     while out.len < n {
+        if timeout_ns > 0 || deadline_ns > 0 {
+            rem := transport.fd_remaining_timeout_ns(timeout_ns, deadline_ns, "postgres") >>> (_) {
+                << ReadResult{data: "", err: "postgres: connection: i/o timeout"}
+            }
+            if rem > 0 {
+                _ := os.set_sock_timeout(fd, rem) >>> (_) { << ReadResult{data: "", err: "postgres: connection closed"} }
+            }
+        }
         need := n - out.len
-        part := net.conn_read(fd, need) >>> (err) { << ReadResult{data: "", err: err.msg()} }
+        part := net.conn_read(fd, need) >>> (err) { << ReadResult{data: "", err: "postgres: connection: " + err.msg()} }
         if part.len == 0 { << ReadResult{data: "", err: "postgres: connection closed"} }
         out = out + part
     }
     << ReadResult{data: out, err: ""}
 }
 
-fn write_all(fd int, data string) string {
+fn read_exact(fd int, n int) ReadResult {
+    << read_exact_deadline(fd, n, 0, 0)
+}
+
+fn write_all_deadline(fd int, data string, timeout_ns int, deadline_ns int) string {
+    if fd < 0 { << "postgres: write failed: connection closed" }
+    transport.enable_fd_nosigpipe(fd)
     $off := 0
     while off < data.len {
+        if timeout_ns > 0 || deadline_ns > 0 {
+            rem := transport.fd_remaining_timeout_ns(timeout_ns, deadline_ns, "postgres") >>> (_) {
+                << "postgres: connection: i/o timeout"
+            }
+            if rem > 0 {
+                _ := os.set_sock_timeout(fd, rem) >>> (_) {
+                    if off == 0 { << "postgres: write failed: connection closed" }
+                    << "postgres: connection closed"
+                }
+            }
+        }
         part := data[off:data.len] + ""
-        n := net.conn_write(fd, &part) >>> (err) { << err.msg() }
-        if n <= 0 { << "postgres: connection closed" }
+        n := net.conn_write(fd, &part) >>> (err) {
+            if off == 0 { << "postgres: write failed: " + err.msg() }
+            << "postgres: connection: " + err.msg()
+        }
+        if n <= 0 {
+            if off == 0 { << "postgres: write failed: connection closed" }
+            << "postgres: connection closed"
+        }
         off += n
     }
     << ""
 }
 
-fn send_packet(fd int, typ int, body string) string {
+fn write_all(fd int, data string) string {
+    << write_all_deadline(fd, data, 0, 0)
+}
+
+fn send_packet_deadline(fd int, typ int, body string, timeout_ns int, deadline_ns int) string {
+    if body.len > 268435451 { << "postgres: outgoing packet exceeds maximum size" }
     frame := string_from_byte(typ & 255) + be32(body.len + 4) + body
-    << write_all(fd, frame)
+    << write_all_deadline(fd, frame, timeout_ns, deadline_ns)
+}
+
+fn send_packet(fd int, typ int, body string) string {
+    << send_packet_deadline(fd, typ, body, 0, 0)
+}
+
+fn recv_packet_deadline(fd int, timeout_ns int, deadline_ns int) Packet {
+    h := read_exact_deadline(fd, 5, timeout_ns, deadline_ns)
+    if h.err.len > 0 { << Packet{typ: 0, body: "", err: h.err} }
+    n := be_i32_at(&h.data, 1)
+    if n < 4 || n > MAX_PG_PACKET_BYTES { << Packet{typ: 0, body: "", err: "postgres: invalid packet length"} }
+    b := read_exact_deadline(fd, n - 4, timeout_ns, deadline_ns)
+    if b.err.len > 0 { << Packet{typ: 0, body: "", err: b.err} }
+    << Packet{typ: h.data[0] & 255, body: b.data, err: ""}
 }
 
 fn recv_packet(fd int) Packet {
-    h := read_exact(fd, 5)
-    if h.err.len > 0 { << Packet{typ: 0, body: "", err: h.err} }
-    n := be32_at(&h.data, 1)
-    if n < 4 || n > 16777216 { << Packet{typ: 0, body: "", err: "postgres: invalid packet length"} }
-    b := read_exact(fd, n - 4)
-    if b.err.len > 0 { << Packet{typ: 0, body: "", err: b.err} }
-    << Packet{typ: h.data[0] & 255, body: b.data, err: ""}
+    << recv_packet_deadline(fd, 0, 0)
 }
 
 fn cstring(body &string, off int) ReadResult {

@@ -1,0 +1,342 @@
+@main
+
+#errors
+#math
+#os
+#time
+gpu #"github.com/xulang-org/packages/gpu"
+llm #"github.com/xulang-org/packages/llm_metal"
+tts #"github.com/xulang-org/packages/voice_tts"
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v148_a: " + msg) }
+    << 0
+}
+
+fn rm_quiet(p string) {
+    _ := os.remove(p) >>> (_) { << }
+}
+
+fn push_u32_le(s $&string, v int) {
+    s.push_byte(v & 255)
+    s.push_byte((v >> 8) & 255)
+    s.push_byte((v >> 16) & 255)
+    s.push_byte((v >> 24) & 255)
+}
+
+fn push_u64_le(s $&string, v int) {
+    push_u32_le(s, v & 4294967295)
+    push_u32_le(s, (v >> 32) & 4294967295)
+}
+
+fn push_gguf_str(s $&string, txt string) {
+    push_u64_le(s, txt.len)
+    s.push_str(txt)
+}
+
+fn build_valid_gguf_bytes() string {
+    $b := "GGUF"
+    push_u32_le($&b, 3)
+    push_u64_le($&b, 1)
+    push_u64_le($&b, 1)
+    push_gguf_str($&b, "general.alignment")
+    push_u32_le($&b, 4)
+    push_u32_le($&b, 32)
+    push_gguf_str($&b, "blk.0.attn_norm.weight")
+    push_u32_le($&b, 1)
+    push_u64_le($&b, 32)
+    push_u32_le($&b, 0)
+    push_u64_le($&b, 0)
+    while (b.len % 32) != 0 { b.push_byte(0) }
+    for i in 0:32 {
+        bits := math.float32_bits(f64(i + 1) * 0.25)
+        push_u32_le($&b, bits)
+    }
+    << b
+}
+
+fn build_deep_nested_gguf_bytes() string {
+    $b := "GGUF"
+    push_u32_le($&b, 3)
+    push_u64_le($&b, 1)
+    push_u64_le($&b, 1)
+    push_gguf_str($&b, "bad.nested")
+    push_u32_le($&b, 9)
+    for _ in 0:6 {
+        push_u32_le($&b, 9)
+        push_u64_le($&b, 1)
+    }
+    push_u32_le($&b, 4)
+    push_u64_le($&b, 1)
+    push_u32_le($&b, 7)
+    << b
+}
+
+fn expect_gguf_err(path string) bool {
+    _ := llm.validate_gguf_file(path) >>> (_) { << true }
+    << false
+}
+
+fn expect_gguf_bsize_err(gt int, n int) bool {
+    _ := llm.gguf_byte_size(gt, n) >>> (_) { << true }
+    << false
+}
+
+fn build_safetensors_bytes(hdr_json string, f32_bits &[]int) string {
+    $b := ""
+    push_u64_le($&b, hdr_json.len)
+    b.push_str(hdr_json)
+    for i in 0:f32_bits.len {
+        push_u32_le($&b, f32_bits[i])
+    }
+    << b
+}
+
+fn expect_st_file_err(path string) bool {
+    _ := llm.validate_safetensors_file(path) >>> (_) { << true }
+    << false
+}
+
+fn expect_tts_st_read_err(path string) bool {
+    $r := tts.open_st(path) >>> (_) { << true }
+    _ := r.read_f32_flat("w", 4) >>> (_) {
+        r.close()
+        << true
+    }
+    r.close()
+    << false
+}
+
+fn build_minimal_whisper_ggml(add_trailing_garbage bool) string {
+    $b := ""
+    push_u32_le($&b, 0x67676d6c)
+    n_vocab := 50365
+    hp := [n_vocab, 1500, 384, 6, 4, 448, 384, 6, 4, 80, 1]
+    for i in 0:11 { push_u32_le($&b, hp[i]) }
+    push_u32_le($&b, 80)
+    push_u32_le($&b, 201)
+    f1_bits := math.float32_bits(0.5)
+    for _ in 0:(80 * 201) { push_u32_le($&b, f1_bits) }
+    push_u32_le($&b, 2)
+    push_u32_le($&b, 1)
+    b.push_str("a")
+    push_u32_le($&b, 1)
+    b.push_str("b")
+    push_u32_le($&b, 1)
+    push_u32_le($&b, 2)
+    push_u32_le($&b, 0)
+    push_u32_le($&b, 4)
+    b.push_str("w0")
+    for _ in 0:4 { push_u32_le($&b, f1_bits) }
+    if add_trailing_garbage {
+        b.push_str("1234567")
+    }
+    << b
+}
+
+fn expect_whisper_open_err(path string) bool {
+    $wf := tts.open_whisper_ggml_file(path) >>> (_) { << true }
+    wf.close()
+    << false
+}
+
+fn expect_mat_not_finite(m &gpu.F32Matrix) bool {
+    _ := m.validate_finite() >>> (_) { << true }
+    << false
+}
+
+fn expect_ring_write_err(r &tts.SharedAudioRingBuffer, vals &[]f32) bool {
+    _ := r.write_f32(vals) >>> (_) { << true }
+    << false
+}
+
+fn test_loaders_power_cut_and_corrupt_weights() int {
+    g_ok := "v148_ok.gguf"
+    g_tr := "v148_trunc.gguf"
+    g_dp := "v148_deep.gguf"
+    valid_g := build_valid_gguf_bytes()
+    _ := os.write(g_ok + "", valid_g + "") >>>
+    cnt := llm.validate_gguf_file(g_ok + "") >>>
+    assert_ok(cnt == 1, "valid gguf tensor count should be 1") >>>
+
+    trunc_g := valid_g[0:(valid_g.len - 4)]
+    _ := os.write(g_tr + "", trunc_g) >>>
+    assert_ok(expect_gguf_err(g_tr + ""), "power-cut truncated gguf must fail") >>>
+
+    deep_g := build_deep_nested_gguf_bytes()
+    _ := os.write(g_dp + "", deep_g) >>>
+    assert_ok(expect_gguf_err(g_dp + ""), "deeply nested gguf array must fail") >>>
+    rm_quiet(g_ok + "")
+    rm_quiet(g_tr + "")
+    rm_quiet(g_dp + "")
+
+    assert_ok(expect_gguf_bsize_err(llm.WT_Q4_0, 31), "unaligned Q4_0 n_elems=31 must fail") >>>
+    assert_ok(expect_gguf_bsize_err(llm.WT_Q4_K, 100), "unaligned Q4_K n_elems=100 must fail") >>>
+    q4_sz := llm.gguf_byte_size(llm.WT_Q4_0, 32) >>>
+    assert_ok(q4_sz == 18, "aligned Q4_0 32 elems = 18 bytes") >>>
+
+    st_ok := "v148_ok.safetensors"
+    st_tr := "v148_tr.safetensors"
+    st_nan := "v148_nan.safetensors"
+    hdr := "{\"__metadata__\":{\"arch\":\"test\"},\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}"
+    f_ok := [math.float32_bits(1.0), math.float32_bits(2.0), math.float32_bits(-0.5), math.float32_bits(0.25)]
+    st_bytes := build_safetensors_bytes(hdr + "", &f_ok)
+    _ := os.write(st_ok + "", st_bytes + "") >>>
+    st_cnt := llm.validate_safetensors_file(st_ok + "") >>>
+    assert_ok(st_cnt == 1, "valid safetensors tensor count should be 1") >>>
+    $sr := tts.open_st(st_ok + "") >>>
+    vals := sr.read_f32_flat("w", 4) >>>
+    assert_ok(vals.len == 4, "tts open_st read_f32_flat len == 4") >>>
+    sr.close()
+
+    _ := os.write(st_tr + "", st_bytes[0:(st_bytes.len - 2)]) >>>
+    assert_ok(expect_st_file_err(st_tr + ""), "power-cut safetensors must fail") >>>
+    assert_ok(expect_tts_st_read_err(st_tr + ""), "tts open_st truncated must fail") >>>
+
+    f_nan := [math.float32_bits(1.0), 0x7FC00001, math.float32_bits(0.5), 0x7F800000]
+    _ := os.write(st_nan + "", build_safetensors_bytes(hdr + "", &f_nan)) >>>
+    assert_ok(expect_tts_st_read_err(st_nan + ""), "corrupted NaN/Inf safetensors weight must fail") >>>
+    rm_quiet(st_ok + "")
+    rm_quiet(st_tr + "")
+    rm_quiet(st_nan + "")
+
+    w_ok := "v148_ok_whisper.bin"
+    w_tr := "v148_tr_whisper.bin"
+    _ := os.write(w_ok + "", build_minimal_whisper_ggml(false)) >>>
+    $wf := tts.open_whisper_ggml_file(w_ok + "") >>>
+    w_vals := wf.read_f32("w0", 4) >>>
+    assert_ok(w_vals.len == 4, "valid whisper ggml tensor len == 4") >>>
+    wf.close()
+
+    _ := os.write(w_tr + "", build_minimal_whisper_ggml(true)) >>>
+    assert_ok(expect_whisper_open_err(w_tr + ""), "power-cut trailing bytes in whisper ggml must fail") >>>
+    rm_quiet(w_ok + "")
+    rm_quiet(w_tr + "")
+    << 0
+}
+
+fn gpu_pin_worker(lease gpu.DeviceLease, hold_ch chan int, release_ch chan int, done_ch chan int) {
+    _ := lease.pin() >>> (_) {
+        done_ch <- 0
+        <<
+    }
+    hold_ch <- 1
+    _ := <-release_ch
+    lease.unpin()
+    done_ch <- 1
+}
+
+fn gpu_closer_worker(sdev gpu.SharedDevice, closed_ch chan int) {
+    _ := sdev.close()
+    closed_ch <- 1
+}
+
+fn expect_gpu_write_checked_err(m $&gpu.F32Matrix, vals &[]f32) bool {
+    _ := m.write_f32_checked(vals) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_pin_err(s &gpu.SharedDevice) bool {
+    _ := s.pin() >>> (_) { << true }
+    << false
+}
+
+fn ring_producer_worker(r tts.SharedAudioRingBuffer, n_iters int, done_ch chan int) {
+    frame := [f32(0.25), f32(-0.25), f32(0.5), f32(-0.5)]
+    $written := 0
+    for _ in 0:n_iters {
+        n := r.write_f32(&frame) >>> (_) { <- }
+        written += n
+    }
+    done_ch <- written
+}
+
+fn ring_consumer_worker(r tts.SharedAudioRingBuffer, n_iters int, done_ch chan int) {
+    $read_n := 0
+    for _ in 0:n_iters {
+        out := r.read_samples_f32(4) >>> (_) { <- }
+        read_n += out.len
+    }
+    done_ch <- read_n
+}
+
+fn test_gpu_and_audio_ring_extreme_concurrency() int {
+    dev := gpu.open_backend("cpu") >>>
+    sdev := gpu.share_device(dev)
+    $mat := sdev.matrix_f32(2, 2) >>>
+    good := [f32(1.0), f32(-2.0), f32(3.5), f32(0.0)]
+    _ := mat.write_f32_checked(&good) >>>
+    _ := mat.validate_finite() >>>
+    nan_v := f32(math.float32_from_bits(0x7FC00001))
+    bad := [f32(1.0), nan_v, f32(2.0), f32(3.0)]
+    assert_ok(expect_gpu_write_checked_err($&mat, &bad), "write_f32_checked must reject NaN") >>>
+
+    raw_nan_bits := [math.float32_bits(1.0), 0x7F800000, 0, 0]
+    _ := mat.write_bits(&raw_nan_bits) >>>
+    assert_ok(expect_mat_not_finite(&mat), "validate_finite must catch Inf bits") >>>
+    _ := mat.close()
+
+    hold_ch := chan int{cap: 2}
+    rel_ch := chan int{cap: 2}
+    done_ch := chan int{cap: 2}
+    closed_ch := chan int{cap: 2}
+    xu gpu_pin_worker(sdev.lease(), hold_ch, rel_ch, done_ch)
+    _ := <-hold_ch
+    assert_ok(sdev.inflight_count() == 1, "gpu inflight_count == 1 while pinned") >>>
+    xu gpu_closer_worker(sdev.dup(), closed_ch)
+    xu gpu_closer_worker(sdev.dup(), closed_ch)
+    time.sleep(15000000)
+    rel_ch <- 1
+    w_rc := <-done_ch
+    _ := <-closed_ch
+    _ := <-closed_ch
+    assert_ok(w_rc == 1, "pinned worker completed before close teardown") >>>
+    assert_ok(sdev.is_closed(), "gpu device marked closed after drain") >>>
+    assert_ok(sdev.inflight_count() == 0, "gpu inflight_count == 0 after drain") >>>
+    assert_ok(expect_gpu_pin_err(&sdev), "post-close gpu pin must fail") >>>
+
+    fmt := tts.AudioStreamFormat{
+        platform: tts.PLATFORM_EMBEDDED,
+        sample_rate: 16000,
+        channels: 1,
+        frame_samples: 4,
+        pcm_format: tts.PCM_FORMAT_S16LE
+    }
+    sring := tts.new_shared_audio_ring_buffer(fmt, 16) >>>
+    p_done := chan int{cap: 4}
+    c_done := chan int{cap: 4}
+    for _ in 0:4 {
+        xu ring_producer_worker(sring.dup(), 64, p_done)
+        xu ring_consumer_worker(sring.dup(), 64, c_done)
+    }
+    $tot_w := 0
+    $tot_r := 0
+    for _ in 0:4 {
+        tot_w += <-p_done
+        tot_r += <-c_done
+    }
+    assert_ok(tot_w == 1024, "shared ring concurrent writes == 1024") >>>
+    rem := sring.available_samples()
+    drp := sring.dropped_samples()
+    assert_ok(tot_r + rem + drp == tot_w, "shared ring sample conservation invariant") >>>
+    _ := sring.close()
+    assert_ok(sring.is_closed(), "shared ring closed") >>>
+    assert_ok(expect_ring_write_err(&sring, &good), "post-close shared ring write must fail") >>>
+    << 0
+}
+
+fn run_all() int {
+    _ := test_loaders_power_cut_and_corrupt_weights() >>>
+    _ := test_gpu_and_audio_ring_extreme_concurrency() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v148_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v148_edge_infer_crash_recovery_a")
+    << 0
+}

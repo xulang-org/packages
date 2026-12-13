@@ -1,9 +1,17 @@
 @"github.com/xulang-org/packages/postgres"
 
 #database/sql
+#database/sql/driver
+#errors
+#net
+#time
+transport #github.com/xulang-org/packages/transport
 
-// PostgreSQL connection pool helpers.
-// Configures reusable connections over database/sql connection pool.
+// PostgreSQL connection pool helpers (database/sql.DB + lock-free WirePool).
+
+pub const DEFAULT_WIRE_IDLE_TTL_NS = 60000000000
+pub const MAX_POOL_OPEN_CONNS = 16384
+pub const MAX_POOL_IDLE_CONNS = 4096
 
 pub fn open_db(dsn string) sql.DB {
     $db := sql.open(driver(), dsn)
@@ -14,11 +22,389 @@ pub fn open_db(dsn string) sql.DB {
 
 pub fn open_pool(dsn string, max_open int, max_idle int) sql.DB {
     $db := sql.open(driver(), dsn)
-    if max_open > 0 {
-        db.set_max_open_conns(max_open)
+    $eff_open := max_open
+    if eff_open > MAX_POOL_OPEN_CONNS { eff_open = MAX_POOL_OPEN_CONNS }
+    if eff_open > 0 {
+        db.set_max_open_conns(eff_open)
     }
-    if max_idle > 0 {
-        db.set_max_idle_conns(max_idle)
+    $eff_idle := max_idle
+    if eff_idle > MAX_POOL_IDLE_CONNS { eff_idle = MAX_POOL_IDLE_CONNS }
+    if eff_open > 0 && eff_idle > eff_open { eff_idle = eff_open }
+    if eff_idle > 0 {
+        db.set_max_idle_conns(eff_idle)
     }
     << db
+}
+
+pub fn open_pool_with_ttl(dsn string, max_open int, max_idle int, max_idle_time_ns int, max_lifetime_ns int) sql.DB {
+    $db := open_pool(dsn, max_open, max_idle)
+    if max_idle_time_ns >= 0 {
+        db.set_conn_max_idle_time(max_idle_time_ns)
+    }
+    if max_lifetime_ns >= 0 {
+        db.set_conn_max_lifetime(max_lifetime_ns)
+    }
+    << db
+}
+
+struct PgWirePoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    timeout_ns int
+    ping_on_borrow bool
+    count int
+}
+
+pub struct WirePool {
+    pub dsn string
+    pub max_idle int
+    meta chan PgWirePoolMeta
+    idle_fds chan int
+    idle_since chan int
+}
+
+pub fn new_wire_pool(dsn string, max_idle int) WirePool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 8 }
+    if cap_val > 4096 { cap_val = 4096 }
+    mch := chan PgWirePoolMeta{cap: 1}
+    mch <- PgWirePoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: DEFAULT_WIRE_IDLE_TTL_NS,
+        timeout_ns: 0,
+        ping_on_borrow: false,
+        count: 0
+    }
+    fch := chan int{cap: cap_val}
+    sch := chan int{cap: cap_val}
+    << WirePool{
+        dsn: dsn + "",
+        max_idle: cap_val,
+        meta: mch,
+        idle_fds: fch,
+        idle_since: sch
+    }
+}
+
+pub fn (p &WirePool) dup() WirePool {
+    << WirePool{
+        dsn: p.dsn + "",
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_fds: p.idle_fds,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &WirePool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &WirePool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &WirePool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &WirePool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &WirePool) set_timeout_ns(ns int) {
+    $m := <-p.meta
+    if ns >= 0 {
+        m.timeout_ns = ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &WirePool) timeout_ns() int {
+    m := <-p.meta
+    t := m.timeout_ns
+    p.meta <- m
+    << t
+}
+
+fn (p &WirePool) effective_timeout_ns() int {
+    t := p.timeout_ns()
+    if t > 0 { << t }
+    cfg := parse_dsn(p.dsn + "") >>> (_) { << DEFAULT_PG_WIRE_TIMEOUT_NS }
+    if cfg.io_timeout_ns > 0 { << cfg.io_timeout_ns }
+    << DEFAULT_PG_WIRE_TIMEOUT_NS
+}
+
+pub fn (p &WirePool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &WirePool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+fn pg_terminate_and_close(fd int) {
+    if fd >= 0 {
+        _ := send_packet_deadline(fd, 88, "", 500000000, 0)
+        close_fd(fd)
+    }
+}
+
+fn pg_probe_fd_timeout(fd int, timeout_ns int) bool {
+    if fd < 0 { << false }
+    qr := query_wire_timeout(fd, "SELECT 1", []driver.NamedValue{}, 1, timeout_ns)
+    << qr.err.len == 0 && qr.desync == 0
+}
+
+pub fn (p &WirePool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    $kept_fds := []int{}
+    $kept_since := []int{}
+    for _ in 0:total {
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        if fd < 0 || (now_ns - since) > m.idle_ttl_ns {
+            to_close.push(fd)
+        } else {
+            kept_fds.push(fd)
+            kept_since.push(since)
+        }
+    }
+    m.count = kept_fds.len
+    for i in 0:kept_fds.len {
+        p.idle_fds <- kept_fds[i]
+        p.idle_since <- kept_since[i]
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        pg_terminate_and_close(to_close[i])
+    }
+    << to_close.len
+}
+
+fn (p &WirePool) dial_wire_fd_with(override_timeout_ns int) int {
+    $cfg := parse_dsn(p.dsn + "") >>>
+    if override_timeout_ns > 0 {
+        if cfg.connect_timeout_ns <= 0 { cfg.connect_timeout_ns = override_timeout_ns }
+        cfg.io_timeout_ns = override_timeout_ns
+    } else if cfg.io_timeout_ns <= 0 {
+        cfg.io_timeout_ns = DEFAULT_PG_WIRE_TIMEOUT_NS
+    }
+    fd := dial_pg_plain_fd(&cfg) >>> (err) {
+        >> errors.new("postgres: dial failed: " + err.msg())
+    }
+    serr := startup(fd, &cfg)
+    if serr.len > 0 {
+        close_fd(fd)
+        >> errors.new(serr)
+    }
+    << fd
+}
+
+pub fn (p &WirePool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("postgres: invalid seed fd") }
+    if p.is_closed() {
+        close_fd(fd)
+        >> errors.new("postgres: WirePool is closed")
+    }
+    cfg := parse_dsn(p.dsn + "") >>> (err) {
+        close_fd(fd)
+        >> err
+    }
+    transport.enable_fd_nosigpipe(fd)
+    $eff_io := p.timeout_ns()
+    if eff_io <= 0 { eff_io = cfg.io_timeout_ns }
+    if eff_io <= 0 { eff_io = DEFAULT_PG_WIRE_TIMEOUT_NS }
+    apply_pg_fd_timeout(fd, eff_io)
+    serr := startup(fd, &cfg)
+    if serr.len > 0 {
+        close_fd(fd)
+        >> errors.new(serr)
+    }
+    p.put_conn(fd)
+    << 0
+}
+
+fn (p &WirePool) acquire_ex(reused_out $&bool) int {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("postgres: WirePool is closed")
+        }
+        wait_ns := m.timeout_ns
+        if m.count == 0 {
+            p.meta <- m
+            fd_new := p.dial_wire_fd_with(wait_ns) >>>
+            if p.is_closed() {
+                close_fd(fd_new)
+                >> errors.new("postgres: WirePool is closed")
+            }
+            << fd_new
+        }
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if fd < 0 || expired {
+            pg_terminate_and_close(fd)
+            ->
+        }
+        transport.enable_fd_nosigpipe(fd)
+        $probe_wait := wait_ns
+        if probe_wait <= 0 { probe_wait = p.effective_timeout_ns() }
+        apply_pg_fd_timeout(fd, probe_wait)
+        if need_probe && !pg_probe_fd_timeout(fd, probe_wait) {
+            close_fd(fd)
+            ->
+        }
+        *reused_out = true
+        << fd
+    }
+    >> errors.new("postgres: WirePool acquire failed")
+}
+
+pub fn (p &WirePool) get_conn() int {
+    $reused := false
+    fd := p.acquire_ex($&reused) >>> (_) { << -1 }
+    << fd
+}
+
+pub fn (p &WirePool) put_conn(fd int) {
+    if fd < 0 { << }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        pg_terminate_and_close(fd)
+        <<
+    }
+    p.idle_fds <- fd
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &WirePool) ping() bool {
+    already := p.ping_on_borrow()
+    wait := p.effective_timeout_ns()
+    $reused := false
+    fd := p.acquire_ex($&reused) >>> (_) { << false }
+    if reused && already {
+        p.put_conn(fd)
+        << true
+    }
+    if pg_probe_fd_timeout(fd, wait) {
+        p.put_conn(fd)
+        << true
+    }
+    close_fd(fd)
+    if !reused || p.is_closed() { << false }
+    $reused2 := false
+    fresh := p.acquire_ex($&reused2) >>> (_) { << false }
+    if pg_probe_fd_timeout(fresh, wait) {
+        p.put_conn(fresh)
+        << true
+    }
+    close_fd(fresh)
+    << false
+}
+
+fn (p &WirePool) finish_wire_fd(fd int, qr &QueryResult, wait_ns int) {
+    if qr.desync != 0 || (qr.err.len > 0 && is_pg_conn_err(&qr.err)) {
+        close_fd(fd)
+        <<
+    }
+    if qr.tx_status == PG_TX_ACTIVE || qr.tx_status == PG_TX_FAILED {
+        rb := query_wire_timeout(fd, "ROLLBACK", []driver.NamedValue{}, 0, wait_ns)
+        if rb.err.len > 0 || rb.desync != 0 || rb.tx_status != PG_TX_IDLE {
+            close_fd(fd)
+            <<
+        }
+    }
+    p.put_conn(fd)
+}
+
+fn (p &WirePool) run_wire_sql(q string, want_rows int) WireResult {
+    if pg_has_nul_byte(&q) {
+        << wire_fail("postgres: SQL query contains NUL byte")
+    }
+    readonly := is_pg_readonly_sql(&q)
+    wait := p.effective_timeout_ns()
+    $reused := false
+    fd := p.acquire_ex($&reused) >>> (err) { << wire_fail(err.msg()) }
+    qr := query_wire_timeout(fd, q + "", []driver.NamedValue{}, want_rows, wait)
+    if qr.err.len == 0 || !is_pg_conn_err(&qr.err) {
+        p.finish_wire_fd(fd, &qr, wait)
+        << wire_from_qr(qr)
+    }
+    close_fd(fd)
+    can_retry := reused && !p.is_closed() && ((readonly && is_pg_stale_read_err(&qr.err)) || (!readonly && is_pg_prewrite_err(&qr.err)))
+    if !can_retry {
+        << wire_from_qr(qr)
+    }
+    $reused2 := false
+    fresh := p.acquire_ex($&reused2) >>> (err) { << wire_fail(err.msg()) }
+    qr2 := query_wire_timeout(fresh, q + "", []driver.NamedValue{}, want_rows, wait)
+    p.finish_wire_fd(fresh, &qr2, wait)
+    << wire_from_qr(qr2)
+}
+
+pub fn (p &WirePool) query_sql(q string) WireResult {
+    << p.run_wire_sql(q, 1)
+}
+
+pub fn (p &WirePool) exec_sql(q string) WireResult {
+    << p.run_wire_sql(q, 0)
+}
+
+pub fn (p &WirePool) close() {
+    $to_close := []int{}
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        for _ in 0:rem {
+            fd := <-p.idle_fds
+            _ := <-p.idle_since
+            to_close.push(fd)
+        }
+    }
+    p.meta <- m
+    for i in 0:to_close.len {
+        pg_terminate_and_close(to_close[i])
+    }
 }

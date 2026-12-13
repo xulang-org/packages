@@ -428,8 +428,11 @@ fn main() int {{
             work = Path(td)
             env = xu_env(work)
             llm_exe = work / "llm_engine"
+            llm_src = REPO / "examples/llm_engine/main.xu"
+            if not llm_src.is_file():
+                llm_src = PACKAGES.parent / "examples/llm_engine/main.xu"
             res = subprocess.run(
-                [str(XU), "build", str(REPO / "examples/llm_engine/main.xu"), "-o", str(llm_exe)],
+                [str(XU), "build", str(llm_src), "-o", str(llm_exe)],
                 cwd=REPO, env=env, capture_output=True, text=True,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)

@@ -1,0 +1,354 @@
+@main
+#crypto/tls
+#crypto/x509
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+mqtt #"github.com/xulang-org/packages/mqtt"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_fcntl_int(fn_ptr c_ptr, fd c_int, cmd c_int, arg c_int) c_int = dynamic
+
+fn read_exact_srv(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn quiet_tls_write(sconn $&tls.Conn, data &string) {
+    _ := sconn.write(data) >>> (_) { << }
+}
+
+fn quiet_tls_drain(sconn $&tls.Conn) {
+    _ := sconn.read(64) >>> (_) { << }
+}
+
+struct UnixFdPair {
+    cfd int
+    sfd int
+}
+
+fn make_unix_pair(tag string) UnixFdPair {
+    _ := tag
+    unsafe {
+        $rtld := ffi.null()
+        $nonblock := 2048
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            nonblock = 4
+        }
+        sp_name := "socketpair"
+        fc_name := "fcntl"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        fc_fn := ffi.dlsym(rtld, &fc_name)
+        if ffi.is_null(sp_fn) || ffi.is_null(fc_fn) { >> errors.new("dlsym socketpair/fcntl failed") }
+        buf := ffi.calloc(8)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        fl0 := int(c_fcntl_int(fc_fn, i32(fd0), i32(3), i32(0)))
+        fl1 := int(c_fcntl_int(fc_fn, i32(fd1), i32(3), i32(0)))
+        _ := c_fcntl_int(fc_fn, i32(fd0), i32(4), i32(fl0 | nonblock))
+        _ := c_fcntl_int(fc_fn, i32(fd1), i32(4), i32(fl1 | nonblock))
+        << UnixFdPair{cfd: fd0, sfd: fd1}
+    }
+}
+
+fn close_srv_fd(fd int) {
+    if fd >= 0 {
+        _ := net.conn_close(fd) >>> (_) { << }
+    }
+}
+
+fn expect_rmq_frame_err(c $&rabbitmq.Client) string {
+    _ := c.read_frame() >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_rmq_get_err(c $&rabbitmq.Client, q string) string {
+    _ := c.get(q, true) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_rmq_ex_err(c $&rabbitmq.Client, ex string) string {
+    _ := c.declare_exchange(ex, "direct", false) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_rmq_tls_get_err(c $&rabbitmq.TlsClient, q string) string {
+    _ := c.get_delivery(1, q, true) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn rmq_tls_mock_server(pc net.PipeConn, cert_pem string, key_pem string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cert_pem
+    scfg.key_pem = key_pem
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sconn.read(256) >>> (_) {
+        done <- 0
+        <<
+    }
+    close_args := rabbitmq.encode_i16(320) + rabbitmq.encode_shortstr("CONNECTION_FORCED") + rabbitmq.encode_i16(60) + rabbitmq.encode_i16(70)
+    pkt := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 50, close_args))
+    quiet_tls_write($&sconn, &pkt)
+    done <- 1
+}
+
+fn verify_rabbitmq_wire_bounds(cert_pem string, key_pem string, ca_pem string) int {
+    p1 := make_unix_pair("rmq1") >>>
+    _ := write_all_srv(p1.sfd, rabbitmq.encode_i8(1) + rabbitmq.encode_i16(1) + rabbitmq.encode_i32(-1) + rabbitmq.encode_i8(206))
+    $rc1 := rabbitmq.Client{fd: p1.cfd, host: "localhost", port: 5672, user: "g", password: "g", vhost: "/", channel_id: 1}
+    e1 := expect_rmq_frame_err($&rc1)
+    if !strings.contains(&e1, "invalid frame payload size") || !rc1.is_closed() {
+        >> errors.new("rabbitmq negative frame size check failed: " + e1)
+    }
+    close_srv_fd(p1.sfd)
+
+    p2 := make_unix_pair("rmq2") >>>
+    get_ok_args := rabbitmq.encode_i64(1) + rabbitmq.encode_i8(0) + rabbitmq.encode_shortstr("") + rabbitmq.encode_shortstr("q") + rabbitmq.encode_i32(0)
+    f_m := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_BASIC, 71, get_ok_args))
+    f_h := rabbitmq.build_frame(rabbitmq.FRAME_HEADER, 1, rabbitmq.encode_i16(rabbitmq.CLASS_BASIC) + rabbitmq.encode_i16(0) + rabbitmq.encode_i64(5) + rabbitmq.encode_i16(0))
+    f_b := rabbitmq.build_frame(rabbitmq.FRAME_BODY, 1, "12345678")
+    _ := write_all_srv(p2.sfd, f_m + f_h + f_b)
+    $rc2 := rabbitmq.Client{fd: p2.cfd, host: "localhost", port: 5672, user: "g", password: "g", vhost: "/", channel_id: 1}
+    e2 := expect_rmq_get_err($&rc2, "q")
+    if !strings.contains(&e2, "body frame size mismatch") || !rc2.is_closed() {
+        >> errors.new("rabbitmq overshoot body check failed: " + e2)
+    }
+    close_srv_fd(p2.sfd)
+
+    p3 := make_unix_pair("rmq3") >>>
+    ch_cls := rabbitmq.encode_i16(404) + rabbitmq.encode_shortstr("NOT_FOUND - no exchange") + rabbitmq.encode_i16(40) + rabbitmq.encode_i16(10)
+    _ := write_all_srv(p3.sfd, rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 40, ch_cls)))
+    $rc3 := rabbitmq.Client{fd: p3.cfd, host: "localhost", port: 5672, user: "g", password: "g", vhost: "/", channel_id: 1}
+    e3 := expect_rmq_ex_err($&rc3, "missing_ex")
+    if !strings.contains(&e3, "channel closed by server (404): NOT_FOUND") {
+        >> errors.new("rabbitmq Channel.Close decoding failed: " + e3)
+    }
+    close_srv_fd(p3.cfd)
+    close_srv_fd(p3.sfd)
+
+    tpipe := net.pipe()
+    tdone := chan int{cap: 1}
+    xu rmq_tls_mock_server(tpipe.c2, cert_pem + "", key_pem + "", tdone)
+    $ccfg := tls.new_config("localhost")
+    _ := x509.append_certificates($&ccfg.root_cas, &ca_pem) >>>
+    tcli_raw := tls.client_pipe(tpipe.c1, &ccfg) >>>
+    tr := transport.Conn{fd: -1, tls_conn: tcli_raw, secure: true, closed: false, eof: false, buf: ""}
+    $rtc := rabbitmq.tls_from_conn(tr, "localhost", 5671)
+    te := expect_rmq_tls_get_err($&rtc, "jobs")
+    if !strings.contains(&te, "connection closed by server (320): CONNECTION_FORCED") || !rtc.is_closed() {
+        >> errors.new("rabbitmq TLS Connection.Close check failed: " + te)
+    }
+    _ := <-tdone
+    << 0
+}
+
+fn expect_mqtt_pub_err(c $&mqtt.Client, topic string, payload string, qos int) string {
+    _ := c.publish(topic, payload, qos) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_mqtt_read_err(c $&mqtt.Client) string {
+    _ := c.read_rich_message() >>> (err) { << err.msg() }
+    << ""
+}
+
+fn verify_mqtt_wire_bounds() int {
+    p1 := make_unix_pair("mqtt1") >>>
+    $big_topic := ""
+    $blk := ""
+    for _ in 0:1024 { blk = blk + "t" }
+    for _ in 0:65 { big_topic = big_topic + blk }
+    $mc1 := mqtt.Client{fd: p1.cfd, addr: "unix", client_id: "c1", next_pid: 1}
+    e_topic := expect_mqtt_pub_err($&mc1, big_topic, "x", 0)
+    e_qos := expect_mqtt_pub_err($&mc1, "ok/topic", "x", 3)
+    if !strings.contains(&e_topic, "invalid PUBLISH topic length") || !strings.contains(&e_qos, "invalid QoS level") || mc1.is_closed() {
+        >> errors.new("mqtt outgoing validation check failed: " + e_topic + " / " + e_qos)
+    }
+    pub_pkt := mqtt.encode_publish_packet("sensor/t", "25C", 0, false, false, 0)
+    _ := write_all_srv(p1.sfd, string_from_byte(192) + string_from_byte(0) + pub_pkt)
+    rm := mc1.read_rich_message() >>>
+    pong := read_exact_srv(p1.sfd, 2)
+    if rm.topic != "sensor/t" || rm.payload != "25C" || pong.len != 2 || (pong[0] & 255) != 208 || (pong[1] & 255) != 0 {
+        >> errors.new("mqtt interleaved PINGREQ auto-PINGRESP failed")
+    }
+    _ := mc1.close()
+    close_srv_fd(p1.sfd)
+
+    p2 := make_unix_pair("mqtt2") >>>
+    $bad_qos3 := ""
+    bad_qos3.push_byte(54)
+    bad_qos3.push_byte(5)
+    bad_qos3 = bad_qos3 + mqtt.encode_str("a") + mqtt.encode_u16(1)
+    _ := write_all_srv(p2.sfd, bad_qos3)
+    $mc2 := mqtt.Client{fd: p2.cfd, addr: "unix", client_id: "c2", next_pid: 1}
+    e_in_q3 := expect_mqtt_read_err($&mc2)
+    if !strings.contains(&e_in_q3, "QoS 3") || !mc2.is_closed() {
+        >> errors.new("mqtt incoming QoS 3 check failed: " + e_in_q3)
+    }
+    close_srv_fd(p2.sfd)
+
+    p3 := make_unix_pair("mqtt3") >>>
+    _ := write_all_srv(p3.sfd, string_from_byte(48) + string_from_byte(128) + string_from_byte(0))
+    $mc3 := mqtt.Client{fd: p3.cfd, addr: "unix", client_id: "c3", next_pid: 1}
+    e_var := expect_mqtt_read_err($&mc3)
+    if !strings.contains(&e_var, "non-minimal remaining length") || !mc3.is_closed() {
+        >> errors.new("mqtt non-minimal varlen check failed: " + e_var)
+    }
+    close_srv_fd(p3.sfd)
+
+    p4 := make_unix_pair("mqtt4") >>>
+    _ := write_all_srv(p4.sfd, mqtt.encode_publish_packet("a", "b", 1, false, false, 0))
+    $mc4 := mqtt.Client{fd: p4.cfd, addr: "unix", client_id: "c4", next_pid: 1}
+    e_pid0 := expect_mqtt_read_err($&mc4)
+    if !strings.contains(&e_pid0, "zero PUBLISH packet id") || !mc4.is_closed() {
+        >> errors.new("mqtt zero pid check failed: " + e_pid0)
+    }
+    close_srv_fd(p4.sfd)
+    << 0
+}
+
+fn expect_ws_hs_err(w &websocket.WsClient, fd int, opts websocket.DialOptions) string {
+    wc := w.clone_client()
+    _ := wc.handshake_fd_with_options(fd, opts) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_ws_frame_err(w &websocket.WsClient, fd int) string {
+    wc := w.clone_client()
+    _ := wc.read_frame(fd) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_wss_frame_err(w &websocket.WsClient, tc $&transport.Conn) string {
+    wc := w.clone_client()
+    _ := wc.read_frame_secure(tc) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn wss_bad_ping_server(pc net.PipeConn, cert_pem string, key_pem string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cert_pem
+    scfg.key_pem = key_pem
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $bad_ping := ""
+    bad_ping.push_byte(137)
+    bad_ping.push_byte(126)
+    bad_ping.push_byte(0)
+    bad_ping.push_byte(200)
+    quiet_tls_write($&sconn, &bad_ping)
+    done <- 1
+}
+
+fn verify_websocket_wire_bounds(cert_pem string, key_pem string, ca_pem string) int {
+    ws := websocket.new_client("ws://localhost:8080/chat")
+
+    phs := make_unix_pair("ws_hs") >>>
+    $bad_opts := websocket.default_dial_options()
+    bad_opts.headers["Authorization"] = "Bearer tok\r\nX-Injected: pwn"
+    hs_err := expect_ws_hs_err(&ws, phs.cfd, bad_opts)
+    if !strings.contains(&hs_err, "invalid control characters") {
+        >> errors.new("ws CRLF header injection not rejected: " + hs_err)
+    }
+    close_srv_fd(phs.sfd)
+
+    pr1 := make_unix_pair("ws_rsv") >>>
+    _ := write_all_srv(pr1.sfd, string_from_byte(193) + string_from_byte(0))
+    e_rsv := expect_ws_frame_err(&ws, pr1.cfd)
+    if !strings.contains(&e_rsv, "RSV") { >> errors.new("ws RSV check failed: " + e_rsv) }
+    close_srv_fd(pr1.sfd)
+
+    pr2 := make_unix_pair("ws_fping") >>>
+    _ := write_all_srv(pr2.sfd, string_from_byte(9) + string_from_byte(0))
+    e_fp := expect_ws_frame_err(&ws, pr2.cfd)
+    if !strings.contains(&e_fp, "fragmented control frame") { >> errors.new("ws fragmented PING check failed: " + e_fp) }
+    close_srv_fd(pr2.sfd)
+
+    pr3 := make_unix_pair("ws_cls1") >>>
+    _ := write_all_srv(pr3.sfd, string_from_byte(136) + string_from_byte(1) + string_from_byte(0))
+    e_c1 := expect_ws_frame_err(&ws, pr3.cfd)
+    if !strings.contains(&e_c1, "1-byte close") { >> errors.new("ws 1-byte close check failed: " + e_c1) }
+    close_srv_fd(pr3.sfd)
+
+    pr4 := make_unix_pair("ws_nonmin") >>>
+    _ := write_all_srv(pr4.sfd, string_from_byte(129) + string_from_byte(126) + string_from_byte(0) + string_from_byte(100))
+    e_nm := expect_ws_frame_err(&ws, pr4.cfd)
+    if !strings.contains(&e_nm, "non-minimal") { >> errors.new("ws non-minimal length check failed: \" + e_nm") }
+    close_srv_fd(pr4.sfd)
+
+    pr5 := make_unix_pair("ws_64ovf") >>>
+    $ovf_hdr := string_from_byte(130) + string_from_byte(127)
+    ovf_hdr = ovf_hdr + string_from_byte(0) + string_from_byte(0) + string_from_byte(1) + string_from_byte(0)
+    ovf_hdr = ovf_hdr + string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(16)
+    _ := write_all_srv(pr5.sfd, ovf_hdr)
+    e_ovf := expect_ws_frame_err(&ws, pr5.cfd)
+    if !strings.contains(&e_ovf, "exceeds max size") { >> errors.new("ws 64-bit overflow check failed: " + e_ovf) }
+    close_srv_fd(pr5.sfd)
+
+    wss := websocket.new_client("wss://localhost:8443/chat")
+    tpipe := net.pipe()
+    tdone := chan int{cap: 1}
+    xu wss_bad_ping_server(tpipe.c2, cert_pem + "", key_pem + "", tdone)
+    $ccfg := tls.new_config("localhost")
+    _ := x509.append_certificates($&ccfg.root_cas, &ca_pem) >>>
+    tcli_raw := tls.client_pipe(tpipe.c1, &ccfg) >>>
+    $tr := transport.Conn{fd: -1, tls_conn: tcli_raw, secure: true, closed: false, eof: false, buf: ""}
+    e_wss := expect_wss_frame_err(&wss, $&tr)
+    if !strings.contains(&e_wss, "control frame payload exceeds 125 bytes") || !tr.closed {
+        >> errors.new("wss oversized PING check failed: " + e_wss)
+    }
+    _ := <-tdone
+    << 0
+}
+
+fn run() int {
+    cert_pem := os.read("v138_srv_cert.pem") >>>
+    key_pem := os.read("v138_srv_key.pem") >>>
+    ca_pem := os.read("v138_ca_cert.pem") >>>
+    _ := verify_rabbitmq_wire_bounds(cert_pem + "", key_pem + "", ca_pem + "") >>>
+    _ := verify_mqtt_wire_bounds() >>>
+    _ := verify_websocket_wire_bounds(cert_pem, key_pem, ca_pem) >>>
+    println("V138_PART_C_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

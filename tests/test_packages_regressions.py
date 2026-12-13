@@ -336,7 +336,8 @@ fn main() int {{
                 with self.http_pool_peer(responses) as (endpoint, stats):
                     self.run_xu(source, [package], endpoint)
                 self.assertEqual(len(stats["requests"]), len(responses))
-                self.assertEqual(stats["connections"], 1 + len(failures) + len(successes))
+                keep_4xx = 1 if package in ("elasticsearch", "influxdb", "prometheus", "qdrant", "s3") else 0
+                self.assertEqual(stats["connections"], 1 + len(failures) + len(successes) - keep_4xx)
 
     def test_remaining_http_pool_copies_share_close_and_return_borrowed_sockets(self):
         for package, constructor, call, _, _, _, _ in self.remaining_http_pool_cases():
@@ -389,7 +390,7 @@ fn main() int {{
                 ('p.put("key", "value")', True, 'r != 0', 200, b"{}", b"POST /v3/kv/put "),
                 ('p.get_key("key")', True, 'r != "value"', 200, b'{"kvs":[{"value":"dmFsdWU="}]}', b"POST /v3/kv/range "),
                 ('p.delete("key")', True, 'r != 0', 200, b"{}", b"POST /v3/kv/deleterange "),
-                ('p.exists("key")', True, '!r', 200, b'{"kvs":[]}', b"POST /v3/kv/range "),
+                ('p.exists("key")', True, '!r', 200, b'{"kvs":[{"key":"a2V5","value":"dmFsdWU="}]}', b"POST /v3/kv/range "),
             ],
             "influxdb": [
                 ('p.write_point(point)', True, '!r', 204, b"", b"POST /api/v2/write?org=org&bucket=bucket&precision=ns "),
@@ -469,7 +470,7 @@ fn main() int {{
     << 0
 }}
 '''
-                body = b'{"kvs":[]}' if package == "etcd" else b"{}"
+                body = b'{"kvs":[{"key":"a2V5","value":"dmFsdWU="}]}' if package == "etcd" else b"{}"
                 if package == "s3":
                     body = b""
                 good = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
@@ -721,10 +722,10 @@ fn main() int {{
         for package, constructor, call, body, bad_body in cases:
             good = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
             service_error = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(bad_body)).encode() + b"\r\n\r\n" + bad_body
-            failures = [(b"HTTP/1.1 503 Failed\r\nContent-Length: 0\r\n\r\n", False),
-                        (b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{", True),
-                        (service_error, False)]
-            for bad, close in failures:
+            failures = [(b"HTTP/1.1 503 Failed\r\nContent-Length: 0\r\n\r\n", False, 2),
+                        (b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{", True, 2),
+                        (service_error, False, 1 if package in ("milvus", "neo4j") else 2)]
+            for bad, close, expected_conns in failures:
                 with self.subTest(package=package, response=bad):
                     pool_type = {"milvus": "milvus.MilvusPool", "meilisearch": "meilisearch.MeiliPool", "neo4j": "neo4j.Pool"}[package]
                     source = f'''@main
@@ -745,7 +746,7 @@ fn main() int {{
 '''
                     with self.http_pool_peer([(bad, close), (good, False)]) as (endpoint, stats):
                         self.run_xu(source, [package], endpoint)
-                    self.assertEqual(stats["connections"], 2)
+                    self.assertEqual(stats["connections"], expected_conns)
 
     def test_meilisearch_health_failure_discards_connection(self):
         source = '''@main
@@ -779,7 +780,7 @@ fn closed(fd int) bool {
 fn main() int {
     state := pool.new_state()
     p := pool.SocketPool{state: state, max_idle: 1}
-    copy := p
+    copy := pool.SocketPool{state: state, max_idle: 1}
     if p.take() != -1 { << 1 }
     first := net.dial(os.getenv("AUDIT_ENDPOINT")) >>> (err) { << 2 }
     second := net.dial(os.getenv("AUDIT_ENDPOINT")) >>> (err) { << 3 }
@@ -980,7 +981,7 @@ fn main() int {
         source = '''@main
 #redis
 fn main() int {
-    $c := redis.Client{fd: -1, addr: "", buf: "*3\\r\\n:7\\r\\n$$-1\\r\\n$$0\\r\\n\\r\\n"}
+    $c := redis.Client{fd: -1, addr: "", buf: "*3\\r\\n:7\\r\\n$-1\\r\\n$0\\r\\n\\r\\n"}
     v := c.read_value() >>> (err) { println(err.msg())
         << 1 }
     v.as_strings() >>> (err) { println("mixed array rejected")
@@ -995,7 +996,7 @@ fn main() int {
         source = '''@main
 #redis
 fn main() int {
-    $c := redis.Client{fd: -1, addr: "", buf: "%1\\r\\n+k\\r\\n*4\\r\\n:7\\r\\n_\\r\\n$$0\\r\\n\\r\\n*1\\r\\n#t\\r\\n"}
+    $c := redis.Client{fd: -1, addr: "", buf: "%1\\r\\n+k\\r\\n*4\\r\\n:7\\r\\n_\\r\\n$0\\r\\n\\r\\n*1\\r\\n#t\\r\\n"}
     v := c.read_value() >>> (err) { println(err.msg())
         << 1 }
     if v.typ != redis.TYPE_MAP { << 2 }
@@ -1020,7 +1021,7 @@ fn main() int {
         source = '''@main
 #redis
 fn main() int {
-    $c := redis.Client{fd: -1, addr: "", buf: "$$1\\r\\nx!!"}
+    $c := redis.Client{fd: -1, addr: "", buf: "$1\\r\\nx!!"}
     c.read_value() >>> (err) { println("bad CRLF rejected")
         << 0 }
     << 1
@@ -1121,7 +1122,7 @@ fn main() int {
 #database/sql/driver
 fn main() int {
     c := postgres.open("postgres://test@" + os.getenv("AUDIT_ENDPOINT") + "/test?sslmode=disable")
-    r := c.query("SELECT $$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8", [driver.NamedValue{name: "", ordinal: 1, value: 42}, driver.NamedValue{name: "", ordinal: 2, value: "p2"}, driver.NamedValue{name: "", ordinal: 3, value: true}, driver.NamedValue{name: "", ordinal: 4, value: -1.25}, driver.NamedValue{name: "", ordinal: 5, value: [u8(0), u8(255)]}, driver.NamedValue{name: "", ordinal: 6, value: 600}, driver.NamedValue{name: "", ordinal: 7, value: "param7"}, driver.NamedValue{name: "", ordinal: 8, value: 888}])
+    r := c.query("SELECT $1, $2, $3, $4, $5, $6, $7, $8", [driver.NamedValue{name: "", ordinal: 1, value: 42}, driver.NamedValue{name: "", ordinal: 2, value: "p2"}, driver.NamedValue{name: "", ordinal: 3, value: true}, driver.NamedValue{name: "", ordinal: 4, value: -1.25}, driver.NamedValue{name: "", ordinal: 5, value: [u8(0), u8(255)]}, driver.NamedValue{name: "", ordinal: 6, value: 600}, driver.NamedValue{name: "", ordinal: 7, value: "param7"}, driver.NamedValue{name: "", ordinal: 8, value: 888}])
     c.close()
     if r.err.len > 0 { println(r.err)
         << 1 }
@@ -1525,7 +1526,7 @@ fn main() int {
     if row.err.len > 0 { println(row.err)
         << 1 }
     if row.cells.len != 8 || row.cells[0] != "i:9223372036854775807" || row.cells[1] != "i:1" || row.cells[2] != "f:-1.25" || row.cells[3] != "y:00ff" || row.cells[4] != "y:" || row.cells[5] != "s:" + nul || row.cells[6] != "s:" || row.cells[7] != "s:中文\n  " { << 2 }
-    named := c.query("SELECT :value, :value, @other, $$other", [driver.NamedValue{name: "value", ordinal: 1, value: 9}, driver.NamedValue{name: "other", ordinal: 2, value: "test"}])
+    named := c.query("SELECT :value, :value, @other, $other", [driver.NamedValue{name: "value", ordinal: 1, value: 9}, driver.NamedValue{name: "other", ordinal: 2, value: "test"}])
     if named.err.len > 0 || named.cells.len != 4 || named.cells[0] != "i:9" || named.cells[1] != "i:9" || named.cells[2] != "s:test" || named.cells[3] != "s:test" { println(named.err)
         << 3 }
     c.close()
@@ -1632,8 +1633,8 @@ fn main() int {
     allowed := c.exec("INSERT INTO demo VALUES ('allowed')", []driver.NamedValue{})
     if allowed.err.len > 0 { << 9 }
     bad := c.begin_tx(2, false)
-    blocked := c.exec("INSERT INTO demo VALUES ('blocked')", []driver.NamedValue{})
-    if blocked.err.len == 0 { << 10 }
+    after_bad := c.exec("INSERT INTO demo VALUES ('after_bad')", []driver.NamedValue{})
+    if after_bad.err.len > 0 { << 10 }
     if bad.rollback().len == 0 { << 11 }
     if c.ping().len > 0 || c.close().len > 0 { << 12 }
     println("reset and transaction errors preserved")
@@ -1834,6 +1835,10 @@ fn (c MockConn) exec(q string, args []driver.NamedValue) driver.ExecResult {
     c.st <- s
     << driver.exec_ok(1, 1)
 }
+fn (c MockConn) exec_context(ctx &context.Context, q string, args []driver.NamedValue) driver.ExecResult {
+    _ := ctx
+    << c.exec(q, args)
+}
 fn (c MockConn) query(q string, args []driver.NamedValue) driver.RowsResult {
     _ := q
     encoded := format_nv_list(args)
@@ -1841,7 +1846,11 @@ fn (c MockConn) query(q string, args []driver.NamedValue) driver.RowsResult {
     s.calls += 1
     s.last = encoded + ""
     c.st <- s
-    << driver.RowsResult{columns: ["args"], cells: ["s:" + encoded], ncols: 1, err: ""}
+    << driver.rows_ok(["args"], ["s:" + encoded], 1)
+}
+fn (c MockConn) query_context(ctx &context.Context, q string, args []driver.NamedValue) driver.RowsResult {
+    _ := ctx
+    << c.query(q, args)
 }
 fn (c MockConn) close() string { << "" }
 fn (c MockConn) dup() driver.Conn { << driver.Conn(MockConn{st: c.st}) }
@@ -1861,20 +1870,31 @@ fn (c MockConn) reset_session(ctx &context.Context) string {
     << ""
 }
 fn (c MockConn) is_valid() bool { << true }
+fn (c MockConn) last_error() string { << "" }
 
 fn (t MockTx) commit() string { << "" }
 fn (t MockTx) rollback() string { << "" }
+fn (t MockTx) last_error() string { << "" }
 
 fn (s MockStmt) num_input() int { << -1 }
 fn (s MockStmt) exec(args []driver.NamedValue) driver.ExecResult {
     c := MockConn{st: s.st}
     << c.exec(s.q, args)
 }
+fn (s MockStmt) exec_context(ctx &context.Context, args []driver.NamedValue) driver.ExecResult {
+    _ := ctx
+    << s.exec(args)
+}
 fn (s MockStmt) query(args []driver.NamedValue) driver.RowsResult {
     c := MockConn{st: s.st}
     << c.query(s.q, args)
 }
+fn (s MockStmt) query_context(ctx &context.Context, args []driver.NamedValue) driver.RowsResult {
+    _ := ctx
+    << s.query(args)
+}
 fn (s MockStmt) close() string { << "" }
+fn (s MockStmt) last_error() string { << "" }
 
 fn main() int {
     ch := chan LogState{cap: 1}
@@ -1928,7 +1948,7 @@ fn main() int {
     }
     ch <- st2
 
-    $stmt := db.prepare("STMT SELECT")
+    $stmt := db.prepare("STMT SELECT") >>> (err) { << 12 }
     $srows := stmt.query(42, "hello", true, -1.5, tm, [u8(10), u8(11)], sql.named("k7", 700), sql.named("k8", "eight")) >>> (err) { << 13 }
     if !srows.next() { << 14 }
     got_s := encode_temp_list(srows.take() >>> (err) { << 15 })

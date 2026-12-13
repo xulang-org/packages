@@ -1,0 +1,247 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+fn f32_no_sub(v f64) f32 {
+    if !is_finite_f64(v) { << f32(0.0) }
+    if v > -1e-30 && v < 1e-30 { << f32(0.0) }
+    << f32(v)
+}
+
+pub fn trim_reference_speech(pcm &[]f32, sr int, max_sec f64) []f32 {
+    if pcm.len <= 0 || pcm.len > MAX_AUDIO_SAMPLES || sr <= 0 || !is_finite_f64(max_sec) {
+        << []f32{}
+    }
+    $max_samples := 0
+    if max_sec > 0.0 { max_samples = int(max_sec * f64(sr)) }
+    if max_samples <= 0 || max_samples > pcm.len { max_samples = pcm.len }
+    $hop := sr / 50
+    if hop < 1 { hop = 1 }
+    n_fr := (pcm.len + hop - 1) / hop
+    if n_fr <= 0 { << []f32{} }
+    $frm_rms := []f64{}
+    frm_rms.resize_zero(n_fr)
+    $peak_rms := 0.0
+    for fi in 0:n_fr {
+        st := fi * hop
+        $en := st + hop
+        if en > pcm.len { en = pcm.len }
+        span := en - st
+        if span <= 0 { -> }
+        $sum_sq := 0.0
+        for i in st:en {
+            v := f64(pcm[i])
+            if is_finite_f64(v) { sum_sq += v * v }
+        }
+        r := math.sqrt(sum_sq / f64(span))
+        frm_rms[fi] = r
+        if r > peak_rms { peak_rms = r }
+    }
+    if peak_rms < 0.005 {
+        $cp := []f32{}
+        cp.reserve(max_samples)
+        for i in 0:max_samples { cp.push(pcm[i]) }
+        << cp
+    }
+    $thr := peak_rms * 0.14
+    if thr < 0.012 { thr = 0.012 }
+    $f0 := -1
+    $f1 := -1
+    for fi in 0:n_fr {
+        if frm_rms[fi] >= thr {
+            if f0 < 0 { f0 = fi }
+            f1 = fi
+        }
+    }
+    if f0 < 0 {
+        f0 = 0
+        f1 = n_fr - 1
+    }
+    pad_pre := int(0.25 * f64(sr))
+    pad_post := int(0.20 * f64(sr))
+    $s0 := f0 * hop - pad_pre
+    if s0 < 0 { s0 = 0 }
+    $s1 := (f1 + 1) * hop + pad_post
+    if s1 > pcm.len { s1 = pcm.len }
+    if s1 - s0 > max_samples {
+        $win_fr := max_samples / hop
+        if win_fr < 1 { win_fr = 1 }
+        if win_fr >= n_fr {
+            s0 = 0
+            s1 = max_samples
+        } else {
+            $pref := []f64{}
+            pref.resize_zero(n_fr + 1)
+            for fi in 0:n_fr { pref[fi + 1] = pref[fi] + frm_rms[fi] * frm_rms[fi] }
+            $best_fr := 0
+            $best_e := -1.0
+            for fi in 0:(n_fr - win_fr + 1) {
+                e := pref[fi + win_fr] - pref[fi]
+                if e > best_e {
+                    best_e = e
+                    best_fr = fi
+                }
+            }
+            s0 = best_fr * hop
+            s1 = s0 + max_samples
+            if s1 > pcm.len {
+                s1 = pcm.len
+                s0 = s1 - max_samples
+                if s0 < 0 { s0 = 0 }
+            }
+        }
+    }
+    if s1 - s0 < sr {
+        s0 = 0
+        s1 = pcm.len
+        if s1 > max_samples { s1 = max_samples }
+    }
+    $out := []f32{}
+    out.reserve(s1 - s0)
+    for i in s0:s1 { out.push(pcm[i]) }
+    << out
+}
+
+pub fn whisper_log_mel_metal(dev &metal.Device, pcm_in &[]f32, sr int, mel_filters &[]f32, n_mels int) metal.F32Matrix {
+    if pcm_in.len <= 0 || pcm_in.len > MAX_AUDIO_SAMPLES || sr <= 0 || n_mels <= 0 || n_mels > 256 {
+        >> errors.new("voice_tts.whisper: invalid log-mel audio or n_mels")
+    }
+    n_bins := 201
+    if mel_filters.len != n_mels * n_bins {
+        >> errors.new("voice_tts.whisper: mel_filters size mismatch")
+    }
+    pcm_16k := resample_linear_f32(pcm_in, sr, 16000)
+    total_len := 480000
+    n_frames := 3000
+    n_fft := 400
+    hop := 160
+    $copy_n := pcm_16k.len
+    if copy_n > total_len { copy_n = total_len }
+    $audio := []f32{}
+    audio.resize_zero(total_len)
+    for i in 0:copy_n { audio[i] = pcm_16k[i] }
+
+    $active_frames := (copy_n + 200) / hop + 1
+    if copy_n > total_len - n_fft { active_frames = n_frames }
+    if active_frames < 1 { active_frames = 1 }
+    if active_frames > n_frames { active_frames = n_frames }
+
+    two_pi := 6.28318530717958647692
+    $hann := []f64{}
+    hann.resize_zero(n_fft)
+    for k in 0:n_fft { hann[k] = 0.5 * (1.0 - math.cos(two_pi * f64(k) / f64(n_fft))) }
+
+    $frm := []f32{}
+    frm.resize_zero(active_frames * n_fft)
+    for t in 0:active_frames {
+        base_s := t * hop - 200
+        row_off := t * n_fft
+        for k in 0:n_fft {
+            $idx := base_s + k
+            if idx < 0 { idx = 0 - idx }
+            if idx >= total_len { idx = 2 * total_len - 2 - idx }
+            frm[row_off + k] = f32_no_sub(f64(audio[idx]) * hann[k])
+        }
+    }
+
+    $cos_tbl := []f32{}
+    $sin_tbl := []f32{}
+    cos_tbl.resize_zero(n_fft * n_bins)
+    sin_tbl.resize_zero(n_fft * n_bins)
+    for n in 0:n_fft {
+        row_off := n * n_bins
+        for k in 0:n_bins {
+            ang := two_pi * f64(k * n) / f64(n_fft)
+            cos_tbl[row_off + k] = f32_no_sub(math.cos(ang))
+            sin_tbl[row_off + k] = f32_no_sub(0.0 - math.sin(ang))
+        }
+    }
+
+    dft_shapes := [active_frames, n_fft, n_fft, n_bins, n_fft, n_bins, active_frames, n_bins, active_frames, n_bins]
+    $dft_m := alloc_f32_list(dev, &dft_shapes) >>>
+    _ := write_mat_f32($&dft_m[0], &frm) >>> (e) { close_temps($&dft_m)
+        >> e }
+    _ := write_mat_f32($&dft_m[1], &cos_tbl) >>> (e) { close_temps($&dft_m)
+        >> e }
+    _ := write_mat_f32($&dft_m[2], &sin_tbl) >>> (e) { close_temps($&dft_m)
+        >> e }
+
+    $bat := dev.begin_batch() >>> (e) { close_temps($&dft_m)
+        >> e }
+    _ := bat.gemm_f32($&dft_m[3], &dft_m[0], &dft_m[1]) >>> (e) { qclose_batch($&bat)
+        close_temps($&dft_m)
+        >> e }
+    _ := bat.gemm_f32($&dft_m[4], &dft_m[0], &dft_m[2]) >>> (e) { qclose_batch($&bat)
+        close_temps($&dft_m)
+        >> e }
+    $f := bat.commit() >>> (e) { qclose_batch($&bat)
+        close_temps($&dft_m)
+        >> e }
+    _ := f.wait() >>> (e) { qclose_fence($&f)
+        qclose_batch($&bat)
+        close_temps($&dft_m)
+        >> e }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+
+    re_v := mat_to_f32(&dft_m[3]) >>> (e) { close_temps($&dft_m)
+        >> e }
+    im_v := mat_to_f32(&dft_m[4]) >>> (e) { close_temps($&dft_m)
+        >> e }
+    close_temps($&dft_m)
+
+    $mag := []f32{}
+    mag.resize_zero(active_frames * n_bins)
+    for i in 0:mag.len {
+        rv := f64(re_v[i])
+        iv := f64(im_v[i])
+        mag[i] = f32_no_sub(rv * rv + iv * iv)
+    }
+
+    $mf_clean := []f32{}
+    mf_clean.reserve(mel_filters.len)
+    for i in 0:mel_filters.len { mf_clean.push(f32_no_sub(f64(mel_filters[i]))) }
+    mel_shapes := [active_frames, n_bins, n_mels, n_bins, active_frames, n_mels]
+    $mel_m := alloc_f32_list(dev, &mel_shapes) >>>
+    _ := write_mat_f32($&mel_m[0], &mag) >>> (e) { close_temps($&mel_m)
+        >> e }
+    _ := write_mat_f32($&mel_m[1], &mf_clean) >>> (e) { close_temps($&mel_m)
+        >> e }
+    $f2 := metal.gemm_f32_nt($&mel_m[2], &mel_m[0], &mel_m[1]) >>> (e) { close_temps($&mel_m)
+        >> e }
+    _ := f2.wait() >>> (e) { qclose_fence($&f2)
+        close_temps($&mel_m)
+        >> e }
+    qclose_fence($&f2)
+    mel_act := mat_to_f32(&mel_m[2]) >>> (e) { close_temps($&mel_m)
+        >> e }
+    close_temps($&mel_m)
+
+    $out := []f32{}
+    out.resize_zero(n_mels * n_frames)
+    $max_log := -1e30
+    inv_ln10 := 1.0 / math.log(10.0)
+    for m in 0:n_mels {
+        row_off := m * n_frames
+        for t in 0:active_frames {
+            $v := f64(mel_act[t * n_mels + m])
+            if v < 1e-10 { v = 1e-10 }
+            lv := math.log(v) * inv_ln10
+            out[row_off + t] = f32(lv)
+            if lv > max_log { max_log = lv }
+        }
+        for t in active_frames:n_frames { out[row_off + t] = f32(-10.0) }
+    }
+    floor_v := max_log - 8.0
+    for i in 0:out.len {
+        $v := f64(out[i])
+        if v < floor_v { v = floor_v }
+        out[i] = f32((v + 4.0) / 4.0)
+    }
+    $dst := dev.matrix_f32(n_mels, n_frames) >>>
+    _ := dst.write_f32(&out) >>> (e) { qclose_f32($&dst)
+        >> e }
+    << dst
+}

@@ -1,0 +1,476 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+#time
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+redis #"github.com/xulang-org/packages/redis"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+struct OsFdPair {
+    r os.File
+    wfd int
+}
+
+fn make_os_fd_pair() OsFdPair {
+    $pp := os.pipe() >>>
+    w := $&pp.w
+    wfd := w.release_descriptor() >>>
+    r := $&pp.r
+    rf := r.take() >>>
+    << OsFdPair{r: rf, wfd: wfd}
+}
+
+fn drain_pipe_to_eof(r $&os.File) string {
+    $acc := ""
+    for {
+        chunk := r.read(256) >>> (_) { << acc }
+        if chunk.len == 0 {
+            << acc
+        }
+        acc = acc + chunk
+    }
+    << acc
+}
+
+// 1. transport.ConnPool: 6 concurrent mTLS workers oversubscribing max_idle=2 + concurrent evict_expired + in-flight close()
+fn http_tls_pipe_srv(pc net.PipeConn, req_count int, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    for _ in 0:req_count {
+        $req := ""
+        while !strings.contains(&req, "\r\n\r\n") {
+            ch := sconn.read(512) >>> (_) {
+                done <- 0
+                <<
+            }
+            if ch.len == 0 {
+                done <- 0
+                <<
+            }
+            req = req + ch
+        }
+        resp := "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nv128"
+        _ := sconn.write(&resp) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn connpool_oversub_worker(p transport.ConnPool, c transport.Conn, done chan int) {
+    $mc := c
+    req := "GET /work HTTP/1.1\r\nHost: localhost:8443\r\nConnection: keep-alive\r\n\r\n"
+    _ := mc.write_all(req) >>> (_) {
+        p.release(mc, false)
+        done <- 0
+        <<
+    }
+    resp := transport.read_response_limit($&mc, "GET", 4096) >>> (_) {
+        p.release(mc, false)
+        done <- 0
+        <<
+    }
+    if resp.body != "v128" {
+        p.release(mc, false)
+        done <- 0
+        <<
+    }
+    p.release(mc, true)
+    done <- 1
+}
+
+fn connpool_evict_worker(p transport.ConnPool, rounds int, done chan int) {
+    for _ in 0:rounds {
+        _ := p.evict_expired()
+        time.sleep(200000)
+    }
+    done <- 1
+}
+
+fn expect_connpool_acquire_closed(p &transport.ConnPool) bool {
+    _ := p.acquire() >>> (_) { << true }
+    << false
+}
+
+fn expect_connpool_seed_closed(p &transport.ConnPool, c transport.Conn) bool {
+    _ := p.seed_conn(c) >>> (_) { << true }
+    << false
+}
+
+fn verify_connpool_concurrent_stress(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    ep := transport.parse_endpoint("https://localhost:8443", 443) >>>
+    $pool := transport.new_conn_pool_pem(ep, "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false, 2, transport.DEFAULT_TIMEOUT_NS) >>>
+
+    // 6 concurrent mTLS HTTP workers execute 1 HTTP roundtrip each and concurrently return to max_idle=2 pool
+    srv_done := chan int{cap: 8}
+    wk_done := chan int{cap: 6}
+    ev_done := chan int{cap: 1}
+    xu connpool_evict_worker(pool.dup(), 6, ev_done)
+
+    for _ in 0:6 {
+        pp := net.pipe()
+        xu http_tls_pipe_srv(pp.c2, 1, sc_txt + "", sk_txt + "", ca_txt + "", srv_done)
+        cc := tls.client_pipe(pp.c1, &ccfg) >>>
+        tc := transport.Conn{fd: -1, tls_conn: cc, secure: true, closed: false, eof: false, buf: ""}
+        xu connpool_oversub_worker(pool.dup(), tc, wk_done)
+    }
+    for _ in 0:6 {
+        if (<-wk_done) != 1 || (<-srv_done) != 1 {
+            >> errors.new("ConnPool concurrent worker HTTP roundtrip failed")
+        }
+    }
+    _ := <-ev_done
+    if pool.idle_count() != 2 {
+        >> errors.new("ConnPool expected idle_count=2 after 6 concurrent returns, got " + str(pool.idle_count()))
+    }
+
+    // Also test real OS fd overflow + in-flight close() on plaintext ConnPool so kernel pipe EOF proves zero fd leak!
+    ep_plain := transport.parse_endpoint("http://localhost:8080", 80) >>>
+    $ppool := transport.new_conn_pool(ep_plain, tls.new_config(""), 2, transport.DEFAULT_TIMEOUT_NS)
+    $p0 := make_os_fd_pair() >>>
+    $p1 := make_os_fd_pair() >>>
+    $p2 := make_os_fd_pair() >>>
+    _ := ppool.seed_conn(transport.Conn{fd: p0.wfd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}) >>>
+    _ := ppool.seed_conn(transport.Conn{fd: p1.wfd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}) >>>
+    // Overflow 3rd connection into max_idle=2 -> must close p2.wfd immediately outside meta lock!
+    ppool.release(transport.Conn{fd: p2.wfd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}, true)
+    if ppool.idle_count() != 2 || drain_pipe_to_eof($&p2.r).len != 0 {
+        >> errors.new("ConnPool overflow OS fd was not closed outside meta lock")
+    }
+
+    // Checkout 1 connection in-flight, close pool (drains 1 idle fd), verify post-close fast-reject, then return in-flight!
+    inflight := chan transport.Conn{cap: 1}
+    c_in := ppool.acquire() >>>
+    inflight <- c_in
+    if ppool.idle_count() != 1 {
+        >> errors.new("ConnPool expected 1 idle while 1 checked out")
+    }
+    _ := ppool.close()
+    if !ppool.is_closed() || ppool.idle_count() != 0 || !expect_connpool_acquire_closed(&ppool) {
+        >> errors.new("ConnPool post-close guard failed")
+    }
+
+    // Post-close seed_conn must fast-reject and close OS fd
+    $p_extra := make_os_fd_pair() >>>
+    tc_extra := transport.Conn{fd: p_extra.wfd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}
+    if !expect_connpool_seed_closed(&ppool, tc_extra) {
+        >> errors.new("ConnPool post-close seed_conn did not reject")
+    }
+    if drain_pipe_to_eof($&p_extra.r).len != 0 {
+        >> errors.new("ConnPool post-close seed_conn leaked OS fd")
+    }
+
+    // Return in-flight connection after close(): must close OS fd immediately; both p0 and p1 observe kernel EOF!
+    ppool.release(<-inflight, true)
+    if ppool.idle_count() != 0 || drain_pipe_to_eof($&p0.r).len != 0 || drain_pipe_to_eof($&p1.r).len != 0 {
+        >> errors.new("ConnPool in-flight OS fd leaked after post-close release")
+    }
+    _ := pool.close()
+    << 0
+}
+
+// 2. websocket.WsPool + postgres.WirePool + mysql.WirePool: 6-goroutine oversubscribed return & in-flight close() teardown verification
+fn ws_put_worker(p websocket.WsPool, fd int, done chan int) {
+    p.put_conn(fd)
+    done <- 1
+}
+
+fn pg_put_worker(p postgres.WirePool, fd int, done chan int) {
+    p.put_conn(fd)
+    done <- 1
+}
+
+fn my_put_worker(p mysql.WirePool, fd int, done chan int) {
+    p.put_conn(fd)
+    done <- 1
+}
+
+fn expect_ws_seed_closed(p &websocket.WsPool, fd int) bool {
+    _ := p.seed_raw_fd(fd) >>> (_) { << true }
+    << false
+}
+
+fn verify_ws_pg_mysql_concurrent_inflight_close() int {
+    // A) websocket.WsPool: 4 concurrent workers return fds to max_idle=2 -> 2 overflow receive CLOSE frame + EOF;
+    //    then checkout 1 in-flight, close() drains 1 idle with CLOSE frame, return in-flight sends CLOSE frame + EOF!
+    $wsp := websocket.open_pool("ws://ws.local:8080/live", 2)
+    $wp0 := make_os_fd_pair() >>>
+    $wp1 := make_os_fd_pair() >>>
+    $wp2 := make_os_fd_pair() >>>
+    $wp3 := make_os_fd_pair() >>>
+    wdone := chan int{cap: 4}
+    xu ws_put_worker(wsp.dup(), wp0.wfd, wdone)
+    xu ws_put_worker(wsp.dup(), wp1.wfd, wdone)
+    xu ws_put_worker(wsp.dup(), wp2.wfd, wdone)
+    xu ws_put_worker(wsp.dup(), wp3.wfd, wdone)
+    for _ in 0:4 { _ := <-wdone }
+    if wsp.idle_count() != 2 {
+        >> errors.new("WsPool expected 2 idle after 4 concurrent returns")
+    }
+    ws_in := wsp.get_conn()
+    if ws_in < 0 || wsp.idle_count() != 1 {
+        >> errors.new("WsPool in-flight checkout failed")
+    }
+    wsp.close()
+    if !wsp.is_closed() || wsp.idle_count() != 0 || wsp.get_conn() != -1 {
+        >> errors.new("WsPool close guard failed")
+    }
+    wsp.put_conn(ws_in)
+    if wsp.idle_count() != 0 {
+        >> errors.new("WsPool in-flight post-close put_conn leaked into idle")
+    }
+    // Every single one of the 4 pipes must have received a WebSocket CLOSE frame (opcode 8 -> first byte 0x88 = 136) and kernel EOF!
+    b0 := drain_pipe_to_eof($&wp0.r)
+    b1 := drain_pipe_to_eof($&wp1.r)
+    b2 := drain_pipe_to_eof($&wp2.r)
+    b3 := drain_pipe_to_eof($&wp3.r)
+    if b0.len == 0 || (b0[0] & 15) != 8 || b1.len == 0 || (b1[0] & 15) != 8 ||
+       b2.len == 0 || (b2[0] & 15) != 8 || b3.len == 0 || (b3[0] & 15) != 8 {
+        >> errors.new("WsPool did not send CLOSE frame and close all 4 fds")
+    }
+    $wp_seed := make_os_fd_pair() >>>
+    if !expect_ws_seed_closed(&wsp, wp_seed.wfd) || drain_pipe_to_eof($&wp_seed.r).len != 0 {
+        >> errors.new("WsPool post-close seed_raw_fd failed to fast-reject cleanly")
+    }
+
+    // B) postgres.WirePool: 4 concurrent workers return fds to max_idle=2 + in-flight checkout across close()
+    //    Every closed fd must emit PostgreSQL Terminate ('X' = 88) outside meta lock and hit kernel EOF!
+    $pgp := postgres.new_wire_pool("host=localhost port=5432 dbname=app", 2)
+    $pp0 := make_os_fd_pair() >>>
+    $pp1 := make_os_fd_pair() >>>
+    $pp2 := make_os_fd_pair() >>>
+    $pp3 := make_os_fd_pair() >>>
+    pdone := chan int{cap: 4}
+    xu pg_put_worker(pgp.dup(), pp0.wfd, pdone)
+    xu pg_put_worker(pgp.dup(), pp1.wfd, pdone)
+    xu pg_put_worker(pgp.dup(), pp2.wfd, pdone)
+    xu pg_put_worker(pgp.dup(), pp3.wfd, pdone)
+    for _ in 0:4 { _ := <-pdone }
+    if pgp.idle_count() != 2 {
+        >> errors.new("postgres.WirePool expected 2 idle after 4 concurrent returns")
+    }
+    pg_in := pgp.get_conn()
+    if pg_in < 0 || pgp.idle_count() != 1 { >> errors.new("postgres.WirePool in-flight checkout failed") }
+    pgp.close()
+    if !pgp.is_closed() || pgp.idle_count() != 0 || pgp.get_conn() != -1 { >> errors.new("postgres.WirePool close guard failed") }
+    pgp.put_conn(pg_in)
+    if pgp.idle_count() != 0 { >> errors.new("postgres.WirePool in-flight post-close put_conn leaked") }
+    pg0 := drain_pipe_to_eof($&pp0.r)
+    pg1 := drain_pipe_to_eof($&pp1.r)
+    pg2 := drain_pipe_to_eof($&pp2.r)
+    pg3 := drain_pipe_to_eof($&pp3.r)
+    if pg0.len != 5 || (pg0[0] & 255) != 88 || pg1.len != 5 || (pg1[0] & 255) != 88 ||
+       pg2.len != 5 || (pg2[0] & 255) != 88 || pg3.len != 5 || (pg3[0] & 255) != 88 {
+        >> errors.new("postgres.WirePool did not send Terminate 'X' and close all 4 fds")
+    }
+
+    // C) mysql.WirePool: 4 concurrent workers return fds to max_idle=2 + in-flight checkout across close()
+    //    Every closed fd must emit MySQL COM_QUIT (5-byte packet ending in 0x01) outside meta lock and hit kernel EOF!
+    $myp := mysql.new_wire_pool("localhost:3306/app", 2)
+    $mp0 := make_os_fd_pair() >>>
+    $mp1 := make_os_fd_pair() >>>
+    $mp2 := make_os_fd_pair() >>>
+    $mp3 := make_os_fd_pair() >>>
+    mdone := chan int{cap: 4}
+    xu my_put_worker(myp.dup(), mp0.wfd, mdone)
+    xu my_put_worker(myp.dup(), mp1.wfd, mdone)
+    xu my_put_worker(myp.dup(), mp2.wfd, mdone)
+    xu my_put_worker(myp.dup(), mp3.wfd, mdone)
+    for _ in 0:4 { _ := <-mdone }
+    if myp.idle_count() != 2 {
+        >> errors.new("mysql.WirePool expected 2 idle after 4 concurrent returns")
+    }
+    my_in := myp.get_conn()
+    if my_in < 0 || myp.idle_count() != 1 { >> errors.new("mysql.WirePool in-flight checkout failed") }
+    myp.close()
+    if !myp.is_closed() || myp.idle_count() != 0 || myp.get_conn() != -1 { >> errors.new("mysql.WirePool close guard failed") }
+    myp.put_conn(my_in)
+    if myp.idle_count() != 0 { >> errors.new("mysql.WirePool in-flight post-close put_conn leaked") }
+    my0 := drain_pipe_to_eof($&mp0.r)
+    my1 := drain_pipe_to_eof($&mp1.r)
+    my2 := drain_pipe_to_eof($&mp2.r)
+    my3 := drain_pipe_to_eof($&mp3.r)
+    if my0.len != 5 || (my0[4] & 255) != 1 || my1.len != 5 || (my1[4] & 255) != 1 ||
+       my2.len != 5 || (my2[4] & 255) != 1 || my3.len != 5 || (my3[4] & 255) != 1 {
+        >> errors.new("mysql.WirePool did not send COM_QUIT and close all 4 fds")
+    }
+    << 0
+}
+
+// 3. redis.Pool (OS fd) & redis.TlsPool (mTLS pipe) 6-worker concurrent oversubscribed return + in-flight close()
+fn redis_put_worker(p redis.Pool, fd int, done chan int) {
+    p.put(redis.Client{fd: fd, buf: "", addr: "localhost:6379"})
+    done <- 1
+}
+
+fn redis_tls_srv_once(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    buf := sconn.read(512) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !strings.contains(&buf, "PING") {
+        done <- 0
+        <<
+    }
+    pong := "+PONG\r\n"
+    _ := sconn.write(&pong) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn redis_tls_worker(p redis.TlsPool, c redis.TlsClient, done chan int) {
+    $mc := c
+    v := mc.do(["PING"]) >>> (_) {
+        done <- 0
+        <<
+    }
+    s := v.as_string() >>> (_) {
+        done <- 0
+        <<
+    }
+    if s != "PONG" {
+        done <- 0
+        <<
+    }
+    p.put(mc)
+    done <- 1
+}
+
+fn expect_redis_get_closed(p &redis.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn expect_redis_seed_closed(p &redis.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+
+fn expect_redis_tls_get_closed(p &redis.TlsPool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_redis_concurrent_workers_and_inflight_close(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    // Plaintext redis.Pool: 4 concurrent returns to max_idle=2 + in-flight checkout across close() + kernel EOF check
+    $rpool := redis.new_pool("localhost:6379", 2)
+    $rp0 := make_os_fd_pair() >>>
+    $rp1 := make_os_fd_pair() >>>
+    $rp2 := make_os_fd_pair() >>>
+    $rp3 := make_os_fd_pair() >>>
+    rdone := chan int{cap: 4}
+    xu redis_put_worker(rpool.dup(), rp0.wfd, rdone)
+    xu redis_put_worker(rpool.dup(), rp1.wfd, rdone)
+    xu redis_put_worker(rpool.dup(), rp2.wfd, rdone)
+    xu redis_put_worker(rpool.dup(), rp3.wfd, rdone)
+    for _ in 0:4 { _ := <-rdone }
+    if rpool.idle_count() != 2 { >> errors.new("redis.Pool expected 2 idle") }
+
+    inflight := chan redis.Client{cap: 1}
+    inflight <- (rpool.get() >>>)
+    rpool.close()
+    if !rpool.is_closed() || rpool.idle_count() != 0 || !expect_redis_get_closed(&rpool) {
+        >> errors.new("redis.Pool close guard failed")
+    }
+    rpool.put(<-inflight)
+    if rpool.idle_count() != 0 { >> errors.new("redis.Pool in-flight return leaked") }
+    if drain_pipe_to_eof($&rp0.r).len != 0 || drain_pipe_to_eof($&rp1.r).len != 0 ||
+       drain_pipe_to_eof($&rp2.r).len != 0 || drain_pipe_to_eof($&rp3.r).len != 0 {
+        >> errors.new("redis.Pool did not close all 4 OS fds")
+    }
+    $rp_seed := make_os_fd_pair() >>>
+    if !expect_redis_seed_closed(&rpool, rp_seed.wfd) || drain_pipe_to_eof($&rp_seed.r).len != 0 {
+        >> errors.new("redis.Pool post-close seed_fd leaked")
+    }
+
+    // mTLS redis.TlsPool: 6 concurrent mTLS workers executing PING and returning into max_idle=2 + in-flight close()
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    $tpool := redis.new_tls_pool("localhost:6380", 2)
+    tpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tsrv_done := chan int{cap: 6}
+    twk_done := chan int{cap: 6}
+    for _ in 0:6 {
+        pp := net.pipe()
+        xu redis_tls_srv_once(pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", tsrv_done)
+        cc := tls.client_pipe(pp.c1, &ccfg) >>>
+        tcli := redis.tls_from_conn(transport.Conn{fd: -1, tls_conn: cc, secure: true, closed: false, eof: false, buf: ""}, "localhost", 6380)
+        xu redis_tls_worker(tpool.dup(), tcli, twk_done)
+    }
+    for _ in 0:6 {
+        if (<-twk_done) != 1 || (<-tsrv_done) != 1 {
+            >> errors.new("redis.TlsPool concurrent worker failed")
+        }
+    }
+    if tpool.idle_count() != 2 {
+        >> errors.new("redis.TlsPool expected 2 idle after 6 concurrent returns")
+    }
+    tinflight := chan redis.TlsClient{cap: 1}
+    tinflight <- (tpool.get() >>>)
+    if tpool.close() != 1 || !tpool.is_closed() || tpool.idle_count() != 0 || !expect_redis_tls_get_closed(&tpool) {
+        >> errors.new("redis.TlsPool close state mismatch")
+    }
+    tpool.put(<-tinflight)
+    if tpool.idle_count() != 0 {
+        >> errors.new("redis.TlsPool in-flight return leaked into idle")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+
+    _ := verify_connpool_concurrent_stress(ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    _ := verify_ws_pg_mysql_concurrent_inflight_close() >>>
+    _ := verify_redis_concurrent_workers_and_inflight_close(ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    println("V128_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

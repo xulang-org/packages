@@ -1,0 +1,445 @@
+@main
+
+#compress/lz4
+#crypto/ed448
+#crypto/hmac
+jwt #crypto/jwt
+#crypto/pbkdf2
+#crypto/sha256
+#crypto/subtle
+#encoding/base64
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+agent #"github.com/xulang-org/packages/agent"
+kafka #"github.com/xulang-org/packages/kafka"
+mongodb #"github.com/xulang-org/packages/mongodb"
+oa #"github.com/xulang-org/packages/oauth2"
+postgres #"github.com/xulang-org/packages/postgres"
+prom #"github.com/xulang-org/packages/prometheus"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 3000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 3000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) {
+    if fd >= 0 { net.conn_close(fd) >>> (_) { << } }
+}
+
+fn write_fd_q(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+
+fn assert_true(cond bool, msg string) int {
+    if !cond { >> errors.new("ASSERT FAILED: " + msg) }
+    << 0
+}
+
+fn build_mock_kafka_fetch_resp(batch string) string {
+    $r := kafka.encode_i32(1) + kafka.encode_i32(0)
+    r = r + kafka.encode_i32(1) + kafka.encode_string("orders")
+    r = r + kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0)
+    r = r + kafka.encode_i64(42) + kafka.encode_i64(42) + kafka.encode_i32(0)
+    r = r + kafka.encode_i32(batch.len) + batch
+    << r
+}
+
+fn pg_be32(n int) string {
+    $b := ""
+    b.push_byte((n >> 24) & 255)
+    b.push_byte((n >> 16) & 255)
+    b.push_byte((n >> 8) & 255)
+    b.push_byte(n & 255)
+    << b
+}
+
+fn pg_pkt(typ int, body string) string {
+    << string_from_byte(typ) + pg_be32(body.len + 4) + body
+}
+
+fn pg_read_exact(fd int, n int) string {
+    $out := ""
+    while out.len < n {
+        ch := net.conn_read(fd, n - out.len) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        out.push_str(ch)
+    }
+    << out
+}
+
+fn scram_val(msg &string, key string) string {
+    parts := strings.split(msg, ",")
+    pfx := key + "="
+    for i in 0:parts.len {
+        p := parts[i] + ""
+        if strings.has_prefix(&p, pfx) { << p[pfx.len:p.len] }
+    }
+    << ""
+}
+
+fn decode_b64_or_empty(s string) string {
+    << base64.decode_string(s) >>> (_) { << "" }
+}
+
+fn pbkdf2_or_empty(pw &string, salt &string, rounds int) string {
+    << pbkdf2.key_sha256(pw, salt, rounds, 32) >>> (_) { << "" }
+}
+
+fn xor_or_empty(a &string, b &string) string {
+    << subtle.xor_bytes(a, b) >>> (_) { << "" }
+}
+
+fn mock_pg_scram_server(fd int, password string, done chan int) {
+    len_hdr := pg_read_exact(fd, 4)
+    if len_hdr.len != 4 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    slen := ((len_hdr[0] & 255) << 24) | ((len_hdr[1] & 255) << 16) | ((len_hdr[2] & 255) << 8) | (len_hdr[3] & 255)
+    _ := pg_read_exact(fd, slen - 4)
+
+    sasl_list := pg_be32(10) + "SCRAM-SHA-256" + string_from_byte(0) + string_from_byte(0)
+    if !write_fd_q(fd, pg_pkt(82, sasl_list)) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+
+    ph1 := pg_read_exact(fd, 5)
+    if ph1.len != 5 || (ph1[0] & 255) != 112 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    plen1 := ((ph1[1] & 255) << 24) | ((ph1[2] & 255) << 16) | ((ph1[3] & 255) << 8) | (ph1[4] & 255)
+    pbody1 := pg_read_exact(fd, plen1 - 4)
+    client_first_bare := pbody1[21:pbody1.len]
+    cnonce := scram_val(&client_first_bare, "r")
+    snonce := cnonce + "SrvNonce0182"
+    salt_raw := "0123456789abcdef"
+    salt_b64 := base64.encode_to_string(salt_raw + "")
+    rounds := 4096
+    server_first := "r=" + snonce + ",s=" + salt_b64 + ",i=" + str(rounds)
+    if !write_fd_q(fd, pg_pkt(82, pg_be32(11) + server_first)) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+
+    ph2 := pg_read_exact(fd, 5)
+    if ph2.len != 5 || (ph2[0] & 255) != 112 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    plen2 := ((ph2[1] & 255) << 24) | ((ph2[2] & 255) << 16) | ((ph2[3] & 255) << 8) | (ph2[4] & 255)
+    client_final := pg_read_exact(fd, plen2 - 4)
+    proof_raw := decode_b64_or_empty(scram_val(&client_final, "p"))
+
+    salted := pbkdf2_or_empty(&password, &salt_raw, rounds)
+    ck_label := "Client Key"
+    sk_label := "Server Key"
+    client_key := hmac.sum256_bytes(&salted, &ck_label)
+    stored_key := sha256.sum256_bytes(client_key + "")
+    final_without := "c=biws,r=" + snonce
+    auth_msg := client_first_bare + "," + server_first + "," + final_without
+    client_sig := hmac.sum256_bytes(&stored_key, &auth_msg)
+    recovered_ck := xor_or_empty(&proof_raw, &client_sig)
+    if sha256.sum256_bytes(recovered_ck) != stored_key {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    server_key := hmac.sum256_bytes(&salted, &sk_label)
+    server_sig := hmac.sum256_bytes(&server_key, &auth_msg)
+    server_final := "v=" + base64.encode_to_string(server_sig)
+    ready_stream := pg_pkt(82, pg_be32(12) + server_final) + pg_pkt(82, pg_be32(0)) + pg_pkt(90, "I")
+    if !write_fd_q(fd, ready_stream) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    _ := pg_read_exact(fd, 5)
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn mongo_op_msg_reply(srv_id int, resp_to int, doc_bytes string) string {
+    body := mongodb.encode_i32(0) + string_from_byte(0) + doc_bytes
+    << mongodb.encode_i32(16 + body.len) + mongodb.encode_i32(srv_id) + mongodb.encode_i32(resp_to) + mongodb.encode_i32(2013) + body
+}
+
+fn mock_mongo_scram_server(fd int, password string, done chan int) {
+    hdr1 := pg_read_exact(fd, 16)
+    if hdr1.len != 16 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    mlen1 := (hdr1[0] & 255) | ((hdr1[1] & 255) << 8) | ((hdr1[2] & 255) << 16) | ((hdr1[3] & 255) << 24)
+    req_id1 := (hdr1[4] & 255) | ((hdr1[5] & 255) << 8) | ((hdr1[6] & 255) << 16) | ((hdr1[7] & 255) << 24)
+    body1 := pg_read_exact(fd, mlen1 - 16)
+    doc1 := body1[5:body1.len]
+    init_pl := mongodb.find_bson_binary(doc1, "payload")
+    bare := init_pl[3:init_pl.len]
+    cnonce := scram_val(&bare, "r")
+    snonce := cnonce + "Mongo0182"
+    salt_raw := "fedcba9876543210"
+    rounds := 4096
+    sfirst := "r=" + snonce + ",s=" + base64.encode_to_string(salt_raw + "") + ",i=" + str(rounds)
+    reply1_doc := mongodb.build_doc(
+        mongodb.bson_int32("conversationId", 7) +
+        mongodb.bson_binary("payload", 0, sfirst + "") +
+        mongodb.bson_bool("done", false) +
+        mongodb.bson_double("ok", 1.0)
+    )
+    if !write_fd_q(fd, mongo_op_msg_reply(101, req_id1, reply1_doc)) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+
+    hdr2 := pg_read_exact(fd, 16)
+    if hdr2.len != 16 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    mlen2 := (hdr2[0] & 255) | ((hdr2[1] & 255) << 8) | ((hdr2[2] & 255) << 16) | ((hdr2[3] & 255) << 24)
+    req_id2 := (hdr2[4] & 255) | ((hdr2[5] & 255) << 8) | ((hdr2[6] & 255) << 16) | ((hdr2[7] & 255) << 24)
+    body2 := pg_read_exact(fd, mlen2 - 16)
+    doc2 := body2[5:body2.len]
+    cfinal := mongodb.find_bson_binary(doc2, "payload")
+    proof_raw := decode_b64_or_empty(scram_val(&cfinal, "p"))
+
+    salted := pbkdf2_or_empty(&password, &salt_raw, rounds)
+    ck_label := "Client Key"
+    sk_label := "Server Key"
+    client_key := hmac.sum256_bytes(&salted, &ck_label)
+    stored_key := sha256.sum256_bytes(client_key + "")
+    final_without := "c=biws,r=" + snonce
+    auth_msg := bare + "," + sfirst + "," + final_without
+    client_sig := hmac.sum256_bytes(&stored_key, &auth_msg)
+    rec_ck := xor_or_empty(&proof_raw, &client_sig)
+    if sha256.sum256_bytes(rec_ck) != stored_key {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    server_key := hmac.sum256_bytes(&salted, &sk_label)
+    server_sig := hmac.sum256_bytes(&server_key, &auth_msg)
+    sfinal := "v=" + base64.encode_to_string(server_sig)
+    reply2_doc := mongodb.build_doc(
+        mongodb.bson_int32("conversationId", 7) +
+        mongodb.bson_binary("payload", 0, sfinal) +
+        mongodb.bson_bool("done", true) +
+        mongodb.bson_double("ok", 1.0)
+    )
+    if !write_fd_q(fd, mongo_op_msg_reply(102, req_id2, reply2_doc)) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn check_lz4_bomb_rejected(compressed &string, max_out int) bool {
+    _ := transport.lz4_decompress_limit(compressed, max_out) >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "exceeds limit")
+    }
+    << false
+}
+
+fn check_kafka_lz4_budget_rejected(fresp &string, max_out int) bool {
+    _ := kafka.parse_fetch_records_limit(fresp + "", max_out) >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "exceeds limit") || strings.contains(&m, "budget")
+    }
+    << false
+}
+
+fn check_ed448_tampered_fails(bad_tok string, jwks_doc &string) bool {
+    _ := oa.verify_id_token_jwks(bad_tok, jwks_doc, "https://idp.xu0182.test", "xu-app", 1700000100, 30) >>> (_) {
+        << true
+    }
+    << false
+}
+
+fn test_transport_and_kafka_lz4() int {
+    pat := "Xu-0.18.2-LZ4-Frame-Compression-Payload-Block!"
+    big := strings.repeat(&pat, 300)
+    lz_raw := lz4.compress(&big)
+    dec1 := transport.lz4_decompress_limit(&lz_raw, big.len + 64) >>>
+    _ := assert_true(dec1 == big, "transport.lz4_decompress_limit roundtrip") >>>
+    enc_hdr := "lz4"
+    dec2 := transport.decompress_body(&enc_hdr, &lz_raw, big.len + 64) >>>
+    _ := assert_true(dec2 == big, "transport.decompress_body lz4") >>>
+    _ := assert_true(check_lz4_bomb_rejected(&lz_raw, 512), "transport.lz4_decompress_limit rejects oversized payload") >>>
+
+    _ := assert_true(kafka.COMPRESSION_LZ4 == 3, "kafka.COMPRESSION_LZ4 == 3") >>>
+    pat_a := "lz4-kafka-record-alpha-"
+    pat_b := "lz4-kafka-record-beta-"
+    recs := [
+        kafka.ProduceRecord{
+            key: "order-1",
+            value: strings.repeat(&pat_a, 40),
+            headers: [kafka.RecordHeader{key: "codec", value: "lz4"}]
+        },
+        kafka.ProduceRecord{
+            key: "order-2",
+            value: strings.repeat(&pat_b, 40),
+            headers: [kafka.RecordHeader{key: "trace", value: "0182"}]
+        }
+    ]
+    batch := kafka.build_record_batch_multi_compressed(&recs, kafka.COMPRESSION_LZ4) >>>
+    _ := assert_true(kafka.verify_record_batch_crc(&batch), "kafka LZ4 RecordBatch CRC32C valid") >>>
+    fresp := build_mock_kafka_fetch_resp(batch)
+    parsed := kafka.parse_fetch_records_strict(fresp + "", 65536) >>>
+    _ := assert_true(parsed.len == 2, "kafka LZ4 parsed 2 records") >>>
+    _ := assert_true(parsed[0].key == "order-1" && parsed[0].headers.len == 1 && parsed[0].headers[0].value == "lz4", "kafka LZ4 record 0") >>>
+    _ := assert_true(parsed[1].key == "order-2" && strings.has_prefix(&parsed[1].value, "lz4-kafka-record-beta-"), "kafka LZ4 record 1") >>>
+    _ := assert_true(check_kafka_lz4_budget_rejected(&fresp, 128), "kafka LZ4 fetch budget limit enforced") >>>
+    << 0
+}
+
+fn test_oauth2_ed448_hs384_512_and_jwe() int {
+    claims_str := "{\"iss\":\"https://idp.xu0182.test\",\"sub\":\"u-ed448\",\"aud\":[\"other-svc\",\"xu-app\"],\"email\":\"ed448@xulang.org\",\"iat\":1700000000,\"exp\":1700003600}"
+
+    seed57 := "0123456789abcdef0123456789abcdef0123456789abcdef012345678"
+    _ := assert_true(seed57.len == ed448.SEED_SIZE, "ed448 57-byte seed") >>>
+    priv448 := ed448.new_key_from_seed(seed57) >>>
+    pub448 := ed448.public(&priv448) >>>
+    tok448 := oa.sign_ed448_jwt(&priv448, "ed448-k1", claims_str + "") >>>
+    c_direct := oa.verify_id_token_ed448(tok448 + "", &pub448, "https://idp.xu0182.test", "xu-app", 1700000100, 30) >>>
+    _ := assert_true(c_direct.sub == "u-ed448" && c_direct.aud == "xu-app", "verify_id_token_ed448 direct") >>>
+
+    x_b64 := base64.encode_raw_url(pub448)
+    jwks_doc := "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed448\",\"kid\":\"ed448-k1\",\"alg\":\"EdDSA\",\"use\":\"sig\",\"x\":" + json.quote(&x_b64) + "}]}"
+    c_jwks := oa.verify_id_token_jwks(tok448 + "", &jwks_doc, "https://idp.xu0182.test", "xu-app", 1700000100, 30) >>>
+    _ := assert_true(c_jwks.sub == "u-ed448" && c_jwks.email == "ed448@xulang.org", "verify_id_token_jwks Ed448 OKP") >>>
+    tampered := tok448[0:(tok448.len - 2)] + "AA"
+    _ := assert_true(check_ed448_tampered_fails(tampered, &jwks_doc), "tampered Ed448 token rejected") >>>
+
+    sec := "xu-0182-oidc-client-secret-key-64bytes-minimum-for-rfc7518-hs512-ok!"
+    t384 := jwt.sign_hs384(&sec, claims_str + "") >>>
+    c384 := oa.verify_id_token_hs384(t384, &sec, "https://idp.xu0182.test", "xu-app", 1700000100, 30) >>>
+    t512 := jwt.sign_hs512(&sec, claims_str) >>>
+    c512 := oa.verify_id_token_hs512(t512, &sec, "https://idp.xu0182.test", "xu-app", 1700000100, 30) >>>
+    _ := assert_true(c384.sub == "u-ed448" && c512.sub == "u-ed448", "HS384/HS512 verify") >>>
+
+    kek32 := "0123456789abcdef0123456789abcdef"
+    jwe_tok := jwt.encrypt_jwe_a256kw(&kek32, "A256GCM", &tok448, "kek-1") >>>
+    inner_jws := oa.decrypt_id_token_jwe_a256kw(jwe_tok, &kek32) >>>
+    c_nested := oa.verify_id_token_jwks(inner_jws, &jwks_doc, "https://idp.xu0182.test", "xu-app", 1700000100, 30) >>>
+    _ := assert_true(c_nested.sub == "u-ed448", "JWE A256KW -> Ed448 JWS nested OIDC token") >>>
+    << 0
+}
+
+fn test_scram_sigv4_and_pdqsort(tmp_dir string) int {
+    cq := s3.canonical_query_string("z=9&a=1&m=5&b=2")
+    _ := assert_true(cq == "a=1&b=2&m=5&z=9", "s3 canonical_query_string sort.strings: " + cq) >>>
+    empty_hash := s3.sha256_hex("")
+    _ := assert_true(empty_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty") >>>
+    auth_hdr := s3.compute_auth_header_ex(
+        "GET", "/bucket/key.txt", "partNumber=2&uploadId=xyz",
+        "s3.us-east-1.amazonaws.com", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "", "us-east-1", "20261210T000000Z", "20261210", empty_hash,
+        ["X-Amz-Meta-Zebra", "X-Amz-Meta-Alpha"], ["zval", "aval"]
+    )
+    _ := assert_true(strings.contains(&auth_hdr, "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-alpha;x-amz-meta-zebra"), "s3 header pdqsort: " + auth_hdr) >>>
+
+    pg_pair := make_pair() >>>
+    pg_done := chan int{cap: 1}
+    xu mock_pg_scram_server(pg_pair[1], "pg-scram-0182!", pg_done)
+    pg_conn := postgres.conn_from_fd_auth(pg_pair[0], "postgres://u:pg-scram-0182!@localhost:5432/appdb?sslmode=disable", 3000000000) >>>
+    _ := assert_true(pg_conn.is_valid(), "postgres SCRAM conn_from_fd_auth valid") >>>
+    _ := pg_conn.close()
+    _ := assert_true((<-pg_done) == 1, "postgres SCRAM-SHA-256 handshake succeeded") >>>
+
+    mg_pair := make_pair() >>>
+    mg_done := chan int{cap: 1}
+    xu mock_mongo_scram_server(mg_pair[1], "mg-scram-0182!", mg_done)
+    $mg_cli := mongodb.client_from_fd(mg_pair[0], "localhost:27017") >>>
+    mg_ok := mg_cli.authenticate_scram_sha256("admin_user", "mg-scram-0182!", "admin") >>>
+    mg_cli.close()
+    _ := assert_true(mg_ok && (<-mg_done) == 1, "mongodb SCRAM-SHA-256 handshake succeeded") >>>
+
+    $sum := prom.new_summary("rpc_latency_ms", "RPC latency", [0.99, 0.5, 0.9])
+    for i in 0:1000 {
+        v := f64(1000 - i)
+        sum.observe_labels([prom.Label{name: "z_zone", value: "usw2"}, prom.Label{name: "a_service", value: "api"}], v)
+    }
+    s_txt := sum.format()
+    _ := assert_true(strings.contains(&s_txt, "rpc_latency_ms{a_service=\"api\",z_zone=\"usw2\",quantile=\"0.5\"} 500.5"), "prom p50: " + s_txt) >>>
+    _ := assert_true(strings.contains(&s_txt, "quantile=\"0.99\""), "prom p99 present") >>>
+
+    sdir := tmp_dir + "/skills_0182"
+    _ := os.mkdir_all(sdir + "/zeta") >>>
+    _ := os.mkdir_all(sdir + "/alpha") >>>
+    _ := os.mkdir_all(sdir + "/mu") >>>
+    _ := os.write(sdir + "/zeta/SKILL.md", "---\nname: zeta-skill\ndescription: z\n---\nZ") >>>
+    _ := os.write(sdir + "/alpha/SKILL.md", "---\nname: alpha-skill\ndescription: a\n---\nA") >>>
+    _ := os.write(sdir + "/mu/SKILL.md", "---\nname: mu-skill\ndescription: m\n---\nM") >>>
+    found := agent.discover_skills_dir(sdir) >>>
+    _ := assert_true(found.len == 3 && found[0].name == "alpha-skill" && found[1].name == "mu-skill" && found[2].name == "zeta-skill", "agent discover_skills_dir sort.strings") >>>
+    << 0
+}
+
+fn quiet_rm_all(path string) {
+    os.remove_all(path) >>> (_) { << }
+}
+
+fn run() int {
+    tmp_dir := "./xu_v154_work"
+    _ := os.mkdir_all(tmp_dir + "") >>>
+    _ := test_transport_and_kafka_lz4() >>>
+    _ := test_oauth2_ed448_hs384_512_and_jwe() >>>
+    _ := test_scram_sigv4_and_pdqsort(tmp_dir + "") >>>
+    quiet_rm_all(tmp_dir)
+    quiet_rm_all("./pg_0182.sock")
+    println("PASS v154_xu0182_upgrades")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("FAIL v154_xu0182_upgrades: " + err.msg())
+        << 1
+    }
+}

@@ -1,0 +1,377 @@
+@"github.com/xulang-org/packages/cohere"
+
+#encoding/json
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+fn copy_cohere_tcs(src &[]ToolCall) []ToolCall {
+    $out := []ToolCall{}
+    for i in 0:src.len {
+        out.push(ToolCall{id: src[i].id + "", name: src[i].name + "", arguments: src[i].arguments + ""})
+    }
+    << out
+}
+
+fn try_pool_open_stream(c &Client, cache_key &string, ep &transport.Endpoint, raw_req &string, wait_ns int, err_out $&string) transport.HttpStream {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait_ns)
+    }
+    hs := c.pool.open_http_stream(cache_key, ep_copy, cfg, (*raw_req) + "", wait_ns) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait_ns)
+    }
+    << hs
+}
+
+fn open_stream_retry(c &Client, req &ChatRequest) transport.HttpStream {
+    if c.is_closed() {
+        >> errors.new("cohere: client is closed")
+    }
+    if c.is_local() {
+        lbody := encode_chat_body(req, true) >>>
+        << local_open_stream(c, &lbody) >>>
+    }
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    body := encode_chat_body(req, true) >>>
+    raw_req := build_http_req(&ep, c, "/v2/chat", &body) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        wait_ns := c.effective_timeout_ns()
+        $dial_err := ""
+        $hs := try_pool_open_stream(c, &cache_key, &ep, &raw_req, wait_ns, $&dial_err)
+        if dial_err.len > 0 {
+            if attempt < max_r && transport.is_retriable_http_client_err(&dial_err) {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        err_body := hs.read_all_body_quiet()
+        _ := hs.close()
+        if is_retriable_status(hs.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
+            attempt += 1
+            ->
+        }
+        _ := check_http_error(hs.status_code, &err_body) >>>
+    }
+    >> errors.new("cohere: stream failed")
+}
+
+fn chat_stream_impl(c &Client, req &ChatRequest, use_cb bool, on_delta fn(&string) bool,
+                    has_ch bool, ch chan ChatStreamEvent) ChatResponse {
+    if c.local_mode() == 2 {
+        _ := encode_chat_body(req, true) >>>
+        << local_typed_chat_stream(c, req, use_cb, on_delta, has_ch, ch) >>>
+    }
+    $hs := open_stream_retry(c, req) >>>
+    $out := ChatResponse{
+        id: "", text: "", finish_reason: "", tool_calls: []ToolCall{},
+        input_tokens: 0, output_tokens: 0
+    }
+    $cur_tc_id := ""
+    $cur_tc_name := ""
+    $cur_tc_args := ""
+    $doc := json.new_arena_doc(4096)
+    $stopped := false
+    $event_count := 0
+    while !stopped {
+        ev := hs.next_sse_event() >>> (err) {
+            _ := hs.close()
+            >> err
+        }
+        if !ev.ok { <- }
+        event_count += 1
+        if event_count > MAX_STREAM_EVENTS {
+            _ := hs.close()
+            >> errors.new("cohere: SSE stream event count exceeds max limit")
+        }
+        payload := strings.trim_space(&ev.data)
+        if payload.len == 0 { -> }
+        if payload == "[DONE]" {
+            stopped = true
+            <-
+        }
+        json.parse_arena_into($&doc, &payload)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            _ := hs.close()
+            >> errors.new("cohere: malformed SSE JSON frame")
+        }
+        root := doc.root()
+        $ev_t := json_str_or(&doc, root, "type", "")
+        if ev_t.len == 0 { ev_t = ev.event + "" }
+        if ev_t == "error" {
+            emsg := json_str_or(&doc, root, "message", "cohere: SSE stream error")
+            _ := hs.close()
+            >> errors.new(emsg)
+        }
+        if ev_t == "message-start" {
+            out.id = json_str_or(&doc, root, "id", out.id)
+        } else if ev_t == "content-delta" {
+            $dtxt := ""
+            dn := doc_get_or(&doc, root, "delta")
+            if dn >= 0 && doc.is_dict(dn) {
+                mn := doc_get_or(&doc, dn, "message")
+                if mn >= 0 && doc.is_dict(mn) {
+                    cn := doc_get_or(&doc, mn, "content")
+                    if cn >= 0 && doc.is_dict(cn) {
+                        dtxt = json_str_or(&doc, cn, "text", "")
+                    }
+                }
+            }
+            if dtxt.len > 0 {
+                if out.text.len + dtxt.len > MAX_STREAM_ACCUM_BYTES {
+                    _ := hs.close()
+                    >> errors.new("cohere: SSE stream accumulated text exceeds max size")
+                }
+                out.text = out.text + dtxt
+                if has_ch {
+                    ch <- ChatStreamEvent{delta: dtxt + "", tool_calls: []ToolCall{}, finish_reason: "", done: false, err: ""}
+                }
+                if use_cb {
+                    if !on_delta(&dtxt) { stopped = true }
+                }
+            }
+        } else if ev_t == "tool-call-start" {
+            dn := doc_get_or(&doc, root, "delta")
+            if dn >= 0 && doc.is_dict(dn) {
+                mn := doc_get_or(&doc, dn, "message")
+                if mn >= 0 && doc.is_dict(mn) {
+                    tcn := doc_get_or(&doc, mn, "tool_calls")
+                    if tcn >= 0 && doc.is_dict(tcn) {
+                        cur_tc_id = json_str_or(&doc, tcn, "id", "")
+                        fn_obj := doc_get_or(&doc, tcn, "function")
+                        if fn_obj >= 0 {
+                            cur_tc_name = json_str_or(&doc, fn_obj, "name", "")
+                            cur_tc_args = json_str_or(&doc, fn_obj, "arguments", "")
+                            if cur_tc_args.len > MAX_STREAM_TOOL_ARGS_BYTES {
+                                _ := hs.close()
+                                >> errors.new("cohere: SSE stream tool_call arguments exceed max size")
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ev_t == "tool-call-delta" {
+            dn := doc_get_or(&doc, root, "delta")
+            if dn >= 0 && doc.is_dict(dn) {
+                mn := doc_get_or(&doc, dn, "message")
+                if mn >= 0 && doc.is_dict(mn) {
+                    tcn := doc_get_or(&doc, mn, "tool_calls")
+                    if tcn >= 0 && doc.is_dict(tcn) {
+                        fn_obj := doc_get_or(&doc, tcn, "function")
+                        if fn_obj >= 0 {
+                            dargs := json_str_or(&doc, fn_obj, "arguments", "")
+                            if cur_tc_args.len + dargs.len > MAX_STREAM_TOOL_ARGS_BYTES {
+                                _ := hs.close()
+                                >> errors.new("cohere: SSE stream tool_call arguments exceed max size")
+                            }
+                            cur_tc_args = cur_tc_args + dargs
+                        }
+                    }
+                }
+            }
+        } else if ev_t == "tool-call-end" {
+            if cur_tc_name.len > 0 || cur_tc_id.len > 0 {
+                if out.tool_calls.len >= MAX_STREAM_TOOL_CALLS {
+                    _ := hs.close()
+                    >> errors.new("cohere: SSE stream tool_calls count exceeds max limit")
+                }
+                if cur_tc_args.len == 0 { cur_tc_args = "{}" }
+                out.tool_calls.push(ToolCall{id: cur_tc_id + "", name: cur_tc_name + "", arguments: cur_tc_args + ""})
+                if has_ch {
+                    ch <- ChatStreamEvent{
+                        delta: "",
+                        tool_calls: [ToolCall{id: cur_tc_id + "", name: cur_tc_name + "", arguments: cur_tc_args + ""}],
+                        finish_reason: "", done: false, err: ""
+                    }
+                }
+                cur_tc_id = ""
+                cur_tc_name = ""
+                cur_tc_args = ""
+            }
+        } else if ev_t == "message-end" {
+            dn := doc_get_or(&doc, root, "delta")
+            if dn >= 0 && doc.is_dict(dn) {
+                out.finish_reason = json_str_or(&doc, dn, "finish_reason", out.finish_reason)
+                un := doc_get_or(&doc, dn, "usage")
+                if un >= 0 && doc.is_dict(un) {
+                    tn := doc_get_or(&doc, un, "tokens")
+                    if tn >= 0 {
+                        out.input_tokens = json_int_or(&doc, tn, "input_tokens", out.input_tokens)
+                        out.output_tokens = json_int_or(&doc, tn, "output_tokens", out.output_tokens)
+                    }
+                }
+            }
+        }
+    }
+    _ := hs.close()
+    if has_ch {
+        ch <- ChatStreamEvent{
+            delta: "", tool_calls: copy_cohere_tcs(&out.tool_calls),
+            finish_reason: out.finish_reason + "", done: true, err: ""
+        }
+    }
+    << out
+}
+
+fn ignore_cohere_delta(d &string) bool {
+    _ := d
+    << true
+}
+
+pub fn (c &Client) chat_stream(req &ChatRequest, on_delta fn(&string) bool) ChatResponse {
+    dummy_ch := chan ChatStreamEvent{cap: 1}
+    << chat_stream_impl(c, req, true, on_delta, false, dummy_ch) >>>
+}
+
+fn cohere_stream_worker(c Client, req ChatRequest, ch chan ChatStreamEvent) {
+    _ := chat_stream_impl(&c, &req, false, ignore_cohere_delta, true, ch) >>> (err) {
+        ch <- ChatStreamEvent{delta: "", tool_calls: []ToolCall{}, finish_reason: "ERROR", done: true, err: err.msg()}
+        <<
+    }
+}
+
+pub fn (c &Client) chat_stream_chan(req &ChatRequest) chan ChatStreamEvent {
+    ch := chan ChatStreamEvent{cap: 64}
+    c_copy := c.clone_client()
+    $ms := []ChatMessage{}
+    for i in 0:req.messages.len {
+        ms.push(ChatMessage{role: req.messages[i].role + "", content: req.messages[i].content + ""})
+    }
+    $ts := []Tool{}
+    for i in 0:req.tools.len {
+        ts.push(Tool{name: req.tools[i].name + "", description: req.tools[i].description + "", parameters_json: req.tools[i].parameters_json + ""})
+    }
+    req_copy := ChatRequest{
+        model: req.model + "", messages: ~ms, tools: ~ts,
+        max_tokens: req.max_tokens, temperature: req.temperature, has_temperature: req.has_temperature
+    }
+    xu cohere_stream_worker(~c_copy, ~req_copy, ch)
+    << ch
+}
+
+pub fn (c &Client) embed(model string, texts &[]string, input_type string) EmbedResponse {
+    if texts.len > MAX_EMBED_TEXTS {
+        >> errors.new("cohere: embed texts count exceeds max limit")
+    }
+    $it := input_type + ""
+    if it.len == 0 { it = "search_document" }
+    $body := "{\"model\":" + json.quote(&model) + ",\"input_type\":" + json.quote(&it) +
+             ",\"embedding_types\":[\"float\"],\"texts\":["
+    for i in 0:texts.len {
+        if i > 0 { body.push_byte(44) }
+        t := texts[i] + ""
+        body.push_str(json.quote(&t))
+    }
+    body.push_str("]}")
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("cohere: embed request body exceeds max size")
+    }
+    resp := request_retry(c, "/v2/embed", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("cohere: invalid JSON embed response")
+    }
+    root := doc.root()
+    $vecs := [][]f64{}
+    en := doc_get_or(&doc, root, "embeddings")
+    $arr := -1
+    if en >= 0 && doc.is_dict(en) {
+        arr = doc_get_or(&doc, en, "float")
+    } else if en >= 0 && doc.is_list(en) {
+        arr = en
+    }
+    if arr >= 0 && doc.is_list(arr) {
+        vc := doc.count(arr)
+        for i in 0:vc {
+            row := doc.at(arr, i)
+            $vec := []f64{}
+            if doc.is_list(row) {
+                dc := doc.count(row)
+                vec.reserve(dc)
+                for j in 0:dc {
+                    vn := doc.at(row, j)
+                    if doc.is_number(vn) {
+                        vec.push(doc_as_f64_or(&doc, vn, 0.0))
+                    }
+                }
+            }
+            vecs.push(~vec)
+        }
+    }
+    << EmbedResponse{id: json_str_or(&doc, root, "id", ""), embeddings: ~vecs}
+}
+
+pub fn (c &Client) rerank(model string, query string, documents &[]string, top_n int) []RerankResult {
+    if documents.len > MAX_RERANK_DOCS {
+        >> errors.new("cohere: rerank documents count exceeds max limit")
+    }
+    $body := "{\"model\":" + json.quote(&model) + ",\"query\":" + json.quote(&query) + ",\"documents\":["
+    for i in 0:documents.len {
+        if i > 0 { body.push_byte(44) }
+        d := documents[i] + ""
+        body.push_str(json.quote(&d))
+    }
+    body.push_str("]")
+    if top_n > 0 {
+        body.push_str(",\"top_n\":" + str(top_n))
+    }
+    body.push_str("}")
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("cohere: rerank request body exceeds max size")
+    }
+    resp := request_retry(c, "/v2/rerank", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("cohere: invalid JSON rerank response")
+    }
+    root := doc.root()
+    $out := []RerankResult{}
+    arr := doc_get_or(&doc, root, "results")
+    if arr >= 0 && doc.is_list(arr) {
+        rc := doc.count(arr)
+        for i in 0:rc {
+            item := doc.at(arr, i)
+            if doc.is_dict(item) {
+                idx := json_int_or(&doc, item, "index", i)
+                $dtxt := ""
+                if idx >= 0 && idx < documents.len { dtxt = documents[idx] + "" }
+                dn := doc_get_or(&doc, item, "document")
+                if dn >= 0 && doc.is_string(dn) {
+                    dtxt = doc_as_str_or(&doc, dn, dtxt)
+                } else if dn >= 0 && doc.is_dict(dn) {
+                    dtxt = json_str_or(&doc, dn, "text", dtxt)
+                }
+                out.push(RerankResult{
+                    index: idx,
+                    relevance_score: json_f64_or(&doc, item, "relevance_score", 0.0),
+                    document: dtxt
+                })
+            }
+        }
+    }
+    << out
+}

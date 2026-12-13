@@ -1,0 +1,195 @@
+@"github.com/xulang-org/packages/a2a"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#encoding/json
+#errors
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_a2a_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("a2a: unsupported content encoding: " + raw)
+}
+
+pub fn compress_rpc_payload(payload &string, encoding string) string {
+    if payload.len > MAX_A2A_RPC_BYTES {
+        >> errors.new("a2a: RPC payload exceeds MAX_A2A_RPC_BYTES")
+    }
+    norm := normalize_a2a_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(payload) >>> (err) {
+            >> errors.new("a2a: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(payload) >>> (err) {
+            >> errors.new("a2a: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(payload)
+}
+
+fn a2a_http_post_compressed(c &Client, suffix string, body &string, encoding string) string {
+    if c.is_closed() { >> errors.new("a2a: client is closed") }
+    norm := normalize_a2a_encoding(encoding) >>>
+    comp_body := compress_rpc_payload(body, norm + "") >>>
+    if c.local_mode == 1 {
+        rf := c.local_rpc_fn
+        << rf(body)
+    }
+    if c.local_mode == 2 {
+        srv := <-c.local_srv
+        out := srv.handle_rpc(body)
+        c.local_srv <- srv
+        << out
+    }
+    _ := transport.validate_http_header_value(&c.auth_token, "auth_token") >>>
+    _ := transport.validate_header_lines(&c.extra_headers) >>>
+    if transport.has_header_line(&c.extra_headers, "content-encoding") ||
+       transport.has_header_line(&c.extra_headers, "content-length") ||
+       transport.has_header_line(&c.extra_headers, "transfer-encoding") {
+        >> errors.new("a2a: extra_headers cannot override HTTP framing headers")
+    }
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.build_cache_key(&ep)
+    full_path := join_path(ep.path, suffix)
+    $raw := "POST " + full_path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\nAccept: application/json\r\n"
+    if !transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
+    if c.auth_token.len > 0 {
+        raw = raw + "Authorization: Bearer " + c.auth_token + "\r\n"
+    }
+    for i in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[i] + "\r\n"
+    }
+    $conn_hdr := ""
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        conn_hdr = "Connection: keep-alive\r\n"
+    }
+    raw = raw + "Content-Type: application/json\r\nContent-Encoding: " + norm +
+          "\r\nContent-Length: " + str(comp_body.len) + "\r\n" + conn_hdr + "\r\n" + comp_body
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    method := "POST"
+    for {
+        $err_msg := ""
+        resp := try_req_pooled(c, &cache_key, &ep, &raw, &method, wait, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp.body
+        }
+    retriable := (err_msg.len > 0 && transport.is_retriable_http_client_err(&err_msg)) || resp.status_code == 429 || resp.status_code >= 500
+        if retriable && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        >> errors.code(resp.status_code, "a2a: HTTP " + str(resp.status_code))
+    }
+    >> errors.new("a2a: request failed")
+}
+
+pub fn (c &Client) send_task_compressed(id string, text string, encoding string) Task {
+    if !validate_a2a_task_id(&id) {
+        >> errors.new("a2a: invalid task id")
+    }
+    params := "{\"id\":" + json.quote(&id) +
+              ",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":" + json.quote(&text) + "}]}}"
+    rpc := "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tasks/send\",\"params\":" + params + "}"
+    raw_body := a2a_http_post_compressed(c, "/", &rpc, encoding) >>>
+    doc := json.parse_arena(&raw_body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("a2a: invalid JSON-RPC response")
+    }
+    root := doc.root()
+    exp_id := "\"1\""
+    _ := verify_a2a_rpc_resp_id(&doc, root, &exp_id) >>>
+    if doc_has_key(&doc, root, "error") {
+        en := doc_get_or(&doc, root, "error")
+        if en >= 0 && doc.is_dict(en) {
+            emsg := json_str_or(&doc, en, "message", "a2a RPC error")
+            >> errors.new(emsg)
+        }
+    }
+    res := doc_get_or(&doc, root, "result")
+    if res < 0 || !doc.is_dict(res) {
+        >> errors.new("a2a: missing JSON-RPC result")
+    }
+    << parse_task_json(&doc, res)
+}
+
+pub fn (c &Client) send_task_lz4(id string, text string) Task {
+    << c.send_task_compressed(id, text, ENCODING_LZ4) >>>
+}
+
+fn a2a_send_stream_compressed_impl(c &Client, id string, text string, encoding string,
+                                   use_cb bool, on_event fn(Task) bool,
+                                   has_ch bool, ch chan Task) []Task {
+    if c.is_closed() { >> errors.new("a2a: client is closed") }
+    if !validate_a2a_task_id(&id) { >> errors.new("a2a: invalid task id") }
+    norm := normalize_a2a_encoding(encoding) >>>
+    params := "{\"id\":" + json.quote(&id) +
+              ",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":" + json.quote(&text) + "}]}}"
+    rpc := "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tasks/sendSubscribe\",\"params\":" + params + "}"
+    comp_body := compress_rpc_payload(&rpc, norm + "") >>>
+    if c.local_mode == 1 {
+        tk := c.send_task_compressed(id, text, norm) >>>
+        if has_ch { ch <- copy_task(&tk) }
+        if use_cb { _ := on_event(copy_task(&tk)) }
+        << [tk]
+    }
+    if c.local_mode == 2 {
+        srv := <-c.local_srv
+        srv_copy := srv.dup()
+        c.local_srv <- srv
+        << a2a_stream_inproc(&srv_copy, id, text, use_cb, on_event, has_ch, ch) >>>
+    }
+    _ := validate_a2a_extra_headers(&c.auth_token, &c.extra_headers, true) >>>
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    full_path := join_path(ep.path, "/")
+    $raw := "POST " + full_path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\nAccept: text/event-stream, application/json\r\nAccept-Encoding: identity\r\n"
+    if c.auth_token.len > 0 {
+        raw = raw + "Authorization: Bearer " + c.auth_token + "\r\n"
+    }
+    for i in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[i] + "\r\n"
+    }
+    raw = raw + "Content-Type: application/json\r\nContent-Encoding: " + norm +
+          "\r\nContent-Length: " + str(comp_body.len) + "\r\nConnection: close\r\n\r\n" + comp_body
+    $hs := open_a2a_stream_retry(c, &ep, &raw) >>>
+    << consume_a2a_sse_stream($&hs, use_cb, on_event, has_ch, ch) >>>
+}
+
+pub fn (c &Client) send_task_stream_compressed(id string, text string, encoding string, on_event fn(Task) bool) []Task {
+    dummy_ch := chan Task{cap: 1}
+    << a2a_send_stream_compressed_impl(c, id, text, encoding, true, on_event, false, dummy_ch) >>>
+}
+
+pub fn (c &Client) send_task_stream_lz4(id string, text string, on_event fn(Task) bool) []Task {
+    << c.send_task_stream_compressed(id, text, ENCODING_LZ4, on_event) >>>
+}
+
+pub fn (c &Client) send_task_stream_chan_lz4(id string, text string, ch chan Task) []Task {
+    << a2a_send_stream_compressed_impl(c, id, text, ENCODING_LZ4, false, ignore_a2a_task, true, ch) >>>
+}

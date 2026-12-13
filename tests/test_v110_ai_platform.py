@@ -331,6 +331,8 @@ fn main() int {
         import test_llm_engine as tle
 
         llm_src = REPO / "examples/llm_engine/main.xu"
+        if not llm_src.is_file():
+            llm_src = ROOT.parent / "examples/llm_engine/main.xu"
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             llm_exe = work / "llm_engine_v110"

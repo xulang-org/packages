@@ -1,0 +1,302 @@
+@"github.com/xulang-org/packages/a2a"
+
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_A2A_RPC_BYTES = 10485760
+pub const MAX_A2A_STREAM_OUTPUT_BYTES = 16777216
+pub const MAX_A2A_STREAM_EVENTS = 65536
+
+fn default_a2a_card_fn() string {
+    << ""
+}
+
+fn default_a2a_rpc_fn(req_json &string) string {
+    _ := req_json
+    << ""
+}
+
+pub fn new_local_client(card_fn fn() string, rpc_fn fn(&string) string) Client {
+    << Client{
+        base_url: "",
+        auth_token: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        extra_headers: []string{},
+        local_card_fn: card_fn,
+        local_rpc_fn: rpc_fn,
+        local_srv: chan Server{cap: 1},
+        local_mode: 1,
+        pool: transport.new_pool_cache(1)
+    }
+}
+
+pub fn new_inproc_client(srv Server) Client {
+    ch := chan Server{cap: 1}
+    ch <- srv
+    << Client{
+        base_url: "",
+        auth_token: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        extra_headers: []string{},
+        local_card_fn: default_a2a_card_fn,
+        local_rpc_fn: default_a2a_rpc_fn,
+        local_srv: ch,
+        local_mode: 2,
+        pool: transport.new_pool_cache(1)
+    }
+}
+
+pub fn (c $&Client) set_local_handlers(card_fn fn() string, rpc_fn fn(&string) string) {
+    c.local_card_fn = card_fn
+    c.local_rpc_fn = rpc_fn
+    c.local_mode = 1
+}
+
+pub fn (c &Client) is_local() bool {
+    << c.local_mode != 0
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.pool.is_closed()
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.pool.ping_on_borrow()
+}
+
+pub fn (c &Client) seed_conn(conn transport.Conn) int {
+    if c.is_closed() {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("a2a: client is closed")
+    }
+    if c.is_local() {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("a2a: cannot seed connection on local client")
+    }
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    ck := c.build_cache_key(&ep)
+    cfg := c.build_tls_cfg(&ep.host) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    << c.pool.seed_conn(&ck, ep, cfg, c.effective_timeout_ns(), conn) >>>
+}
+
+pub fn (c &Client) probe_http() bool {
+    if c.is_closed() { << false }
+    if c.is_local() { << true }
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>> (_) { << false }
+    ck := c.build_cache_key(&ep)
+    cfg := c.build_tls_cfg(&ep.host) >>> (_) { << false }
+    << c.pool.probe_http(&ck, ep, cfg, c.effective_timeout_ns())
+}
+
+pub fn (c &Client) ping() bool {
+    << c.probe_http()
+}
+
+fn a2a_stream_inproc(srv &Server, req_tid string, inp string, use_cb bool, on_event fn(Task) bool,
+                     has_ch bool, ch chan Task) []Task {
+    if srv.is_closed() {
+        >> errors.new("a2a: server is closed")
+    }
+    tid := store_alloc_id(srv.store_ch, req_tid)
+    $events := []Task{}
+    $stopped := false
+    $h_sub := [TaskMessage{role: "user", text: inp + ""}]
+    t_sub := Task{id: tid + "", state: "submitted", history: copy_history(&h_sub), output: "", artifacts: []TaskArtifact{}}
+    store_upsert(srv.store_ch, srv.persist_ch, copy_task(&t_sub))
+    events.push(copy_task(&t_sub))
+    if has_ch { ch <- copy_task(&t_sub) }
+    if use_cb && !on_event(copy_task(&t_sub)) { stopped = true }
+
+    t_wrk := Task{id: tid + "", state: "working", history: copy_history(&h_sub), output: "", artifacts: []TaskArtifact{}}
+    store_upsert(srv.store_ch, srv.persist_ch, copy_task(&t_wrk))
+    if !stopped {
+        events.push(copy_task(&t_wrk))
+        if has_ch { ch <- copy_task(&t_wrk) }
+        if use_cb && !on_event(copy_task(&t_wrk)) { stopped = true }
+    }
+
+    $final_out := ""
+    $overflowed := false
+    if srv.has_stream_handler {
+        cch := chan StreamChunk{cap: 32}
+        done_ch := chan string{cap: 1}
+        xu a2a_stream_exec_worker(srv.stream_handler, tid + "", inp + "", cch, done_ch)
+        $acc := ""
+        for {
+            ck := <-cch
+            if ck.text.len > 0 && !overflowed {
+                if acc.len + ck.text.len > MAX_A2A_STREAM_OUTPUT_BYTES {
+                    rem := MAX_A2A_STREAM_OUTPUT_BYTES - acc.len
+                    if rem > 0 { acc = acc + ck.text[0:rem] }
+                    overflowed = true
+                } else {
+                    acc = acc + ck.text
+                    $c_arts := [TaskArtifact{name: "chunk", mime_type: "text/plain", text: ck.text + ""}]
+                    t_chunk := Task{id: tid + "", state: "working", history: copy_history(&h_sub), output: acc + "", artifacts: ~c_arts}
+                    if !store_is_canceled(srv.store_ch, &tid) {
+                        store_upsert(srv.store_ch, srv.persist_ch, copy_task(&t_chunk))
+                    }
+                    if !stopped {
+                        if events.len >= MAX_A2A_STREAM_EVENTS {
+                            >> errors.new("a2a: stream event count exceeds MAX_A2A_STREAM_EVENTS")
+                        }
+                        events.push(copy_task(&t_chunk))
+                        if has_ch { ch <- copy_task(&t_chunk) }
+                        if use_cb && !on_event(copy_task(&t_chunk)) { stopped = true }
+                    }
+                }
+            }
+            if ck.done { <- }
+        }
+        ret_out := <-done_ch
+        if ret_out.len > MAX_A2A_STREAM_OUTPUT_BYTES {
+            overflowed = true
+            final_out = ret_out[0:MAX_A2A_STREAM_OUTPUT_BYTES]
+        } else if ret_out.len > 0 {
+            final_out = ret_out
+        } else {
+            final_out = acc
+        }
+    } else {
+        h := srv.handler
+        raw_out := h(&tid, &inp)
+        if raw_out.len > MAX_A2A_STREAM_OUTPUT_BYTES {
+            overflowed = true
+            final_out = raw_out[0:MAX_A2A_STREAM_OUTPUT_BYTES]
+        } else {
+            final_out = raw_out
+        }
+    }
+
+    h_sub.push(TaskMessage{role: "agent", text: final_out + ""})
+    $arts := [TaskArtifact{name: "result", mime_type: "text/plain", text: final_out + ""}]
+    $fstate := "completed"
+    if store_is_canceled(srv.store_ch, &tid) {
+        fstate = "canceled"
+    } else if overflowed {
+        fstate = "failed"
+    }
+    t_done := Task{id: tid + "", state: fstate, history: ~h_sub, output: final_out + "", artifacts: ~arts}
+    store_upsert(srv.store_ch, srv.persist_ch, copy_task(&t_done))
+    if overflowed {
+        >> errors.new("a2a: stream output exceeds MAX_A2A_STREAM_OUTPUT_BYTES")
+    }
+    if !stopped {
+        if events.len >= MAX_A2A_STREAM_EVENTS {
+            >> errors.new("a2a: stream event count exceeds MAX_A2A_STREAM_EVENTS")
+        }
+        events.push(copy_task(&t_done))
+        if has_ch { ch <- copy_task(&t_done) }
+        if use_cb { _ := on_event(copy_task(&t_done)) }
+    }
+    << events
+}
+
+fn try_a2a_open_stream(c &Client, ck &string, ep &transport.Endpoint, raw &string, wait int, err_out $&string) transport.HttpStream {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait)
+    }
+    hs := c.pool.open_http_stream(ck, ep_copy, cfg, (*raw) + "", wait) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait)
+    }
+    << hs
+}
+
+fn open_a2a_stream_retry(c &Client, ep &transport.Endpoint, raw &string) transport.HttpStream {
+    wait := c.effective_timeout_ns()
+    ck := c.build_cache_key(ep)
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $dial_err := ""
+        $hs := try_a2a_open_stream(c, &ck, ep, raw, wait, $&dial_err)
+        if dial_err.len > 0 {
+            if attempt < max_r && transport.is_retriable_http_client_err(&dial_err) {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        sc := hs.status_code
+        hdrs := hs.headers + ""
+        _ := a2a_close_stream($&hs)
+        if (sc == 429 || sc >= 500) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hdrs))
+            attempt += 1
+            ->
+        }
+        if sc != 0 {
+            >> errors.code(sc, "a2a: HTTP " + str(sc))
+        }
+        >> errors.new("a2a: HTTP stream open failed")
+    }
+    >> errors.new("a2a: stream failed")
+}

@@ -1,0 +1,266 @@
+@"github.com/xulang-org/packages/openai"
+
+#encoding/json
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+fn json_f64_or(doc &json.ArenaDoc, obj int, key string, def f64) f64 {
+    << transport.arena_f64_or(doc, obj, key, def)
+}
+
+fn doc_as_str_or(doc &json.ArenaDoc, node int, def string) string {
+    << doc.as_string(node) >>> (_) { << def }
+}
+
+pub fn (c &Client) audio_transcriptions(model string, filename string, audio_bytes &string,
+                                      language string, prompt string) string {
+    if audio_bytes.len == 0 {
+        >> errors.new("openai: empty audio payload")
+    }
+    if audio_bytes.len > MAX_UPLOAD_FILE_BYTES {
+        >> errors.new("openai: audio payload exceeds max size")
+    }
+    boundary := "xu-openai-boundary-v110"
+    m_clean := transport.sanitize_multipart_token(&model, "model") >>>
+    $raw_fname := filename + ""
+    if raw_fname.len == 0 { raw_fname = "audio.wav" }
+    fname := transport.sanitize_multipart_token(&raw_fname, "filename") >>>
+    $body := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + m_clean + "\r\n"
+    if language.len > 0 {
+        lang_clean := transport.sanitize_multipart_token(&language, "language") >>>
+        body = body + "--" + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n" + lang_clean + "\r\n"
+    }
+    if prompt.len > 0 {
+        if strings.contains(&prompt, boundary) {
+            >> errors.new("openai: invalid boundary token in prompt")
+        }
+        body = body + "--" + boundary + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n" + prompt + "\r\n"
+    }
+    body = body + "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + fname +
+           "\"\r\nContent-Type: application/octet-stream\r\n\r\n" + (*audio_bytes) + "\r\n--" + boundary + "--\r\n"
+    resp := request_raw_ct_retry_limit(c, "POST", "/v1/audio/transcriptions", "multipart/form-data; boundary=" + boundary, &body, transport.MAX_LARGE_MESSAGE_BYTES) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if doc.ok() && doc.is_dict(doc.root()) && doc_get_or(&doc, doc.root(), "text") >= 0 {
+        << json_str_or(&doc, doc.root(), "text", "")
+    }
+    << resp.body + ""
+}
+
+pub fn (c &Client) audio_speech(model string, voice string, input string, response_format string) string {
+    $v := voice + ""
+    if v.len == 0 { v = "alloy" }
+    $body := "{\"model\":" + json.quote(&model) + ",\"voice\":" + json.quote(&v) + ",\"input\":" + json.quote(&input)
+    if response_format.len > 0 {
+        body = body + ",\"response_format\":" + json.quote(&response_format)
+    }
+    body = body + "}"
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("openai: audio speech request body exceeds max size")
+    }
+    resp := request_raw_large_retry(c, "POST", "/v1/audio/speech", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    << resp.body + ""
+}
+
+pub fn (c &Client) images_generate(model string, prompt string, size string, n int) []ImageGenResult {
+    if prompt.len == 0 {
+        >> errors.new("openai: empty image generation prompt")
+    }
+    $cnt := n
+    if cnt <= 0 { cnt = 1 }
+    if cnt > MAX_IMAGE_GEN_COUNT {
+        >> errors.new("openai: image generation count exceeds max limit")
+    }
+    $body := "{\"model\":" + json.quote(&model) + ",\"prompt\":" + json.quote(&prompt) + ",\"n\":" + str(cnt)
+    if size.len > 0 {
+        body = body + ",\"size\":" + json.quote(&size)
+    }
+    body = body + "}"
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("openai: image generation request body exceeds max size")
+    }
+    resp := request_raw_large_retry(c, "POST", "/v1/images/generations", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $out := []ImageGenResult{}
+    arr := doc_get_or(&doc, root, "data")
+    if arr >= 0 && doc.is_list(arr) {
+        dc := doc.count(arr)
+        for i in 0:dc {
+            item := doc.at(arr, i)
+            if doc.is_dict(item) {
+                out.push(ImageGenResult{
+                    url: json_str_or(&doc, item, "url", ""),
+                    b64_json: json_str_or(&doc, item, "b64_json", ""),
+                    revised_prompt: json_str_or(&doc, item, "revised_prompt", "")
+                })
+            }
+        }
+    }
+    << out
+}
+
+pub fn (c &Client) rerank(model string, query string, documents &[]string, top_n int) []RerankResult {
+    if documents.len > MAX_BATCH_INPUTS {
+        >> errors.new("openai: rerank documents count exceeds max limit")
+    }
+    $body := "{\"model\":" + json.quote(&model) + ",\"query\":" + json.quote(&query) + ",\"documents\":["
+    for i in 0:documents.len {
+        if i > 0 { body.push_byte(44) }
+        d := documents[i] + ""
+        body.push_str(json.quote(&d))
+    }
+    body.push_str("]")
+    if top_n > 0 {
+        body.push_str(",\"top_n\":" + str(top_n))
+    }
+    body.push_str("}")
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("openai: rerank request body exceeds max size")
+    }
+    resp := request_raw_retry(c, "POST", "/v1/rerank", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $out := []RerankResult{}
+    arr := doc_get_or(&doc, root, "results")
+    if arr >= 0 && doc.is_list(arr) {
+        rc := doc.count(arr)
+        for i in 0:rc {
+            item := doc.at(arr, i)
+            if doc.is_dict(item) {
+                idx := json_int_or(&doc, item, "index", i)
+                $dtxt := ""
+                if idx >= 0 && idx < documents.len { dtxt = documents[idx] + "" }
+                dn := doc_get_or(&doc, item, "document")
+                if dn >= 0 && doc.is_string(dn) {
+                    dtxt = doc_as_str_or(&doc, dn, dtxt)
+                } else if dn >= 0 && doc.is_dict(dn) {
+                    dtxt = json_str_or(&doc, dn, "text", dtxt)
+                }
+                out.push(RerankResult{
+                    index: idx,
+                    relevance_score: json_f64_or(&doc, item, "relevance_score", 0.0),
+                    document: dtxt
+                })
+            }
+        }
+    }
+    << out
+}
+
+pub fn (c &Client) embeddings(req &EmbedRequest) EmbedResponse {
+    if req.inputs.len > MAX_BATCH_INPUTS {
+        >> errors.new("openai: embeddings input count exceeds max limit")
+    }
+    $body := "{\"model\":" + json.quote(&req.model) + ",\"input\":["
+    for i in 0:req.inputs.len {
+        if i > 0 { body.push_byte(44) }
+        body.push_str(json.quote(&req.inputs[i]))
+    }
+    body.push_str("]}")
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("openai: embeddings request body exceeds max size")
+    }
+    resp := request_raw_retry(c, "POST", "/v1/embeddings", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $embs := [][]f64{}
+    arr := doc_get_or(&doc, root, "data")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            $vec := []f64{}
+            if doc.is_dict(item) {
+                en := doc_get_or(&doc, item, "embedding")
+                if en >= 0 && doc.is_list(en) {
+                    vcnt := doc.count(en)
+                    vec.reserve(vcnt)
+                    for j in 0:vcnt {
+                        vn := doc.at(en, j)
+                        if doc.is_number(vn) {
+                            vec.push(doc.as_f64(vn) >>>)
+                        }
+                    }
+                }
+            }
+            embs.push(~vec)
+        }
+    }
+    << EmbedResponse{
+        model: json_str_or(&doc, root, "model", req.model),
+        embeddings: ~embs,
+        usage: parse_usage(&doc, root)
+    }
+}
+
+pub fn (c &Client) completions(req &CompletionRequest) CompletionResponse {
+    $body := "{\"model\":" + json.quote(&req.model) + ",\"prompt\":" + json.quote(&req.prompt)
+    if req.has_temperature {
+        tf := transport.format_finite_json_f64(req.temperature, "temperature") >>>
+        body = body + ",\"temperature\":" + tf
+    }
+    if req.has_top_p {
+        pf := transport.format_finite_json_f64(req.top_p, "top_p") >>>
+        body = body + ",\"top_p\":" + pf
+    }
+    if req.max_tokens > 0 {
+        body = body + ",\"max_tokens\":" + str(req.max_tokens)
+    }
+    if req.has_seed {
+        body = body + ",\"seed\":" + str(req.seed)
+    }
+    if req.stop.len > 0 {
+        body = body + ",\"stop\":["
+        for i in 0:req.stop.len {
+            if i > 0 { body = body + "," }
+            body = body + json.quote(&req.stop[i])
+        }
+        body = body + "]"
+    }
+    if req.echo {
+        body = body + ",\"echo\":true"
+    }
+    if req.extra_body_json.len > 0 {
+        _ := append_extra_json_fields($&body, &req.extra_body_json) >>>
+    }
+    body = body + "}"
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("openai: completions request body exceeds max size")
+    }
+    resp := request_raw_retry(c, "POST", "/v1/completions", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $out := CompletionResponse{
+        id: json_str_or(&doc, root, "id", ""),
+        model: json_str_or(&doc, root, "model", req.model),
+        text: "",
+        finish_reason: "",
+        usage: parse_usage(&doc, root)
+    }
+    choices := doc_get_or(&doc, root, "choices")
+    if choices >= 0 && doc.is_list(choices) && doc.count(choices) > 0 {
+        ch0 := doc.at(choices, 0)
+        out.text = json_str_or(&doc, ch0, "text", "")
+        out.finish_reason = json_str_or(&doc, ch0, "finish_reason", "")
+    }
+    << out
+}

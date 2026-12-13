@@ -1,0 +1,486 @@
+@"github.com/xulang-org/packages/transport"
+
+#errors
+#net/http
+#os
+#strings
+#time
+
+pub fn (s $&HttpStream) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    s.eof = true
+    s.line_buf = ""
+    c := $&s.conn
+    c.buf = ""
+    << c.close()
+}
+
+fn quiet_set_stream_deadline(c $&Conn, timeout_ns int) {
+    if timeout_ns <= 0 { << }
+    if c.secure {
+        tc := $&c.tls_conn
+        _ := tc.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+        <<
+    }
+    if c.fd >= 0 {
+        _ := os.set_sock_timeout(c.fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn stream_fill_conn(s $&HttpStream, min_bytes int) int {
+    c := $&s.conn
+    $deadline_ns := 0
+    if s.timeout_ns > 0 { deadline_ns = time.now() + s.timeout_ns }
+    while c.buf.len < min_bytes {
+        if c.closed && c.fd < 0 && !c.secure { << 0 }
+        if s.timeout_ns > 0 {
+            slice_ns := inbound_slice_timeout_ns(s.timeout_ns, deadline_ns)
+            if slice_ns < 0 {
+                >> errors.new("transport: stream read deadline exceeded")
+            }
+            quiet_set_stream_deadline(c, slice_ns)
+        }
+        chunk := raw_read(c, 8192) >>>
+        if chunk.len == 0 { << 0 }
+        b := $&c.buf
+        b.push_str(chunk)
+        if c.buf.len > MAX_LARGE_MESSAGE_BYTES {
+            >> errors.new("transport: stream buffer overflow")
+        }
+    }
+    << 1
+}
+
+pub fn (s $&HttpStream) read_body_chunk(max int) string {
+    if s.closed || s.eof { << "" }
+    $want := max
+    if want <= 0 { want = 8192 }
+    if want > MAX_LARGE_MESSAGE_BYTES { want = MAX_LARGE_MESSAGE_BYTES }
+    c := $&s.conn
+    if !s.chunked {
+        if s.content_length >= 0 {
+            rem := s.content_length - s.body_read
+            if rem <= 0 {
+                s.eof = true
+                << ""
+            }
+            if want > rem { want = rem }
+        }
+        if c.buf.len == 0 {
+            if c.closed && c.fd < 0 && !c.secure {
+                if s.content_length >= 0 && s.body_read < s.content_length {
+                    _ := s.close()
+                    >> errors.new("transport: premature EOF before Content-Length")
+                }
+                s.eof = true
+                << ""
+            }
+            quiet_set_stream_deadline(c, s.timeout_ns)
+            data := c.read(want) >>> (err) {
+                _ := s.close()
+                >> err
+            }
+            if data.len == 0 {
+                if s.content_length >= 0 && s.body_read < s.content_length {
+                    _ := s.close()
+                    >> errors.new("transport: premature EOF before Content-Length")
+                }
+                s.eof = true
+                _ := c.close()
+                << ""
+            }
+            s.body_read += data.len
+            if s.content_length >= 0 && s.body_read >= s.content_length { s.eof = true }
+            << data
+        }
+        $take := want
+        if take > c.buf.len { take = c.buf.len }
+        out := c.buf[0:take]
+        c.buf = c.buf[take:c.buf.len]
+        s.body_read += out.len
+        if s.content_length >= 0 && s.body_read >= s.content_length { s.eof = true }
+        << out
+    }
+    // Chunked Transfer-Encoding incremental decoder
+    for {
+        if s.chunk_need_crlf {
+            if c.buf.len < 2 {
+                got := stream_fill_conn(s, 2) >>> (err) {
+                    _ := s.close()
+                    >> err
+                }
+                if got == 0 {
+                    _ := s.close()
+                    >> errors.new("transport: incomplete chunk terminator")
+                }
+            }
+            if (c.buf[0] & 255) != 13 || (c.buf[1] & 255) != 10 {
+                _ := s.close()
+                >> errors.new("transport: invalid chunk terminator")
+            }
+            c.buf = c.buf[2:c.buf.len]
+            s.chunk_need_crlf = false
+        }
+        if s.chunk_rem == 0 {
+            $end := find_crlf(&c.buf, 0)
+            while end < 0 {
+                if c.buf.len > MAX_HEADER_BYTES {
+                    _ := s.close()
+                    >> errors.new("transport: chunk size line too large")
+                }
+                got := stream_fill_conn(s, c.buf.len + 1) >>> (err) {
+                    _ := s.close()
+                    >> err
+                }
+                if got == 0 {
+                    _ := s.close()
+                    >> errors.new("transport: premature EOF in chunked stream")
+                }
+                end = find_crlf(&c.buf, 0)
+            }
+            if end > MAX_HEADER_BYTES {
+                _ := s.close()
+                >> errors.new("transport: chunk size line too large")
+            }
+            line := c.buf[0:end]
+            _ := validate_no_crlf_nul(&line, "chunk size") >>> (err) {
+                _ := s.close()
+                >> err
+            }
+            c.buf = c.buf[end + 2:c.buf.len]
+            semi := strings.index_byte(&line, 59)
+            $size_text := line + ""
+            if semi >= 0 { size_text = line[0:semi] }
+            size_text = strings.trim_space(&size_text)
+            sz := parse_hex_limit(size_text, MAX_LARGE_MESSAGE_BYTES) >>> (err) {
+                _ := s.close()
+                >> err
+            }
+            if sz == 0 {
+                if c.buf.len < 2 {
+                    got := stream_fill_conn(s, 2) >>> (err) {
+                        _ := s.close()
+                        >> err
+                    }
+                    if got == 0 {
+                        _ := s.close()
+                        >> errors.new("transport: incomplete chunk trailers")
+                    }
+                }
+                if (c.buf[0] & 255) == 13 && (c.buf[1] & 255) == 10 {
+                    c.buf = c.buf[2:c.buf.len]
+                } else {
+                    $tend := find_header_end(&c.buf)
+                    while tend < 0 {
+                        if c.buf.len > MAX_HEADER_BYTES {
+                            _ := s.close()
+                            >> errors.new("transport: chunk trailers too large")
+                        }
+                        got := stream_fill_conn(s, c.buf.len + 1) >>> (err) {
+                            _ := s.close()
+                            >> err
+                        }
+                        if got == 0 {
+                            _ := s.close()
+                            >> errors.new("transport: incomplete chunk trailers")
+                        }
+                        tend = find_header_end(&c.buf)
+                    }
+                    if tend > MAX_HEADER_BYTES {
+                        _ := s.close()
+                        >> errors.new("transport: chunk trailers too large")
+                    }
+                    trailer_text := c.buf[0:tend]
+                    _ := validate_chunk_trailers(&trailer_text) >>> (err) {
+                        _ := s.close()
+                        >> err
+                    }
+                    c.buf = c.buf[(tend + 4):c.buf.len]
+                }
+                s.eof = true
+                << ""
+            }
+            if sz > MAX_LARGE_MESSAGE_BYTES - s.body_read {
+                _ := s.close()
+                >> errors.new("transport: chunked stream body exceeds max size")
+            }
+            s.chunk_rem = sz
+        }
+        if c.buf.len == 0 {
+            got := stream_fill_conn(s, 1) >>> (err) {
+                _ := s.close()
+                >> err
+            }
+            if got == 0 {
+                _ := s.close()
+                >> errors.new("transport: incomplete chunk body")
+            }
+        }
+        $take := want
+        if take > s.chunk_rem { take = s.chunk_rem }
+        if take > c.buf.len { take = c.buf.len }
+        out := c.buf[0:take]
+        c.buf = c.buf[take:c.buf.len]
+        s.chunk_rem -= take
+        s.body_read += take
+        if s.chunk_rem == 0 {
+            s.chunk_need_crlf = true
+        }
+        if out.len > 0 { << out }
+    }
+    << ""
+}
+
+pub fn (s $&HttpStream) next_line() StreamLine {
+    for {
+        bv := strings.view_of(&s.line_buf)
+        nl := bv.index_byte(&s.line_buf, 10)
+        if nl >= 0 {
+            $end := nl
+            if end > 0 && (s.line_buf[end - 1] & 255) == 13 {
+                end = end - 1
+            }
+            line := s.line_buf[0:end]
+            s.line_buf = s.line_buf[nl + 1:s.line_buf.len]
+            << StreamLine{line: line, ok: true}
+        }
+        if s.eof || s.closed {
+            if s.line_buf.len > 0 {
+                $end := s.line_buf.len
+                if end > 0 && (s.line_buf[end - 1] & 255) == 13 {
+                    end = end - 1
+                }
+                line := s.line_buf[0:end]
+                s.line_buf = ""
+                << StreamLine{line: line, ok: true}
+            }
+            << StreamLine{line: "", ok: false}
+        }
+        chunk := s.read_body_chunk(8192) >>>
+        if chunk.len > 0 {
+            if s.line_buf.len + chunk.len > MAX_MESSAGE_BYTES {
+                _ := s.close()
+                >> errors.new("transport: stream line exceeds max size")
+            }
+            lb := $&s.line_buf
+            lb.push_str(chunk)
+        }
+    }
+    << StreamLine{line: "", ok: false}
+}
+
+// next_sse_event decodes one WHATWG Server-Sent Event block, supporting multi-line
+// data fields, comment skipping, per-event type resets, and MAX_SSE_EVENT_BYTES bounds.
+pub fn (s $&HttpStream) next_sse_event() SseEvent {
+    $ev_type := ""
+    $data_buf := ""
+    $has_data := false
+    $ev_id := ""
+    $retry_ms := -1
+    $block_bytes := 0
+    $idle_lines := 0
+    for {
+        sl := s.next_line() >>>
+        if !sl.ok {
+            if has_data || ev_type.len > 0 {
+                << SseEvent{event: ev_type, data: data_buf, id: ev_id, retry_ms: retry_ms, ok: true}
+            }
+            << SseEvent{event: "", data: "", id: "", retry_ms: -1, ok: false}
+        }
+        $line := sl.line
+        if line.len >= 3 && (line[0] & 255) == 239 && (line[1] & 255) == 187 && (line[2] & 255) == 191 {
+            line = line[3:line.len]
+        }
+        if line.len == 0 {
+            block_bytes = 0
+            if has_data || ev_type.len > 0 {
+                << SseEvent{event: ev_type, data: data_buf, id: ev_id, retry_ms: retry_ms, ok: true}
+            }
+            idle_lines += 1
+            if idle_lines > MAX_SSE_IDLE_LINES {
+                _ := s.close()
+                >> errors.new("transport: SSE idle comment flood exceeds limit")
+            }
+            ev_id = ""
+            retry_ms = -1
+            ->
+        }
+        if (line[0] & 255) == 58 {
+            idle_lines += 1
+            if idle_lines > MAX_SSE_IDLE_LINES {
+                _ := s.close()
+                >> errors.new("transport: SSE idle comment flood exceeds limit")
+            }
+            ->
+        }
+        block_bytes += line.len + 1
+        if block_bytes > MAX_SSE_EVENT_BYTES {
+            _ := s.close()
+            >> errors.new("transport: SSE event exceeds max size")
+        }
+        colon := strings.index_byte(&line, 58)
+        $field := line + ""
+        $val := ""
+        if colon >= 0 {
+            field = line[0:colon]
+            val = line[colon + 1:line.len]
+            if val.len > 0 && (val[0] & 255) == 32 {
+                val = val[1:val.len]
+            }
+        }
+        if field == "data" {
+            if has_data {
+                data_buf.push_byte(10)
+            }
+            data_buf.push_str(val)
+            has_data = true
+        } else if field == "event" {
+            ev_type = val + ""
+        } else if field == "id" {
+            if strings.index_byte(&val, 0) < 0 {
+                ev_id = val + ""
+            }
+        } else if field == "retry" {
+            parsed_r := parse_sse_retry_ms(&val)
+            if parsed_r >= 0 { retry_ms = parsed_r }
+        }
+    }
+    << SseEvent{event: "", data: "", id: "", retry_ms: -1, ok: false}
+}
+
+pub fn (s $&HttpStream) read_line() string {
+    sl := s.next_line() >>>
+    << sl.line
+}
+
+pub fn (s $&HttpStream) read_all_body() string {
+    $out := ""
+    while !s.eof && !s.closed {
+        c := s.read_body_chunk(8192) >>>
+        if c.len == 0 { <- }
+        if out.len + c.len > MAX_LARGE_MESSAGE_BYTES {
+            _ := s.close()
+            >> errors.new("transport: stream body exceeds max size")
+        }
+        out.push_str(c)
+    }
+    << out
+}
+
+pub fn (s $&HttpStream) read_all_body_quiet() string {
+    $out := ""
+    while !s.eof && !s.closed {
+        c := s.read_body_chunk(8192) >>> (_) {
+            _ := s.close()
+            << out
+        }
+        if c.len == 0 { <- }
+        if out.len + c.len > MAX_ERROR_DRAIN_BYTES {
+            take := MAX_ERROR_DRAIN_BYTES - out.len
+            if take > 0 { out.push_str(c[0:take]) }
+            _ := s.close()
+            << out
+        }
+        out.push_str(c)
+    }
+    << out
+}
+
+pub fn memory_http_response(raw_out &string, max_bytes int) http.Response {
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_MESSAGE_BYTES }
+    if strings.has_prefix(raw_out, "HTTP/1.1 ") || strings.has_prefix(raw_out, "HTTP/1.0 ") {
+        hend := find_header_end(raw_out)
+        if hend < 0 || hend > MAX_HEADER_BYTES {
+            >> errors.new("transport: invalid local HTTP response headers")
+        }
+        head := (*raw_out)[0:hend]
+        parsed := parse_response_head_strict(&head) >>>
+        body_raw := (*raw_out)[(hend + 4):raw_out.len]
+        $body := body_raw + ""
+        if parsed.status_code == 204 || parsed.status_code == 304 {
+            body = ""
+        } else if parsed.chunked {
+            $hs := memory_http_stream(raw_out, DEFAULT_TIMEOUT_NS) >>>
+            body = hs.read_all_body() >>>
+            _ := hs.close()
+            if body.len > lim { >> errors.new("transport: local HTTP response too large") }
+        } else if parsed.content_length >= 0 {
+            if parsed.content_length > lim { >> errors.new("transport: Content-Length too large") }
+            if body_raw.len < parsed.content_length { >> errors.new("transport: incomplete HTTP body") }
+            body = body_raw[0:parsed.content_length]
+        } else if body.len > lim {
+            >> errors.new("transport: local HTTP response too large")
+        }
+        if parsed.status_code != 204 && parsed.status_code != 304 && parsed.content_encoding.len > 0 && parsed.content_encoding != "identity" {
+            body = decompress_body(&parsed.content_encoding, &body, lim) >>>
+        }
+        << http.Response{status_code: parsed.status_code, status: parsed.status, headers: head, body: body, sticky: ""}
+    }
+    if raw_out.len > lim {
+        >> errors.new("transport: local HTTP response too large")
+    }
+    << http.Response{
+        status_code: 200,
+        status: "HTTP/1.1 200 OK",
+        headers: "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+        body: (*raw_out) + "",
+        sticky: ""
+    }
+}
+
+pub fn memory_http_stream(raw_out &string, timeout_ns int) HttpStream {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    if raw_out.len > MAX_LARGE_MESSAGE_BYTES {
+        >> errors.new("transport: local stream body exceeds max size")
+    }
+    if strings.has_prefix(raw_out, "HTTP/1.1 ") || strings.has_prefix(raw_out, "HTTP/1.0 ") {
+        hend := find_header_end(raw_out)
+        if hend < 0 || hend > MAX_HEADER_BYTES {
+            >> errors.new("transport: invalid local HTTP stream headers")
+        }
+        head := (*raw_out)[0:hend]
+        parsed := parse_response_head_strict(&head) >>>
+        if parsed.status_code != 204 && parsed.status_code != 304 && parsed.content_encoding.len > 0 && parsed.content_encoding != "identity" {
+            >> errors.new("transport: unsupported stream Content-Encoding: " + parsed.content_encoding)
+        }
+        body_raw := (*raw_out)[(hend + 4):raw_out.len]
+        raw_blen := body_raw.len
+        $c := closed_conn()
+        c.buf = body_raw
+        $clen := raw_blen
+        if parsed.chunked {
+            clen = -1
+        } else if parsed.content_length >= 0 {
+            if parsed.content_length > MAX_LARGE_MESSAGE_BYTES {
+                >> errors.new("transport: Content-Length too large")
+            }
+            clen = parsed.content_length
+        }
+        init_eof := parsed.status_code == 204 || parsed.status_code == 304 || (!parsed.chunked && clen == 0)
+        << HttpStream{
+            conn: c, status_code: parsed.status_code, status: parsed.status, headers: head,
+            chunked: parsed.chunked, content_length: clen, body_read: 0, chunk_rem: 0,
+            chunk_need_crlf: false, eof: init_eof, line_buf: "", closed: false, timeout_ns: wait
+        }
+    }
+    $c := closed_conn()
+    c.buf = (*raw_out) + ""
+    << HttpStream{
+        conn: c,
+        status_code: 200,
+        status: "HTTP/1.1 200 OK",
+        headers: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+        chunked: false,
+        content_length: raw_out.len,
+        body_read: 0,
+        chunk_rem: 0,
+        chunk_need_crlf: false,
+        eof: raw_out.len == 0,
+        line_buf: "",
+        closed: false,
+        timeout_ns: wait
+    }
+}

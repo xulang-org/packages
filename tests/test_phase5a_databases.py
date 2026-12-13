@@ -323,7 +323,7 @@ fn main() int {
     tx := dc.begin_tx(1, true)
 
     // 2. Named prepared statement executed twice + closed
-    st := dc.prepare("SELECT id, raw FROM items WHERE id = $$1")
+    st := dc.prepare("SELECT id, raw FROM items WHERE id = $1")
     if st.num_input() != 1 { << 5 }
     r1 := st.query([driver.NamedValue{name: "", ordinal: 1, value: 10}])
     if r1.err.len > 0 || r1.cells.len != 2 || r1.cells[0] != "i:10" || r1.cells[1] != "y:0a0b" {
@@ -1186,7 +1186,7 @@ fn main() int {
         << 9 }
     pool.put(c)
 
-    ur := pool.update_many("app", "items", "", mongodb.bson_doc("$$set", mongodb.build_doc(mongodb.bson_int32("v", 1))), false) >>> (err) { println(err.msg())
+    ur := pool.update_many("app", "items", "", mongodb.bson_doc("$set", mongodb.build_doc(mongodb.bson_int32("v", 1))), false) >>> (err) { println(err.msg())
         << 10 }
     if ur.matched != 2 || ur.modified != 1 { << 10 }
     del_n := pool.delete_one("app", "items", mongodb.bson_string("name", "a")) >>> (err) { println(err.msg())
@@ -1195,7 +1195,7 @@ fn main() int {
     cnt_n := pool.count_documents("app", "items", "") >>> (err) { println(err.msg())
         << 12 }
     if cnt_n != 5 { << 12 }
-    ag := pool.aggregate("app", "items", [mongodb.bson_doc("$$match", mongodb.build_doc(""))], 10) >>> (err) { println(err.msg())
+    ag := pool.aggregate("app", "items", [mongodb.bson_doc("$match", mongodb.build_doc(""))], 10) >>> (err) { println(err.msg())
         << 13 }
     if ag.docs.len != 1 || mongodb.find_bson_int32(ag.docs[0], "total") != 42 { << 13 }
     pool.close()

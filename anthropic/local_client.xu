@@ -1,0 +1,215 @@
+@"github.com/xulang-org/packages/anthropic"
+
+#errors
+#net/http
+transport #github.com/xulang-org/packages/transport
+
+struct AnthropicLocalHook {
+    mode int
+    raw_fn fn(&string, &string) string
+    msg_fn fn(&MessagesRequest) MessagesResponse
+}
+
+fn noop_anth_raw_fn(path &string, body &string) string {
+    _ := path
+    _ := body
+    << ""
+}
+
+fn noop_anth_msg_fn(req &MessagesRequest) MessagesResponse {
+    _ := req
+    << MessagesResponse{
+        id: "", model: "", role: "assistant", stop_reason: "", content: "",
+        thinking: "", thinking_signature: "",
+        tool_uses: []ToolUse{}, blocks: []ContentBlock{},
+        usage: Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0}
+    }
+}
+
+fn new_anth_local_chan(mode int, rfn fn(&string, &string) string,
+                       mfn fn(&MessagesRequest) MessagesResponse) chan AnthropicLocalHook {
+    ch := chan AnthropicLocalHook{cap: 1}
+    ch <- AnthropicLocalHook{mode: mode, raw_fn: rfn, msg_fn: mfn}
+    << ch
+}
+
+fn new_empty_anth_local() chan AnthropicLocalHook {
+    << new_anth_local_chan(0, noop_anth_raw_fn, noop_anth_msg_fn)
+}
+
+fn new_local_anth_with_chan(ch chan AnthropicLocalHook) Client {
+    << Client{
+        base_url: "",
+        api_key: "",
+        api_version: DEFAULT_VERSION,
+        timeout_ns: DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        extra_headers: []string{},
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        local: ch,
+        pool: transport.new_pool_cache(1)
+    }
+}
+
+pub fn new_local_client(handler fn(&string, &string) string) Client {
+    << new_local_anth_with_chan(new_anth_local_chan(1, handler, noop_anth_msg_fn))
+}
+
+pub fn new_local_messages_client(handler fn(&MessagesRequest) MessagesResponse) Client {
+    << new_local_anth_with_chan(new_anth_local_chan(2, noop_anth_raw_fn, handler))
+}
+
+pub fn (c &Client) set_local_handler(handler fn(&string, &string) string) {
+    _ := <-c.local
+    c.local <- AnthropicLocalHook{mode: 1, raw_fn: handler, msg_fn: noop_anth_msg_fn}
+}
+
+pub fn (c &Client) set_local_messages_handler(handler fn(&MessagesRequest) MessagesResponse) {
+    _ := <-c.local
+    c.local <- AnthropicLocalHook{mode: 2, raw_fn: noop_anth_raw_fn, msg_fn: handler}
+}
+
+fn (c &Client) local_mode() int {
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    mfn := hk.msg_fn
+    c.local <- AnthropicLocalHook{mode: m, raw_fn: rfn, msg_fn: mfn}
+    << m
+}
+
+pub fn (c &Client) is_local() bool {
+    << c.local_mode() != 0
+}
+
+fn validate_local_anth_client(c &Client) int {
+    if c.is_closed() {
+        >> errors.new("anthropic: client is closed")
+    }
+    << validate_anthropic_headers(c) >>>
+}
+
+fn local_request_raw(c &Client, body &string) http.Response {
+    _ := validate_local_anth_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    mfn := hk.msg_fn
+    c.local <- AnthropicLocalHook{mode: m, raw_fn: rfn, msg_fn: mfn}
+    if m != 1 {
+        >> errors.new("anthropic: local typed client does not support raw endpoint")
+    }
+    path := "/v1/messages"
+    raw_out := rfn(&path, body)
+    << transport.memory_http_response(&raw_out, transport.MAX_MESSAGE_BYTES) >>>
+}
+
+fn local_open_stream(c &Client, body &string) transport.HttpStream {
+    _ := validate_local_anth_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    mfn := hk.msg_fn
+    c.local <- AnthropicLocalHook{mode: m, raw_fn: rfn, msg_fn: mfn}
+    if m != 1 {
+        >> errors.new("anthropic: local typed client does not support raw stream")
+    }
+    path := "/v1/messages"
+    raw_out := rfn(&path, body)
+    $hs := transport.memory_http_stream(&raw_out, c.effective_timeout_ns()) >>>
+    if hs.status_code >= 200 && hs.status_code < 300 {
+        << hs
+    }
+    err_body := hs.read_all_body_quiet()
+    _ := hs.close()
+    err_msg := extract_error_msg(hs.status_code, &err_body)
+    if hs.status_code != 0 {
+        >> errors.code(hs.status_code, err_msg)
+    }
+    >> errors.new(err_msg)
+}
+
+fn copy_anth_tool_uses(src &[]ToolUse) []ToolUse {
+    $out := []ToolUse{}
+    for i in 0:src.len {
+        out.push(ToolUse{id: src[i].id + "", name: src[i].name + "", input_json: src[i].input_json + ""})
+    }
+    << out
+}
+
+fn copy_messages_response(src &MessagesResponse, def_model &string) MessagesResponse {
+    $m := src.model + ""
+    if m.len == 0 { m = (*def_model) + "" }
+    $r := src.role + ""
+    if r.len == 0 { r = "assistant" }
+    << MessagesResponse{
+        id: src.id + "",
+        model: m,
+        role: r,
+        stop_reason: src.stop_reason + "",
+        content: src.content + "",
+        thinking: src.thinking + "",
+        thinking_signature: src.thinking_signature + "",
+        tool_uses: copy_anth_tool_uses(&src.tool_uses),
+        blocks: copy_blocks(&src.blocks),
+        usage: src.usage
+    }
+}
+
+fn local_typed_messages(c &Client, req &MessagesRequest) MessagesResponse {
+    _ := validate_local_anth_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    mfn := hk.msg_fn
+    c.local <- AnthropicLocalHook{mode: m, raw_fn: rfn, msg_fn: mfn}
+    out := mfn(req) >>>
+    << copy_messages_response(&out, &req.model)
+}
+
+fn local_typed_messages_stream(c &Client, req &MessagesRequest, use_cb bool, on_event fn(StreamEvent) bool,
+                               has_ch bool, ch chan StreamEvent) MessagesResponse {
+    out := local_typed_messages(c, req) >>>
+    $stopped := false
+    if out.thinking.len > 0 {
+        emit_event(StreamEvent{
+            event_type: "thinking_delta", text_delta: "", thinking_delta: out.thinking + "", signature_delta: "",
+            stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+            has_tool_use: false, usage: out.usage, done: false, err: ""
+        }, use_cb, on_event, has_ch, ch, $&stopped)
+    }
+    if !stopped && out.thinking_signature.len > 0 {
+        emit_event(StreamEvent{
+            event_type: "signature_delta", text_delta: "", thinking_delta: "", signature_delta: out.thinking_signature + "",
+            stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+            has_tool_use: false, usage: out.usage, done: false, err: ""
+        }, use_cb, on_event, has_ch, ch, $&stopped)
+    }
+    if !stopped && out.content.len > 0 {
+        emit_event(StreamEvent{
+            event_type: "text_delta", text_delta: out.content + "", thinking_delta: "", signature_delta: "",
+            stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+            has_tool_use: false, usage: out.usage, done: false, err: ""
+        }, use_cb, on_event, has_ch, ch, $&stopped)
+    }
+    for i in 0:out.tool_uses.len {
+        if stopped { <- }
+        tu := &out.tool_uses[i]
+        emit_event(StreamEvent{
+            event_type: "tool_use", text_delta: "", thinking_delta: "", signature_delta: "",
+            stop_reason: "", tool_use: ToolUse{id: tu.id + "", name: tu.name + "", input_json: tu.input_json + ""},
+            has_tool_use: true, usage: out.usage, done: false, err: ""
+        }, use_cb, on_event, has_ch, ch, $&stopped)
+    }
+    $dstop := false
+    emit_event(StreamEvent{
+        event_type: "message_stop", text_delta: "", thinking_delta: "", signature_delta: "",
+        stop_reason: out.stop_reason + "", tool_use: ToolUse{id: "", name: "", input_json: ""},
+        has_tool_use: false, usage: out.usage, done: true, err: ""
+    }, use_cb, on_event, has_ch, ch, $&dstop)
+    << out
+}

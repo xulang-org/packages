@@ -1,0 +1,445 @@
+@"github.com/xulang-org/packages/eval"
+
+#encoding/json
+#math
+#strings
+#regexp
+transport #github.com/xulang-org/packages/transport
+
+pub struct SchemaFieldRule {
+    pub name string
+    pub expected_type string
+    pub required bool
+}
+
+pub struct SchemaCheckResult {
+    pub valid bool
+    pub pass_rate f64
+    pub missing_fields []string
+    pub type_mismatches []string
+}
+
+pub struct RawSchemaResult {
+    pub valid bool
+    pub errors []string
+}
+
+fn eval_utf8_len(s &string) int {
+    $n := 0
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if (b & 192) != 128 { n += 1 }
+    }
+    << n
+}
+
+fn eval_doc_has(doc &json.ArenaDoc, obj int, key string) bool {
+    << transport.arena_has(doc, obj, key)
+}
+
+fn eval_doc_at_or(doc &json.ArenaDoc, arr int, idx int) int {
+    << doc.at(arr, idx)
+}
+
+fn eval_str_in(xs &[]string, target &string) bool {
+    for i in 0:xs.len {
+        if xs[i] == *target { << true }
+    }
+    << false
+}
+
+fn eval_json_nodes_equal(a_doc &json.ArenaDoc, a int, b_doc &json.ArenaDoc, b int, depth int) bool {
+    if depth > 32 { << false }
+    if a_doc.is_null(a) { << b_doc.is_null(b) }
+    if a_doc.is_bool(a) {
+        if !b_doc.is_bool(b) { << false }
+        ba := a_doc.as_bool(a) >>> (_) { << false }
+        bb := b_doc.as_bool(b) >>> (_) { << false }
+        << ba == bb
+    }
+    if a_doc.is_number(a) {
+        if !b_doc.is_number(b) { << false }
+        fa := a_doc.as_f64(a) >>> (_) { << false }
+        fb := b_doc.as_f64(b) >>> (_) { << false }
+        << fa == fb
+    }
+    if a_doc.is_string(a) {
+        if !b_doc.is_string(b) { << false }
+        sa := a_doc.as_string(a) >>> (_) { << false }
+        sb := b_doc.as_string(b) >>> (_) { << false }
+        << sa == sb
+    }
+    if a_doc.is_list(a) {
+        if !b_doc.is_list(b) { << false }
+        ca := a_doc.count(a)
+        cb := b_doc.count(b)
+        if ca != cb { << false }
+        for i in 0:ca {
+            ia := eval_doc_at_or(a_doc, a, i)
+            ib := eval_doc_at_or(b_doc, b, i)
+            if ia < 0 || ib < 0 || !eval_json_nodes_equal(a_doc, ia, b_doc, ib, depth + 1) { << false }
+        }
+        << true
+    }
+    if a_doc.is_dict(a) {
+        if !b_doc.is_dict(b) { << false }
+        ka := a_doc.dict_keys(a)
+        kb := b_doc.dict_keys(b)
+        if ka.len != kb.len { << false }
+        for i in 0:ka.len {
+            k := &ka[i]
+            if !eval_doc_has(b_doc, b, (*k) + "") { << false }
+            va := eval_doc_get_or(a_doc, a, (*k) + "")
+            vb := eval_doc_get_or(b_doc, b, (*k) + "")
+            if va < 0 || vb < 0 || !eval_json_nodes_equal(a_doc, va, b_doc, vb, depth + 1) { << false }
+        }
+        << true
+    }
+    << false
+}
+
+fn eval_unescape_ptr(seg &string) string {
+    $out := ""
+    $i := 0
+    while i < seg.len {
+        ch := (*seg)[i] & 255
+        if ch == 126 && i + 1 < seg.len {
+            nx := (*seg)[i + 1] & 255
+            if nx == 48 {
+                out.push_byte(126)
+                i += 2
+                ->
+            }
+            if nx == 49 {
+                out.push_byte(47)
+                i += 2
+                ->
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    << out
+}
+
+fn resolve_schema_ref(sch_doc &json.ArenaDoc, sroot int, ref_str &string) int {
+    if !strings.has_prefix(ref_str, "#/") { << -1 }
+    tail := (*ref_str)[2:ref_str.len]
+    parts := strings.split(&tail, "/")
+    $cur := sroot
+    for i in 0:parts.len {
+        key := eval_unescape_ptr(&parts[i])
+        if !eval_doc_has(sch_doc, cur, key + "") { << -1 }
+        cur = eval_doc_get_or(sch_doc, cur, key + "")
+        if cur < 0 { << -1 }
+    }
+    << cur
+}
+
+fn eval_node_as_bool(doc &json.ArenaDoc, n int, def bool) bool {
+    << doc.as_bool(n) >>> (_) { << def }
+}
+
+fn eval_single_schema_type(doc &json.ArenaDoc, vnode int, ty &string) bool {
+    if *ty == "string" { << doc.is_string(vnode) }
+    if *ty == "number" { << doc.is_number(vnode) }
+    if *ty == "integer" || *ty == "int" {
+        if !doc.is_number(vnode) { << false }
+        fv := doc.as_f64(vnode) >>> (_) { << false }
+        << eval_is_finite(fv) && fv == math.floor(fv)
+    }
+    if *ty == "boolean" || *ty == "bool" { << doc.is_bool(vnode) }
+    if *ty == "array" || *ty == "list" { << doc.is_list(vnode) }
+    if *ty == "object" || *ty == "dict" { << doc.is_dict(vnode) }
+    if *ty == "null" { << doc.is_null(vnode) }
+    << false
+}
+
+fn eval_regex_match_or(pat &string, sv &string, err_out $&string) bool {
+    if pat.len > 4096 {
+        *err_out = "schema regex pattern too long"
+        << false
+    }
+    re := regexp.compile((*pat) + "") >>> (err) {
+        *err_out = err.msg()
+        << false
+    }
+    << re.match_string(sv)
+}
+
+fn push_schema_err(errs $&[]string, msg string) {
+    if errs.len < MAX_SCHEMA_ERRORS {
+        errs.push(msg)
+    }
+}
+
+fn validate_schema_node(val_doc &json.ArenaDoc, vnode int, sch_doc &json.ArenaDoc, sroot int, snode int,
+                        path string, depth int, errs $&[]string) {
+    if errs.len >= MAX_SCHEMA_ERRORS { << }
+    if depth > 48 {
+        push_schema_err(errs, path + ": schema recursion depth exceeded")
+        <<
+    }
+    if snode < 0 || !sch_doc.is_dict(snode) { << }
+
+    if eval_doc_has(sch_doc, snode, "$ref") {
+        ref_str := eval_json_str_or(sch_doc, snode, "$ref", "")
+        target := resolve_schema_ref(sch_doc, sroot, &ref_str)
+        if target < 0 {
+            push_schema_err(errs, path + ": unresolved $ref " + ref_str)
+            <<
+        }
+        validate_schema_node(val_doc, vnode, sch_doc, sroot, target, path, depth + 1, errs)
+        if errs.len >= MAX_SCHEMA_ERRORS { << }
+    }
+
+    if eval_doc_has(sch_doc, snode, "allOf") {
+        an := eval_doc_get_or(sch_doc, snode, "allOf")
+        if an >= 0 && sch_doc.is_list(an) {
+            cnt := sch_doc.count(an)
+            for i in 0:cnt {
+                if errs.len >= MAX_SCHEMA_ERRORS { << }
+                sub := eval_doc_at_or(sch_doc, an, i)
+                if sub >= 0 { validate_schema_node(val_doc, vnode, sch_doc, sroot, sub, path, depth + 1, errs) }
+            }
+        }
+    }
+    if eval_doc_has(sch_doc, snode, "anyOf") {
+        an := eval_doc_get_or(sch_doc, snode, "anyOf")
+        if an >= 0 && sch_doc.is_list(an) {
+            cnt := sch_doc.count(an)
+            $matched := false
+            for i in 0:cnt {
+                sub := eval_doc_at_or(sch_doc, an, i)
+                $sub_errs := []string{}
+                validate_schema_node(val_doc, vnode, sch_doc, sroot, sub, path, depth + 1, $&sub_errs)
+                if sub_errs.len == 0 {
+                    matched = true
+                    <-
+                }
+            }
+            if !matched { push_schema_err(errs, path + ": failed all anyOf branches") }
+        }
+    }
+    if eval_doc_has(sch_doc, snode, "oneOf") {
+        an := eval_doc_get_or(sch_doc, snode, "oneOf")
+        if an >= 0 && sch_doc.is_list(an) {
+            cnt := sch_doc.count(an)
+            $match_cnt := 0
+            for i in 0:cnt {
+                sub := eval_doc_at_or(sch_doc, an, i)
+                $sub_errs := []string{}
+                validate_schema_node(val_doc, vnode, sch_doc, sroot, sub, path, depth + 1, $&sub_errs)
+                if sub_errs.len == 0 { match_cnt += 1 }
+            }
+            if match_cnt != 1 { push_schema_err(errs, path + ": matched " + str(match_cnt) + " oneOf branches (expected 1)") }
+        }
+    }
+
+    if eval_doc_has(sch_doc, snode, "const") {
+        cn := eval_doc_get_or(sch_doc, snode, "const")
+        if cn >= 0 && !eval_json_nodes_equal(val_doc, vnode, sch_doc, cn, 0) {
+            push_schema_err(errs, path + ": const mismatch")
+        }
+    }
+    if eval_doc_has(sch_doc, snode, "enum") {
+        en := eval_doc_get_or(sch_doc, snode, "enum")
+        if en >= 0 && sch_doc.is_list(en) {
+            cnt := sch_doc.count(en)
+            $ok := false
+            for i in 0:cnt {
+                item := eval_doc_at_or(sch_doc, en, i)
+                if item >= 0 && eval_json_nodes_equal(val_doc, vnode, sch_doc, item, 0) {
+                    ok = true
+                    <-
+                }
+            }
+            if !ok { push_schema_err(errs, path + ": value not in enum") }
+        }
+    }
+
+    if eval_doc_has(sch_doc, snode, "type") {
+        tn := eval_doc_get_or(sch_doc, snode, "type")
+        if tn >= 0 && sch_doc.is_string(tn) {
+            ty := sch_doc.as_string(tn) >>> (_) { << }
+            if !eval_single_schema_type(val_doc, vnode, &ty) {
+                push_schema_err(errs, path + ": expected type " + ty)
+            }
+        } else if tn >= 0 && sch_doc.is_list(tn) {
+            cnt := sch_doc.count(tn)
+            $ok := false
+            for i in 0:cnt {
+                it := eval_doc_at_or(sch_doc, tn, i)
+                if it >= 0 && sch_doc.is_string(it) {
+                    ty := sch_doc.as_string(it) >>> (_) { << }
+                    if eval_single_schema_type(val_doc, vnode, &ty) {
+                        ok = true
+                        <-
+                    }
+                }
+            }
+            if !ok { push_schema_err(errs, path + ": value matches none of allowed types") }
+        }
+    }
+
+    if val_doc.is_string(vnode) {
+        sv := val_doc.as_string(vnode) >>> (_) { << }
+        ulen := eval_utf8_len(&sv)
+        if eval_doc_has(sch_doc, snode, "minLength") {
+            mn := eval_doc_get_or(sch_doc, snode, "minLength")
+            if mn >= 0 && sch_doc.is_number(mn) {
+                mv := sch_doc.as_int(mn) >>> (_) { << }
+                if ulen < mv { push_schema_err(errs, path + ": string length " + str(ulen) + " < minLength " + str(mv)) }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "maxLength") {
+            mx := eval_doc_get_or(sch_doc, snode, "maxLength")
+            if mx >= 0 && sch_doc.is_number(mx) {
+                mv := sch_doc.as_int(mx) >>> (_) { << }
+                if ulen > mv { push_schema_err(errs, path + ": string length " + str(ulen) + " > maxLength " + str(mv)) }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "pattern") {
+            pn := eval_doc_get_or(sch_doc, snode, "pattern")
+            if pn >= 0 && sch_doc.is_string(pn) {
+                pat := sch_doc.as_string(pn) >>> (_) { << }
+                $re_err := ""
+                ok_re := eval_regex_match_or(&pat, &sv, $&re_err)
+                if re_err.len > 0 {
+                    push_schema_err(errs, path + ": invalid schema pattern '" + pat + "': " + re_err)
+                } else if !ok_re {
+                    push_schema_err(errs, path + ": string does not match pattern '" + pat + "'")
+                }
+            }
+        }
+    }
+
+    if val_doc.is_number(vnode) {
+        fv := val_doc.as_f64(vnode) >>> (_) { << }
+        if eval_doc_has(sch_doc, snode, "minimum") {
+            mn := eval_doc_get_or(sch_doc, snode, "minimum")
+            if mn >= 0 && sch_doc.is_number(mn) {
+                mv := sch_doc.as_f64(mn) >>> (_) { << }
+                if fv < mv { push_schema_err(errs, path + ": value < minimum") }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "maximum") {
+            mx := eval_doc_get_or(sch_doc, snode, "maximum")
+            if mx >= 0 && sch_doc.is_number(mx) {
+                mv := sch_doc.as_f64(mx) >>> (_) { << }
+                if fv > mv { push_schema_err(errs, path + ": value > maximum") }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "exclusiveMinimum") {
+            emn := eval_doc_get_or(sch_doc, snode, "exclusiveMinimum")
+            if emn >= 0 && sch_doc.is_number(emn) {
+                mv := sch_doc.as_f64(emn) >>> (_) { << }
+                if fv <= mv { push_schema_err(errs, path + ": value <= exclusiveMinimum") }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "exclusiveMaximum") {
+            emx := eval_doc_get_or(sch_doc, snode, "exclusiveMaximum")
+            if emx >= 0 && sch_doc.is_number(emx) {
+                mv := sch_doc.as_f64(emx) >>> (_) { << }
+                if fv >= mv { push_schema_err(errs, path + ": value >= exclusiveMaximum") }
+            }
+        }
+    }
+
+    if val_doc.is_list(vnode) {
+        cnt := val_doc.count(vnode)
+        if eval_doc_has(sch_doc, snode, "minItems") {
+            mn := eval_doc_get_or(sch_doc, snode, "minItems")
+            if mn >= 0 && sch_doc.is_number(mn) {
+                mv := sch_doc.as_int(mn) >>> (_) { << }
+                if cnt < mv { push_schema_err(errs, path + ": array len " + str(cnt) + " < minItems " + str(mv)) }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "maxItems") {
+            mx := eval_doc_get_or(sch_doc, snode, "maxItems")
+            if mx >= 0 && sch_doc.is_number(mx) {
+                mv := sch_doc.as_int(mx) >>> (_) { << }
+                if cnt > mv { push_schema_err(errs, path + ": array len " + str(cnt) + " > maxItems " + str(mv)) }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "items") {
+            item_sch := eval_doc_get_or(sch_doc, snode, "items")
+            if item_sch >= 0 && sch_doc.is_dict(item_sch) {
+                for i in 0:cnt {
+                    if errs.len >= MAX_SCHEMA_ERRORS { << }
+                    elem := eval_doc_at_or(val_doc, vnode, i)
+                    if elem >= 0 {
+                        validate_schema_node(val_doc, elem, sch_doc, sroot, item_sch, path + "[" + str(i) + "]", depth + 1, errs)
+                    }
+                }
+            }
+        }
+    }
+
+    if val_doc.is_dict(vnode) {
+        if eval_doc_has(sch_doc, snode, "required") {
+            rn := eval_doc_get_or(sch_doc, snode, "required")
+            if rn >= 0 && sch_doc.is_list(rn) {
+                rcnt := sch_doc.count(rn)
+                for i in 0:rcnt {
+                    if errs.len >= MAX_SCHEMA_ERRORS { << }
+                    kn := eval_doc_at_or(sch_doc, rn, i)
+                    if kn >= 0 && sch_doc.is_string(kn) {
+                        req_k := sch_doc.as_string(kn) >>> (_) { << }
+                        if !eval_doc_has(val_doc, vnode, req_k + "") {
+                            push_schema_err(errs, path + ": missing required key '" + req_k + "'")
+                        }
+                    }
+                }
+            }
+        }
+        $prop_keys := []string{}
+        $props_node := -1
+        if eval_doc_has(sch_doc, snode, "properties") {
+            props_node = eval_doc_get_or(sch_doc, snode, "properties")
+            if props_node >= 0 && sch_doc.is_dict(props_node) {
+                prop_keys = sch_doc.dict_keys(props_node)
+                for i in 0:prop_keys.len {
+                    if errs.len >= MAX_SCHEMA_ERRORS { << }
+                    pk := &prop_keys[i]
+                    if eval_doc_has(val_doc, vnode, (*pk) + "") {
+                        child_v := eval_doc_get_or(val_doc, vnode, (*pk) + "")
+                        child_s := eval_doc_get_or(sch_doc, props_node, (*pk) + "")
+                        if child_v >= 0 && child_s >= 0 {
+                            validate_schema_node(val_doc, child_v, sch_doc, sroot, child_s, path + "." + (*pk), depth + 1, errs)
+                        }
+                    }
+                }
+            }
+        }
+        if eval_doc_has(sch_doc, snode, "additionalProperties") {
+            ap := eval_doc_get_or(sch_doc, snode, "additionalProperties")
+            if ap >= 0 {
+                vkeys := val_doc.dict_keys(vnode)
+                if sch_doc.is_bool(ap) {
+                    allow_extra := eval_node_as_bool(sch_doc, ap, true)
+                    if !allow_extra {
+                        for vi in 0:vkeys.len {
+                            if errs.len >= MAX_SCHEMA_ERRORS { << }
+                            vk := &vkeys[vi]
+                            if !eval_str_in(&prop_keys, vk) {
+                                push_schema_err(errs, path + ": additional property not allowed: " + (*vk))
+                            }
+                        }
+                    }
+                } else if sch_doc.is_dict(ap) {
+                    for vi in 0:vkeys.len {
+                        if errs.len >= MAX_SCHEMA_ERRORS { << }
+                        vk := &vkeys[vi]
+                        if !eval_str_in(&prop_keys, vk) {
+                            child_v := eval_doc_get_or(val_doc, vnode, (*vk) + "")
+                            if child_v >= 0 {
+                                validate_schema_node(val_doc, child_v, sch_doc, sroot, ap, path + "." + (*vk), depth + 1, errs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

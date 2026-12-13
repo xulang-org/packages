@@ -1,0 +1,415 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strconv
+#strings
+#time
+a2a #"github.com/xulang-org/packages/a2a"
+anthropic #"github.com/xulang-org/packages/anthropic"
+cohere #"github.com/xulang-org/packages/cohere"
+gemini #"github.com/xulang-org/packages/gemini"
+mcp #"github.com/xulang-org/packages/mcp"
+openai #"github.com/xulang-org/packages/openai"
+otel #"github.com/xulang-org/packages/otel"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn quiet_close_pipe(pc $&net.PipeConn) {
+    _ := pc.close() >>> (_) { << }
+}
+
+fn tls_hs_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, hs_done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    _ := tls.server_pipe(pc, &scfg) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    hs_done <- 1
+}
+
+fn make_dead_tconn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) transport.Conn {
+    $pp := net.pipe()
+    hs_done := chan int{cap: 1}
+    xu tls_hs_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", hs_done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    if (<-hs_done) != 1 { >> errors.new("tls_hs_srv failed") }
+    quiet_close_pipe($&pp.c2)
+    << transport.from_tls(cc)
+}
+
+fn parse_clen(hdrs &string) int {
+    lines := strings.split(hdrs, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "content-length:") {
+            raw := strings.trim_space(&ln[15:ln.len])
+            << strconv.atoi(&raw) >>> (_) { << 0 }
+        }
+    }
+    << 0
+}
+
+fn read_http_msg_srv(sconn $&tls.Conn, buf $&string) string {
+    while !strings.contains(buf, "\r\n\r\n") {
+        ch := sconn.read(4096) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    hend := strings.index_of(buf, "\r\n\r\n")
+    hdrs := (*buf)[0:hend] + ""
+    clen := parse_clen(&hdrs)
+    total := hend + 4 + clen
+    while (*buf).len < total {
+        ch := sconn.read(4096) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    msg := (*buf)[0:total] + ""
+    if total < (*buf).len {
+        *buf = (*buf)[total:(*buf).len] + ""
+    } else {
+        *buf = ""
+    }
+    << msg
+}
+
+// Generic mTLS HTTP Keep-Alive server: expects HEAD probe -> 200 OK, then expects API request -> 200 JSON,
+// plus optional trailing HEAD probe -> 200 OK when test_probe_after is true.
+fn http_head_api_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string,
+                     expect_substr string, api_json string, test_probe_after bool, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    r1 := read_http_msg_srv($&sconn, $&buf)
+    if !strings.has_prefix(&r1, "HEAD ") {
+        done <- 0
+        <<
+    }
+    hok := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    _ := sconn.write(&hok) >>> (_) {
+        done <- 0
+        <<
+    }
+    r2 := read_http_msg_srv($&sconn, $&buf)
+    if !strings.contains(&r2, expect_substr) {
+        done <- 0
+        <<
+    }
+    aresp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(api_json.len) + "\r\nConnection: keep-alive\r\n\r\n" + api_json
+    _ := sconn.write(&aresp) >>> (_) {
+        done <- 0
+        <<
+    }
+    if test_probe_after {
+        r3 := read_http_msg_srv($&sconn, $&buf)
+        if !strings.has_prefix(&r3, "HEAD ") {
+            done <- 0
+            <<
+        }
+        _ := sconn.write(&hok) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn spawn_live_tconn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string,
+                    expect_substr string, api_json string, test_probe_after bool, done chan int) transport.Conn {
+    pp := net.pipe()
+    xu http_head_api_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", expect_substr, api_json, test_probe_after, done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    << transport.from_tls(cc)
+}
+
+// MCP 503 retry server over Keep-Alive mTLS: HEAD -> 200, POST -> 503 Retry-After:0, HEAD -> 200, POST -> 200
+fn mcp_retry_503_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    hok := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    if !strings.has_prefix(&read_http_msg_srv($&sconn, $&buf), "HEAD ") {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&hok) >>> (_) {
+        done <- 0
+        <<
+    }
+    p1 := read_http_msg_srv($&sconn, $&buf)
+    if !strings.contains(&p1, "tools/list") {
+        done <- 0
+        <<
+    }
+    r503 := "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy"
+    _ := sconn.write(&r503) >>> (_) {
+        done <- 0
+        <<
+    }
+    if !strings.has_prefix(&read_http_msg_srv($&sconn, $&buf), "HEAD ") {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&hok) >>> (_) {
+        done <- 0
+        <<
+    }
+    p2 := read_http_msg_srv($&sconn, $&buf)
+    if !strings.contains(&p2, "tools/list") {
+        done <- 0
+        <<
+    }
+    ok_body := "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"echo_retry_131\",\"description\":\"ok\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+    r200 := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(ok_body.len) + "\r\nConnection: keep-alive\r\n\r\n" + ok_body
+    _ := sconn.write(&r200) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn mk_ccfg(ca_txt &string, cc_txt &string, ck_txt &string) tls.Config {
+    << transport.build_tls_config_pem("localhost", "localhost", (*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false) >>>
+}
+
+fn mk_ep(raw string) transport.Endpoint {
+    << transport.parse_endpoint(raw, 443) >>>
+}
+
+fn verify_pool_cache_rotation(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $pc := transport.new_pool_cache(4)
+    pc.set_idle_ttl_ns(444000000)
+    pc.set_ping_on_borrow(true)
+    if pc.idle_ttl_ns() != 444000000 || !pc.ping_on_borrow() {
+        >> errors.new("PoolCache initial TTL/ping_on_borrow getter mismatch")
+    }
+    k1 := "https://localhost:8443|1"
+    p1 := pc.get_pool(&k1, mk_ep("https://localhost:8443/v1") >>>, mk_ccfg(ca_txt, cc_txt, ck_txt) >>>, transport.DEFAULT_TIMEOUT_NS)
+    if p1.idle_ttl_ns() != 444000000 || !p1.ping_on_borrow() {
+        >> errors.new("PoolCache first pool did not inherit TTL & ping_on_borrow")
+    }
+    k2 := "https://localhost:9443|2"
+    p2 := pc.dup().get_pool(&k2, mk_ep("https://localhost:9443/v1") >>>, mk_ccfg(ca_txt, cc_txt, ck_txt) >>>, transport.DEFAULT_TIMEOUT_NS)
+    if !p1.is_closed() || p2.idle_ttl_ns() != 444000000 || !p2.ping_on_borrow() {
+        >> errors.new("PoolCache rotated pool did not inherit TTL & ping_on_borrow")
+    }
+    _ := pc.seed_conn(&k2, mk_ep("https://localhost:9443/v1") >>>, mk_ccfg(ca_txt, cc_txt, ck_txt) >>>, transport.DEFAULT_TIMEOUT_NS, make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    done := chan int{cap: 1}
+    live_tc := spawn_live_tconn(ccfg, sc_txt, sk_txt, ca_txt, "GET /v1/ok", "{\"ok\":true}", true, done) >>>
+    _ := pc.seed_conn(&k2, mk_ep("https://localhost:9443/v1") >>>, mk_ccfg(ca_txt, cc_txt, ck_txt) >>>, transport.DEFAULT_TIMEOUT_NS, live_tc) >>>
+    resp := pc.request_timeout(&k2, mk_ep("https://localhost:9443/v1") >>>, mk_ccfg(ca_txt, cc_txt, ck_txt) >>>, "GET /v1/ok HTTP/1.1\r\nHost: localhost:9443\r\nConnection: keep-alive\r\n\r\n", "GET", transport.DEFAULT_TIMEOUT_NS) >>>
+    if resp.status_code != 200 || !pc.probe_http(&k2, mk_ep("https://localhost:9443/v1") >>>, mk_ccfg(ca_txt, cc_txt, ck_txt) >>>, transport.DEFAULT_TIMEOUT_NS) || (<-done) != 1 {
+        >> errors.new("PoolCache HEAD ping_on_borrow or probe_http failed")
+    }
+    _ := pc.close()
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    _ := verify_pool_cache_rotation(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+
+    // 1. openai.Client: TTL eviction + HEAD ping_on_borrow dead->live failover + ping()
+    $oa := openai.new_client("https://localhost:8443", "sk-oa")
+    oa.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    oa.set_tls_server_name("localhost")
+    oa.set_timeout_ns(5000000000)
+    _ := oa.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    oa.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if oa.evict_expired() != 1 || oa.idle_connections() != 0 { >> errors.new("openai evict_expired failed") }
+    oa.set_idle_ttl_ns(60000000000)
+    oa.set_ping_on_borrow(true)
+    _ := oa.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    oa_done := chan int{cap: 1}
+    oa_body := "{\"id\":\"c131\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"oa-131\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}"
+    _ := oa.seed_conn(spawn_live_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt, "/v1/chat/completions", oa_body, true, oa_done) >>>) >>>
+    oa_req := openai.chat_request("gpt-4o-mini", [openai.message("user", "hi")])
+    oa_resp := oa.clone_client().chat(&oa_req) >>>
+    if oa_resp.content != "oa-131" || !oa.ping() || (<-oa_done) != 1 { >> errors.new("openai ping_on_borrow/ping failed") }
+    _ := oa.close()
+
+    // 2. anthropic.Client: TTL eviction + HEAD ping_on_borrow dead->live failover + ping()
+    $an := anthropic.new_client_with_base("https://localhost:8443", "sk-an")
+    an.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    an.set_tls_server_name("localhost")
+    an.set_timeout_ns(5000000000)
+    _ := an.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    an.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if an.evict_expired() != 1 || an.idle_connections() != 0 { >> errors.new("anthropic evict_expired failed") }
+    an.set_idle_ttl_ns(60000000000)
+    an.set_ping_on_borrow(true)
+    _ := an.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    an_done := chan int{cap: 1}
+    an_body := "{\"id\":\"m131\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-7-sonnet\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"an-131\"}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}"
+    _ := an.seed_conn(spawn_live_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt, "/v1/messages", an_body, true, an_done) >>>) >>>
+    an_req := anthropic.messages_request("claude-3-7-sonnet", [anthropic.message("user", "hi")], 64)
+    an_resp := an.clone_client().messages(&an_req) >>>
+    if an_resp.content != "an-131" || !an.ping() || (<-an_done) != 1 { >> errors.new("anthropic ping_on_borrow/ping failed") }
+    _ := an.close()
+
+    // 3. gemini.Client: TTL eviction + HEAD ping_on_borrow dead->live failover + ping()
+    $gm := gemini.new_client_with_base("https://localhost:8443", "sk-gm")
+    gm.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    gm.set_tls_server_name("localhost")
+    gm.set_timeout_ns(5000000000)
+    _ := gm.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    gm.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if gm.evict_expired() != 1 || gm.idle_connections() != 0 { >> errors.new("gemini evict_expired failed") }
+    gm.set_idle_ttl_ns(60000000000)
+    gm.set_ping_on_borrow(true)
+    _ := gm.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    gm_done := chan int{cap: 1}
+    gm_body := "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gm-131\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}"
+    _ := gm.seed_conn(spawn_live_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt, ":generateContent", gm_body, true, gm_done) >>>) >>>
+    gm_req := gemini.generate_request("gemini-2.5-flash", [gemini.user_text("hi")])
+    gm_resp := gm.clone_client().generate(&gm_req) >>>
+    if gm_resp.text != "gm-131" || !gm.ping() || (<-gm_done) != 1 { >> errors.new("gemini ping_on_borrow/ping failed") }
+    _ := gm.close()
+
+    // 4. cohere.Client: TTL eviction + HEAD ping_on_borrow dead->live failover + ping()
+    $co := cohere.new_client_with_base("https://localhost:8443", "sk-co")
+    co.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    co.set_tls_server_name("localhost")
+    co.set_timeout_ns(5000000000)
+    _ := co.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    co.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if co.evict_expired() != 1 || co.idle_connections() != 0 { >> errors.new("cohere evict_expired failed") }
+    co.set_idle_ttl_ns(60000000000)
+    co.set_ping_on_borrow(true)
+    _ := co.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    co_done := chan int{cap: 1}
+    co_body := "{\"id\":\"co131\",\"finish_reason\":\"COMPLETE\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"co-131\"}]},\"usage\":{\"tokens\":{\"input_tokens\":3,\"output_tokens\":2}}}"
+    _ := co.seed_conn(spawn_live_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt, "/v2/chat", co_body, true, co_done) >>>) >>>
+    co_req := cohere.chat_request("command-a-03-2025", [cohere.message("user", "hi")])
+    co_resp := co.clone_client().chat_with(&co_req) >>>
+    if co_resp.text != "co-131" || !co.ping() || (<-co_done) != 1 { >> errors.new("cohere ping_on_borrow/ping failed") }
+    _ := co.close()
+
+    // 5. mcp.Client: TTL eviction + HEAD ping_on_borrow dead->live + HTTP 503 max_retries recovery
+    $mc := mcp.new_http_client("https://localhost:8443/mcp")
+    mc.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    mc.set_tls_server_name("localhost")
+    mc.set_timeout_ns(5000000000)
+    mc.set_max_retries(1)
+    _ := mc.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    mc.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if mc.evict_expired() != 1 || mc.idle_connections() != 0 { >> errors.new("mcp evict_expired failed") }
+    mc.set_idle_ttl_ns(60000000000)
+    mc.set_ping_on_borrow(true)
+    _ := mc.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    mc_pp := net.pipe()
+    mc_done := chan int{cap: 1}
+    xu mcp_retry_503_srv(mc_pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", mc_done)
+    _ := mc.seed_conn(transport.from_tls(tls.client_pipe(mc_pp.c1, &ccfg) >>>)) >>>
+    $mc_clone := mc.clone_client()
+    mtools := mc_clone.list_tools() >>>
+    if mtools.len != 1 || mtools[0].name != "echo_retry_131" || (<-mc_done) != 1 {
+        >> errors.new("mcp ping_on_borrow + 503 retry failed")
+    }
+    _ := mc.close()
+
+    // 6. a2a.Client: TTL eviction + HEAD ping_on_borrow dead->live failover + ping()
+    $ac := a2a.new_client("https://localhost:8443")
+    ac.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    ac.set_tls_server_name("localhost")
+    ac.set_timeout_ns(5000000000)
+    _ := ac.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    ac.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if ac.evict_expired() != 1 || ac.idle_connections() != 0 { >> errors.new("a2a evict_expired failed") }
+    ac.set_idle_ttl_ns(60000000000)
+    ac.set_ping_on_borrow(true)
+    _ := ac.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    ac_done := chan int{cap: 1}
+    ac_body := "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"id\":\"t131\",\"status\":{\"state\":\"completed\"},\"output\":\"a2a-131\",\"history\":[],\"artifacts\":[]}}"
+    _ := ac.seed_conn(spawn_live_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt, "tasks/send", ac_body, true, ac_done) >>>) >>>
+    atk := ac.clone_client().send_task("t131", "go") >>>
+    if atk.output != "a2a-131" || !ac.ping() || (<-ac_done) != 1 { >> errors.new("a2a ping_on_borrow/ping failed") }
+    _ := ac.close()
+
+    // 7. otel.OtlpExporter: TTL eviction + HEAD ping_on_borrow dead->live failover + ping()
+    $ox := otel.new_exporter("https://localhost:8443")
+    ox.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    ox.set_tls_server_name("localhost")
+    ox.set_timeout_ns(5000000000)
+    _ := ox.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    ox.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if ox.evict_expired() != 1 || ox.idle_connections() != 0 { >> errors.new("otel evict_expired failed") }
+    ox.set_idle_ttl_ns(60000000000)
+    ox.set_ping_on_borrow(true)
+    _ := ox.seed_conn(make_dead_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>) >>>
+    ox_done := chan int{cap: 1}
+    _ := ox.seed_conn(spawn_live_tconn(&ccfg, &sc_txt, &sk_txt, &ca_txt, "/v1/traces", "{}", true, ox_done) >>>) >>>
+    $tr := otel.new_tracer("svc-131", "1.31.0")
+    $sp := tr.start_span("op-131", otel.SPAN_KIND_CLIENT)
+    tr.finish_span($&sp)
+    if ox.dup().export_traces($&tr) >>> != 200 || !ox.ping() || (<-ox_done) != 1 {
+        >> errors.new("otel ping_on_borrow/ping failed")
+    }
+    _ := ox.close()
+
+    // 8. websocket.WsPool wss:// mTLS: timeout_ns + ping_on_borrow() symmetry
+    $wsp := websocket.open_pool("wss://localhost:8443/ws", 4)
+    wsp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    wsp.set_timeout_ns(3000000000)
+    wsp.set_ping_on_borrow(true)
+    if !wsp.ping_on_borrow() || wsp.timeout_ns() != 3000000000 {
+        >> errors.new("wss WsPool getter symmetry failed")
+    }
+    wsp.close()
+
+    println("V131_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

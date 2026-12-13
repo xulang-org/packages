@@ -1,0 +1,160 @@
+@"github.com/xulang-org/packages/nacos"
+
+#errors
+#net
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub fn (c &Client) is_closed() bool {
+    << c.tls_pool.is_closed()
+}
+
+pub fn (c &Client) probe_http() bool {
+    if c.is_closed() { << false }
+    if !c.secure {
+        cp := c.clone_client()
+        << cp.ping()
+    }
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "/nacos/v1/console/health/liveness", secure: true}
+    cfg := c.build_tls_cfg() >>> (_) { << false }
+    ck := c.tls_cache_key()
+    << c.tls_pool.probe_http(&ck, ep, cfg, c.effective_timeout_ns())
+}
+
+pub fn (c &Client) seed_conn(conn transport.Conn) int {
+    $mc := conn
+    if c.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("nacos: client is closed")
+    }
+    if !c.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("nacos: cannot seed TLS conn on plaintext client")
+    }
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "/nacos/v1/console/health/liveness", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := c.tls_cache_key()
+    << c.tls_pool.seed_conn(&ck, ep, cfg, c.effective_timeout_ns(), mc) >>>
+}
+
+pub fn (p $&Pool) set_tls_server_name(name string) {
+    p.client.tls_server_name = name + ""
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    transport.sp_set_ping_on_borrow(p.plain_meta, enable)
+    p.client.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    if p.client.secure { << p.client.tls_pool.ping_on_borrow() }
+    << transport.sp_ping_on_borrow(p.plain_meta)
+}
+
+pub fn (p &Pool) set_timeout_ns(ns int) {
+    transport.sp_set_timeout_ns(p.plain_meta, ns)
+}
+
+pub fn (p &Pool) timeout_ns() int {
+    << transport.sp_timeout_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) set_max_retries(n int) {
+    transport.sp_set_max_retries(p.plain_meta, n)
+}
+
+pub fn (p &Pool) max_retries() int {
+    << transport.sp_max_retries(p.plain_meta)
+}
+
+pub fn (p &Pool) ping() bool {
+    if p.is_closed() { << false }
+    if p.client.secure {
+        c := client_copy(p)
+        << c.ping()
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        c := client_copy(p)
+        ok := c.ping_at(fd, $&reusable)
+        if ok {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << true
+        }
+        p.discard_conn(fd)
+        if reused { -> }
+        if attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        << false
+    }
+    << false
+}
+
+pub fn (p &Pool) probe_http() bool {
+    if p.is_closed() { << false }
+    if p.client.secure {
+        c := client_copy(p)
+        << c.probe_http()
+    }
+    << p.ping()
+}
+
+fn (p &Pool) get_conn_ex(reused_out $&bool) int {
+    *reused_out = false
+    if p.client.secure { << -1 }
+    need_probe := transport.sp_ping_on_borrow(p.plain_meta)
+    for {
+        $wait_ns := 0
+        cached := transport.sp_take_ttl_ex(p.state, p.plain_meta, $&wait_ns)
+        if cached == -2 { << -1 }
+        if cached >= 0 {
+            if need_probe {
+                cli := client_copy(p)
+                if !cli.probe_head_at(cached) {
+                    p.discard_conn(cached)
+                    ->
+                }
+            }
+            *reused_out = true
+            << cached
+        }
+        $dial_wait := wait_ns
+        if dial_wait <= 0 { dial_wait = transport.DEFAULT_TIMEOUT_NS }
+        addr := p.client.host + ":" + str(p.client.port)
+        fd := net.dial_ns(addr, dial_wait) >>> (_) { << -1 }
+        nacos_apply_fd_timeout(fd, dial_wait)
+        if !transport.sp_adopt(p.state, fd) { << -1 }
+        << fd
+    }
+    << -1
+}
+
+fn nacos_try_get_inst_fd(p &Pool, fd int, service &string, group &string, reusable $&bool, err_out $&string) string {
+    *err_out = ""
+    c := client_copy(p)
+    << c.get_instances_at(fd, (*service) + "", (*group) + "", reusable) >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+}
+
+fn nacos_try_get_cfg_fd(p &Pool, fd int, data_id &string, group &string, reusable $&bool, err_out $&string) string {
+    *err_out = ""
+    c := client_copy(p)
+    << c.get_config_at(fd, (*data_id) + "", (*group) + "", reusable) >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+}

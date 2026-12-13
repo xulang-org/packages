@@ -27,22 +27,59 @@ pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) Tls
     << TlsClient{conn: tc, host: host, port: port}
 }
 
-pub fn (c $&TlsClient) write_all(data string) int {
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port}
+}
+
+pub fn (c &TlsClient) is_closed() bool { << c.conn.closed }
+
+fn (c $&TlsClient) abort_conn() {
     $tc := $&c.conn
-    << tc.write_all(data) >>>
+    if !tc.closed {
+        _ := tc.close() >>> (_) { << }
+    }
+}
+
+pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("mqtt: TLS client closed") }
+    $tc := $&c.conn
+    n := tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << n
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("mqtt: TLS client closed") }
     $tc := $&c.conn
     << tc.read(max) >>>
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("mqtt: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("mqtt: TLS client closed") }
+    if need < 0 || need > MAX_PACKET_BYTES {
+        c.abort_conn()
+        >> errors.new("mqtt: invalid TLS read length")
+    }
+    if need == 0 { << "" }
     $out := ""
     while out.len < need {
-        part := c.read(need - out.len) >>>
-        if part.len == 0 { >> errors.new("mqtt: TLS connection closed") }
+        part := c.read(need - out.len) >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("mqtt: TLS connection closed")
+        }
         out = out + part
     }
     << out
@@ -50,6 +87,7 @@ pub fn (c $&TlsClient) read_exact(need int) string {
 
 pub fn (c $&TlsClient) close() int {
     $tc := $&c.conn
+    if tc.closed { << 0 }
     << tc.close() >>>
 }
 
@@ -77,201 +115,260 @@ pub struct TlsMqttClient {
     pub next_pid int
 }
 
+pub fn (c &TlsMqttClient) is_closed() bool { << c.tls.conn.closed }
+
 fn (c $&TlsMqttClient) alloc_pid() int {
     c.next_pid = c.next_pid + 1
-    if c.next_pid > 65535 { c.next_pid = 1 }
+    if c.next_pid <= 0 || c.next_pid > 65535 { c.next_pid = 1 }
     << c.next_pid
+}
+
+fn quiet_close_mqtt_tc(mc $&TlsMqttClient) {
+    $t := $&mc.tls
+    t.abort_conn()
 }
 
 fn (c $&TlsMqttClient) read_packet() RawPacket {
     $t := $&c.tls
     hdr := t.read_exact(1) >>>
     b0 := hdr[0] & 255
+    pkt_type := b0 >> 4
+    if pkt_type < 1 || pkt_type > 14 {
+        quiet_close_mqtt_tc(c)
+        >> errors.new("mqtt tls: reserved packet type " + str(pkt_type))
+    }
     $rlen := 0
     $mult := 1
     $cnt := 0
     while true {
-        if cnt >= 4 { >> errors.new("mqtt tls: malformed remaining length") }
+        if cnt >= 4 {
+            quiet_close_mqtt_tc(c)
+            >> errors.new("mqtt tls: malformed remaining length")
+        }
         b_str := t.read_exact(1) >>>
         b := b_str[0] & 255
+        if cnt > 0 && b == 0 {
+            quiet_close_mqtt_tc(c)
+            >> errors.new("mqtt tls: non-minimal remaining length")
+        }
         rlen = rlen + (b & 127) * mult
-        if rlen > MAX_PACKET_BYTES { >> errors.new("mqtt tls: packet exceeds max size") }
+        if rlen > MAX_PACKET_BYTES {
+            quiet_close_mqtt_tc(c)
+            >> errors.new("mqtt tls: packet exceeds max size")
+        }
         cnt = cnt + 1
         if (b & 128) == 0 { <- }
         mult = mult * 128
     }
     $body := ""
     if rlen > 0 { body = t.read_exact(rlen) >>> }
-    << RawPacket{b0: b0, pkt_type: b0 >> 4, flags: b0 & 15, body: body}
+    << RawPacket{b0: b0, pkt_type: pkt_type, flags: b0 & 15, body: body}
 }
 
-pub fn tls_connect_mqtt(endpoint string, opts ConnectOptions, cfg tls.Config) TlsMqttClient {
-    tc := tls_connect_config(endpoint, 8883, cfg) >>>
+fn (c $&TlsMqttClient) handle_interleaved_ctrl(p &RawPacket) int {
+    if p.pkt_type == 12 {
+        $t := $&c.tls
+        $pong := ""
+        pong.push_byte(208)
+        pong.push_byte(0)
+        t.write_all(pong) >>>
+        << 0
+    }
+    if p.pkt_type == 14 {
+        quiet_close_mqtt_tc(c)
+        >> errors.new("mqtt tls: server sent DISCONNECT")
+    }
+    << 0
+}
+
+fn (c $&TlsMqttClient) wait_pid_ctrl(expect_type int, pid int, label string) int {
+    $steps := 0
+    while steps < MAX_CTRL_SKIP_PACKETS {
+        steps += 1
+        p := c.read_packet() >>>
+        if p.pkt_type == expect_type && p.body.len >= 2 && decode_u16(&p.body, 0) == pid {
+            << 0
+        }
+        c.handle_interleaved_ctrl(&p) >>>
+    }
+    quiet_close_mqtt_tc(c)
+    >> errors.new("mqtt tls: timed out waiting for " + label)
+}
+
+pub fn tls_mqtt_from_client(tc TlsClient, opts ConnectOptions) TlsMqttClient {
     $mc := TlsMqttClient{tls: tc, client_id: opts.client_id + "", next_pid: 1}
-    $connect_flags := 0
-    if opts.clean_session { connect_flags = connect_flags | 2 }
-    if opts.will_topic.len > 0 {
-        connect_flags = connect_flags | 4
-        connect_flags = connect_flags | ((opts.will_qos & 3) << 3)
-        if opts.will_retain { connect_flags = connect_flags | 32 }
+    pkt := build_validated_connect(&opts) >>> (err) {
+        quiet_close_mqtt_tc($&mc)
+        >> err
     }
-    if opts.username.len > 0 { connect_flags = connect_flags | 128 }
-    if opts.password.len > 0 { connect_flags = connect_flags | 64 }
-
-    $var_hdr := encode_str("MQTT")
-    var_hdr.push_byte(4)
-    var_hdr.push_byte(connect_flags)
-    $ka := opts.keepalive
-    if ka < 0 { ka = 60 }
-    var_hdr = var_hdr + encode_u16(ka)
-
-    $payload := encode_str(opts.client_id)
-    if opts.will_topic.len > 0 {
-        payload = payload + encode_str(opts.will_topic) + encode_str(opts.will_message)
-    }
-    if opts.username.len > 0 { payload = payload + encode_str(opts.username) }
-    if opts.password.len > 0 { payload = payload + encode_str(opts.password) }
-
-    rem_len := encode_var_len(var_hdr.len + payload.len)
-    $pkt := ""
-    pkt.push_byte(16)
-    pkt = pkt + rem_len + var_hdr + payload
-
     $t := $&mc.tls
-    t.write_all(pkt) >>>
-    ack := t.read_exact(4) >>>
-    if (ack[0] & 255) != 32 || (ack[1] & 255) != 2 || (ack[3] & 255) != 0 {
+    t.write_all(pkt) >>> (err) {
+        quiet_close_mqtt_tc($&mc)
+        >> err
+    }
+    ack := t.read_exact(4) >>> (err) {
+        quiet_close_mqtt_tc($&mc)
+        >> err
+    }
+    if (ack[0] & 255) != 32 || (ack[1] & 255) != 2 || ((ack[2] & 255) & 254) != 0 || (ack[3] & 255) != 0 {
+        quiet_close_mqtt_tc($&mc)
         >> errors.new("mqtt tls: CONNACK rejected")
     }
     << mc
 }
 
+pub fn tls_mqtt_from_conn(conn transport.Conn, host string, port int, opts ConnectOptions) TlsMqttClient {
+    tc := tls_from_conn(conn, host, port)
+    << tls_mqtt_from_client(tc, opts) >>>
+}
+
+pub fn tls_connect_mqtt(endpoint string, opts ConnectOptions, cfg tls.Config) TlsMqttClient {
+    tc := tls_connect_config(endpoint, 8883, cfg) >>>
+    << tls_mqtt_from_client(tc, opts) >>>
+}
+
 pub fn (c $&TlsMqttClient) ping() bool {
+    if c.tls.conn.closed { << false }
     $t := $&c.tls
     $pkt := ""
     pkt.push_byte(192)
     pkt.push_byte(0)
-    t.write_all(pkt) >>> (err) { << false }
-    resp := t.read_exact(2) >>> (err) { << false }
-    << (resp[0] & 255) == 208 && (resp[1] & 255) == 0
+    t.write_all(pkt) >>> (_) { << false }
+    for _step in 0:MAX_CTRL_SKIP_PACKETS {
+        p := c.read_packet() >>> (_) { << false }
+        if p.pkt_type == 13 && p.flags == 0 && p.body.len == 0 { << true }
+        if p.pkt_type == 12 && p.flags == 0 && p.body.len == 0 {
+            _ := c.handle_interleaved_ctrl(&p) >>> (_) { << false }
+            ->
+        }
+        quiet_close_mqtt_tc(c)
+        << false
+    }
+    quiet_close_mqtt_tc(c)
+    << false
+}
+
+pub fn (c $&TlsMqttClient) publish(topic string, payload string) int {
+    << c.publish_opts(topic, payload, 0, false) >>>
 }
 
 pub fn (c $&TlsMqttClient) publish_opts(topic string, payload string, qos int, retain bool) int {
     $pid := 0
     if qos > 0 { pid = c.alloc_pid() }
-    pkt := encode_publish_packet(topic, payload, qos, retain, false, pid)
+    pkt := build_validated_publish(&topic, &payload, qos, retain, false, pid) >>>
     $t := $&c.tls
     t.write_all(pkt) >>>
     if qos == 1 {
-        while true {
-            p := c.read_packet() >>>
-            if p.pkt_type == 4 && p.body.len >= 2 && decode_u16(&p.body, 0) == pid { <- }
-        }
+        c.wait_pid_ctrl(4, pid, "PUBACK") >>>
     } else if qos == 2 {
-        while true {
-            p := c.read_packet() >>>
-            if p.pkt_type == 5 && p.body.len >= 2 && decode_u16(&p.body, 0) == pid { <- }
-        }
-        t.write_all(encode_pub_ctrl(0x62, pid)) >>>
-        while true {
-            p2 := c.read_packet() >>>
-            if p2.pkt_type == 7 && p2.body.len >= 2 && decode_u16(&p2.body, 0) == pid { <- }
-        }
+        c.wait_pid_ctrl(5, pid, "PUBREC") >>>
+        $t2 := $&c.tls
+        t2.write_all(encode_pub_ctrl(0x62, pid)) >>>
+        c.wait_pid_ctrl(7, pid, "PUBCOMP") >>>
     }
     << 0
 }
 
 pub fn (c $&TlsMqttClient) subscribe_multi(topics []string, qoss []int) []int {
     pid := c.alloc_pid()
-    var_hdr := encode_u16(pid)
-    $payload := ""
-    for i in 0:topics.len {
-        $q := 0
-        if i < qoss.len { q = qoss[i] & 3 }
-        payload = payload + encode_str(topics[i])
-        payload.push_byte(q)
-    }
-    rem_len := encode_var_len(var_hdr.len + payload.len)
-    $pkt := ""
-    pkt.push_byte(130)
-    pkt = pkt + rem_len + var_hdr + payload
+    pkt := build_validated_subscribe(pid, &topics, &qoss) >>>
     $t := $&c.tls
     t.write_all(pkt) >>>
-    while true {
+    $steps := 0
+    while steps < MAX_CTRL_SKIP_PACKETS {
+        steps += 1
         p := c.read_packet() >>>
         if p.pkt_type == 9 && p.body.len >= 3 && decode_u16(&p.body, 0) == pid {
-            $codes := []int{}
-            for j in 2:p.body.len {
-                rc := p.body[j] & 255
-                if rc == 0x80 { >> errors.new("mqtt tls: subscription rejected") }
-                codes.push(rc)
+            codes := parse_suback_codes(&p.body, topics.len) >>> (err) {
+                if err.msg() != "mqtt: subscription rejected (0x80)" { quiet_close_mqtt_tc(c) }
+                >> err
             }
             << codes
         }
+        c.handle_interleaved_ctrl(&p) >>>
     }
-    << []int{}
+    quiet_close_mqtt_tc(c)
+    >> errors.new("mqtt tls: timed out waiting for SUBACK")
 }
 
 pub fn (c $&TlsMqttClient) unsubscribe(topics []string) int {
     pid := c.alloc_pid()
-    var_hdr := encode_u16(pid)
-    $payload := ""
-    for i in 0:topics.len { payload = payload + encode_str(topics[i]) }
-    rem_len := encode_var_len(var_hdr.len + payload.len)
-    $pkt := ""
-    pkt.push_byte(162)
-    pkt = pkt + rem_len + var_hdr + payload
+    pkt := build_validated_unsubscribe(pid, &topics) >>>
     $t := $&c.tls
     t.write_all(pkt) >>>
-    while true {
-        p := c.read_packet() >>>
-        if p.pkt_type == 11 && p.body.len >= 2 && decode_u16(&p.body, 0) == pid { <- }
-    }
+    c.wait_pid_ctrl(11, pid, "UNSUBACK") >>>
     << 0
 }
 
 pub fn (c $&TlsMqttClient) read_rich_message() RichMessage {
-    while true {
+    $skipped := 0
+    while skipped < MAX_CTRL_SKIP_PACKETS {
         p := c.read_packet() >>>
         if p.pkt_type == 3 {
             qos := (p.b0 >> 1) & 3
+            if qos == 3 {
+                quiet_close_mqtt_tc(c)
+                >> errors.new("mqtt tls: malformed PUBLISH QoS 3")
+            }
             retain := (p.b0 & 1) != 0
             dup := (p.b0 & 8) != 0
+            if p.body.len < 2 {
+                quiet_close_mqtt_tc(c)
+                >> errors.new("mqtt tls: malformed PUBLISH topic")
+            }
             topic_len := decode_u16(&p.body, 0)
-            if 2 + topic_len > p.body.len { >> errors.new("mqtt tls: malformed PUBLISH topic") }
+            if topic_len == 0 || topic_len > p.body.len - 2 {
+                quiet_close_mqtt_tc(c)
+                >> errors.new("mqtt tls: malformed PUBLISH topic")
+            }
             topic := p.body[2:(2 + topic_len)] + ""
+            _ := validate_publish_topic(&topic) >>> (err) {
+                quiet_close_mqtt_tc(c)
+                >> err
+            }
             $off := 2 + topic_len
             $pid := 0
             if qos > 0 {
-                if off + 2 > p.body.len { >> errors.new("mqtt tls: missing PUBLISH pid") }
+                if 2 > p.body.len - off {
+                    quiet_close_mqtt_tc(c)
+                    >> errors.new("mqtt tls: missing PUBLISH pid")
+                }
                 pid = decode_u16(&p.body, off)
+                if pid == 0 {
+                    quiet_close_mqtt_tc(c)
+                    >> errors.new("mqtt tls: zero PUBLISH pid for QoS > 0")
+                }
                 off = off + 2
-                $t := $&c.tls
-                if qos == 1 { t.write_all(encode_pub_ctrl(0x40, pid)) >>> }
-                else if qos == 2 {
-                    t.write_all(encode_pub_ctrl(0x50, pid)) >>>
-                    while true {
-                        p2 := c.read_packet() >>>
-                        if p2.pkt_type == 6 && p2.body.len >= 2 && decode_u16(&p2.body, 0) == pid { <- }
-                    }
-                    t.write_all(encode_pub_ctrl(0x70, pid)) >>>
+                if qos == 1 {
+                    $t1 := $&c.tls
+                    t1.write_all(encode_pub_ctrl(0x40, pid)) >>>
+                } else if qos == 2 {
+                    $t2 := $&c.tls
+                    t2.write_all(encode_pub_ctrl(0x50, pid)) >>>
+                    c.wait_pid_ctrl(6, pid, "PUBREL") >>>
+                    $t3 := $&c.tls
+                    t3.write_all(encode_pub_ctrl(0x70, pid)) >>>
                 }
             }
             $msg_payload := ""
             if off < p.body.len { msg_payload = p.body[off:p.body.len] + "" }
             << RichMessage{topic: topic, payload: msg_payload, qos: qos, retain: retain, dup: dup, packet_id: pid}
         }
+        c.handle_interleaved_ctrl(&p) >>>
+        skipped += 1
     }
-    << RichMessage{topic: "", payload: "", qos: 0, retain: false, dup: false, packet_id: 0}
+    quiet_close_mqtt_tc(c)
+    >> errors.new("mqtt tls: too many control packets while awaiting PUBLISH")
 }
 
 pub fn (c $&TlsMqttClient) disconnect() int {
     $t := $&c.tls
+    if t.conn.closed { << 0 }
     $pkt := ""
     pkt.push_byte(224)
     pkt.push_byte(0)
     _ := t.write_all(pkt) >>> (err) {
-        _ := t.close() >>> (_) { << 0 }
+        t.abort_conn()
         << 0
     }
     << t.close() >>>

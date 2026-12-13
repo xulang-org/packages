@@ -1,0 +1,435 @@
+@"github.com/xulang-org/packages/postgres"
+
+#database/sql/driver
+#context
+#net
+#os
+#strings
+#time
+#crypto/tls
+#crypto/x509
+transport #github.com/xulang-org/packages/transport
+fn take_st(c &PgConn) PgState { << <- c.st }
+fn put_st(c &PgConn, s PgState) { c.st <- s }
+
+fn pg_ctx_err(ctx &context.Context) string {
+    _ := context.err(ctx) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn close_fd(fd int) {
+    net.conn_close(fd) >>> (err) {
+        <<
+    }
+    <<
+}
+
+fn apply_pg_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn apply_pg_tls_timeout(tc $&transport.Conn, timeout_ns int) {
+    if timeout_ns > 0 && tc.secure {
+        raw := $&tc.tls_conn
+        _ := raw.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+    }
+}
+
+fn apply_pg_tls_deadline(tc $&transport.Conn, deadline_ns int) {
+    if deadline_ns > 0 && tc.secure {
+        raw := $&tc.tls_conn
+        _ := raw.set_deadline(deadline_ns) >>> (_) { << }
+    }
+}
+
+fn apply_pg_net_deadline(raw $&net.Conn, deadline_ns int) {
+    _ := raw.set_deadline(deadline_ns) >>> (_) { << }
+}
+
+fn close_tls_quiet(tc $&transport.Conn) int {
+    tc.close() >>> (err) { << 0 }
+    << 0
+}
+
+fn closed_tc_chan() chan transport.Conn {
+    ch := chan transport.Conn{cap: 1}
+    ch <- transport.closed_conn()
+    << ch
+}
+
+fn failed_conn_raw(msg string) PgConn {
+    ch := chan PgState{cap: 1}
+    ch <- PgState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: msg, tx: 0, next_stmt_id: 0, io_timeout_ns: 0, deadline_ns: 0, notifications: []Notification{}}
+    << PgConn{st: ch}
+}
+
+fn failed_conn(msg string) driver.Conn {
+    << driver.Conn(failed_conn_raw(msg))
+}
+
+fn new_conn_tls_raw(cfg Config) PgConn {
+    port_text := str(cfg.port)
+    addr := net.join_host_port(&cfg.host, &port_text)
+    $nd := net.new_dialer()
+    if cfg.connect_timeout_ns > 0 {
+        nd.timeout_ns = cfg.connect_timeout_ns
+    } else if cfg.io_timeout_ns > 0 {
+        nd.timeout_ns = cfg.io_timeout_ns
+    }
+    $raw := nd.dial("tcp", addr) >>> (err) { << failed_conn_raw(err.msg()) }
+    if cfg.io_timeout_ns > 0 {
+        apply_pg_net_deadline($&raw, time.now() + cfg.io_timeout_ns)
+    }
+    ssl_request := be32(8) + be32(80877103)
+    raw.write(&ssl_request) >>> (err) {
+        raw.close() >>> (close_err) { << failed_conn_raw(err.msg()) }
+        << failed_conn_raw(err.msg())
+    }
+    answer := raw.read(1) >>> (err) {
+        raw.close() >>> (close_err) { << failed_conn_raw(err.msg()) }
+        << failed_conn_raw(err.msg())
+    }
+    if answer != "S" {
+        raw.close() >>> (close_err) { << failed_conn_raw("postgres: server refused TLS") }
+        << failed_conn_raw("postgres: server refused TLS")
+    }
+    $sni_host := cfg.server_name + ""
+    if sni_host.len == 0 { sni_host = cfg.host + "" }
+    $tc_cfg := tls.new_config(sni_host)
+    if cfg.ssl_mode == "require" {
+        tc_cfg.insecure_skip_verify = true
+    }
+    if cfg.root_cert_file.len > 0 {
+        pem := read_file(cfg.root_cert_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        ncert := x509.append_certificates($&tc_cfg.root_cas, &pem) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        if ncert <= 0 {
+            raw.close() >>> (_) { << failed_conn_raw("postgres: no certificates in sslrootcert") }
+            << failed_conn_raw("postgres: no certificates in sslrootcert")
+        }
+    }
+    if cfg.client_cert_file.len > 0 {
+        cpem := read_file(cfg.client_cert_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        tc_cfg.cert_pem = cpem
+    }
+    if cfg.client_key_file.len > 0 {
+        kpem := read_file(cfg.client_key_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn_raw(err.msg()) }
+            << failed_conn_raw(err.msg())
+        }
+        tc_cfg.key_pem = kpem
+    }
+    tls_conn := tls.client(raw, &tc_cfg) >>> (err) { << failed_conn_raw(err.msg()) }
+    $tr := transport.Conn{fd: -1, tls_conn: tls_conn, secure: true, closed: false, eof: false, buf: ""}
+    apply_pg_tls_timeout($&tr, cfg.io_timeout_ns)
+    startup_err := startup_tls($&tr, &cfg)
+    if startup_err.len > 0 {
+        close_tls_quiet($&tr)
+        << failed_conn_raw(startup_err)
+    }
+    tcch := chan transport.Conn{cap: 1}
+    tcch <- tr
+    ch := chan PgState{cap: 1}
+    ch <- PgState{fd: -1, secure: 1, tc_chan: tcch, closed: 0, open_err: "", tx: 0, next_stmt_id: 0, io_timeout_ns: cfg.io_timeout_ns, deadline_ns: 0, notifications: []Notification{}}
+    << PgConn{st: ch}
+}
+
+fn is_pg_unix_host(h &string) bool {
+    << strings.has_prefix(h, "/") || strings.has_prefix(h, "./") || strings.has_suffix(h, ".sock")
+}
+
+fn dial_unix_path_fd(sp string) int {
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp) >>>) >>>
+    << cc.descriptor() >>>
+}
+
+fn dial_pg_plain_fd(cfg &Config) int {
+    if is_pg_unix_host(&cfg.host) {
+        sp := cfg.host + ""
+        if !strings.has_suffix(&sp, ".sock") && !strings.contains(&sp, ".s.PGSQL.") {
+            cand := sp + "/.s.PGSQL." + str(cfg.port)
+            fd0 := dial_unix_path_fd(cand) >>> (_) {
+                fd_fb := dial_unix_path_fd(sp) >>>
+                transport.enable_fd_nosigpipe(fd_fb)
+                apply_pg_fd_timeout(fd_fb, cfg.io_timeout_ns)
+                << fd_fb
+            }
+            transport.enable_fd_nosigpipe(fd0)
+            apply_pg_fd_timeout(fd0, cfg.io_timeout_ns)
+            << fd0
+        }
+        fd_u := dial_unix_path_fd(sp) >>>
+        transport.enable_fd_nosigpipe(fd_u)
+        apply_pg_fd_timeout(fd_u, cfg.io_timeout_ns)
+        << fd_u
+    }
+    addr := cfg.host + ":" + str(cfg.port)
+    $wait := cfg.connect_timeout_ns
+    if wait <= 0 { wait = cfg.io_timeout_ns }
+    $fd := -1
+    if wait > 0 {
+        fd = net.dial_ns(addr, wait) >>>
+    } else {
+        fd = net.dial(addr) >>>
+    }
+    transport.enable_fd_nosigpipe(fd)
+    apply_pg_fd_timeout(fd, cfg.io_timeout_ns)
+    << fd
+}
+
+fn new_conn_raw(cfg Config) PgConn {
+    if cfg.ssl_mode != "disable" {
+        << new_conn_tls_raw(cfg)
+    }
+    fd := dial_pg_plain_fd(&cfg) >>> (err) {
+        << failed_conn_raw(err.msg())
+    }
+    err := startup(fd, &cfg)
+    if err.len > 0 {
+        close_fd(fd)
+        << failed_conn_raw(err)
+    }
+    ch := chan PgState{cap: 1}
+    ch <- PgState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0, next_stmt_id: 0, io_timeout_ns: cfg.io_timeout_ns, deadline_ns: 0, notifications: []Notification{}}
+    << PgConn{st: ch}
+}
+
+fn new_conn(cfg Config) driver.Conn {
+    << driver.Conn(new_conn_raw(cfg))
+}
+
+fn (d PostgresDriver) open(name string) driver.Conn {
+    cfg := parse_dsn(name) >>> (err) {
+        << failed_conn(err.msg())
+    }
+    << new_conn(cfg)
+}
+
+fn (d PostgresDriver) connect(ctx &context.Context) driver.Conn {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << failed_conn(cerr) }
+    $cfg := parse_dsn(d.dsn + "") >>> (err) {
+        << failed_conn(err.msg())
+    }
+    if ctx.deadline_ns > 0 {
+        rem := ctx.deadline_ns - time.now()
+        if rem <= 0 { << failed_conn("context deadline exceeded") }
+        if cfg.connect_timeout_ns <= 0 || rem < cfg.connect_timeout_ns {
+            cfg.connect_timeout_ns = rem
+        }
+    }
+    << new_conn(cfg)
+}
+
+fn (d PostgresDriver) dup() driver.Driver { << driver.Driver(PostgresDriver{tag: d.tag, dsn: d.dsn + ""}) }
+fn (d PostgresDriver) driver() driver.Driver { << driver.Driver(PostgresDriver{tag: d.tag, dsn: d.dsn + ""}) }
+
+fn (c PgConn) dup() driver.Conn { << driver.Conn(PgConn{st: c.st}) }
+
+fn fail_exec(msg string) driver.ExecResult { << driver.exec_err(msg) }
+fn fail_rows(msg string) driver.RowsResult { << driver.rows_err(msg) }
+
+fn copy_strings(src &[]string) []string {
+    $out := []string{}
+    for i in 0:src.len {
+        // Byte-copy each cell; `src[i] + ""` / deref can truncate binary-ish text.
+        $s := ""
+        $j := 0
+        while j < src[i].len {
+            s.push_byte(src[i][j] & 255)
+            j = j + 1
+        }
+        out.push(s)
+    }
+    << out
+}
+
+fn abort_pg_state(s $&PgState) {
+    fd := s.fd
+    s.fd = -1
+    s.closed = 1
+    s.tx = 0
+    if s.secure != 0 {
+        $tc := <-s.tc_chan
+        if !tc.closed {
+            close_tls_quiet($&tc)
+        }
+        s.tc_chan <- transport.closed_conn()
+    } else if fd >= 0 {
+        close_fd(fd)
+    }
+}
+
+fn (c PgConn) ping() string {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        << msg
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << "sql: connection is closed"
+    }
+    qr := query_state($&s, "SELECT 1", []driver.NamedValue{}, 1)
+    if qr.err.len > 0 {
+        abort_pg_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    put_st(&c, s)
+    << ""
+}
+
+fn (c PgConn) close() string {
+    $s := take_st(&c)
+    if s.closed != 0 {
+        abort_pg_state($&s)
+        put_st(&c, s)
+        << ""
+    }
+    fd := s.fd
+    s.closed = 1
+    s.fd = -1
+    s.tx = 0
+    if s.secure != 0 {
+        $tc := <-s.tc_chan
+        if !tc.closed {
+            _ := send_packet_tls($&tc, 88, "")
+            close_tls_quiet($&tc)
+        }
+        s.tc_chan <- transport.closed_conn()
+    } else if fd >= 0 {
+        _ := send_packet_deadline(fd, 88, "", s.io_timeout_ns, 0)
+        close_fd(fd)
+    }
+    put_st(&c, s)
+    << ""
+}
+
+fn (c PgConn) is_valid() bool {
+    $s := take_st(&c)
+    ok := s.closed == 0 && s.open_err.len == 0 && s.tx == 0
+    put_st(&c, s)
+    << ok
+}
+
+fn (c PgConn) reset_session(ctx &context.Context) string {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << cerr }
+    $s := take_st(&c)
+    if s.closed != 0 || s.open_err.len > 0 {
+        abort_pg_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    if s.tx != 0 {
+        prev := begin_pg_op_deadline($&s, ctx.deadline_ns)
+        qr := query_state_inner($&s, "ROLLBACK", []driver.NamedValue{}, 0)
+        end_pg_op_deadline($&s, prev)
+        if qr.err.len > 0 || qr.desync != 0 || qr.tx_status != PG_TX_IDLE {
+            abort_pg_state($&s)
+            put_st(&c, s)
+            << driver.err_bad_conn()
+        }
+        s.tx = 0
+    }
+    put_st(&c, s)
+    << ""
+}
+
+fn exec_pg_conn(c &PgConn, q string, args []driver.NamedValue, ctx_deadline_ns int) driver.ExecResult {
+    $s := take_st(c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(c, s)
+        << fail_exec(msg)
+    }
+    if s.closed != 0 {
+        put_st(c, s)
+        << fail_exec("sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, ctx_deadline_ns)
+    qr := query_state_inner($&s, q, args, 0)
+    end_pg_op_deadline($&s, prev)
+    if qr.err.len > 0 {
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            put_st(c, s)
+            << fail_exec(driver.err_bad_conn())
+        }
+        if qr.desync != 0 { abort_pg_state($&s) }
+        put_st(c, s)
+        << fail_exec(qr.err)
+    }
+    put_st(c, s)
+    << driver.exec_ok(qr.last_id, qr.rows_affected)
+}
+
+fn (c PgConn) exec(q string, args []driver.NamedValue) driver.ExecResult {
+    << exec_pg_conn(&c, q, args, 0)
+}
+
+fn (c PgConn) exec_context(ctx &context.Context, q string, args []driver.NamedValue) driver.ExecResult {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << fail_exec(cerr) }
+    << exec_pg_conn(&c, q, args, ctx.deadline_ns)
+}
+
+fn query_pg_conn(c &PgConn, q string, args []driver.NamedValue, ctx_deadline_ns int) driver.RowsResult {
+    $s := take_st(c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(c, s)
+        << fail_rows(msg)
+    }
+    if s.closed != 0 {
+        put_st(c, s)
+        << fail_rows("sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, ctx_deadline_ns)
+    qr := query_state_inner($&s, q, args, 1)
+    end_pg_op_deadline($&s, prev)
+    if qr.err.len > 0 {
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            put_st(c, s)
+            << fail_rows(driver.err_bad_conn())
+        }
+        if qr.desync != 0 { abort_pg_state($&s) }
+        put_st(c, s)
+        << fail_rows(qr.err)
+    }
+    cols := copy_strings(&qr.columns)
+    cells := copy_strings(&qr.cells)
+    ncols := qr.ncols
+    put_st(c, s)
+    << driver.rows_ok(cols, cells, ncols)
+}
+
+fn (c PgConn) query(q string, args []driver.NamedValue) driver.RowsResult {
+    << query_pg_conn(&c, q, args, 0)
+}
+
+fn (c PgConn) query_context(ctx &context.Context, q string, args []driver.NamedValue) driver.RowsResult {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << fail_rows(cerr) }
+    << query_pg_conn(&c, q, args, ctx.deadline_ns)
+}
+
+fn (c PgConn) last_error() string {
+    s := take_st(&c)
+    e := s.open_err + ""
+    put_st(&c, s)
+    << e
+}

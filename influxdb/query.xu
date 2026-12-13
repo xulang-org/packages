@@ -19,7 +19,7 @@ pub fn (r &FluxRecord) get(col string) string {
     << ""
 }
 
-fn parse_csv_fields(line &string) []string {
+fn parse_csv_fields_ex(line &string, strict bool) []string {
     $fields := []string{}
     $cur := ""
     $in_quote := false
@@ -49,8 +49,74 @@ fn parse_csv_fields(line &string) []string {
         }
         i += 1
     }
+    if strict && in_quote {
+        >> errors.new("influxdb: unterminated CSV quote in Flux response")
+    }
     fields.push(cur + "")
     << fields
+}
+
+fn parse_csv_fields(line &string) []string {
+    << parse_csv_fields_ex(line, false) >>> (_) { << []string{} }
+}
+
+fn is_flux_error_header(cols &[]string) bool {
+    $has_err := false
+    $has_ref := false
+    for i in 0:cols.len {
+        if cols[i] == "error" { has_err = true }
+        if cols[i] == "reference" { has_ref = true }
+    }
+    << has_err && has_ref && cols.len <= 4
+}
+
+pub fn parse_flux_csv_checked(csv &string) []FluxRecord {
+    $out := []FluxRecord{}
+    lines := strings.split(csv, "\n")
+    $cols := []string{}
+    for i in 0:lines.len {
+        raw_line := lines[i]
+        $line := raw_line + ""
+        if line.len > 0 && (line[line.len - 1] & 255) == 13 {
+            line = line[0:(line.len - 1)]
+        }
+        trimmed := strings.trim_space(&line)
+        if trimmed.len == 0 || (trimmed[0] & 255) == 35 {
+            cols = []string{}
+            ->
+        }
+        fields := parse_csv_fields_ex(&line, true) >>>
+        if cols.len == 0 {
+            cols = fields
+            ->
+        }
+        if is_flux_error_header(&cols) {
+            $emsg := "Flux runtime error"
+            for c_i in 0:cols.len {
+                if cols[c_i] == "error" && c_i < fields.len && fields[c_i].len > 0 {
+                    emsg = fields[c_i] + ""
+                }
+            }
+            >> errors.new("influxdb: " + emsg)
+        }
+        if fields.len != cols.len {
+            >> errors.new("influxdb: Flux CSV column count mismatch")
+        }
+        $tbl := 0
+        for c_i in 0:cols.len {
+            if cols[c_i] == "table" && c_i < fields.len {
+                fs := fields[c_i]
+                n := strconv.atoi(&fs) >>> (_) {
+                    >> errors.new("influxdb: invalid Flux CSV table index")
+                }
+                tbl = n
+            }
+        }
+        $col_copy := []string{}
+        for k in 0:cols.len { col_copy.push(cols[k] + "") }
+        out.push(FluxRecord{table: tbl, columns: col_copy, values: fields})
+    }
+    << out
 }
 
 pub fn parse_flux_csv(csv string) []FluxRecord {
@@ -64,11 +130,7 @@ pub fn parse_flux_csv(csv string) []FluxRecord {
             line = line[0:(line.len - 1)]
         }
         trimmed := strings.trim_space(&line)
-        if trimmed.len == 0 {
-            cols = []string{}
-            ->
-        }
-        if (trimmed[0] & 255) == 35 {
+        if trimmed.len == 0 || (trimmed[0] & 255) == 35 {
             cols = []string{}
             ->
         }
@@ -128,6 +190,9 @@ pub fn (c $&Client) query_flux(flux string) string {
 }
 
 fn (c $&Client) query_flux_at(fd int, flux string, reusable $&bool) string {
+    if strings.trim_space(&flux).len == 0 {
+        >> errors.new("influxdb: empty Flux query")
+    }
     path := "/api/v2/query?org=" + url_encode_influx(&c.org)
     resp := c.request_at(fd, "POST", path, flux, "application/vnd.flux", "application/csv", reusable) >>> (err) {
         >> err
@@ -145,5 +210,5 @@ pub fn (c $&Client) query_flux_records(flux string) []FluxRecord {
 
 fn (c $&Client) query_flux_records_at(fd int, flux string, reusable $&bool) []FluxRecord {
     raw := c.query_flux_at(fd, flux, reusable) >>>
-    << parse_flux_csv(raw)
+    << parse_flux_csv_checked(&raw) >>>
 }

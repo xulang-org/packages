@@ -1,0 +1,272 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+#math
+
+pub struct SampleConfig {
+    pub temperature f64
+    pub top_k int
+    pub top_p f64
+    pub repeat_penalty f64
+    pub seed int
+    pub allowed_min_id int
+    pub allowed_max_id int
+    pub allowed_eos_id int
+}
+
+pub fn default_sample_config() SampleConfig {
+    << SampleConfig{
+        temperature: 0.7, top_k: 40, top_p: 0.9, repeat_penalty: 1.1, seed: 42,
+        allowed_min_id: -1, allowed_max_id: -1, allowed_eos_id: -1
+    }
+}
+
+fn is_finite_sample_f64(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+fn sanitize_logit_f64(v f32) f64 {
+    fv := f64(v)
+    if !(fv == fv) { << -1.0e30 }
+    if fv > 1.0e30 { << 1.0e30 }
+    if fv < -1.0e30 { << -1.0e30 }
+    << fv
+}
+
+fn sample_uniform01(seed int, step int) f64 {
+    $x := (seed ^ (step * 1103515245 + 12345)) & 2147483647
+    x = ((x * 1103515245 + 12345) >> 1) & 2147483647
+    x = ((x * 1664525 + 1013904223) >> 1) & 2147483647
+    << f64(x % 1000003) / 1000003.0
+}
+
+fn topk_worse(va f64, ia int, vb f64, ib int) bool {
+    << va < vb || (va == vb && ia > ib)
+}
+
+fn topk_sift_down(vals $&[]f64, idxs $&[]int, root_in int, limit int) {
+    $root := root_in
+    while root * 2 + 1 < limit {
+        $child := root * 2 + 1
+        if child + 1 < limit && topk_worse(vals[child + 1], idxs[child + 1], vals[child], idxs[child]) {
+            child = child + 1
+        }
+        if topk_worse(vals[child], idxs[child], vals[root], idxs[root]) {
+            tv := vals[root]
+            vals[root] = vals[child]
+            vals[child] = tv
+            ti := idxs[root]
+            idxs[root] = idxs[child]
+            idxs[child] = ti
+            root = child
+        } else {
+            <-
+        }
+    }
+}
+
+pub fn sample_logits(logits &[]f32, recent &[]int, cfg &SampleConfig, step int) int {
+    n := logits.len
+    if n <= 0 { << 0 }
+    $scores := []f64{}
+    scores.reserve(n)
+    has_range := cfg.allowed_min_id >= 0 && cfg.allowed_max_id >= cfg.allowed_min_id
+    for i in 0:n {
+        $sv := sanitize_logit_f64(logits[i])
+        if has_range {
+            ok := (i >= cfg.allowed_min_id && i <= cfg.allowed_max_id) || (cfg.allowed_eos_id >= 0 && i == cfg.allowed_eos_id)
+            if !ok { sv = -1.0e30 }
+        }
+        scores.push(sv)
+    }
+    if is_finite_sample_f64(cfg.repeat_penalty) && cfg.repeat_penalty > 0.0 && cfg.repeat_penalty != 1.0 && recent.len > 0 {
+        rp := cfg.repeat_penalty
+        $seen := map[int]bool{}
+        for i in 0:recent.len {
+            tid := recent[i]
+            if tid >= 0 && tid < n && !seen.has(tid) {
+                seen[tid] = true
+                v := scores[tid]
+                if v > -1.0e29 {
+                    if v > 0.0 { scores[tid] = v / rp } else { scores[tid] = v * rp }
+                }
+            }
+        }
+    }
+    temp_ok := is_finite_sample_f64(cfg.temperature) && cfg.temperature > 1.0e-6
+    $k := cfg.top_k
+    if k <= 0 || k > n { k = n }
+    if !temp_ok || k == 1 {
+        $best_i := 0
+        $best_v := scores[0]
+        for i in 1:n {
+            if scores[i] > best_v {
+                best_v = scores[i]
+                best_i = i
+            }
+        }
+        << best_i
+    }
+    $cand_idx := []int{}
+    $cand_val := []f64{}
+    cand_idx.reserve(k)
+    cand_val.reserve(k)
+    for i in 0:k {
+        cand_idx.push(i)
+        cand_val.push(scores[i])
+    }
+    $start := (k / 2) - 1
+    while start >= 0 {
+        topk_sift_down($&cand_val, $&cand_idx, start, k)
+        start -= 1
+    }
+    for i in k:n {
+        sv := scores[i]
+        if sv > cand_val[0] {
+            cand_val[0] = sv
+            cand_idx[0] = i
+            topk_sift_down($&cand_val, $&cand_idx, 0, k)
+        }
+    }
+    $end := k - 1
+    while end > 0 {
+        tv := cand_val[0]
+        cand_val[0] = cand_val[end]
+        cand_val[end] = tv
+        ti := cand_idx[0]
+        cand_idx[0] = cand_idx[end]
+        cand_idx[end] = ti
+        topk_sift_down($&cand_val, $&cand_idx, 0, end)
+        end -= 1
+    }
+
+    inv_t := 1.0 / cfg.temperature
+    max_s := cand_val[0]
+    $probs := []f64{}
+    probs.reserve(cand_val.len)
+    $psum := 0.0
+    for i in 0:cand_val.len {
+        scaled := (cand_val[i] - max_s) * inv_t
+        $w := 0.0
+        if is_finite_sample_f64(scaled) && scaled > -700.0 {
+            if scaled > 0.0 {
+                w = 1.0
+            } else {
+                w = math.exp(scaled)
+            }
+        }
+        if !is_finite_sample_f64(w) || w < 0.0 { w = 0.0 }
+        probs.push(w)
+        psum += w
+    }
+    if !is_finite_sample_f64(psum) || psum <= 0.0 { << cand_idx[0] }
+    for i in 0:probs.len { probs[i] = probs[i] / psum }
+
+    $keep := probs.len
+    if is_finite_sample_f64(cfg.top_p) && cfg.top_p > 0.0 && cfg.top_p < 1.0 {
+        $cum := 0.0
+        for i in 0:probs.len {
+            cum += probs[i]
+            if cum >= cfg.top_p {
+                keep = i + 1
+                <-
+            }
+        }
+    }
+    $sub_sum := 0.0
+    for i in 0:keep { sub_sum += probs[i] }
+    target := sample_uniform01(cfg.seed, step) * sub_sum
+    $acc := 0.0
+    for i in 0:keep {
+        acc += probs[i]
+        if acc >= target { << cand_idx[i] }
+    }
+    << cand_idx[keep - 1]
+}
+
+pub fn generate_stream_with_kv(m &MetalModel, kv $&MetalKVCache, prompt_ids &[]int, max_gen int,
+                               cfg &SampleConfig, on_token fn(int) bool) []int {
+    check_model_kv_open(m, kv) >>>
+    if prompt_ids.len == 0 || max_gen <= 0 { << []int{} }
+    if max_gen > MAX_GENERATE_TOKENS { >> errors.new("llm_metal: max_gen exceeds MAX_GENERATE_TOKENS") }
+    check_token_ids(m, prompt_ids) >>>
+    $recent := []int{}
+    for i in 0:prompt_ids.len { recent.push(prompt_ids[i]) }
+    $logits := prefill_tokens_logits(m, kv, prompt_ids) >>>
+    $out := []int{}
+    for step in 0:max_gen {
+        tok := sample_logits(&logits, &recent, cfg, step)
+        out.push(tok)
+        recent.push(tok)
+        if !on_token(tok) { <- }
+        if is_eos_token(m, tok) { <- }
+        if step + 1 < max_gen {
+            logits = forward_token_logits(m, kv, tok) >>>
+        }
+    }
+    << out
+}
+
+pub fn generate_stream(m &MetalModel, prompt_ids &[]int, max_gen int, cfg &SampleConfig,
+                       on_token fn(int) bool) []int {
+    check_model_open(m) >>>
+    if prompt_ids.len == 0 || max_gen <= 0 { << []int{} }
+    if max_gen > MAX_GENERATE_TOKENS { >> errors.new("llm_metal: max_gen exceeds MAX_GENERATE_TOKENS") }
+    check_token_ids(m, prompt_ids) >>>
+    $kv := new_kv_cache(m, prompt_ids.len + max_gen + 2) >>>
+    out := generate_stream_with_kv(m, $&kv, prompt_ids, max_gen, cfg, on_token) >>> (err) {
+        mqclose_kv($&kv)
+        >> err
+    }
+    mqclose_kv($&kv)
+    << out
+}
+
+pub fn generate_text_stream(m &MetalModel, kv $&MetalKVCache, delta_prompt &string, max_gen int,
+                            cfg &SampleConfig, on_text fn(string) bool) string {
+    check_model_kv_open(m, kv) >>>
+    if max_gen > MAX_GENERATE_TOKENS { >> errors.new("llm_metal: max_gen exceeds MAX_GENERATE_TOKENS") }
+    prompt_ids := encode_text(m, delta_prompt)
+    if prompt_ids.len == 0 || max_gen <= 0 { << "" }
+    check_token_ids(m, &prompt_ids) >>>
+    $recent := []int{}
+    for i in 0:prompt_ids.len { recent.push(prompt_ids[i]) }
+    $logits := prefill_tokens_logits(m, kv, &prompt_ids) >>>
+    $dec := new_utf8_stream_decoder()
+    $full := ""
+    $stopped := false
+    for step in 0:max_gen {
+        tok := sample_logits(&logits, &recent, cfg, step)
+        recent.push(tok)
+        if is_eos_token(m, tok) { <- }
+        raw_piece := decode_token_piece(m, tok)
+        chunk := dec.push(&raw_piece)
+        if chunk.len > 0 {
+            full = full + chunk
+            if !on_text(chunk) {
+                stopped = true
+                <-
+            }
+        }
+        if step + 1 < max_gen {
+            logits = forward_token_logits(m, kv, tok) >>>
+        }
+    }
+    if !stopped {
+        tail := dec.flush()
+        if tail.len > 0 {
+            full = full + tail
+            _ := on_text(tail)
+        }
+    }
+    << full
+}
+
+fn always_continue_stream(tok int) bool {
+    << true
+}
+
+pub fn generate_sampled(m &MetalModel, prompt_ids &[]int, max_gen int, cfg &SampleConfig) []int {
+    check_model_open(m) >>>
+    << generate_stream(m, prompt_ids, max_gen, cfg, always_continue_stream) >>>
+}

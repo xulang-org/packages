@@ -1,0 +1,380 @@
+@"github.com/xulang-org/packages/cuda_native"
+
+#ffi
+#errors
+#math
+
+fn load_fn_from_mod(hmod c_ptr, name string) c_ptr {
+    unsafe {
+        box := ffi.calloc(8)
+        c_name := ffi.cstring(&name)
+        if ffi.is_null(box) || ffi.is_null(c_name) {
+            if !ffi.is_null(c_name) { ffi.free(c_name) }
+            if !ffi.is_null(box) { ffi.free(box) }
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        rc := int(xc_cu_module_get_function(sym(SYM_CU_MODULE_GET_FUNCTION), box, hmod, c_name))
+        ffi.free(c_name)
+        hf := ffi.read_ptr(box, 0)
+        ffi.free(box)
+        if rc != 0 || ffi.is_null(hf) { _ := cu_err("cuModuleGetFunction(" + name + ")", rc) >>> }
+        << hf
+    }
+}
+
+fn unload_raw_mod_quiet(ctx c_ptr, hmod c_ptr) {
+    unsafe {
+        if !ffi.is_null(hmod) {
+            if !ffi.is_null(ctx) {
+                _ := xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), ctx)
+            }
+            _ := xc_cu_module_unload(sym(SYM_CU_MODULE_UNLOAD), hmod)
+        }
+    }
+}
+
+fn bind_all_llm_kernels(d $&CudaDevice, hmod c_ptr) int {
+    f1 := load_fn_from_mod(hmod, "xu_add_f32") >>>
+    f2 := load_fn_from_mod(hmod, "xu_mul_f32") >>>
+    f3 := load_fn_from_mod(hmod, "xu_scale_f32") >>>
+    f4 := load_fn_from_mod(hmod, "xu_rmsnorm_f32") >>>
+    f5 := load_fn_from_mod(hmod, "xu_softmax_f32") >>>
+    f6 := load_fn_from_mod(hmod, "xu_swiglu_f32") >>>
+    f7 := load_fn_from_mod(hmod, "xu_rope_f32") >>>
+    f8 := load_fn_from_mod(hmod, "xu_gemm_f32") >>>
+    f9 := load_fn_from_mod(hmod, "xu_gemm_f32_nt") >>>
+    f10 := load_fn_from_mod(hmod, "xu_gemm_f32_tn") >>>
+    f11 := load_fn_from_mod(hmod, "xu_gemv_q4_0_f32") >>>
+    f12 := load_fn_from_mod(hmod, "xu_gemv_q8_0_f32") >>>
+    f13 := load_fn_from_mod(hmod, "xu_gemv_q4_k_f32") >>>
+    f14 := load_fn_from_mod(hmod, "xu_gemv_q5_k_f32") >>>
+    f15 := load_fn_from_mod(hmod, "xu_gemv_q6_k_f32") >>>
+    d.llm_mod = hmod
+    d.fn_add_f32 = f1
+    d.fn_mul_f32 = f2
+    d.fn_scale_f32 = f3
+    d.fn_rmsnorm_f32 = f4
+    d.fn_softmax_f32 = f5
+    d.fn_swiglu_f32 = f6
+    d.fn_rope_f32 = f7
+    d.fn_gemm_f32 = f8
+    d.fn_gemm_f32_nt = f9
+    d.fn_gemm_f32_tn = f10
+    d.fn_gemv_q4_0_f32 = f11
+    d.fn_gemv_q8_0_f32 = f12
+    d.fn_gemv_q4_k_f32 = f13
+    d.fn_gemv_q5_k_f32 = f14
+    d.fn_gemv_q6_k_f32 = f15
+    << 0
+}
+
+pub fn (d $&CudaDevice) ensure_llm_kernels() int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        if !ffi.is_null(d.llm_mod) { << 0 }
+        ptx := compile_ptx(llm_kernels_source(), "xu_llm_kernels.cu", "") >>>
+        hmod := load_raw_module_ptx(d, ptx) >>>
+        _ := bind_all_llm_kernels(d, hmod) >>> (err) {
+            unload_raw_mod_quiet(d.ctx, hmod)
+            >> err
+        }
+        << 0
+    }
+}
+
+fn check_cuda_buf(d &CudaDevice, b &CudaBuffer, min_bytes int) int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    if b.closed { >> errors.new("cuda_native: buffer closed") }
+    if !ctx_token_alive(b.ctx_token) { >> errors.new("cuda_native: parent device closed") }
+    unsafe {
+        if b.ctx != d.ctx { >> errors.new("cuda_native: buffer belongs to different CUDA context") }
+    }
+    if min_bytes < 0 || b.byte_len < min_bytes {
+        >> errors.new("cuda_native: buffer smaller than required operation range")
+    }
+    << 0
+}
+
+fn (d &CudaDevice) launch_raw(hf c_ptr, gx int, gy int, gz int, bx int, by int, bz int, shared_bytes int, kinds &[]int, vals &[]int) int {
+    unsafe {
+        if ffi.is_null(hf) { >> errors.new("cuda_native: null function handle") }
+        d.make_current() >>>
+        n := vals.len
+        $alloc_n := n
+        if alloc_n <= 0 { alloc_n = 1 }
+        storage := ffi.calloc(alloc_n * 8)
+        ptrs := ffi.calloc(alloc_n * 8)
+        if ffi.is_null(storage) || ffi.is_null(ptrs) {
+            if !ffi.is_null(storage) { ffi.free(storage) }
+            if !ffi.is_null(ptrs) { ffi.free(ptrs) }
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        // kinds: 0 = u64 dptr, 1 = i32/u32 scalar bits
+        for i in 0:n {
+            if kinds[i] == 0 {
+                ffi.write_u64(storage, i * 8, u64(vals[i]))
+            } else {
+                ffi.write_u32(storage, i * 8, u32(vals[i]))
+            }
+            ffi.write_ptr(ptrs, i * 8, ffi.offset(storage, i * 8))
+        }
+        rc := int(xc_cu_launch_kernel(
+            sym(SYM_CU_LAUNCH_KERNEL),
+            hf,
+            u32(gx), u32(gy), u32(gz),
+            u32(bx), u32(by), u32(bz),
+            u32(shared_bytes),
+            d.stream,
+            ptrs,
+            ffi.null()
+        ))
+        ffi.free(ptrs)
+        ffi.free(storage)
+        if rc != 0 { _ := cu_err("cuLaunchKernel", rc) >>> }
+        << d.sync() >>>
+    }
+}
+
+pub fn (d &CudaDevice) launch_kernel(f &CudaFunction, gx int, gy int, gz int, bx int, by int, bz int, shared_bytes int, kinds &[]int, vals &[]int) int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        if ffi.is_null(f.handle) { >> errors.new("cuda_native: null function handle") }
+    }
+    if gx <= 0 || gy <= 0 || gz <= 0 || bx <= 0 || by <= 0 || bz <= 0 || shared_bytes < 0 {
+        >> errors.new("cuda_native: invalid kernel launch dimensions")
+    }
+    if kinds.len != vals.len { >> errors.new("cuda_native: kinds/vals length mismatch") }
+    << d.launch_raw(f.handle, gx, gy, gz, bx, by, bz, shared_bytes, kinds, vals) >>>
+}
+
+fn ceil_div(a int, b int) int {
+    if b <= 0 { << 0 }
+    << (a + b - 1) / b
+}
+
+pub fn (d $&CudaDevice) add_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, n int) int {
+    need := check_f32_elements(n) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, a, need) >>>
+    check_cuda_buf(d, b, need) >>>
+    d.ensure_llm_kernels() >>>
+    if n == 0 { << 0 }
+    kinds := [0, 0, 0, 1]
+    vals := [int(a.dptr), int(b.dptr), int(dst.dptr), n]
+    << d.launch_raw(d.fn_add_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) mul_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, n int) int {
+    need := check_f32_elements(n) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, a, need) >>>
+    check_cuda_buf(d, b, need) >>>
+    d.ensure_llm_kernels() >>>
+    if n == 0 { << 0 }
+    kinds := [0, 0, 0, 1]
+    vals := [int(a.dptr), int(b.dptr), int(dst.dptr), n]
+    << d.launch_raw(d.fn_mul_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) scale_f32(dst $&CudaBuffer, x &CudaBuffer, n int, alpha f64) int {
+    if !is_finite_cuda(alpha) { >> errors.new("cuda_native: non-finite scale alpha") }
+    need := check_f32_elements(n) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, x, need) >>>
+    d.ensure_llm_kernels() >>>
+    if n == 0 { << 0 }
+    kinds := [0, 0, 1, 1]
+    vals := [int(x.dptr), int(dst.dptr), n, math.float32_bits(alpha)]
+    << d.launch_raw(d.fn_scale_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) rmsnorm_f32(dst $&CudaBuffer, x &CudaBuffer, weight &CudaBuffer, rows int, cols int, eps f64) int {
+    if !is_finite_cuda(eps) || eps <= 0.0 {
+        >> errors.new("cuda_native: rmsnorm eps must be positive finite")
+    }
+    need := check_matrix_bytes(rows, cols) >>>
+    w_need := check_f32_elements(cols) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, x, need) >>>
+    check_cuda_buf(d, weight, w_need) >>>
+    d.ensure_llm_kernels() >>>
+    if rows == 0 || cols == 0 { << 0 }
+    kinds := [0, 0, 0, 1, 1, 1]
+    vals := [int(x.dptr), int(weight.dptr), int(dst.dptr), rows, cols, math.float32_bits(eps)]
+    << d.launch_raw(d.fn_rmsnorm_f32, rows, 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) softmax_f32(dst $&CudaBuffer, x &CudaBuffer, rows int, cols int) int {
+    need := check_matrix_bytes(rows, cols) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, x, need) >>>
+    d.ensure_llm_kernels() >>>
+    if rows == 0 || cols == 0 { << 0 }
+    kinds := [0, 0, 1, 1]
+    vals := [int(x.dptr), int(dst.dptr), rows, cols]
+    << d.launch_raw(d.fn_softmax_f32, rows, 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) swiglu_f32(dst $&CudaBuffer, gate &CudaBuffer, up &CudaBuffer, n int) int {
+    need := check_f32_elements(n) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, gate, need) >>>
+    check_cuda_buf(d, up, need) >>>
+    d.ensure_llm_kernels() >>>
+    if n == 0 { << 0 }
+    kinds := [0, 0, 0, 1]
+    vals := [int(gate.dptr), int(up.dptr), int(dst.dptr), n]
+    << d.launch_raw(d.fn_swiglu_f32, ceil_div(n, 256), 1, 1, 256, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) rope_f32(dst $&CudaBuffer, x &CudaBuffer, seq_len int, n_heads int, head_dim int, pos_off int, theta f64) int {
+    if seq_len < 0 || n_heads < 0 || head_dim < 0 || (head_dim % 2) != 0 || pos_off < 0 || !is_finite_cuda(theta) || theta <= 0.0 {
+        >> errors.new("cuda_native: invalid rope dimensions or theta")
+    }
+    if n_heads > MAX_CUDA_MATRIX_DIM || head_dim > MAX_CUDA_MATRIX_DIM || (n_heads > 0 && head_dim > MAX_CUDA_MATRIX_DIM / n_heads) {
+        >> errors.new("cuda_native: rope width exceeds MAX_CUDA_MATRIX_DIM")
+    }
+    need := check_matrix_bytes(seq_len, n_heads * head_dim) >>>
+    check_cuda_buf(d, dst, need) >>>
+    check_cuda_buf(d, x, need) >>>
+    d.ensure_llm_kernels() >>>
+    half_d := head_dim / 2
+    if seq_len == 0 || n_heads == 0 || half_d == 0 { << 0 }
+    kinds := [0, 0, 1, 1, 1, 1, 1]
+    vals := [int(x.dptr), int(dst.dptr), seq_len, n_heads, head_dim, pos_off, math.float32_bits(math.log(theta))]
+    << d.launch_raw(d.fn_rope_f32, ceil_div(half_d, 64), n_heads, seq_len, 64, 1, 1, 0, &kinds, &vals) >>>
+}
+
+fn (d $&CudaDevice) cublas_gemm_raw(op_b int, op_a int, m int, n int, k int, b_dptr u64, ldb int, a_dptr u64, lda int, c_dptr u64, ldc int) int {
+    unsafe {
+        d.make_current() >>>
+        alpha := ffi.calloc(4)
+        beta := ffi.calloc(4)
+        if ffi.is_null(alpha) || ffi.is_null(beta) {
+            if !ffi.is_null(alpha) { ffi.free(alpha) }
+            if !ffi.is_null(beta) { ffi.free(beta) }
+            >> errors.new("cuda_native: host alloc failed")
+        }
+        ffi.write_u32(alpha, 0, u32(math.float32_bits(1.0)))
+        ffi.write_u32(beta, 0, u32(math.float32_bits(0.0)))
+        // Row-major C[m,n] = op(A) @ op(B) <=> Column-major C^T[n,m] = op(B)^T @ op(A)^T.
+        rc := int(xc_cublas_sgemm(
+            sym(SYM_CUBLAS_SGEMM),
+            d.cublas,
+            i32(op_b), i32(op_a),
+            i32(n), i32(m), i32(k),
+            alpha,
+            b_dptr, i32(ldb),
+            a_dptr, i32(lda),
+            beta,
+            c_dptr, i32(ldc)
+        ))
+        ffi.free(alpha)
+        ffi.free(beta)
+        if rc != 0 { _ := cu_err("cublasSgemm_v2", rc) >>> }
+        << d.sync() >>>
+    }
+}
+
+pub fn (d $&CudaDevice) gemm_f32(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, m int, n int, k int) int {
+    dst_bytes := check_matrix_bytes(m, n) >>>
+    a_bytes := check_matrix_bytes(m, k) >>>
+    b_bytes := check_matrix_bytes(k, n) >>>
+    check_cuda_buf(d, dst, dst_bytes) >>>
+    check_cuda_buf(d, a, a_bytes) >>>
+    check_cuda_buf(d, b, b_bytes) >>>
+    if m == 0 || n == 0 || k == 0 { << 0 }
+    unsafe {
+        if !ffi.is_null(d.cublas) {
+            << d.cublas_gemm_raw(CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, b.dptr, n, a.dptr, k, dst.dptr, n) >>>
+        }
+    }
+    d.ensure_llm_kernels() >>>
+    kinds := [0, 0, 0, 1, 1, 1]
+    vals := [int(a.dptr), int(b.dptr), int(dst.dptr), m, n, k]
+    << d.launch_raw(d.fn_gemm_f32, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) gemm_f32_nt(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, m int, n int, k int) int {
+    dst_bytes := check_matrix_bytes(m, n) >>>
+    a_bytes := check_matrix_bytes(m, k) >>>
+    b_bytes := check_matrix_bytes(n, k) >>>
+    check_cuda_buf(d, dst, dst_bytes) >>>
+    check_cuda_buf(d, a, a_bytes) >>>
+    check_cuda_buf(d, b, b_bytes) >>>
+    if m == 0 || n == 0 || k == 0 { << 0 }
+    unsafe {
+        if !ffi.is_null(d.cublas) {
+            << d.cublas_gemm_raw(CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, b.dptr, k, a.dptr, k, dst.dptr, n) >>>
+        }
+    }
+    d.ensure_llm_kernels() >>>
+    kinds := [0, 0, 0, 1, 1, 1]
+    vals := [int(a.dptr), int(b.dptr), int(dst.dptr), m, n, k]
+    << d.launch_raw(d.fn_gemm_f32_nt, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) gemm_f32_tn(dst $&CudaBuffer, a &CudaBuffer, b &CudaBuffer, m int, n int, k int) int {
+    dst_bytes := check_matrix_bytes(m, n) >>>
+    a_bytes := check_matrix_bytes(k, m) >>>
+    b_bytes := check_matrix_bytes(k, n) >>>
+    check_cuda_buf(d, dst, dst_bytes) >>>
+    check_cuda_buf(d, a, a_bytes) >>>
+    check_cuda_buf(d, b, b_bytes) >>>
+    if m == 0 || n == 0 || k == 0 { << 0 }
+    unsafe {
+        if !ffi.is_null(d.cublas) {
+            << d.cublas_gemm_raw(CUBLAS_OP_N, CUBLAS_OP_T, m, n, k, b.dptr, n, a.dptr, m, dst.dptr, n) >>>
+        }
+    }
+    d.ensure_llm_kernels() >>>
+    kinds := [0, 0, 0, 1, 1, 1]
+    vals := [int(a.dptr), int(b.dptr), int(dst.dptr), m, n, k]
+    << d.launch_raw(d.fn_gemm_f32_tn, ceil_div(n, 16), ceil_div(m, 16), 1, 16, 16, 1, 0, &kinds, &vals) >>>
+}
+
+fn (d $&CudaDevice) gemv_quant_checked(hf c_ptr, dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int, block_cols int, block_bytes int) int {
+    if block_cols <= 0 || block_bytes <= 0 { >> errors.new("cuda_native: invalid block size") }
+    if rows < 0 || cols < 0 || m_cnt < 0 || rows > MAX_CUDA_MATRIX_DIM || cols > MAX_CUDA_MATRIX_DIM || m_cnt > MAX_CUDA_MATRIX_DIM || (cols % block_cols) != 0 {
+        >> errors.new("cuda_native: invalid quantized GEMV dimensions")
+    }
+    blocks := cols / block_cols
+    if rows > 0 && blocks > (MAX_CUDA_ALLOC_BYTES / block_bytes) / rows {
+        >> errors.new("cuda_native: quantized GEMV weight size exceeds MAX_CUDA_ALLOC_BYTES")
+    }
+    w_bytes := rows * blocks * block_bytes
+    dst_bytes := check_matrix_bytes(m_cnt, rows) >>>
+    x_bytes := check_matrix_bytes(m_cnt, cols) >>>
+    check_cuda_buf(d, dst, dst_bytes) >>>
+    check_cuda_buf(d, x, x_bytes) >>>
+    check_cuda_buf(d, w, w_bytes) >>>
+    if rows == 0 || cols == 0 || m_cnt == 0 { << 0 }
+    kinds := [0, 0, 0, 1, 1, 1]
+    vals := [int(x.dptr), int(w.dptr), int(dst.dptr), rows, cols, m_cnt]
+    << d.launch_raw(hf, ceil_div(rows, 128), m_cnt, 1, 128, 1, 1, 0, &kinds, &vals) >>>
+}
+
+pub fn (d $&CudaDevice) gemv_q4_0_f32(dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {
+    d.ensure_llm_kernels() >>>
+    << d.gemv_quant_checked(d.fn_gemv_q4_0_f32, dst, x, w, rows, cols, m_cnt, 32, 18) >>>
+}
+
+pub fn (d $&CudaDevice) gemv_q8_0_f32(dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {
+    d.ensure_llm_kernels() >>>
+    << d.gemv_quant_checked(d.fn_gemv_q8_0_f32, dst, x, w, rows, cols, m_cnt, 32, 34) >>>
+}
+
+pub fn (d $&CudaDevice) gemv_q4_k_f32(dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {
+    d.ensure_llm_kernels() >>>
+    << d.gemv_quant_checked(d.fn_gemv_q4_k_f32, dst, x, w, rows, cols, m_cnt, 256, 144) >>>
+}
+
+pub fn (d $&CudaDevice) gemv_q5_k_f32(dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {
+    d.ensure_llm_kernels() >>>
+    << d.gemv_quant_checked(d.fn_gemv_q5_k_f32, dst, x, w, rows, cols, m_cnt, 256, 176) >>>
+}
+
+pub fn (d $&CudaDevice) gemv_q6_k_f32(dst $&CudaBuffer, x &CudaBuffer, w &CudaBuffer, rows int, cols int, m_cnt int) int {
+    d.ensure_llm_kernels() >>>
+    << d.gemv_quant_checked(d.fn_gemv_q6_k_f32, dst, x, w, rows, cols, m_cnt, 256, 210) >>>
+}

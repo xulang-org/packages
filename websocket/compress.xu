@@ -1,0 +1,175 @@
+@"github.com/xulang-org/packages/websocket"
+
+#compress/lz4
+#errors
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+
+fn resolve_ws_lz4_limit(max_out int) int {
+    if max_out <= 0 || max_out > MAX_FRAME_BYTES {
+        >> errors.new("ws: invalid lz4 max_out limit")
+    }
+    << max_out
+}
+
+pub fn compress_payload_lz4(payload &string) string {
+    if payload.len > MAX_FRAME_BYTES {
+        >> errors.new("ws: outgoing lz4 payload exceeds max frame size")
+    }
+    comp := lz4.compress(payload)
+    if comp.len > MAX_FRAME_BYTES {
+        >> errors.new("ws: compressed lz4 frame exceeds max frame size")
+    }
+    << comp
+}
+
+pub fn decompress_payload_lz4_limit(comp &string, max_out int) string {
+    lim := resolve_ws_lz4_limit(max_out) >>>
+    if comp.len == 0 {
+        >> errors.new("ws: empty lz4 binary frame")
+    }
+    << transport.lz4_decompress_limit(comp, lim) >>> (err) {
+        >> errors.new("ws: lz4 decompress failed: " + err.msg())
+    }
+}
+
+pub fn (c WsClient) send_lz4(fd int, payload string) bool {
+    comp := compress_payload_lz4(&payload) >>>
+    << c.send_binary(fd, comp) >>>
+}
+
+pub fn (c WsClient) read_lz4_limit(fd int, max_out int) string {
+    lim := resolve_ws_lz4_limit(max_out) >>>
+    $skipped := 0
+    while true {
+        m := c.read_message(fd) >>>
+        if m.opcode == OPCODE_BINARY {
+            << decompress_payload_lz4_limit(&m.payload, lim) >>> (err) {
+                safe_close(fd)
+                >> err
+            }
+        }
+        if m.opcode == OPCODE_CLOSE {
+            >> errors.new("ws connection closed (" + str(m.close_code) + "): " + m.close_reason)
+        }
+        skipped += 1
+        if skipped > MAX_SKIPPED_MESSAGES {
+            safe_close(fd)
+            >> errors.new("ws: too many non-binary messages while reading lz4")
+        }
+    }
+    << ""
+}
+
+pub fn (c WsClient) read_lz4(fd int) string {
+    << c.read_lz4_limit(fd, MAX_FRAME_BYTES) >>>
+}
+
+pub fn (c WsClient) send_lz4_secure(tc $&transport.Conn, payload string) bool {
+    comp := compress_payload_lz4(&payload) >>> (_) { << false }
+    << c.send_binary_secure(tc, comp)
+}
+
+pub fn (c WsClient) read_lz4_secure_limit(tc $&transport.Conn, max_out int) string {
+    lim := resolve_ws_lz4_limit(max_out) >>>
+    $skipped := 0
+    while true {
+        m := c.read_message_secure(tc) >>>
+        if m.opcode == OPCODE_BINARY {
+            << decompress_payload_lz4_limit(&m.payload, lim) >>> (err) {
+                close_ws_tls_quiet(tc)
+                >> err
+            }
+        }
+        if m.opcode == OPCODE_CLOSE {
+            >> errors.new("wss connection closed (" + str(m.close_code) + "): " + m.close_reason)
+        }
+        skipped += 1
+        if skipped > MAX_SKIPPED_MESSAGES {
+            close_ws_tls_quiet(tc)
+            >> errors.new("wss: too many non-binary messages while reading lz4")
+        }
+    }
+    << ""
+}
+
+pub fn (c WsClient) read_lz4_secure(tc $&transport.Conn) string {
+    << c.read_lz4_secure_limit(tc, MAX_FRAME_BYTES) >>>
+}
+
+fn ws_try_roundtrip_lz4_fd(cli WsClient, fd int, wire &string, lim int, err_out $&string) string {
+    *err_out = ""
+    ok := cli.send_binary(fd, (*wire) + "") >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+    if !ok {
+        *err_out = "ws pool failed to send lz4 binary"
+        << ""
+    }
+    << cli.read_lz4_limit(fd, lim) >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+}
+
+fn ws_try_roundtrip_lz4_secure(cli WsClient, tc $&transport.Conn, wire &string, lim int, err_out $&string) string {
+    *err_out = ""
+    if !cli.send_binary_secure(tc, (*wire) + "") {
+        *err_out = "wss pool failed to send lz4 binary"
+        << ""
+    }
+    << cli.read_lz4_secure_limit(tc, lim) >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+}
+
+pub fn (p &WsPool) roundtrip_lz4_limit(payload string, max_out int) string {
+    lim := resolve_ws_lz4_limit(max_out) >>>
+    wire := compress_payload_lz4(&payload) >>>
+    cli := p.configured_client()
+    if cli.secure {
+        $reused := false
+        $tc := p.acquire_secure_ex($&reused) >>>
+        $err_msg := ""
+        out := ws_try_roundtrip_lz4_secure(cli.clone_client(), $&tc, &wire, lim, $&err_msg)
+        if err_msg.len == 0 {
+            p.put_secure_conn(tc)
+            << out
+        }
+        close_ws_tls_quiet($&tc)
+        if !reused || !is_ws_retriable_io_err(&err_msg) || p.is_closed() { >> errors.new(err_msg) }
+        $fresh := cli.clone_client().connect_secure() >>>
+        out2 := ws_try_roundtrip_lz4_secure(cli.clone_client(), $&fresh, &wire, lim, $&err_msg)
+        if err_msg.len > 0 {
+            close_ws_tls_quiet($&fresh)
+            >> errors.new(err_msg)
+        }
+        p.put_secure_conn(fresh)
+        << out2
+    }
+    $reused := false
+    fd := p.acquire_plain_ex($&reused) >>>
+    $err_msg := ""
+    out := ws_try_roundtrip_lz4_fd(cli.clone_client(), fd, &wire, lim, $&err_msg)
+    if err_msg.len == 0 {
+        p.put_conn(fd)
+        << out
+    }
+    safe_close(fd)
+    if !reused || !is_ws_retriable_io_err(&err_msg) || p.is_closed() { >> errors.new(err_msg) }
+    fresh_fd := cli.clone_client().connect() >>>
+    out2 := ws_try_roundtrip_lz4_fd(cli.clone_client(), fresh_fd, &wire, lim, $&err_msg)
+    if err_msg.len > 0 {
+        safe_close(fresh_fd)
+        >> errors.new(err_msg)
+    }
+    p.put_conn(fresh_fd)
+    << out2
+}
+
+pub fn (p &WsPool) echo_lz4(payload string) string {
+    << p.roundtrip_lz4_limit(payload, MAX_FRAME_BYTES) >>>
+}

@@ -1,0 +1,425 @@
+@"github.com/xulang-org/packages/prompt"
+
+#encoding/json
+#errors
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_PARSE_RETRIES = 16
+pub const MAX_REQUIRED_KEYS = 256
+
+fn noop_prompt_local_fn(sys &string, usr &string) string {
+    _ := sys
+    _ := usr
+    << ""
+}
+
+fn clamp_parse_retries(n int) int {
+    if n < 0 { << 0 }
+    if n > MAX_PARSE_RETRIES { << MAX_PARSE_RETRIES }
+    << n
+}
+
+fn validate_required_keys_spec(required_keys &[]string) int {
+    if required_keys.len > MAX_REQUIRED_KEYS { >> errors.new("prompt: required_keys exceeds MAX_REQUIRED_KEYS") }
+    for i in 0:required_keys.len {
+        if required_keys[i].len == 0 { >> errors.new("prompt: empty key in required_keys") }
+    }
+    << 0
+}
+
+fn try_validate_extracted_json(raw &string, required_keys &[]string, err_out $&string) string {
+    *err_out = ""
+    if required_keys.len > MAX_REQUIRED_KEYS {
+        *err_out = "prompt: required_keys exceeds MAX_REQUIRED_KEYS"
+        << ""
+    }
+    blk := extract_json_block(raw) >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+    if required_keys.len == 0 { << blk }
+    doc := json.parse_arena(&blk)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        *err_out = "prompt: expected JSON object for required keys"
+        << ""
+    }
+    root := doc.root()
+    for i in 0:required_keys.len {
+        rk := required_keys[i] + ""
+        if rk.len == 0 {
+            *err_out = "prompt: empty key in required_keys"
+            << ""
+        }
+        if !transport.arena_has(&doc, root, rk + "") {
+            *err_out = "prompt: missing required JSON key: " + rk
+            << ""
+        }
+    }
+    << blk
+}
+
+fn build_repair_feedback(err_msg &string, required_keys &[]string) string {
+    $fb := "Your previous output failed JSON validation (" + (*err_msg) + "). Reply ONLY with valid JSON."
+    if required_keys.len > 0 {
+        $ks := ""
+        for i in 0:required_keys.len {
+            if i > 0 { ks = ks + ", " }
+            ks = ks + required_keys[i]
+        }
+        fb = fb + " Required keys: " + ks + "."
+    }
+    << fb
+}
+
+pub fn extract_structured_local(handler fn(&string, &string) string, system_prompt string,
+                                user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $sys := system_prompt + ""
+    $cur_usr := user_prompt + ""
+    $attempt := 0
+    for {
+        out := handler(&sys, &cur_usr)
+        $verr := ""
+        blk := try_validate_extracted_json(&out, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        fb := build_repair_feedback(&verr, required_keys)
+        $prev := out
+        if prev.len > 8192 { prev = prev[0:8192] }
+        cur_usr = user_prompt + "\n\nPrevious Attempt:\n" + prev + "\n\n" + fb
+        if cur_usr.len > MAX_RENDERED_PROMPT_BYTES { cur_usr = cur_usr[0:MAX_RENDERED_PROMPT_BYTES] }
+        attempt += 1
+    }
+    << ""
+}
+
+pub fn extract_structured_openai(client &openai.Client, model string, system_prompt string,
+                                 user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $msgs := []openai.Message{}
+    if system_prompt.len > 0 { msgs.push(openai.message("system", system_prompt + "")) }
+    msgs.push(openai.message("user", user_prompt + ""))
+    $attempt := 0
+    for {
+        $copy_msgs := []openai.Message{}
+        for i in 0:msgs.len { copy_msgs.push(openai.message(msgs[i].role + "", msgs[i].content + "")) }
+        $req := openai.chat_request(model + "", ~copy_msgs)
+        req.temperature = 0.0
+        req.has_temperature = true
+        resp := client.chat(&req) >>>
+        $verr := ""
+        blk := try_validate_extracted_json(&resp.content, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        $prev := resp.content + ""
+        if prev.len > 8192 { prev = prev[0:8192] }
+        msgs.push(openai.message("assistant", prev))
+        msgs.push(openai.message("user", build_repair_feedback(&verr, required_keys)))
+        attempt += 1
+    }
+    << ""
+}
+
+pub fn extract_structured_anthropic(client &anthropic.Client, model string, system_prompt string,
+                                    user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $msgs := [anthropic.message("user", user_prompt + "")]
+    $attempt := 0
+    for {
+        $copy_msgs := []anthropic.Message{}
+        for i in 0:msgs.len { copy_msgs.push(anthropic.message(msgs[i].role + "", msgs[i].content + "")) }
+        $req := anthropic.messages_request(model + "", ~copy_msgs, 1024)
+        if system_prompt.len > 0 { req.system = system_prompt + "" }
+        req.temperature = 0.0
+        req.has_temperature = true
+        resp := client.messages(&req) >>>
+        $verr := ""
+        blk := try_validate_extracted_json(&resp.content, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        $prev := resp.content + ""
+        if prev.len > 8192 { prev = prev[0:8192] }
+        msgs.push(anthropic.message("assistant", prev))
+        msgs.push(anthropic.message("user", build_repair_feedback(&verr, required_keys)))
+        attempt += 1
+    }
+    << ""
+}
+
+pub fn extract_structured_gemini(client &gemini.Client, model string, system_prompt string,
+                                 user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $contents := [gemini.user_text(user_prompt + "")]
+    $attempt := 0
+    for {
+        $copy_c := []gemini.Content{}
+        for i in 0:contents.len {
+            $txt := ""
+            if contents[i].parts.len > 0 { txt = contents[i].parts[0].text + "" }
+            if contents[i].role == "model" { copy_c.push(gemini.model_text(txt)) }
+            else { copy_c.push(gemini.user_text(txt)) }
+        }
+        $req := gemini.generate_request(model + "", ~copy_c)
+        if system_prompt.len > 0 { req.system_instruction = system_prompt + "" }
+        req.temperature = 0.0
+        req.has_temperature = true
+        resp := client.generate(&req) >>>
+        $verr := ""
+        blk := try_validate_extracted_json(&resp.text, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        $prev := resp.text + ""
+        if prev.len > 8192 { prev = prev[0:8192] }
+        contents.push(gemini.model_text(prev))
+        contents.push(gemini.user_text(build_repair_feedback(&verr, required_keys)))
+        attempt += 1
+    }
+    << ""
+}
+
+pub struct Executor {
+    pub backend string
+    pub model string
+    parse_retries int
+    oai openai.Client
+    ant anthropic.Client
+    gem gemini.Client
+    local_fn fn(&string, &string) string
+    closed_ch chan bool
+}
+
+fn prompt_new_closed_ch() chan bool {
+    ch := chan bool{cap: 1}
+    ch <- false
+    << ch
+}
+
+pub fn new_local_executor(model string, handler fn(&string, &string) string) Executor {
+    << Executor{
+        backend: "local",
+        model: model + "",
+        parse_retries: 1,
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: handler,
+        closed_ch: prompt_new_closed_ch()
+    }
+}
+
+pub fn new_openai_executor(client openai.Client, model string) Executor {
+    << Executor{
+        backend: "openai",
+        model: model + "",
+        parse_retries: 1,
+        oai: client,
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: noop_prompt_local_fn,
+        closed_ch: prompt_new_closed_ch()
+    }
+}
+
+pub fn new_anthropic_executor(client anthropic.Client, model string) Executor {
+    << Executor{
+        backend: "anthropic",
+        model: model + "",
+        parse_retries: 1,
+        oai: openai.new_client("", ""),
+        ant: client,
+        gem: gemini.new_client(""),
+        local_fn: noop_prompt_local_fn,
+        closed_ch: prompt_new_closed_ch()
+    }
+}
+
+pub fn new_gemini_executor(client gemini.Client, model string) Executor {
+    << Executor{
+        backend: "gemini",
+        model: model + "",
+        parse_retries: 1,
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: client,
+        local_fn: noop_prompt_local_fn,
+        closed_ch: prompt_new_closed_ch()
+    }
+}
+
+pub fn (e &Executor) dup() Executor {
+    << Executor{
+        backend: e.backend + "",
+        model: e.model + "",
+        parse_retries: e.parse_retries,
+        oai: e.oai.clone_client(),
+        ant: e.ant.clone_client(),
+        gem: e.gem.clone_client(),
+        local_fn: e.local_fn,
+        closed_ch: e.closed_ch
+    }
+}
+
+pub fn (e $&Executor) set_max_parse_retries(n int) {
+    e.parse_retries = clamp_parse_retries(n)
+}
+
+pub fn (e &Executor) max_parse_retries() int {
+    << e.parse_retries
+}
+
+pub fn (e &Executor) is_closed() bool {
+    v := <-e.closed_ch
+    e.closed_ch <- v
+    << v
+}
+
+pub fn (e &Executor) close() int {
+    _ := <-e.closed_ch
+    e.closed_ch <- true
+    << e.oai.close() + e.ant.close() + e.gem.close()
+}
+
+pub fn (e &Executor) set_idle_ttl_ns(ttl_ns int) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" { e.ant.set_idle_ttl_ns(ttl_ns) }
+    else if e.backend == "gemini" { e.gem.set_idle_ttl_ns(ttl_ns) }
+    else { e.oai.set_idle_ttl_ns(ttl_ns) }
+}
+
+pub fn (e &Executor) idle_ttl_ns() int {
+    if e.backend == "local" { << 0 }
+    if e.backend == "anthropic" { << e.ant.idle_ttl_ns() }
+    if e.backend == "gemini" { << e.gem.idle_ttl_ns() }
+    << e.oai.idle_ttl_ns()
+}
+
+pub fn (e &Executor) evict_expired() int {
+    if e.backend == "local" { << 0 }
+    if e.backend == "anthropic" { << e.ant.evict_expired() }
+    if e.backend == "gemini" { << e.gem.evict_expired() }
+    << e.oai.evict_expired()
+}
+
+pub fn (e &Executor) idle_connections() int {
+    if e.backend == "local" { << 0 }
+    if e.backend == "anthropic" { << e.ant.idle_connections() }
+    if e.backend == "gemini" { << e.gem.idle_connections() }
+    << e.oai.idle_connections()
+}
+
+pub fn (e &Executor) set_ping_on_borrow(enable bool) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" { e.ant.set_ping_on_borrow(enable) }
+    else if e.backend == "gemini" { e.gem.set_ping_on_borrow(enable) }
+    else { e.oai.set_ping_on_borrow(enable) }
+}
+
+pub fn (e &Executor) ping_on_borrow() bool {
+    if e.backend == "local" { << false }
+    if e.backend == "anthropic" { << e.ant.ping_on_borrow() }
+    if e.backend == "gemini" { << e.gem.ping_on_borrow() }
+    << e.oai.ping_on_borrow()
+}
+
+pub fn (e &Executor) seed_conn(conn transport.Conn) int {
+    $mc := conn
+    if e.is_closed() || e.backend == "local" {
+        transport.sp_quiet_close_tconn($&mc)
+        if e.is_closed() { >> errors.new("prompt: executor is closed") }
+        >> errors.new("prompt: local executor does not use network connections")
+    }
+    if e.backend == "anthropic" { << e.ant.seed_conn(mc) >>> }
+    if e.backend == "gemini" { << e.gem.seed_conn(mc) >>> }
+    << e.oai.seed_conn(mc) >>>
+}
+
+pub fn (e &Executor) probe_http() bool {
+    if e.is_closed() { << false }
+    if e.backend == "local" { << true }
+    if e.backend == "anthropic" { << e.ant.probe_http() }
+    if e.backend == "gemini" { << e.gem.probe_http() }
+    << e.oai.probe_http()
+}
+
+pub fn (e &Executor) ping() bool {
+    if e.is_closed() { << false }
+    if e.backend == "local" { << true }
+    if e.backend == "anthropic" { << e.ant.ping() }
+    if e.backend == "gemini" { << e.gem.ping() }
+    << e.oai.ping()
+}
+
+pub fn (e &Executor) run_rendered(rp &RenderedPrompt) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    if rp.system.len > MAX_RENDERED_PROMPT_BYTES || rp.user.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: rendered prompt exceeds max size")
+    }
+    if e.backend == "local" {
+        h := e.local_fn
+        << h(&rp.system, &rp.user)
+    }
+    if e.backend == "anthropic" {
+        $req := anthropic.messages_request(e.model + "", [anthropic.message("user", rp.user + "")], 1024)
+        if rp.system.len > 0 { req.system = rp.system + "" }
+        resp := e.ant.messages(&req) >>>
+        << resp.content
+    }
+    if e.backend == "gemini" {
+        $req := gemini.generate_request(e.model + "", [gemini.user_text(rp.user + "")])
+        if rp.system.len > 0 { req.system_instruction = rp.system + "" }
+        resp := e.gem.generate(&req) >>>
+        << resp.text
+    }
+    $msgs := []openai.Message{}
+    if rp.system.len > 0 { msgs.push(openai.message("system", rp.system + "")) }
+    msgs.push(openai.message("user", rp.user + ""))
+    req := openai.chat_request(e.model + "", ~msgs)
+    resp := e.oai.chat(&req) >>>
+    << resp.content
+}
+
+pub fn (e &Executor) run_template(reg &PromptRegistry, name string, version string, vars &map[string]string) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    rp := reg.render_prompt(&name, &version, vars) >>>
+    << e.run_rendered(&rp) >>>
+}
+
+pub fn (e &Executor) extract_json(system_prompt string, user_prompt string, required_keys &[]string) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    if e.backend == "local" {
+        << extract_structured_local(e.local_fn, system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+    }
+    if e.backend == "anthropic" {
+        << extract_structured_anthropic(&e.ant, e.model + "", system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+    }
+    if e.backend == "gemini" {
+        << extract_structured_gemini(&e.gem, e.model + "", system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+    }
+    << extract_structured_openai(&e.oai, e.model + "", system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+}
+
+pub fn (e &Executor) extract_template_json(reg &PromptRegistry, name string, version string,
+                                           vars &map[string]string, required_keys &[]string) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    rp := reg.render_prompt(&name, &version, vars) >>>
+    << e.extract_json(rp.system, rp.user, required_keys) >>>
+}

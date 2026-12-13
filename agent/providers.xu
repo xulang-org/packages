@@ -1,0 +1,253 @@
+@"github.com/xulang-org/packages/agent"
+
+anthropic #github.com/xulang-org/packages/anthropic
+mcp #github.com/xulang-org/packages/mcp
+guardrails #github.com/xulang-org/packages/guardrails
+
+// ---------- AnthropicAgent ----------
+
+pub struct AnthropicAgent {
+    pub client anthropic.Client
+    pub model string
+    pub system_prompt string
+    pub max_turns int
+    pub max_tokens int
+    pub max_total_tokens int
+    pub temperature f64
+    pub has_temperature bool
+    pub thinking_budget_tokens int
+    pub parallel_tools bool
+    pub context_max_tokens int
+    pub max_tool_output_chars int
+    pub progressive_skills bool
+    local_tools []LocalTool
+    skills []Skill
+    tool_hook fn(&string, &string) string
+    guard_policy guardrails.Policy
+    has_guardrails bool
+    trace_hook fn(TraceSpan)
+    has_trace_hook bool
+    approval_hook fn(&string, &string) bool
+    has_approval_hook bool
+    token_counter fn(&string) int
+    closed_ch chan bool
+}
+
+pub fn new_anthropic_agent(client anthropic.Client, model string) AnthropicAgent {
+    << AnthropicAgent{
+        client: ~client,
+        model: model,
+        system_prompt: "",
+        max_turns: 8,
+        max_tokens: 1024,
+        max_total_tokens: 0,
+        temperature: 0.0,
+        has_temperature: false,
+        thinking_budget_tokens: 0,
+        parallel_tools: false,
+        context_max_tokens: 0,
+        max_tool_output_chars: 0,
+        progressive_skills: false,
+        local_tools: []LocalTool{},
+        skills: []Skill{},
+        tool_hook: default_tool_hook,
+        guard_policy: guardrails.default_policy(),
+        has_guardrails: false,
+        trace_hook: default_trace_hook,
+        has_trace_hook: false,
+        approval_hook: default_approval_hook,
+        has_approval_hook: false,
+        token_counter: estimate_tokens,
+        closed_ch: new_agent_closed_ch()
+    }
+}
+
+pub fn (a $&AnthropicAgent) set_token_counter(counter fn(&string) int) {
+    a.token_counter = counter
+}
+
+pub fn (a $&AnthropicAgent) set_tool_hook(hook fn(&string, &string) string) {
+    a.tool_hook = hook
+}
+
+pub fn (a $&AnthropicAgent) add_skill(skill Skill) {
+    a.skills.push(~skill)
+}
+
+pub fn (a $&AnthropicAgent) load_skills_dir(dir_path string) int {
+    found := discover_skills_dir(dir_path) >>>
+    for i in 0:found.len {
+        s := &found[i]
+        a.skills.push(Skill{name: s.name + "", description: s.description + "", body: s.body + "", path: s.path + ""})
+    }
+    << found.len
+}
+
+pub fn (a $&AnthropicAgent) set_progressive_skills(enabled bool) {
+    a.progressive_skills = enabled
+}
+
+pub fn (a $&AnthropicAgent) set_context_budget(max_tokens int, max_tool_output_chars int) {
+    a.context_max_tokens = max_tokens
+    a.max_tool_output_chars = max_tool_output_chars
+}
+
+pub fn (a $&AnthropicAgent) set_guardrails_policy(policy guardrails.Policy) {
+    a.guard_policy = ~policy
+    a.has_guardrails = true
+}
+
+pub fn (a $&AnthropicAgent) set_trace_hook(hook fn(TraceSpan)) {
+    a.trace_hook = hook
+    a.has_trace_hook = true
+}
+
+pub fn (a $&AnthropicAgent) set_approval_hook(hook fn(&string, &string) bool) {
+    a.approval_hook = hook
+    a.has_approval_hook = true
+}
+
+pub fn (a $&AnthropicAgent) set_system_prompt(prompt string) {
+    a.system_prompt = prompt + ""
+}
+
+pub fn (a $&AnthropicAgent) set_max_turns(max_turns int) {
+    if max_turns > 0 { a.max_turns = max_turns }
+}
+
+pub fn (a $&AnthropicAgent) set_max_tokens(n int) {
+    if n > 0 { a.max_tokens = n }
+}
+
+pub fn (a $&AnthropicAgent) set_max_total_tokens(n int) {
+    if n >= 0 { a.max_total_tokens = n }
+}
+
+pub fn (a $&AnthropicAgent) set_temperature(t f64) {
+    a.temperature = t
+    a.has_temperature = true
+}
+
+pub fn (a $&AnthropicAgent) set_thinking_budget(tokens int) {
+    if tokens >= 0 { a.thinking_budget_tokens = tokens }
+}
+
+pub fn (a $&AnthropicAgent) set_parallel_tools(enabled bool) {
+    a.parallel_tools = enabled
+}
+
+pub fn (a $&AnthropicAgent) add_tool(name string, description string, parameters_json string,
+                                      handler fn(&string) string) {
+    params := sanitize_tool_schema_json(&parameters_json)
+    a.local_tools.push(LocalTool{
+        name: name, description: description, parameters_json: params, handler: handler
+    })
+}
+
+fn copy_anth_blocks(src &[]anthropic.ContentBlock) []anthropic.ContentBlock {
+    $out := []anthropic.ContentBlock{}
+    for i in 0:src.len {
+        b := &src[i]
+        out.push(anthropic.ContentBlock{
+            kind: b.kind + "", text: b.text + "", thinking: b.thinking + "", signature: b.signature + "",
+            id: b.id + "", name: b.name + "", input_json: b.input_json + "",
+            media_type: b.media_type + "", data: b.data + "", cache_control: b.cache_control + ""
+        })
+    }
+    << out
+}
+
+fn copy_anth_messages(src &[]anthropic.Message) []anthropic.Message {
+    $out := []anthropic.Message{}
+    for i in 0:src.len {
+        m := &src[i]
+        out.push(anthropic.Message{
+            role: m.role + "", content: m.content + "", blocks: copy_anth_blocks(&m.blocks)
+        })
+    }
+    << out
+}
+
+fn build_anth_tools_ex(local_tools &[]LocalTool, extra_tools &[]mcp.ToolInfo, include_load_skill bool) []anthropic.Tool {
+    $out := []anthropic.Tool{}
+    for i in 0:local_tools.len {
+        lt := &local_tools[i]
+        out.push(anthropic.tool(lt.name + "", lt.description + "", lt.parameters_json + ""))
+    }
+    if include_load_skill {
+        out.push(anthropic.tool("load_skill", "Load full instructions for a skill by name from available_skills.", load_skill_tool_schema()))
+    }
+    mtools := from_mcp_anthropic_tools(extra_tools)
+    for i in 0:mtools.len {
+        mt := &mtools[i]
+        out.push(anthropic.tool(mt.name + "", mt.description + "", mt.input_schema_json + ""))
+    }
+    << out
+}
+
+fn estimate_anth_msg_tokens(m &anthropic.Message, counter fn(&string) int) int {
+    $t := counter(&m.content) + 4
+    for i in 0:m.blocks.len {
+        b := &m.blocks[i]
+        t += counter(&b.text) + counter(&b.thinking) + counter(&b.input_json)
+    }
+    << t
+}
+
+fn truncate_str_to_token_budget(s &string, max_toks int, counter fn(&string) int) string {
+    if max_toks <= 0 || s.len == 0 { << "" }
+    if counter(s) <= max_toks { << (*s) + "" }
+    $lo := 0
+    $hi := s.len
+    $best := ""
+    while lo <= hi {
+        mid := lo + (hi - lo) / 2
+        cand := utf8_truncate_prefix(s, mid)
+        if counter(&cand) <= max_toks {
+            best = cand
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    << best
+}
+
+pub fn compact_anthropic_messages_with(messages &[]anthropic.Message, max_tokens int, keep_recent int, counter fn(&string) int) []anthropic.Message {
+    if max_tokens <= 0 || messages.len == 0 { << copy_anth_messages(messages) }
+    $kr := keep_recent
+    if kr < 1 { kr = 1 }
+    $total := 0
+    for i in 0:messages.len { total += estimate_anth_msg_tokens(&messages[i], counter) }
+    if total <= max_tokens { << copy_anth_messages(messages) }
+    $start := messages.len - kr
+    if start < 0 { start = 0 }
+    $cur_toks := 0
+    for i in start:messages.len { cur_toks += estimate_anth_msg_tokens(&messages[i], counter) }
+    while cur_toks > max_tokens && start < messages.len - 1 {
+        cur_toks -= estimate_anth_msg_tokens(&messages[start], counter)
+        start += 1
+    }
+    $out := []anthropic.Message{}
+    for i in start:messages.len {
+        m := &messages[i]
+        out.push(anthropic.Message{role: m.role + "", content: m.content + "", blocks: copy_anth_blocks(&m.blocks)})
+    }
+    if out.len == 1 && estimate_anth_msg_tokens(&out[0], counter) > max_tokens {
+        $avail := max_tokens - 4
+        if avail < 1 { avail = 1 }
+        if out[0].content.len > 0 {
+            out[0].content = truncate_str_to_token_budget(&out[0].content, avail, counter)
+        }
+        for bi in 0:out[0].blocks.len {
+            if out[0].blocks[bi].text.len > 0 {
+                out[0].blocks[bi].text = truncate_str_to_token_budget(&out[0].blocks[bi].text, avail, counter)
+            }
+        }
+    }
+    << out
+}
+
+pub fn compact_anthropic_messages(messages &[]anthropic.Message, max_tokens int, keep_recent int) []anthropic.Message {
+    << compact_anthropic_messages_with(messages, max_tokens, keep_recent, estimate_tokens)
+}

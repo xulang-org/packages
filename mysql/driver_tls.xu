@@ -1,0 +1,416 @@
+@"github.com/xulang-org/packages/mysql"
+
+#database/sql/driver
+#net
+#os
+#strings
+#time
+#crypto/tls
+#crypto/x509
+transport #github.com/xulang-org/packages/transport
+fn parse_result_tls(tc $&transport.Conn, first string) QueryResult {
+    if first.len == 0 {
+        $q := empty_query()
+        q.err = "mysql: empty response"
+        << q
+    }
+    tag := first[0] & 255
+    if tag == 0 { << parse_ok(first) }
+    if tag == 255 {
+        $q := empty_query()
+        q.err = err_text(first)
+        << q
+    }
+    cnt := read_len(&first, 0)
+    if cnt.err.len > 0 || cnt.null != 0 || cnt.n <= 0 || cnt.n > 4096 || cnt.next != first.len {
+        $q := empty_query()
+        q.err = "mysql: malformed result set"
+        << q
+    }
+    $qr := empty_query()
+    qr.ncols = cnt.n
+    $kinds := []int{}
+    $total_bytes := 0
+    for i in 0:cnt.n {
+        p := recv_packet_tls(tc)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        d := parse_coldef(p.payload)
+        if d.kind < 0 {
+            qr.err = "mysql: malformed column definition"
+            << qr
+        }
+        total_bytes += d.name.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        qr.columns.push(d.name)
+        kinds.push(d.kind)
+    }
+    eof := recv_packet_tls(tc)
+    if eof.err.len > 0 {
+        qr.err = eof.err
+        << qr
+    }
+    eof_payload := eof.payload
+    if !is_eof(&eof_payload) {
+        if eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
+            qr.err = err_text(eof_payload)
+            << qr
+        }
+        qr.err = "mysql: expected EOF packet after column definitions"
+        << qr
+    }
+    $done := false
+    while !done {
+        p := recv_packet_tls(tc)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if is_eof(&p.payload) {
+            if p.payload.len >= 5 {
+                sf := le16_at(&p.payload, 3)
+                if sf >= 0 { qr.status_flags = sf }
+            }
+            done = true
+            ->
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        total_bytes += p.payload.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        $off := 0
+        for i in 0:cnt.n {
+            r := read_len(&p.payload, off)
+            if r.err.len > 0 {
+                qr.err = r.err
+                << qr
+            }
+            off = r.next
+            if r.null != 0 { qr.cells.push("n:") }
+            else {
+                if r.n < 0 || r.n > p.payload.len - off {
+                    qr.err = "mysql: malformed row"
+                    << qr
+                }
+                value := p.payload[off:off + r.n]
+                off += r.n
+                qr.cells.push(mysql_cell(kinds[i], value))
+            }
+        }
+        if off != p.payload.len {
+            qr.err = "mysql: trailing row bytes"
+            << qr
+        }
+    }
+    << qr
+}
+
+fn query_wire_tls(tc $&transport.Conn, q string, args []driver.NamedValue) QueryResult {
+    $qr := empty_query()
+    if mysql_has_nul_byte(&q) {
+        qr.err = "mysql: SQL contains NUL byte"
+        << qr
+    }
+    vals := encode_mysql_args(args)
+    sql := interpolate(strings.clone(&q), &vals)
+    if sql.len == 0 && (q.len > 0 || vals.len > 0) {
+        qr.err = "mysql: parameter count mismatch"
+        << qr
+    }
+    e := send_packet_tls(tc, 0, string_from_byte(3) + sql)
+    if e.len > 0 {
+        qr.err = e
+        << qr
+    }
+    p := recv_packet_tls(tc)
+    if p.err.len > 0 {
+        qr.err = p.err
+        << qr
+    }
+    << parse_result_tls(tc, p.payload)
+}
+
+fn command_ok_tls(tc $&transport.Conn, command int) string {
+    e := send_packet_tls(tc, 0, string_from_byte(command))
+    if e.len > 0 { << e }
+    p := recv_packet_tls(tc)
+    if p.err.len > 0 { << p.err }
+    if p.payload.len == 0 { << "mysql: empty response" }
+    if (p.payload[0] & 255) == 0 { << "" }
+    if (p.payload[0] & 255) == 255 { << err_text(p.payload) }
+    << "mysql: unexpected command response"
+}
+
+fn take_st(c &MysqlConn) MysqlState { << <- c.st }
+fn put_st(c &MysqlConn, s MysqlState) { c.st <- s }
+
+fn apply_mysql_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn apply_mysql_tls_timeout(tc $&transport.Conn, timeout_ns int) {
+    if timeout_ns > 0 && tc.secure {
+        raw := $&tc.tls_conn
+        _ := raw.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+    }
+}
+
+fn apply_mysql_tls_deadline(tc $&transport.Conn, deadline_ns int) {
+    if deadline_ns > 0 && tc.secure {
+        raw := $&tc.tls_conn
+        _ := raw.set_deadline(deadline_ns) >>> (_) { << }
+    }
+}
+
+fn apply_mysql_net_deadline(raw $&net.Conn, deadline_ns int) {
+    _ := raw.set_deadline(deadline_ns) >>> (_) { << }
+}
+
+fn closed_tc_chan() chan transport.Conn {
+    ch := chan transport.Conn{cap: 1}
+    ch <- transport.closed_conn()
+    << ch
+}
+
+fn sync_mysql_tx_flag(s $&MysqlState, qr &QueryResult) {
+    if qr.err.len == 0 {
+        if (qr.status_flags & SERVER_STATUS_IN_TRANS) != 0 {
+            if s.tx == 0 { s.tx = 2 }
+        } else {
+            if s.tx == 2 { s.tx = 0 }
+        }
+    }
+}
+
+fn query_state_with_deadline(s $&MysqlState, q string, args []driver.NamedValue, ctx_deadline_ns int) QueryResult {
+    prev := begin_mysql_op_deadline(s, ctx_deadline_ns)
+    if s.secure != 0 {
+        if s.deadline_ns > 0 && time.now() >= s.deadline_ns {
+            end_mysql_op_deadline(s, prev)
+            abort_mysql_state(s)
+            $tqr := empty_query()
+            tqr.err = "mysql: connection: i/o timeout"
+            << tqr
+        }
+        $tc := <-s.tc_chan
+        if s.deadline_ns > 0 {
+            apply_mysql_tls_deadline($&tc, s.deadline_ns)
+        } else {
+            apply_mysql_tls_timeout($&tc, s.io_timeout_ns)
+        }
+        qr := query_wire_tls($&tc, q, args)
+        s.tc_chan <- tc
+        end_mysql_op_deadline(s, prev)
+        if qr.err.len > 0 && is_mysql_desync_err(&qr.err) {
+            abort_mysql_state(s)
+        } else {
+            sync_mysql_tx_flag(s, &qr)
+        }
+        << qr
+    }
+    qr := query_wire_deadline(s.fd, q, args, s.io_timeout_ns, s.deadline_ns)
+    end_mysql_op_deadline(s, prev)
+    if qr.err.len > 0 && is_mysql_desync_err(&qr.err) {
+        abort_mysql_state(s)
+    } else {
+        sync_mysql_tx_flag(s, &qr)
+    }
+    << qr
+}
+
+fn query_state(s $&MysqlState, q string, args []driver.NamedValue) QueryResult {
+    << query_state_with_deadline(s, q, args, 0)
+}
+
+fn send_packet_state(s $&MysqlState, seq int, payload string) string {
+    if s.secure != 0 {
+        if s.deadline_ns > 0 && time.now() >= s.deadline_ns { << "mysql: connection: i/o timeout" }
+        $tc := <-s.tc_chan
+        if s.deadline_ns > 0 {
+            apply_mysql_tls_deadline($&tc, s.deadline_ns)
+        } else {
+            apply_mysql_tls_timeout($&tc, s.io_timeout_ns)
+        }
+        e := send_packet_tls($&tc, seq, payload)
+        s.tc_chan <- tc
+        << e
+    }
+    << send_packet_deadline(s.fd, seq, payload, s.io_timeout_ns, s.deadline_ns)
+}
+
+fn recv_packet_state(s $&MysqlState) Packet {
+    if s.secure != 0 {
+        if s.deadline_ns > 0 && time.now() >= s.deadline_ns {
+            << Packet{payload: "", seq: 0, err: "mysql: connection: i/o timeout"}
+        }
+        $tc := <-s.tc_chan
+        if s.deadline_ns > 0 {
+            apply_mysql_tls_deadline($&tc, s.deadline_ns)
+        } else {
+            apply_mysql_tls_timeout($&tc, s.io_timeout_ns)
+        }
+        p := recv_packet_tls($&tc)
+        s.tc_chan <- tc
+        << p
+    }
+    << recv_packet_deadline(s.fd, s.io_timeout_ns, s.deadline_ns)
+}
+
+fn command_state(s $&MysqlState, command int) string {
+    prev := begin_mysql_op_deadline(s, 0)
+    $e := ""
+    if s.secure != 0 {
+        if s.deadline_ns > 0 && time.now() >= s.deadline_ns {
+            e = "mysql: connection: i/o timeout"
+        } else {
+            $tc := <-s.tc_chan
+            if s.deadline_ns > 0 {
+                apply_mysql_tls_deadline($&tc, s.deadline_ns)
+            } else {
+                apply_mysql_tls_timeout($&tc, s.io_timeout_ns)
+            }
+            e = command_ok_tls($&tc, command)
+            s.tc_chan <- tc
+        }
+    } else {
+        e = command_ok_deadline(s.fd, command, s.io_timeout_ns, s.deadline_ns)
+    }
+    end_mysql_op_deadline(s, prev)
+    << e
+}
+
+fn read_net_exact(raw $&net.Conn, n int) ReadResult {
+    if n < 0 || n > MAX_PACKET_BYTES { << ReadResult{data: "", err: "mysql: invalid greeting length"} }
+    $out := ""
+    while out.len < n {
+        part := raw.read(n - out.len) >>> (err) { << ReadResult{data: "", err: "mysql: connection: " + err.msg()} }
+        if part.len == 0 { << ReadResult{data: "", err: "mysql: short greeting"} }
+        out = out + part
+    }
+    << ReadResult{data: out, err: ""}
+}
+
+fn read_greeting(raw $&net.Conn) Packet {
+    hdr := read_net_exact(raw, 4)
+    if hdr.err.len > 0 { << Packet{payload: "", seq: 0, err: hdr.err} }
+    n := le24_at(&hdr.data, 0)
+    if n < 4 || n > MAX_PACKET_BYTES { << Packet{payload: "", seq: 0, err: "mysql: invalid greeting length"} }
+    payload := read_net_exact(raw, n)
+    if payload.err.len > 0 { << Packet{payload: "", seq: 0, err: payload.err} }
+    << Packet{payload: payload.data, seq: hdr.data[3] & 255, err: ""}
+}
+
+fn server_caps(greeting string) int {
+    if greeting.len < 1 { << -1 }
+    $off := 1
+    while off < greeting.len && (greeting[off] & 255) != 0 { off += 1 }
+    off += 1 + 4 + 8 + 1
+    if off + 2 > greeting.len { << -1 }
+    low := le16_at(&greeting, off)
+    off += 2
+    if off + 1 + 2 + 2 > greeting.len { << low }
+    off += 1 + 2
+    high := le16_at(&greeting, off)
+    if high < 0 { << low }
+    << low | (high << 16)
+}
+
+fn make_tls_chan(tr transport.Conn) chan transport.Conn {
+    ch := chan transport.Conn{cap: 1}
+    ch <- tr
+    << ch
+}
+
+fn new_conn_tls(cfg Config) driver.Conn {
+    port_text := str(cfg.port)
+    addr := net.join_host_port(&cfg.host, &port_text)
+    $nd := net.new_dialer()
+    if cfg.connect_timeout_ns > 0 {
+        nd.timeout_ns = cfg.connect_timeout_ns
+    } else if cfg.io_timeout_ns > 0 {
+        nd.timeout_ns = cfg.io_timeout_ns
+    }
+    $raw := nd.dial("tcp", addr) >>> (err) { << failed_conn(err.msg()) }
+    if cfg.io_timeout_ns > 0 {
+        apply_mysql_net_deadline($&raw, time.now() + cfg.io_timeout_ns)
+    }
+    greeting := read_greeting($&raw)
+    if greeting.err.len > 0 {
+        raw.close() >>> (e) { << failed_conn(greeting.err) }
+        << failed_conn(greeting.err)
+    }
+    caps := server_caps(greeting.payload)
+    if caps < 0 || (caps & 2048) == 0 {
+        raw.close() >>> (e) { << failed_conn("mysql: server does not advertise CLIENT_SSL") }
+        << failed_conn("mysql: server does not advertise CLIENT_SSL")
+    }
+    ssl_req := le32(caps | 1 | 8 | 512 | 32768) + le32(16777216) + string_from_byte(45)
+    $req := ssl_req
+    for i in 0:23 { req = req + string_from_byte(0) }
+    frame := le24(req.len) + string_from_byte(1) + req
+    raw.write(&frame) >>> (err) {
+        raw.close() >>> (e) { << failed_conn(err.msg()) }
+        << failed_conn(err.msg())
+    }
+    $sni_host := cfg.server_name + ""
+    if sni_host.len == 0 { sni_host = cfg.host + "" }
+    $tc_cfg := tls.new_config(sni_host)
+    if cfg.tls_mode == "skip-verify" {
+        tc_cfg.insecure_skip_verify = true
+    }
+    if cfg.root_cert_file.len > 0 {
+        pem := read_file(cfg.root_cert_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn(err.msg()) }
+            << failed_conn(err.msg())
+        }
+        ncert := x509.append_certificates($&tc_cfg.root_cas, &pem) >>> (err) {
+            raw.close() >>> (_) { << failed_conn(err.msg()) }
+            << failed_conn(err.msg())
+        }
+        if ncert <= 0 {
+            raw.close() >>> (_) { << failed_conn("mysql: no certificates in tlsrootcert") }
+            << failed_conn("mysql: no certificates in tlsrootcert")
+        }
+    }
+    if cfg.client_cert_file.len > 0 {
+        cpem := read_file(cfg.client_cert_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn(err.msg()) }
+            << failed_conn(err.msg())
+        }
+        tc_cfg.cert_pem = cpem
+    }
+    if cfg.client_key_file.len > 0 {
+        kpem := read_file(cfg.client_key_file) >>> (err) {
+            raw.close() >>> (_) { << failed_conn(err.msg()) }
+            << failed_conn(err.msg())
+        }
+        tc_cfg.key_pem = kpem
+    }
+    tls_raw := tls.client(raw, &tc_cfg) >>> (err) { << failed_conn(err.msg()) }
+    $tr := transport.Conn{fd: -1, tls_conn: tls_raw, secure: true, closed: false, eof: false, buf: ""}
+    apply_mysql_tls_timeout($&tr, cfg.io_timeout_ns)
+    auth_err := handshake_tls_greeting($&tr, &cfg, greeting)
+    if auth_err.len > 0 {
+        close_tls_quiet($&tr)
+        << failed_conn(auth_err)
+    }
+    ch := chan MysqlState{cap: 1}
+    ch <- MysqlState{fd: -1, secure: 1, tc_chan: make_tls_chan(tr), closed: 0, open_err: "", tx: 0, io_timeout_ns: cfg.io_timeout_ns, deadline_ns: 0}
+    << driver.Conn(MysqlConn{st: ch})
+}

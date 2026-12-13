@@ -1,0 +1,362 @@
+@main
+jwt #crypto/jwt
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#math
+#net
+#os
+#strings
+#time
+oauth2 #"github.com/xulang-org/packages/oauth2"
+otel #"github.com/xulang-org/packages/otel"
+prometheus #"github.com/xulang-org/packages/prometheus"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+            if xu_target_os() == 0 {
+                ffi.write_u32(buf, 12, u32(1))
+                np := ffi.offset(buf, 12)
+                _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(4130), np, u32(4))
+                _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(4130), np, u32(4))
+            }
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v151_b: " + msg) }
+    << 0
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn read_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        ch := net.conn_read(fd, 4096) >>> (_) { <- }
+        if ch.len == 0 { <- }
+        buf = buf + ch
+    }
+    << buf
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn read_quiet_fd(fd int, n int) string {
+    s := net.conn_read(fd, n) >>> (_) { << "" }
+    << s
+}
+fn http_peer_once(fd int, resp string, done chan int) {
+    _ := read_http_req_fd(fd)
+    _ := write_all_fd(fd, resp)
+    _ := read_quiet_fd(fd, 64)
+    close_fd_q(fd)
+    done <- 1
+}
+fn mtls_oversize_jwks_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    $req := ""
+    while !strings.contains(&req, "\r\n\r\n") {
+        ch := sc.read(1024) >>> (_) { <- }
+        if ch.len == 0 { <- }
+        req = req + ch
+    }
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2097152\r\n\r\n{}"
+    _ := sc.write(&resp) >>>
+    << 1
+}
+fn mtls_oversize_jwks_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    rc := mtls_oversize_jwks_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { done <- 0
+        << }
+    done <- rc
+}
+fn expect_exchange_err(cfg &oauth2.Config, code string) string {
+    _ := oauth2.exchange_code(cfg, code, "") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_cc_err(cfg &oauth2.Config) string {
+    _ := oauth2.client_credentials(cfg) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_jwks_err(cfg &oauth2.Config, u string) string {
+    _ := oauth2.fetch_jwks_with_config(cfg, u) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_hs256_claims_err(tok string, sec &string) string {
+    _ := oauth2.verify_id_token_hs256(tok, sec, "https://id.xu.local", "xu-app", 1700000100, 10) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_oauth2_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    // 1. Single-use exchange_code MUST NOT replay across max_retries on HTTP 500 (leaves 2nd seeded socket untouched!)
+    $cfg := oauth2.new_config("cid", "csec", "http://no-redial.invalid:18080/oauth/token")
+    cfg.set_max_retries(2)
+    p_fb := make_pair() >>>
+    close_fd_q(p_fb[1])
+    p_500 := make_pair() >>>
+    d500 := chan int{cap: 1}
+    xu http_peer_once(p_500[1], "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 27\r\n\r\n{\"error\":\"server_overload\"}", d500)
+    _ := cfg.seed_conn(transport.from_fd(p_500[0]) >>>) >>>
+    _ := cfg.seed_conn(transport.from_fd(p_fb[0]) >>>) >>>
+    e500 := expect_exchange_err(&cfg, "single-use-auth-code-1")
+    _ := <-d500
+    assert_ok(strings.contains(&e500, "server_overload") && cfg.idle_connections() == 1, "exchange_code must not replay single-use code on HTTP 500: " + e500) >>>
+    _ := cfg.close()
+
+    // 2. Negative expires_in rejection + auth_header CRLF defensive stripping
+    $cfg2 := oauth2.new_config("cid", "csec", "http://no-redial.invalid:18080/oauth/token")
+    p_neg := make_pair() >>>
+    dneg := chan int{cap: 1}
+    xu http_peer_once(p_neg[1], "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 41\r\n\r\n{\"access_token\":\"abc\",\"expires_in\":-3600}", dneg)
+    _ := cfg2.seed_conn(transport.from_fd(p_neg[0]) >>>) >>>
+    eneg := expect_cc_err(&cfg2)
+    _ := <-dneg
+    assert_ok(strings.contains(&eneg, "negative expires_in"), "negative expires_in must fail: " + eneg) >>>
+    _ := cfg2.close()
+
+    raw_tok := oauth2.Token{access_token: "tok\r\nX-Injected: 1", token_type: "Bearer\r\n", refresh_token: "", scope: "", id_token: "", expires_in: 60, expires_at_sec: 0}
+    ah := raw_tok.auth_header()
+    assert_ok(!strings.contains(&ah, "\r") && !strings.contains(&ah, "\n"), "Token.auth_header must strip CR/LF") >>>
+
+    // 3. Multi-audience OIDC id_token aud matching + non-string aud element rejection
+    sec := "super-secret-oidc-hs256-key-2026"
+    multi_claims := "{\"iss\":\"https://id.xu.local\",\"sub\":\"u-42\",\"aud\":[\"other-svc\",\"xu-app\"],\"exp\":1700000500,\"iat\":1700000000}"
+    id_tok := jwt.sign_hs256(&sec, multi_claims + "") >>>
+    verified := oauth2.verify_id_token_hs256(id_tok, &sec, "https://id.xu.local", "xu-app", 1700000100, 10) >>>
+    assert_ok(verified.aud == "xu-app" && verified.sub == "u-42", "multi-audience OIDC aud must match client_id: " + verified.aud) >>>
+
+    bad_aud_claims := "{\"iss\":\"https://id.xu.local\",\"sub\":\"u-42\",\"aud\":[\"xu-app\",123],\"exp\":1700000500}"
+    bad_tok := jwt.sign_hs256(&sec, bad_aud_claims + "") >>>
+    ebad := expect_hs256_claims_err(bad_tok, &sec)
+    assert_ok(strings.contains(&ebad, "aud"), "non-string aud entry must fail: " + ebad) >>>
+
+    // 4. mTLS 1.3 fetch_jwks_with_config enforces MAX_JWKS_BODY_BYTES (1 MiB) cutoff without retry
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp := net.pipe()
+    tdone := chan int{cap: 1}
+    xu mtls_oversize_jwks_srv(tp.c2, sc_txt + "", sk_txt + "", ca_txt + "", tdone)
+    $jcfg := oauth2.new_config("cid", "csec", "https://localhost:8443/token")
+    jcfg.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    jcfg.set_max_retries(2)
+    _ := jcfg.seed_conn_for_url("https://localhost:8443/jwks.json", transport.from_tls(tls.client_pipe(tp.c1, &ccfg) >>>)) >>>
+    ejwks := expect_jwks_err(&jcfg, "https://localhost:8443/jwks.json")
+    _ := <-tdone
+    assert_ok(strings.contains(&ejwks, "Content-Length too large") && jcfg.idle_connections() == 0, "oversize JWKS must abort at 1 MiB without retry: " + ejwks) >>>
+    _ := jcfg.close()
+    << 0
+}
+fn expect_otel_traces_err(e &otel.OtlpExporter, t $&otel.Tracer) string {
+    _ := e.export_traces(t) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_otel_metrics_err(e &otel.OtlpExporter, m $&otel.Meter) string {
+    _ := e.export_metrics(m) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_otel_logs_err(e &otel.OtlpExporter, l $&otel.Logger) string {
+    _ := e.export_logs(l) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_otel_bounds() int {
+    // 1. Transient 503 lossless requeue across Tracer, Meter, and Logger, then clean 200 delivery!
+    $tr := otel.new_tracer("coord-svc", "1.51.0")
+    tr.set_max_queue_size(4)
+    $sp1 := tr.start_span("op-1", otel.SPAN_KIND_CLIENT)
+    tr.finish_span($&sp1)
+    $sp2 := tr.start_span("op-2", otel.SPAN_KIND_SERVER)
+    tr.finish_span($&sp2)
+
+    $mt := otel.new_meter("coord-svc", "1.51.0")
+    ea := []otel.Attr{}
+    mt.record_counter("reqs_total", "1", 3.0, &ea)
+
+    $lg := otel.new_logger("coord-svc", "1.51.0")
+    bad_sc := otel.SpanContext{trace_id: "not-hex", span_id: "0000", trace_flags: 1, trace_state: "", remote: false}
+    lg.info("boot-ok", &bad_sc, &ea)
+    lg_preview := lg.encode_logs_json()
+    assert_ok(!strings.contains(&lg_preview, "not-hex"), "invalid SpanContext must not leak into OTLP log JSON") >>>
+
+    $exp := otel.new_exporter("http://no-redial.invalid:4318")
+    exp.set_max_retries(0)
+    exp.add_header("Content-Length", "999999")
+    exp.add_header("Host", "evil.local")
+    exp.add_header("X-Tenant", "core")
+    assert_ok(exp.headers.len == 1, "OtlpExporter.add_header must ignore reserved framing headers") >>>
+
+    done503 := chan int{cap: 3}
+    for _ in 0:3 {
+        ps := make_pair() >>>
+        xu http_peer_once(ps[1], "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}", done503)
+        _ := exp.seed_conn(transport.from_fd(ps[0]) >>>) >>>
+    }
+    assert_ok(strings.contains(&expect_otel_traces_err(&exp, $&tr), "503") && tr.pending_count() == 2 && tr.dropped_count() == 0, "Tracer 503 lossless requeue failed") >>>
+    assert_ok(strings.contains(&expect_otel_metrics_err(&exp, $&mt), "503") && mt.pending_count() == 1 && mt.dropped_count() == 0, "Meter 503 lossless requeue failed") >>>
+    assert_ok(strings.contains(&expect_otel_logs_err(&exp, $&lg), "503") && lg.pending_count() == 1 && lg.dropped_count() == 0, "Logger 503 lossless requeue failed") >>>
+    for _ in 0:3 { _ := <-done503 }
+
+    done200 := chan int{cap: 3}
+    for _ in 0:3 {
+        po := make_pair() >>>
+        xu http_peer_once(po[1], "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}", done200)
+        _ := exp.seed_conn(transport.from_fd(po[0]) >>>) >>>
+    }
+    assert_ok(exp.export_traces($&tr) >>> == 200 && tr.pending_count() == 0 && tr.dropped_count() == 0, "requeued traces export failed") >>>
+    assert_ok(exp.export_metrics($&mt) >>> == 200 && mt.pending_count() == 0 && mt.dropped_count() == 0, "requeued metrics export failed") >>>
+    assert_ok(exp.export_logs($&lg) >>> == 200 && lg.pending_count() == 0 && lg.dropped_count() == 0, "requeued logs export failed") >>>
+    for _ in 0:3 { _ := <-done200 }
+
+    // 2. Permanent 400 Bad Request must NOT poison-pill requeue and MUST increment dropped_count
+    $sp3 := tr.start_span("bad-span", otel.SPAN_KIND_INTERNAL)
+    tr.finish_span($&sp3)
+    p400 := make_pair() >>>
+    d400 := chan int{cap: 1}
+    xu http_peer_once(p400[1], "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}", d400)
+    _ := exp.seed_conn(transport.from_fd(p400[0]) >>>) >>>
+    assert_ok(strings.contains(&expect_otel_traces_err(&exp, $&tr), "400") && tr.pending_count() == 0 && tr.dropped_count() == 1, "permanent 400 must drop without requeue") >>>
+    _ := <-d400
+
+    // 3. Direct e.headers framing override guard
+    exp.headers.push("Transfer-Encoding: chunked")
+    $sp4 := tr.start_span("smuggle", otel.SPAN_KIND_INTERNAL)
+    tr.finish_span($&sp4)
+    esmg := expect_otel_traces_err(&exp, $&tr)
+    assert_ok(strings.contains(&esmg, "framing headers"), "direct framing header override must be rejected: " + esmg) >>>
+    _ := exp.close()
+    _ := tr.close()
+    _ := mt.close()
+    _ := lg.close()
+    << 0
+}
+fn prom_serve_worker(r prometheus.Registry, fd int, timeout_ns int, done chan int) {
+    _ := r.serve_metrics_conn(fd, timeout_ns)
+    done <- 1
+}
+fn test_prometheus_bounds() int {
+    // 1. Label deduplication, reserved "le"/"quantile" stripping, and +-Inf observation immunity
+    $cnt := prometheus.new_counter("rpc_calls_total", "Total RPC calls")
+    cnt.inc_labels([prometheus.Label{name: "env", value: "dev"}, prometheus.Label{name: "env", value: "prod"}], 2)
+    c_txt := cnt.format()
+    assert_ok(strings.contains(&c_txt, "rpc_calls_total{env=\"prod\"} 2") && !strings.contains(&c_txt, "env=\"dev\""), "duplicate label deduplication failed: " + c_txt) >>>
+
+    $hist := prometheus.new_histogram("lat_sec", "Latency", [0.1, 1.0])
+    hist.observe_labels([prometheus.Label{name: "le", value: "evil"}, prometheus.Label{name: "svc", value: "gw"}], 0.05)
+    hist.observe_labels([prometheus.Label{name: "svc", value: "gw"}], math.inf(1))
+    hist.observe_labels([prometheus.Label{name: "svc", value: "gw"}], math.inf(-1))
+    h_txt := hist.format()
+    assert_ok(!strings.contains(&h_txt, "le=\"evil\"") && strings.contains(&h_txt, "lat_sec_count{svc=\"gw\"} 1") && !strings.contains(&h_txt, "NaN"), "Histogram reserved le / Inf protection failed: " + h_txt) >>>
+
+    $sum := prometheus.new_summary("q_sec", "Quantiles", [0.5])
+    sum.observe_labels([prometheus.Label{name: "quantile", value: "evil"}, prometheus.Label{name: "svc", value: "gw"}], 0.25)
+    s_txt := sum.format()
+    assert_ok(!strings.contains(&s_txt, "quantile=\"evil\"") && strings.contains(&s_txt, "q_sec{svc=\"gw\",quantile=\"0.5\"} 0.25"), "Summary reserved quantile stripping failed: " + s_txt) >>>
+
+    // 2. Registry.serve_metrics_conn bounded write timeout against stalled slow consumer!
+    $reg := prometheus.new_registry()
+    $big_g := prometheus.new_gauge("node_payload", "Large scrape series")
+    for i in 0:600 {
+        big_g.set_labels_f64([prometheus.Label{name: "instance", value: "worker-node-" + str(i) + "-cluster-west"}], f64(i))
+    }
+    reg.register_gauge(big_g)
+    wp := make_pair_buf(4096) >>>
+    _ := write_all_fd(wp[1], "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    wdone := chan int{cap: 1}
+    t0 := time.now()
+    xu prom_serve_worker(reg.dup(), wp[0], 90000000, wdone)
+    _ := <-wdone
+    elapsed := time.now() - t0
+    close_fd_q(wp[1])
+    _ := reg.close()
+    assert_ok(elapsed < 1500000000, "/metrics slow consumer must time out cleanly within deadline") >>>
+
+    // 3. prometheus.Pool: invalid auth_header fast-fails without touching/looping idle sockets + stale failover
+    $pp := prometheus.new_pool("http://no-redial.invalid:9091", 4)
+    ps := make_pair() >>>
+    close_fd_q(ps[1])
+    pl := make_pair() >>>
+    dl := chan int{cap: 1}
+    xu http_peer_once(pl[1], "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", dl)
+    _ := pp.seed_fd(pl[0]) >>>
+    _ := pp.seed_fd(ps[0]) >>>
+    pp.set_auth_header("Bearer bad\r\ninject")
+    assert_ok(!pp.push_metrics("batch", "m 1\n") && pp.idle_count() == 2, "invalid auth_header must fast-fail without draining idle fds") >>>
+    pp.set_auth_header("Bearer good-tok")
+    assert_ok(pp.push_metrics("batch", "m 1\n") && pp.idle_count() == 1, "prometheus.Pool half-open push failover failed") >>>
+    pp.close()
+    _ := <-dl
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    _ := test_oauth2_bounds(ca, sc, sk, cc, ck) >>>
+    _ := test_otel_bounds() >>>
+    _ := test_prometheus_bounds() >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v151_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v151_oauth2_otel_prom_bounds_b")
+    << 0
+}

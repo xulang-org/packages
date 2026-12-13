@@ -1,0 +1,268 @@
+@"github.com/xulang-org/packages/zookeeper"
+
+#errors
+#strings
+
+pub const OP_NOTIFICATION = 0
+pub const OP_CREATE = 1
+pub const OP_DELETE = 2
+pub const OP_EXISTS = 3
+pub const OP_GET_DATA = 4
+pub const OP_SET_DATA = 5
+pub const OP_GET_CHILDREN = 8
+pub const OP_SYNC = 9
+pub const OP_PING = 11
+pub const OP_CLOSE = -11
+
+pub const MODE_PERSISTENT = 0
+pub const MODE_EPHEMERAL = 1
+pub const MODE_PERSISTENT_SEQUENTIAL = 2
+pub const MODE_EPHEMERAL_SEQUENTIAL = 3
+
+pub const ERR_OK = 0
+pub const ERR_NO_NODE = -101
+pub const ERR_BAD_VERSION = -103
+pub const ERR_NODE_EXISTS = -110
+pub const ERR_NOT_EMPTY = -111
+pub const ERR_SESSION_EXPIRED = -112
+pub const ERR_AUTH_FAILED = -115
+pub const ERR_CLOSING = -116
+pub const ERR_SESSION_MOVED = -118
+
+pub const EVENT_NODE_CREATED = 1
+pub const EVENT_NODE_DELETED = 2
+pub const EVENT_NODE_DATA_CHANGED = 3
+pub const EVENT_NODE_CHILDREN_CHANGED = 4
+
+pub const MAX_ZK_FRAME_BYTES = 16777216
+pub const MAX_ZK_CONNECT_RESP_BYTES = 4096
+pub const MAX_ZK_4LW_BYTES = 4194304
+pub const MAX_ZK_WATCH_EVENTS = 4096
+pub const MAX_ZK_SKIP_WATCH_FRAMES = 16384
+pub const DEFAULT_ZK_IO_TIMEOUT_NS = 10000000000
+pub const CLOSE_ZK_IO_TIMEOUT_NS = 500000000
+
+pub struct Stat {
+    pub czxid int
+    pub mzxid int
+    pub ctime int
+    pub mtime int
+    pub version int
+    pub cversion int
+    pub aversion int
+    pub ephemeral_owner int
+    pub data_length int
+    pub num_children int
+    pub pzxid int
+}
+
+pub struct NodeData {
+    pub data string
+    pub stat Stat
+}
+
+pub struct WatchEvent {
+    pub event_type int
+    pub state int
+    pub path string
+}
+
+struct ZkReply {
+    pub err_code int
+    pub body string
+}
+
+pub fn zk_timeout_ms_to_ns(timeout_ms int) int {
+    $ms := timeout_ms
+    if ms <= 0 { ms = 10000 }
+    if ms > 300000 { ms = 300000 }
+    << ms * 1000000
+}
+
+pub fn is_zk_retriable_prewrite_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "deadline") || strings.contains(&low, "timeout") || strings.contains(&low, "timed out") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe")
+}
+
+pub fn is_zk_retriable_stale_read_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    if is_zk_retriable_prewrite_err(msg) { << true }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "(err=") ||
+       strings.contains(&low, "invalid") ||
+       strings.contains(&low, "truncated") ||
+       strings.contains(&low, "unexpected reply xid") ||
+       strings.contains(&low, "too many interleaved") ||
+       strings.contains(&low, "exceeds") ||
+       strings.contains(&low, "deadline") ||
+       strings.contains(&low, "timeout") ||
+       strings.contains(&low, "timed out") ||
+       strings.contains(&low, "is closed") {
+        << false
+    }
+    << strings.contains(&low, "unexpected eof") ||
+       strings.contains(&low, "connection closed") ||
+       strings.contains(&low, "reset") ||
+       strings.contains(&low, "broken pipe")
+}
+
+pub fn zk_enc_i32(v int) string {
+    $b := ""
+    b.push_byte((v >> 24) & 255)
+    b.push_byte((v >> 16) & 255)
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+pub fn zk_enc_i64(v int) string {
+    $b := ""
+    $i := 7
+    while i >= 0 {
+        b.push_byte((v >> (i * 8)) & 255)
+        i = i - 1
+    }
+    << b
+}
+
+pub fn zk_enc_str(s string) string {
+    << zk_enc_i32(s.len) + s
+}
+
+pub fn zk_enc_buf(b string) string {
+    << zk_enc_i32(b.len) + b
+}
+
+pub fn zk_dec_i32(s &string, off int) int {
+    if off < 0 || off + 4 > s.len { << 0 }
+    v := ((s[off] & 255) << 24) | ((s[off + 1] & 255) << 16) | ((s[off + 2] & 255) << 8) | (s[off + 3] & 255)
+    if (v & 0x80000000) != 0 { << v - 0x100000000 }
+    << v
+}
+
+pub fn zk_dec_i64(s &string, off int) int {
+    if off < 0 || off + 8 > s.len { << 0 }
+    $v := 0
+    for i in 0:8 {
+        v = (v << 8) | (s[off + i] & 255)
+    }
+    << v
+}
+
+struct ZkStrRes {
+    pub val string
+    pub next int
+    pub ok bool
+}
+
+fn zk_dec_str(s &string, off int) ZkStrRes {
+    if off < 0 || off + 4 > s.len {
+        << ZkStrRes{val: "", next: s.len, ok: false}
+    }
+    slen := zk_dec_i32(s, off)
+    if slen == -1 { << ZkStrRes{val: "", next: off + 4, ok: true} }
+    if slen < -1 || slen > s.len - off - 4 {
+        << ZkStrRes{val: "", next: s.len, ok: false}
+    }
+    end := off + 4 + slen
+    << ZkStrRes{val: s[(off + 4):end] + "", next: end, ok: true}
+}
+
+pub fn zk_dec_stat(s &string, off int) Stat {
+    if off < 0 || off + 68 > s.len {
+        << Stat{czxid: 0, mzxid: 0, ctime: 0, mtime: 0, version: 0, cversion: 0, aversion: 0, ephemeral_owner: 0, data_length: 0, num_children: 0, pzxid: 0}
+    }
+    << Stat{
+        czxid: zk_dec_i64(s, off),
+        mzxid: zk_dec_i64(s, off + 8),
+        ctime: zk_dec_i64(s, off + 16),
+        mtime: zk_dec_i64(s, off + 24),
+        version: zk_dec_i32(s, off + 32),
+        cversion: zk_dec_i32(s, off + 36),
+        aversion: zk_dec_i32(s, off + 40),
+        ephemeral_owner: zk_dec_i64(s, off + 44),
+        data_length: zk_dec_i32(s, off + 52),
+        num_children: zk_dec_i32(s, off + 56),
+        pzxid: zk_dec_i64(s, off + 60)
+    }
+}
+
+pub fn validate_zk_path(path &string) int {
+    if path.len == 0 || (path[0] & 255) != 47 {
+        >> errors.new("zookeeper: path must start with '/'")
+    }
+    if path.len > 4096 {
+        >> errors.new("zookeeper: path exceeds maximum length")
+    }
+    for i in 0:path.len {
+        if (path[i] & 255) == 0 {
+            >> errors.new("zookeeper: NUL character in path")
+        }
+    }
+    << 0
+}
+
+pub fn validate_zk_4lw_cmd(cmd &string) int {
+    if cmd.len != 4 {
+        >> errors.new("zookeeper: 4LW command must be exactly 4 characters")
+    }
+    for i in 0:4 {
+        b := cmd[i] & 255
+        is_alpha := (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        if !is_alpha {
+            >> errors.new("zookeeper: invalid 4LW command character")
+        }
+    }
+    << 0
+}
+
+pub fn is_zk_fatal_session_err(err_code int) bool {
+    << err_code == ERR_SESSION_EXPIRED ||
+       err_code == ERR_AUTH_FAILED ||
+       err_code == ERR_CLOSING ||
+       err_code == ERR_SESSION_MOVED
+}
+
+fn decode_zk_watch_event(body &string) WatchEvent {
+    if body.len < 12 {
+        >> errors.new("zookeeper: truncated watch notification body")
+    }
+    etype := zk_dec_i32(body, 0)
+    st := zk_dec_i32(body, 4)
+    pres := zk_dec_str(body, 8)
+    if !pres.ok {
+        >> errors.new("zookeeper: truncated watch notification path")
+    }
+    << WatchEvent{event_type: etype, state: st, path: pres.val}
+}
+
+fn decode_zk_children_body(body &string) []string {
+    if body.len < 4 {
+        >> errors.new("zookeeper: truncated children count")
+    }
+    cnt := zk_dec_i32(body, 0)
+    if cnt < 0 {
+        >> errors.new("zookeeper: negative children count")
+    }
+    max_possible := (body.len - 4) / 4
+    if cnt > max_possible {
+        >> errors.new("zookeeper: truncated children list")
+    }
+    $out := []string{}
+    $pos := 4
+    for _i in 0:cnt {
+        cres := zk_dec_str(body, pos)
+        if !cres.ok {
+            >> errors.new("zookeeper: truncated child name")
+        }
+        out.push(cres.val)
+        pos = cres.next
+    }
+    << out
+}

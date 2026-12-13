@@ -342,7 +342,7 @@ fn run_batch1(base_url string, pg_ep string, work string) int {
     if g_strict.allowed { >> errors.new("check_input_strict failed to block") }
 
     // 4. Eval: recursive JSON Schema Draft-2020-12 subset
-    schema := "{\\"$$defs\\":{\\"tag\\":{\\"type\\":\\"string\\",\\"minLength\\":2,\\"maxLength\\":6}},\\"type\\":\\"object\\",\\"required\\":[\\"id\\",\\"tags\\",\\"score\\",\\"mode\\"],\\"additionalProperties\\":false,\\"properties\\":{\\"id\\":{\\"type\\":\\"integer\\",\\"minimum\\":1},\\"tags\\":{\\"type\\":\\"array\\",\\"minItems\\":1,\\"maxItems\\":3,\\"items\\":{\\"$$ref\\":\\"#/$$defs/tag\\"}},\\"score\\":{\\"anyOf\\":[{\\"type\\":\\"number\\",\\"maximum\\":100},{\\"const\\":null}]},\\"mode\\":{\\"enum\\":[\\"fast\\",\\"accurate\\"]}}}"
+    schema := "{\\"$defs\\":{\\"tag\\":{\\"type\\":\\"string\\",\\"minLength\\":2,\\"maxLength\\":6}},\\"type\\":\\"object\\",\\"required\\":[\\"id\\",\\"tags\\",\\"score\\",\\"mode\\"],\\"additionalProperties\\":false,\\"properties\\":{\\"id\\":{\\"type\\":\\"integer\\",\\"minimum\\":1},\\"tags\\":{\\"type\\":\\"array\\",\\"minItems\\":1,\\"maxItems\\":3,\\"items\\":{\\"$ref\\":\\"#/$defs/tag\\"}},\\"score\\":{\\"anyOf\\":[{\\"type\\":\\"number\\",\\"maximum\\":100},{\\"const\\":null}]},\\"mode\\":{\\"enum\\":[\\"fast\\",\\"accurate\\"]}}}"
     good_json := "{\\"id\\":5,\\"tags\\":[\\"xu\\",\\"测试\\"],\\"score\\":95.5,\\"mode\\":\\"fast\\"}"
     r_ok := eval.evaluate_json_schema_raw(&good_json, &schema)
     if !r_ok.valid { >> errors.new("raw schema rejected valid json") }

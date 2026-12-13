@@ -1,17 +1,11 @@
 @"github.com/xulang-org/packages/mysql"
 
 #database/sql/driver
-#context
 #encoding/hex
-#math
-#net
 #strconv
 #strings
 #time
-#crypto/tls
-#crypto/x509
 transport #github.com/xulang-org/packages/transport
-
 pub struct MysqlDriver {
     pub tag int
     pub dsn string
@@ -24,6 +18,8 @@ struct MysqlState {
     pub closed int
     pub open_err string
     pub tx int
+    pub io_timeout_ns int
+    pub deadline_ns int
 }
 
 struct MysqlConn {
@@ -46,6 +42,24 @@ struct MysqlStmt {
 struct MysqlTx {
     pub st chan MysqlState
     pub err string
+}
+
+fn begin_mysql_op_deadline(s $&MysqlState, ctx_deadline_ns int) int {
+    prev := s.deadline_ns
+    $dl := prev
+    if s.io_timeout_ns > 0 {
+        io_dl := time.now() + s.io_timeout_ns
+        if dl <= 0 || io_dl < dl { dl = io_dl }
+    }
+    if ctx_deadline_ns > 0 {
+        if dl <= 0 || ctx_deadline_ns < dl { dl = ctx_deadline_ns }
+    }
+    s.deadline_ns = dl
+    << prev
+}
+
+fn end_mysql_op_deadline(s $&MysqlState, prev int) {
+    s.deadline_ns = prev
 }
 
 fn quote_string(s &string) string {
@@ -203,12 +217,12 @@ fn parse_coldef(body string) ColumnDef {
     $name := ""
     for i in 0:6 {
         r := read_len(&body, off)
-        if r.err.len > 0 || r.null != 0 || r.next + r.n > body.len { << ColumnDef{name: "", kind: -1, flags: 0} }
+        if r.err.len > 0 || r.null != 0 || r.n < 0 || r.n > body.len - r.next { << ColumnDef{name: "", kind: -1, flags: 0} }
         if i == 4 { name = body[r.next:r.next + r.n] }
         off = r.next + r.n
     }
     fixed := read_len(&body, off)
-    if fixed.err.len > 0 || fixed.next + fixed.n > body.len || fixed.n < 7 { << ColumnDef{name: "", kind: -1, flags: 0} }
+    if fixed.err.len > 0 || fixed.null != 0 || fixed.n < 7 || fixed.n > body.len - fixed.next { << ColumnDef{name: "", kind: -1, flags: 0} }
     kind_off := fixed.next + 2 + 4
     if kind_off >= body.len { << ColumnDef{name: "", kind: -1, flags: 0} }
     $flags := 0
@@ -252,1203 +266,180 @@ fn parse_ok(body string) QueryResult {
     }
     qr.rows_affected = a.n
     qr.last_id = b.n
+    if b.next + 2 <= body.len {
+        sf := le16_at(&body, b.next)
+        if sf >= 0 { qr.status_flags = sf }
+    }
+    << qr
+}
+
+fn parse_result_deadline(fd int, first string, timeout_ns int, deadline_ns int) QueryResult {
+    if first.len == 0 {
+        $q := empty_query()
+        q.err = "mysql: empty response"
+        << q
+    }
+    tag := first[0] & 255
+    if tag == 0 { << parse_ok(first) }
+    if tag == 255 {
+        $q := empty_query()
+        q.err = err_text(first)
+        << q
+    }
+    cnt := read_len(&first, 0)
+    if cnt.err.len > 0 || cnt.null != 0 || cnt.n <= 0 || cnt.n > 4096 || cnt.next != first.len {
+        $q := empty_query()
+        q.err = "mysql: malformed result set"
+        << q
+    }
+    $qr := empty_query()
+    qr.ncols = cnt.n
+    $kinds := []int{}
+    $total_bytes := 0
+    for i in 0:cnt.n {
+        p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        d := parse_coldef(p.payload)
+        if d.kind < 0 {
+            qr.err = "mysql: malformed column definition"
+            << qr
+        }
+        total_bytes += d.name.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        qr.columns.push(d.name)
+        kinds.push(d.kind)
+    }
+    eof := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+    if eof.err.len > 0 {
+        qr.err = eof.err
+        << qr
+    }
+    eof_payload := eof.payload
+    if !is_eof(&eof_payload) {
+        if eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
+            qr.err = err_text(eof_payload)
+            << qr
+        }
+        qr.err = "mysql: expected EOF packet after column definitions"
+        << qr
+    }
+    $done := false
+    while !done {
+        p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if is_eof(&p.payload) {
+            if p.payload.len >= 5 {
+                sf := le16_at(&p.payload, 3)
+                if sf >= 0 { qr.status_flags = sf }
+            }
+            done = true
+            ->
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        total_bytes += p.payload.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        $off := 0
+        for i in 0:cnt.n {
+            r := read_len(&p.payload, off)
+            if r.err.len > 0 {
+                qr.err = r.err
+                << qr
+            }
+            off = r.next
+            if r.null != 0 { qr.cells.push("n:") }
+            else {
+                if r.n < 0 || r.n > p.payload.len - off {
+                    qr.err = "mysql: malformed row"
+                    << qr
+                }
+                value := p.payload[off:off + r.n]
+                off += r.n
+                qr.cells.push(mysql_cell(kinds[i], value))
+            }
+        }
+        if off != p.payload.len {
+            qr.err = "mysql: trailing row bytes"
+            << qr
+        }
+    }
     << qr
 }
 
 fn parse_result(fd int, first string) QueryResult {
-    if first.len == 0 {
-        $q := empty_query()
-        q.err = "mysql: empty response"
-        << q
-    }
-    tag := first[0] & 255
-    if tag == 0 { << parse_ok(first) }
-    if tag == 255 {
-        $q := empty_query()
-        q.err = err_text(first)
-        << q
-    }
-    cnt := read_len(&first, 0)
-    if cnt.err.len > 0 || cnt.null != 0 || cnt.n < 0 || cnt.n > 4096 {
-        $q := empty_query()
-        q.err = "mysql: malformed result set"
-        << q
-    }
+    << parse_result_deadline(fd, first, 0, 0)
+}
+
+fn query_wire_deadline(fd int, q string, args []driver.NamedValue, timeout_ns int, deadline_ns int) QueryResult {
     $qr := empty_query()
-    qr.ncols = cnt.n
-    $kinds := []int{}
-    for i in 0:cnt.n {
-        p := recv_packet(fd)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
-            qr.err = err_text(p.payload)
-            << qr
-        }
-        d := parse_coldef(p.payload)
-        if d.kind < 0 {
-            qr.err = "mysql: malformed column definition"
-            << qr
-        }
-        qr.columns.push(d.name)
-        kinds.push(d.kind)
-    }
-    eof := recv_packet(fd)
-    if eof.err.len > 0 {
-        qr.err = eof.err
+    if mysql_has_nul_byte(&q) {
+        qr.err = "mysql: SQL contains NUL byte"
         << qr
     }
-    eof_payload := eof.payload
-    if !is_eof(&eof_payload) && eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
-        qr.err = err_text(eof_payload)
+    vals := encode_mysql_args(args)
+    sql := interpolate(strings.clone(&q), &vals)
+    if sql.len == 0 && (q.len > 0 || vals.len > 0) {
+        qr.err = "mysql: parameter count mismatch"
         << qr
     }
-    $done := false
-    while !done {
-        p := recv_packet(fd)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if is_eof(&p.payload) {
-            done = true
-            ->
-        }
-        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
-            qr.err = err_text(p.payload)
-            << qr
-        }
-        $off := 0
-        for i in 0:cnt.n {
-            r := read_len(&p.payload, off)
-            if r.err.len > 0 {
-                qr.err = r.err
-                << qr
-            }
-            off = r.next
-            if r.null != 0 { qr.cells.push("n:") }
-            else {
-                if off + r.n > p.payload.len {
-                    qr.err = "mysql: malformed row"
-                    << qr
-                }
-                value := p.payload[off:off + r.n]
-                off += r.n
-                qr.cells.push(mysql_cell(kinds[i], value))
-            }
-        }
+    e := send_packet_deadline(fd, 0, string_from_byte(3) + sql, timeout_ns, deadline_ns)
+    if e.len > 0 {
+        qr.err = e
+        << qr
     }
-    << qr
+    p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+    if p.err.len > 0 {
+        qr.err = p.err
+        << qr
+    }
+    << parse_result_deadline(fd, p.payload, timeout_ns, deadline_ns)
+}
+
+fn query_wire_timeout(fd int, q string, args []driver.NamedValue, timeout_ns int) QueryResult {
+    $dl := 0
+    if timeout_ns > 0 { dl = time.now() + timeout_ns }
+    << query_wire_deadline(fd, q, args, timeout_ns, dl)
 }
 
 fn query_wire(fd int, q string, args []driver.NamedValue) QueryResult {
-    vals := encode_mysql_args(args)
-    sql := interpolate(strings.clone(&q), &vals)
-    $qr := empty_query()
-    if sql.len == 0 && (q.len > 0 || vals.len > 0) {
-        qr.err = "mysql: parameter count mismatch"
-        << qr
-    }
-    e := send_packet(fd, 0, string_from_byte(3) + sql)
-    if e.len > 0 {
-        qr.err = e
-        << qr
-    }
-    p := recv_packet(fd)
-    if p.err.len > 0 {
-        qr.err = p.err
-        << qr
-    }
-    << parse_result(fd, p.payload)
+    << query_wire_deadline(fd, q, args, 0, 0)
+}
+
+fn command_ok_deadline(fd int, command int, timeout_ns int, deadline_ns int) string {
+    e := send_packet_deadline(fd, 0, string_from_byte(command), timeout_ns, deadline_ns)
+    if e.len > 0 { << e }
+    p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+    if p.err.len > 0 { << p.err }
+    if p.payload.len == 0 { << "mysql: empty response" }
+    if (p.payload[0] & 255) == 0 { << "" }
+    if (p.payload[0] & 255) == 255 { << err_text(p.payload) }
+    << "mysql: unexpected command response"
+}
+
+fn command_ok_timeout(fd int, command int, timeout_ns int) string {
+    $dl := 0
+    if timeout_ns > 0 { dl = time.now() + timeout_ns }
+    << command_ok_deadline(fd, command, timeout_ns, dl)
 }
 
 fn command_ok(fd int, command int) string {
-    e := send_packet(fd, 0, string_from_byte(command))
-    if e.len > 0 { << e }
-    p := recv_packet(fd)
-    if p.err.len > 0 { << p.err }
-    if p.payload.len == 0 { << "mysql: empty response" }
-    if (p.payload[0] & 255) == 0 { << "" }
-    if (p.payload[0] & 255) == 255 { << err_text(p.payload) }
-    << "mysql: unexpected command response"
-}
-
-fn parse_result_tls(tc $&transport.Conn, first string) QueryResult {
-    if first.len == 0 {
-        $q := empty_query()
-        q.err = "mysql: empty response"
-        << q
-    }
-    tag := first[0] & 255
-    if tag == 0 { << parse_ok(first) }
-    if tag == 255 {
-        $q := empty_query()
-        q.err = err_text(first)
-        << q
-    }
-    cnt := read_len(&first, 0)
-    if cnt.err.len > 0 || cnt.null != 0 || cnt.n < 0 || cnt.n > 4096 {
-        $q := empty_query()
-        q.err = "mysql: malformed result set"
-        << q
-    }
-    $qr := empty_query()
-    qr.ncols = cnt.n
-    $kinds := []int{}
-    for i in 0:cnt.n {
-        p := recv_packet_tls(tc)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
-            qr.err = err_text(p.payload)
-            << qr
-        }
-        d := parse_coldef(p.payload)
-        if d.kind < 0 {
-            qr.err = "mysql: malformed column definition"
-            << qr
-        }
-        qr.columns.push(d.name)
-        kinds.push(d.kind)
-    }
-    eof := recv_packet_tls(tc)
-    if eof.err.len > 0 {
-        qr.err = eof.err
-        << qr
-    }
-    eof_payload := eof.payload
-    if !is_eof(&eof_payload) && eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
-        qr.err = err_text(eof_payload)
-        << qr
-    }
-    $done := false
-    while !done {
-        p := recv_packet_tls(tc)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if is_eof(&p.payload) {
-            done = true
-            ->
-        }
-        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
-            qr.err = err_text(p.payload)
-            << qr
-        }
-        $off := 0
-        for i in 0:cnt.n {
-            r := read_len(&p.payload, off)
-            if r.err.len > 0 {
-                qr.err = r.err
-                << qr
-            }
-            off = r.next
-            if r.null != 0 { qr.cells.push("n:") }
-            else {
-                if off + r.n > p.payload.len {
-                    qr.err = "mysql: malformed row"
-                    << qr
-                }
-                value := p.payload[off:off + r.n]
-                off += r.n
-                qr.cells.push(mysql_cell(kinds[i], value))
-            }
-        }
-    }
-    << qr
-}
-
-fn query_wire_tls(tc $&transport.Conn, q string, args []driver.NamedValue) QueryResult {
-    vals := encode_mysql_args(args)
-    sql := interpolate(strings.clone(&q), &vals)
-    $qr := empty_query()
-    if sql.len == 0 && (q.len > 0 || vals.len > 0) {
-        qr.err = "mysql: parameter count mismatch"
-        << qr
-    }
-    e := send_packet_tls(tc, 0, string_from_byte(3) + sql)
-    if e.len > 0 {
-        qr.err = e
-        << qr
-    }
-    p := recv_packet_tls(tc)
-    if p.err.len > 0 {
-        qr.err = p.err
-        << qr
-    }
-    << parse_result_tls(tc, p.payload)
-}
-
-fn command_ok_tls(tc $&transport.Conn, command int) string {
-    e := send_packet_tls(tc, 0, string_from_byte(command))
-    if e.len > 0 { << e }
-    p := recv_packet_tls(tc)
-    if p.err.len > 0 { << p.err }
-    if p.payload.len == 0 { << "mysql: empty response" }
-    if (p.payload[0] & 255) == 0 { << "" }
-    if (p.payload[0] & 255) == 255 { << err_text(p.payload) }
-    << "mysql: unexpected command response"
-}
-
-fn take_st(c &MysqlConn) MysqlState { << <- c.st }
-fn put_st(c &MysqlConn, s MysqlState) { c.st <- s }
-
-fn closed_tc_chan() chan transport.Conn {
-    ch := chan transport.Conn{cap: 1}
-    ch <- transport.closed_conn()
-    << ch
-}
-
-fn query_state(s $&MysqlState, q string, args []driver.NamedValue) QueryResult {
-    if s.secure != 0 {
-        $tc := <-s.tc_chan
-        qr := query_wire_tls($&tc, q, args)
-        s.tc_chan <- tc
-        << qr
-    }
-    << query_wire(s.fd, q, args)
-}
-
-fn send_packet_state(s $&MysqlState, seq int, payload string) string {
-    if s.secure != 0 {
-        $tc := <-s.tc_chan
-        e := send_packet_tls($&tc, seq, payload)
-        s.tc_chan <- tc
-        << e
-    }
-    << send_packet(s.fd, seq, payload)
-}
-
-fn recv_packet_state(s $&MysqlState) Packet {
-    if s.secure != 0 {
-        $tc := <-s.tc_chan
-        p := recv_packet_tls($&tc)
-        s.tc_chan <- tc
-        << p
-    }
-    << recv_packet(s.fd)
-}
-
-fn command_state(s $&MysqlState, command int) string {
-    if s.secure != 0 {
-        $tc := <-s.tc_chan
-        e := command_ok_tls($&tc, command)
-        s.tc_chan <- tc
-        << e
-    }
-    << command_ok(s.fd, command)
-}
-
-fn close_fd(fd int) {
-    net.conn_close(fd) >>> (err) { << }
-    <<
-}
-
-fn close_tls_quiet(tc $&transport.Conn) int {
-    tc.close() >>> (err) { << 0 }
-    << 0
-}
-
-fn failed_conn(msg string) driver.Conn {
-    ch := chan MysqlState{cap: 1}
-    ch <- MysqlState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: msg, tx: 0}
-    << driver.Conn(MysqlConn{st: ch})
-}
-
-fn read_greeting(raw $&net.Conn) Packet {
-    $hdr := raw.read(4) >>> (err) { << Packet{payload: "", seq: 0, err: err.msg()} }
-    if hdr.len != 4 { << Packet{payload: "", seq: 0, err: "mysql: short greeting header"} }
-    n := le24_at(&hdr, 0)
-    if n < 0 || n > 16777216 { << Packet{payload: "", seq: 0, err: "mysql: invalid greeting length"} }
-    payload := raw.read(n) >>> (err) { << Packet{payload: "", seq: 0, err: err.msg()} }
-    if payload.len != n { << Packet{payload: "", seq: 0, err: "mysql: short greeting"} }
-    << Packet{payload: payload, seq: hdr[3] & 255, err: ""}
-}
-
-fn server_caps(greeting string) int {
-    if greeting.len < 1 { << -1 }
-    $off := 1
-    while off < greeting.len && (greeting[off] & 255) != 0 { off += 1 }
-    off += 1 + 4 + 8 + 1
-    if off + 2 > greeting.len { << -1 }
-    low := le16_at(&greeting, off)
-    off += 2
-    if off + 1 + 2 + 2 > greeting.len { << low }
-    off += 1 + 2
-    high := le16_at(&greeting, off)
-    if high < 0 { << low }
-    << low | (high << 16)
-}
-
-fn make_tls_chan(tr transport.Conn) chan transport.Conn {
-    ch := chan transport.Conn{cap: 1}
-    ch <- tr
-    << ch
-}
-
-fn new_conn_tls(cfg Config) driver.Conn {
-    port_text := str(cfg.port)
-    addr := net.join_host_port(&cfg.host, &port_text)
-    $raw := net.dial_to("tcp", addr) >>> (err) { << failed_conn(err.msg()) }
-    greeting := read_greeting($&raw)
-    if greeting.err.len > 0 {
-        raw.close() >>> (e) { << failed_conn(greeting.err) }
-        << failed_conn(greeting.err)
-    }
-    caps := server_caps(greeting.payload)
-    if caps < 0 || (caps & 2048) == 0 {
-        raw.close() >>> (e) { << failed_conn("mysql: server does not advertise CLIENT_SSL") }
-        << failed_conn("mysql: server does not advertise CLIENT_SSL")
-    }
-    ssl_req := le32(caps | 1 | 8 | 512 | 32768) + le32(16777216) + string_from_byte(45)
-    $req := ssl_req
-    for i in 0:23 { req = req + string_from_byte(0) }
-    frame := le24(req.len) + string_from_byte(1) + req
-    raw.write(&frame) >>> (err) {
-        raw.close() >>> (e) { << failed_conn(err.msg()) }
-        << failed_conn(err.msg())
-    }
-    $tc_cfg := tls.new_config(cfg.host + "")
-    if cfg.tls_mode == "skip-verify" {
-        tc_cfg.insecure_skip_verify = true
-    }
-    if cfg.root_cert_file.len > 0 {
-        pem := read_file(cfg.root_cert_file) >>> (err) {
-            raw.close() >>> (_) { << failed_conn(err.msg()) }
-            << failed_conn(err.msg())
-        }
-        ncert := x509.append_certificates($&tc_cfg.root_cas, &pem) >>> (err) {
-            raw.close() >>> (_) { << failed_conn(err.msg()) }
-            << failed_conn(err.msg())
-        }
-        if ncert <= 0 {
-            raw.close() >>> (_) { << failed_conn("mysql: no certificates in tlsrootcert") }
-            << failed_conn("mysql: no certificates in tlsrootcert")
-        }
-    }
-    if cfg.client_cert_file.len > 0 {
-        cpem := read_file(cfg.client_cert_file) >>> (err) {
-            raw.close() >>> (_) { << failed_conn(err.msg()) }
-            << failed_conn(err.msg())
-        }
-        tc_cfg.cert_pem = cpem
-    }
-    if cfg.client_key_file.len > 0 {
-        kpem := read_file(cfg.client_key_file) >>> (err) {
-            raw.close() >>> (_) { << failed_conn(err.msg()) }
-            << failed_conn(err.msg())
-        }
-        tc_cfg.key_pem = kpem
-    }
-
-    tls_raw := tls.client(raw, &tc_cfg) >>> (err) { << failed_conn(err.msg()) }
-    $tr := transport.Conn{fd: -1, tls_conn: tls_raw, secure: true, closed: false, eof: false, buf: ""}
-    auth_err := handshake_tls_greeting($&tr, &cfg, greeting)
-    if auth_err.len > 0 {
-        close_tls_quiet($&tr)
-        << failed_conn(auth_err)
-    }
-    ch := chan MysqlState{cap: 1}
-    ch <- MysqlState{fd: -1, secure: 1, tc_chan: make_tls_chan(tr), closed: 0, open_err: "", tx: 0}
-    << driver.Conn(MysqlConn{st: ch})
-}
-
-fn mysql_ctx_err(ctx &context.Context) string {
-    _ := context.err(ctx) >>> (err) { << err.msg() }
-    << ""
-}
-
-fn new_conn(cfg Config) driver.Conn {
-    if cfg.tls_mode != "false" && cfg.tls_mode != "0" && cfg.tls_mode != "disabled" {
-        << new_conn_tls(cfg)
-    }
-    fd := net.dial(cfg.host + ":" + str(cfg.port)) >>> (err) {
-        ch := chan MysqlState{cap: 1}
-        ch <- MysqlState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: err.msg(), tx: 0}
-        << driver.Conn(MysqlConn{st: ch})
-    }
-    err := handshake(fd, &cfg)
-    ch := chan MysqlState{cap: 1}
-    if err.len > 0 {
-        close_fd(fd)
-        ch <- MysqlState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: err, tx: 0}
-    } else { ch <- MysqlState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0} }
-    << driver.Conn(MysqlConn{st: ch})
-}
-
-fn (d MysqlDriver) open(name string) driver.Conn {
-    cfg := parse_dsn(name) >>> (err) {
-        ch := chan MysqlState{cap: 1}
-        ch <- MysqlState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: err.msg(), tx: 0}
-        << driver.Conn(MysqlConn{st: ch})
-    }
-    << new_conn(cfg)
-}
-
-fn (d MysqlDriver) connect(ctx &context.Context) driver.Conn {
-    cerr := mysql_ctx_err(ctx)
-    if cerr.len > 0 { << failed_conn(cerr) }
-    << d.open(d.dsn)
-}
-
-fn (d MysqlDriver) dup() driver.Driver { << driver.Driver(MysqlDriver{tag: d.tag, dsn: d.dsn}) }
-fn (d MysqlDriver) driver() driver.Driver { << driver.Driver(MysqlDriver{tag: d.tag, dsn: d.dsn}) }
-
-fn (c MysqlConn) dup() driver.Conn { << driver.Conn(MysqlConn{st: c.st}) }
-
-fn fail_exec(msg string) driver.ExecResult { << driver.exec_err(msg) }
-fn fail_rows(msg string) driver.RowsResult { << driver.rows_err(msg) }
-
-fn copy_strings(src &[]string) []string {
-    $out := []string{}
-    for i in 0:src.len { out.push(src[i]) }
-    << out
-}
-
-fn (c MysqlConn) ping() string {
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        msg := s.open_err
-        put_st(&c, s)
-        << msg
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << "sql: connection is closed"
-    }
-    e := command_state($&s, 14)
-    if e.len > 0 {
-        s.closed = 1
-        put_st(&c, s)
-        << driver.err_bad_conn()
-    }
-    put_st(&c, s)
-    << ""
-}
-
-fn (c MysqlConn) close() string {
-    $s := take_st(&c)
-    if s.closed != 0 {
-        put_st(&c, s)
-        << ""
-    }
-    fd := s.fd
-    s.closed = 1
-    s.fd = -1
-    if s.secure != 0 {
-        $tc := <-s.tc_chan
-        _ := send_packet_tls($&tc, 0, string_from_byte(1))
-        close_tls_quiet($&tc)
-        s.tc_chan <- transport.closed_conn()
-    } else if fd >= 0 {
-        _ := send_packet(fd, 0, string_from_byte(1))
-        close_fd(fd)
-    }
-    put_st(&c, s)
-    << ""
-}
-
-fn (c MysqlConn) is_valid() bool {
-    $s := take_st(&c)
-    ok := s.closed == 0 && s.open_err.len == 0 && s.tx == 0
-    put_st(&c, s)
-    << ok
-}
-
-fn (c MysqlConn) reset_session(ctx &context.Context) string {
-    cerr := mysql_ctx_err(ctx)
-    if cerr.len > 0 { << cerr }
-    $s := take_st(&c)
-    if s.closed != 0 {
-        put_st(&c, s)
-        << driver.err_bad_conn()
-    }
-    if s.tx != 0 {
-        qr := query_state($&s, "ROLLBACK", []driver.NamedValue{})
-        if qr.err.len > 0 {
-            s.closed = 1
-            put_st(&c, s)
-            << driver.err_bad_conn()
-        }
-        s.tx = 0
-    }
-    put_st(&c, s)
-    << ""
-}
-
-fn (c MysqlConn) exec(q string, args []driver.NamedValue) driver.ExecResult {
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        msg := s.open_err
-        put_st(&c, s)
-        << fail_exec(msg)
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << fail_exec("sql: connection is closed")
-    }
-    qr := query_state($&s, q, args)
-    if qr.err.len > 0 {
-        if strings.contains(&qr.err, "connection") {
-            s.closed = 1
-            put_st(&c, s)
-            << fail_exec(driver.err_bad_conn())
-        }
-        put_st(&c, s)
-        << fail_exec(qr.err)
-    }
-    put_st(&c, s)
-    << driver.exec_ok(qr.last_id, qr.rows_affected)
-}
-
-fn (c MysqlConn) query(q string, args []driver.NamedValue) driver.RowsResult {
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        msg := s.open_err
-        put_st(&c, s)
-        << fail_rows(msg)
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << fail_rows("sql: connection is closed")
-    }
-    qr := query_state($&s, q, args)
-    if qr.err.len > 0 {
-        if strings.contains(&qr.err, "connection") {
-            s.closed = 1
-            put_st(&c, s)
-            << fail_rows(driver.err_bad_conn())
-        }
-        put_st(&c, s)
-        << fail_rows(qr.err)
-    }
-    cols := copy_strings(&qr.columns)
-    cells := copy_strings(&qr.cells)
-    ncols := qr.ncols
-    put_st(&c, s)
-    << driver.RowsResult{columns: cols, cells: cells, ncols: ncols, err: ""}
-}
-
-fn failed_stmt(conn_st chan MysqlState, msg string) driver.Stmt {
-    sst := chan MysqlStmtState{cap: 1}
-    sst <- MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: msg}
-    << driver.Stmt(MysqlStmt{st: conn_st, sst: sst})
-}
-
-fn (c MysqlConn) prepare(q string) driver.Stmt {
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        msg := s.open_err + ""
-        put_st(&c, s)
-        << failed_stmt(c.st, msg)
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << failed_stmt(c.st, "sql: connection is closed")
-    }
-    e := send_packet_state($&s, 0, string_from_byte(22) + q)
-    if e.len > 0 {
-        s.closed = 1
-        put_st(&c, s)
-        << failed_stmt(c.st, e)
-    }
-    p := recv_packet_state($&s)
-    if p.err.len > 0 {
-        s.closed = 1
-        put_st(&c, s)
-        << failed_stmt(c.st, p.err)
-    }
-    if p.payload.len == 0 {
-        put_st(&c, s)
-        << failed_stmt(c.st, "mysql: empty COM_STMT_PREPARE response")
-    }
-    tag := p.payload[0] & 255
-    if tag == 255 {
-        err := err_text(p.payload)
-        put_st(&c, s)
-        << failed_stmt(c.st, err)
-    }
-    if tag != 0 || p.payload.len < 10 {
-        put_st(&c, s)
-        << failed_stmt(c.st, "mysql: malformed COM_STMT_PREPARE response")
-    }
-    stmt_id := le32_at(&p.payload, 1)
-    num_cols := le16_at(&p.payload, 5)
-    num_params := le16_at(&p.payload, 7)
-    if num_cols < 0 || num_params < 0 {
-        put_st(&c, s)
-        << failed_stmt(c.st, "mysql: malformed COM_STMT_PREPARE counts")
-    }
-    if num_params > 0 {
-        for i in 0:num_params {
-            pp := recv_packet_state($&s)
-            if pp.err.len > 0 {
-                s.closed = 1
-                put_st(&c, s)
-                << failed_stmt(c.st, pp.err)
-            }
-        }
-        peof := recv_packet_state($&s)
-        if peof.err.len > 0 {
-            s.closed = 1
-            put_st(&c, s)
-            << failed_stmt(c.st, peof.err)
-        }
-    }
-    if num_cols > 0 {
-        for i in 0:num_cols {
-            cp := recv_packet_state($&s)
-            if cp.err.len > 0 {
-                s.closed = 1
-                put_st(&c, s)
-                << failed_stmt(c.st, cp.err)
-            }
-        }
-        ceof := recv_packet_state($&s)
-        if ceof.err.len > 0 {
-            s.closed = 1
-            put_st(&c, s)
-            << failed_stmt(c.st, ceof.err)
-        }
-    }
-    put_st(&c, s)
-    sst := chan MysqlStmtState{cap: 1}
-    sst <- MysqlStmtState{stmt_id: stmt_id, num_params: num_params, num_cols: num_cols, closed: 0, prep_err: ""}
-    << driver.Stmt(MysqlStmt{st: c.st, sst: sst})
-}
-
-fn (c MysqlConn) prepare_context(ctx &context.Context, q string) driver.Stmt {
-    cerr := mysql_ctx_err(ctx)
-    if cerr.len > 0 { << failed_stmt(c.st, cerr) }
-    << c.prepare(q)
-}
-
-fn isolation_name(iso int) string {
-    if iso == 0 { << "" }
-    if iso == 1 { << "READ UNCOMMITTED" }
-    if iso == 2 { << "READ COMMITTED" }
-    if iso == 4 { << "REPEATABLE READ" }
-    if iso == 6 { << "SERIALIZABLE" }
-    << "__INVALID__"
-}
-
-fn (c MysqlConn) begin() driver.Tx { << c.begin_tx(0, false) }
-fn (c MysqlConn) begin_tx(iso int, ro bool) driver.Tx {
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        e := s.open_err + ""
-        put_st(&c, s)
-        << driver.Tx(MysqlTx{st: c.st, err: e})
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << driver.Tx(MysqlTx{st: c.st, err: "sql: connection is closed"})
-    }
-    iso_sql := isolation_name(iso)
-    if iso_sql == "__INVALID__" {
-        put_st(&c, s)
-        << driver.Tx(MysqlTx{st: c.st, err: "mysql: unsupported isolation level"})
-    }
-    if iso_sql.len > 0 {
-        iqr := query_state($&s, "SET TRANSACTION ISOLATION LEVEL " + iso_sql, []driver.NamedValue{})
-        if iqr.err.len > 0 {
-            put_st(&c, s)
-            << driver.Tx(MysqlTx{st: c.st, err: iqr.err})
-        }
-    }
-    $q := "START TRANSACTION"
-    if ro { q = "START TRANSACTION READ ONLY" }
-    qr := query_state($&s, q, []driver.NamedValue{})
-    if qr.err.len == 0 { s.tx = 1 }
-    put_st(&c, s)
-    << driver.Tx(MysqlTx{st: c.st, err: qr.err})
-}
-
-fn (t MysqlTx) commit() string {
-    if t.err.len > 0 { << t.err + "" }
-    $c := MysqlConn{st: t.st}
-    $s := take_st(&c)
-    if s.closed != 0 {
-        put_st(&c, s)
-        << "sql: connection is closed"
-    }
-    qr := query_state($&s, "COMMIT", []driver.NamedValue{})
-    s.tx = 0
-    put_st(&c, s)
-    << qr.err
-}
-
-fn (t MysqlTx) rollback() string {
-    if t.err.len > 0 { << t.err + "" }
-    $c := MysqlConn{st: t.st}
-    $s := take_st(&c)
-    if s.closed != 0 {
-        put_st(&c, s)
-        << "sql: connection is closed"
-    }
-    qr := query_state($&s, "ROLLBACK", []driver.NamedValue{})
-    s.tx = 0
-    put_st(&c, s)
-    << qr.err
-}
-
-fn pad6(n int) string {
-    $s := str(n)
-    while s.len < 6 { s = "0" + s }
-    << s
-}
-
-fn format_bin_datetime(payload &string, off int, is_date_only bool) ReadResult {
-    if off >= payload.len { << ReadResult{data: "", err: "mysql: truncated binary datetime"} }
-    dlen := payload[off] & 255
-    start := off + 1
-    if start + dlen > payload.len { << ReadResult{data: "", err: "mysql: malformed binary datetime"} }
-    if dlen == 0 {
-        if is_date_only { << ReadResult{data: "0000-00-00", err: ""} }
-        << ReadResult{data: "0000-00-00 00:00:00", err: ""}
-    }
-    if dlen < 4 { << ReadResult{data: "", err: "mysql: malformed binary datetime length"} }
-    yr := le16_at(payload, start)
-    mo := (*payload)[start + 2] & 255
-    dy := (*payload)[start + 3] & 255
-    $out := pad4(yr) + "-" + pad2(mo) + "-" + pad2(dy)
-    if dlen >= 7 {
-        hr := (*payload)[start + 4] & 255
-        mn := (*payload)[start + 5] & 255
-        sc := (*payload)[start + 6] & 255
-        out = out + " " + pad2(hr) + ":" + pad2(mn) + ":" + pad2(sc)
-    } else if !is_date_only {
-        out = out + " 00:00:00"
-    }
-    if dlen == 11 {
-        us := le32_at(payload, start + 7)
-        if us > 0 { out = out + "." + pad6(us) }
-    }
-    << ReadResult{data: out, err: ""}
-}
-
-fn format_bin_time(payload &string, off int) ReadResult {
-    if off >= payload.len { << ReadResult{data: "", err: "mysql: truncated binary time"} }
-    tlen := payload[off] & 255
-    start := off + 1
-    if start + tlen > payload.len { << ReadResult{data: "", err: "mysql: malformed binary time"} }
-    if tlen == 0 { << ReadResult{data: "00:00:00", err: ""} }
-    if tlen < 8 { << ReadResult{data: "", err: "mysql: malformed binary time length"} }
-    neg := (*payload)[start] & 255
-    days := le32_at(payload, start + 1)
-    hr := ((*payload)[start + 5] & 255) + days * 24
-    mn := (*payload)[start + 6] & 255
-    sc := (*payload)[start + 7] & 255
-    $out := ""
-    if neg != 0 { out = "-" }
-    out = out + pad2(hr) + ":" + pad2(mn) + ":" + pad2(sc)
-    if tlen == 12 {
-        us := le32_at(payload, start + 8)
-        if us > 0 { out = out + "." + pad6(us) }
-    }
-    << ReadResult{data: out, err: ""}
-}
-
-fn is_arg_null(args &[]driver.NamedValue, i int) bool {
-    if args[i].value is int { << false }
-    if args[i].value is string { << false }
-    if args[i].value is bool { << false }
-    if args[i].value is f64 { << false }
-    if args[i].value is time.Time { << false }
-    if args[i].value is []u8 { << false }
-    << true
-}
-
-fn encode_stmt_execute(stmt_id int, num_params int, args []driver.NamedValue) string {
-    $pkt := string_from_byte(23) + le32(stmt_id) + string_from_byte(0) + le32(1)
-    if num_params == 0 { << pkt }
-    bm_len := (num_params + 7) / 8
-    $bm := []int{}
-    for k in 0:bm_len { bm.push(0) }
-    for i in 0:num_params {
-        if is_arg_null(&args, i) {
-            byte_idx := i / 8
-            bit_idx := i % 8
-            bm[byte_idx] = bm[byte_idx] | (1 << bit_idx)
-        }
-    }
-    for k in 0:bm_len { pkt.push_byte(bm[k] & 255) }
-    pkt.push_byte(1) // new-params-bind-flag = 1
-    $types := ""
-    $vals := ""
-    for i in 0:num_params {
-        if args[i].value is int {
-            x := args[i].value as int
-            types.push_byte(8) // MYSQL_TYPE_LONGLONG
-            types.push_byte(0)
-            vals = vals + le64(x)
-        } else if args[i].value is bool {
-            x := args[i].value as bool
-            types.push_byte(1) // MYSQL_TYPE_TINY
-            types.push_byte(0)
-            if x { vals.push_byte(1) } else { vals.push_byte(0) }
-        } else if args[i].value is f64 {
-            x := args[i].value as f64
-            types.push_byte(5) // MYSQL_TYPE_DOUBLE
-            types.push_byte(0)
-            vals = vals + le64(math.float64_bits(x))
-        } else if args[i].value is string {
-            x := args[i].value as string
-            types.push_byte(253) // MYSQL_TYPE_VAR_STRING
-            types.push_byte(0)
-            vals = vals + encode_lenenc_str(x)
-        } else if args[i].value is []u8 {
-            bs := args[i].value as []u8
-            $raw := ""
-            for k in 0:bs.len { raw.push_byte(int(bs[k]) & 255) }
-            types.push_byte(252) // MYSQL_TYPE_BLOB
-            types.push_byte(0)
-            vals = vals + encode_lenenc_str(raw)
-        } else if args[i].value is time.Time {
-            t := args[i].value as time.Time
-            types.push_byte(12) // MYSQL_TYPE_DATETIME
-            types.push_byte(0)
-            vals.push_byte(7)
-            vals = vals + le16(t.year())
-            vals.push_byte(t.month() & 255)
-            vals.push_byte(t.day() & 255)
-            vals.push_byte(t.hour() & 255)
-            vals.push_byte(t.minute() & 255)
-            vals.push_byte(t.second() & 255)
-        } else {
-            types.push_byte(6) // MYSQL_TYPE_NULL
-            types.push_byte(0)
-        }
-    }
-    << pkt + types + vals
-}
-
-fn parse_binary_result(s $&MysqlState, first string) QueryResult {
-    if first.len == 0 {
-        $q := empty_query()
-        q.err = "mysql: empty response"
-        << q
-    }
-    tag := first[0] & 255
-    if tag == 0 { << parse_ok(first) }
-    if tag == 255 {
-        $q := empty_query()
-        q.err = err_text(first)
-        << q
-    }
-    cnt := read_len(&first, 0)
-    if cnt.err.len > 0 || cnt.null != 0 || cnt.n < 0 || cnt.n > 4096 {
-        $q := empty_query()
-        q.err = "mysql: malformed result set"
-        << q
-    }
-    $qr := empty_query()
-    qr.ncols = cnt.n
-    $kinds := []int{}
-    $flags := []int{}
-    for i in 0:cnt.n {
-        p := recv_packet_state(s)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
-            qr.err = err_text(p.payload)
-            << qr
-        }
-        d := parse_coldef(p.payload)
-        if d.kind < 0 {
-            qr.err = "mysql: malformed column definition"
-            << qr
-        }
-        qr.columns.push(d.name)
-        kinds.push(d.kind)
-        flags.push(d.flags)
-    }
-    eof := recv_packet_state(s)
-    if eof.err.len > 0 {
-        qr.err = eof.err
-        << qr
-    }
-    eof_payload := eof.payload
-    if !is_eof(&eof_payload) && eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
-        qr.err = err_text(eof_payload)
-        << qr
-    }
-    bm_len := (cnt.n + 7 + 2) / 8
-    $done := false
-    while !done {
-        p := recv_packet_state(s)
-        if p.err.len > 0 {
-            qr.err = p.err
-            << qr
-        }
-        if is_eof(&p.payload) {
-            done = true
-            ->
-        }
-        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
-            qr.err = err_text(p.payload)
-            << qr
-        }
-        if p.payload.len < 1 + bm_len || (p.payload[0] & 255) != 0 {
-            qr.err = "mysql: malformed binary row"
-            << qr
-        }
-        $off := 1 + bm_len
-        for i in 0:cnt.n {
-            bm_byte := p.payload[1 + ((i + 2) / 8)] & 255
-            bm_bit := 1 << ((i + 2) % 8)
-            if (bm_byte & bm_bit) != 0 {
-                qr.cells.push("n:")
-                ->
-            }
-            kind := kinds[i]
-            unsigned := (flags[i] & 32) != 0
-            if kind == 1 {
-                if off + 1 > p.payload.len {
-                    qr.err = "mysql: truncated binary tiny"
-                    << qr
-                }
-                v := p.payload[off] & 255
-                off += 1
-                if unsigned { qr.cells.push("i:" + str(v)) }
-                else { qr.cells.push("i:" + str(sign_extend_i8(v))) }
-            } else if kind == 2 || kind == 13 {
-                if off + 2 > p.payload.len {
-                    qr.err = "mysql: truncated binary short"
-                    << qr
-                }
-                v := le16_at(&p.payload, off)
-                off += 2
-                if unsigned || kind == 13 { qr.cells.push("i:" + str(v)) }
-                else { qr.cells.push("i:" + str(sign_extend_i16(v))) }
-            } else if kind == 3 || kind == 9 {
-                if off + 4 > p.payload.len {
-                    qr.err = "mysql: truncated binary long"
-                    << qr
-                }
-                v := le32_at(&p.payload, off)
-                off += 4
-                if unsigned { qr.cells.push("i:" + str(v)) }
-                else { qr.cells.push("i:" + str(sign_extend_i32(v))) }
-            } else if kind == 8 {
-                if off + 8 > p.payload.len {
-                    qr.err = "mysql: truncated binary longlong"
-                    << qr
-                }
-                v := le64_at(&p.payload, off)
-                off += 8
-                qr.cells.push("i:" + str(v))
-            } else if kind == 4 {
-                if off + 4 > p.payload.len {
-                    qr.err = "mysql: truncated binary float"
-                    << qr
-                }
-                bits := le32_at(&p.payload, off)
-                off += 4
-                qr.cells.push("f:" + format_mysql_f64(math.float32_from_bits(bits)))
-            } else if kind == 5 {
-                if off + 8 > p.payload.len {
-                    qr.err = "mysql: truncated binary double"
-                    << qr
-                }
-                bits := le64_at(&p.payload, off)
-                off += 8
-                qr.cells.push("f:" + format_mysql_f64(math.float64_from_bits(bits)))
-            } else if kind == 7 || kind == 10 || kind == 12 {
-                if off >= p.payload.len {
-                    qr.err = "mysql: truncated binary date"
-                    << qr
-                }
-                dlen := p.payload[off] & 255
-                dt := format_bin_datetime(&p.payload, off, kind == 10)
-                if dt.err.len > 0 {
-                    qr.err = dt.err
-                    << qr
-                }
-                off += 1 + dlen
-                qr.cells.push("s:" + dt.data)
-            } else if kind == 11 {
-                if off >= p.payload.len {
-                    qr.err = "mysql: truncated binary time"
-                    << qr
-                }
-                tlen := p.payload[off] & 255
-                tm := format_bin_time(&p.payload, off)
-                if tm.err.len > 0 {
-                    qr.err = tm.err
-                    << qr
-                }
-                off += 1 + tlen
-                qr.cells.push("s:" + tm.data)
-            } else {
-                r := read_len(&p.payload, off)
-                if r.err.len > 0 {
-                    qr.err = r.err
-                    << qr
-                }
-                off = r.next
-                if r.null != 0 {
-                    qr.cells.push("n:")
-                } else {
-                    if off + r.n > p.payload.len {
-                        qr.err = "mysql: malformed binary string"
-                        << qr
-                    }
-                    val := p.payload[off:off + r.n]
-                    off += r.n
-                    if kind == 0 || kind == 246 {
-                        qr.cells.push("f:" + val)
-                    } else if kind == 249 || kind == 250 || kind == 251 || kind == 252 || kind == 255 {
-                        $bs := []u8{}
-                        for k in 0:val.len { bs.push(u8(val[k] & 255)) }
-                        qr.cells.push(driver.encode_value(bs))
-                    } else {
-                        qr.cells.push("s:" + val)
-                    }
-                }
-            }
-        }
-    }
-    << qr
-}
-
-fn stmt_execute_state(s $&MysqlState, stmt_id int, num_params int, args []driver.NamedValue) QueryResult {
-    if args.len != num_params {
-        $qr := empty_query()
-        qr.err = "mysql: prepared parameter count mismatch"
-        << qr
-    }
-    pkt := encode_stmt_execute(stmt_id, num_params, args)
-    e := send_packet_state(s, 0, pkt)
-    if e.len > 0 {
-        $qr := empty_query()
-        qr.err = e
-        << qr
-    }
-    p := recv_packet_state(s)
-    if p.err.len > 0 {
-        $qr := empty_query()
-        qr.err = p.err
-        << qr
-    }
-    << parse_binary_result(s, p.payload)
-}
-
-fn (st MysqlStmt) num_input() int {
-    ss := <-st.sst
-    n := ss.num_params
-    st.sst <- ss
-    << n
-}
-
-fn (st MysqlStmt) exec(args []driver.NamedValue) driver.ExecResult {
-    ss := <-st.sst
-    if ss.prep_err.len > 0 {
-        msg := ss.prep_err + ""
-        st.sst <- ss
-        << fail_exec(msg)
-    }
-    if ss.closed != 0 {
-        st.sst <- ss
-        << fail_exec("sql: statement is closed")
-    }
-    stmt_id := ss.stmt_id
-    num_params := ss.num_params
-    st.sst <- ss
-
-    c := MysqlConn{st: st.st}
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        msg := s.open_err + ""
-        put_st(&c, s)
-        << fail_exec(msg)
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << fail_exec("sql: connection is closed")
-    }
-    qr := stmt_execute_state($&s, stmt_id, num_params, args)
-    if qr.err.len > 0 {
-        if strings.contains(&qr.err, "connection") {
-            s.closed = 1
-            put_st(&c, s)
-            << fail_exec(driver.err_bad_conn())
-        }
-        put_st(&c, s)
-        << fail_exec(qr.err)
-    }
-    put_st(&c, s)
-    << driver.exec_ok(qr.last_id, qr.rows_affected)
-}
-
-fn (st MysqlStmt) query(args []driver.NamedValue) driver.RowsResult {
-    ss := <-st.sst
-    if ss.prep_err.len > 0 {
-        msg := ss.prep_err + ""
-        st.sst <- ss
-        << fail_rows(msg)
-    }
-    if ss.closed != 0 {
-        st.sst <- ss
-        << fail_rows("sql: statement is closed")
-    }
-    stmt_id := ss.stmt_id
-    num_params := ss.num_params
-    st.sst <- ss
-
-    c := MysqlConn{st: st.st}
-    $s := take_st(&c)
-    if s.open_err.len > 0 {
-        msg := s.open_err + ""
-        put_st(&c, s)
-        << fail_rows(msg)
-    }
-    if s.closed != 0 {
-        put_st(&c, s)
-        << fail_rows("sql: connection is closed")
-    }
-    qr := stmt_execute_state($&s, stmt_id, num_params, args)
-    if qr.err.len > 0 {
-        if strings.contains(&qr.err, "connection") {
-            s.closed = 1
-            put_st(&c, s)
-            << fail_rows(driver.err_bad_conn())
-        }
-        put_st(&c, s)
-        << fail_rows(qr.err)
-    }
-    cols := copy_strings(&qr.columns)
-    cells := copy_strings(&qr.cells)
-    ncols := qr.ncols
-    put_st(&c, s)
-    << driver.RowsResult{columns: cols, cells: cells, ncols: ncols, err: ""}
-}
-
-fn (st MysqlStmt) close() string {
-    $ss := <-st.sst
-    if ss.closed != 0 {
-        st.sst <- ss
-        << ""
-    }
-    stmt_id := ss.stmt_id
-    ss.closed = 1
-    st.sst <- ss
-    if stmt_id <= 0 { << "" }
-    c := MysqlConn{st: st.st}
-    $s := take_st(&c)
-    if s.closed != 0 {
-        put_st(&c, s)
-        << ""
-    }
-    e := send_packet_state($&s, 0, string_from_byte(25) + le32(stmt_id))
-    if e.len > 0 { s.closed = 1 }
-    put_st(&c, s)
-    << e
+    << command_ok_deadline(fd, command, 0, 0)
 }

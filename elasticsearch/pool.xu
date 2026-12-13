@@ -1,38 +1,51 @@
 @"github.com/xulang-org/packages/elasticsearch"
 
-#net
 #net/pool
 #errors
 #strings
+#time
 #encoding/base64
+transport #github.com/xulang-org/packages/transport
 
-// Connection Pool for Elasticsearch & OpenSearch.
-// Manages reusable TCP/HTTP socket connections.
 pub struct Pool {
     pub host string
     pub port int
     pub secure bool
     pub endpoint string
     pub auth_header string
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
     pub state chan pool.State
     pub max_idle int
+    tls_pool transport.PoolCache
+    plain_meta chan transport.HttpPlainMeta
 }
 
 pub fn new_pool(endpoint string, max_idle int) Pool {
     c := new_client(endpoint + "")
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     ch := pool.new_state()
+    pm := transport.new_http_plain_meta()
     << Pool{
         host: c.host,
         port: c.port,
         secure: c.secure,
         endpoint: endpoint,
         auth_header: "",
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
         state: ch,
-        max_idle: cap_val
+        max_idle: cap_val,
+        tls_pool: transport.new_pool_cache(cap_val),
+        plain_meta: pm
     }
 }
 
@@ -49,306 +62,194 @@ pub fn new_pool_api_key(endpoint string, api_key string, max_idle int) Pool {
     << p
 }
 
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.tls_pool.idle_count()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.secure { << p.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.secure, "elasticsearch", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("elasticsearch: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("elasticsearch: pool is closed")
+    }
+    c := p.get()
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := c.tls_cache_key()
+    << p.tls_pool.seed_conn(&ck, ep, cfg, c.effective_timeout_ns(), mc) >>>
+}
+
 pub fn (p &Pool) get() Client {
-    << Client{host: p.host + "", port: p.port, secure: p.secure, auth_header: p.auth_header + ""}
+    << Client{
+        host: p.host + "",
+        port: p.port,
+        secure: p.secure,
+        auth_header: p.auth_header + "",
+        timeout_ns: transport.sp_timeout_ns(p.plain_meta),
+        max_retries: transport.sp_max_retries(p.plain_meta),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_pool: p.tls_pool.dup()
+    }
 }
 
-// Shares sockets and close state; clones configuration strings.
+fn (p &Pool) secure_client() Client {
+    if p.is_closed() { >> errors.new("elasticsearch: pool is closed") }
+    << p.get()
+}
+
 pub fn (p &Pool) dup() Pool {
-    << Pool{host: strings.clone(&p.host), port: p.port, secure: p.secure, endpoint: strings.clone(&p.endpoint), auth_header: strings.clone(&p.auth_header), state: p.state, max_idle: p.max_idle}
-}
-
-fn sp_close_fd(fd int) {
-    if fd >= 0 { net.conn_close(fd) >>> (_) { << } }
-}
-
-fn sp_idle_has(idle &[]int, fd int) bool {
-    for i in 0:idle.len {
-        if idle[i] == fd { << true }
-    }
-    << false
-}
-
-fn sp_take(state chan pool.State) int {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        << -2
-    }
-    if st.idle.len == 0 {
-        state <- st
-        << -1
-    }
-    fd := st.idle[st.idle.len - 1]
-    $kept := []int{}
-    for i in 0:(st.idle.len - 1) {
-        kept.push(st.idle[i])
-    }
-    st.idle = kept
-    st.borrowed[fd] = true
-    state <- st
-    << fd
-}
-
-fn sp_adopt(state chan pool.State, fd int) bool {
-    if fd < 0 { << false }
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        sp_close_fd(fd)
-        << false
-    }
-    st.borrowed[fd] = true
-    state <- st
-    << true
-}
-
-fn sp_release(state chan pool.State, max_idle int, fd int, reusable bool) {
-    if fd < 0 { << }
-    $st := <-state
-    found := st.borrowed.get_or(fd, false)
-    $to_close := -1
-    if found {
-        b := $&st.borrowed
-        b.delete(fd)
-        if st.closed == 0 && reusable && st.idle.len < max_idle {
-            st.idle.push(fd)
-        } else {
-            to_close = fd
-        }
-    } else if !sp_idle_has(&st.idle, fd) {
-        to_close = fd
-    }
-    state <- st
-    if to_close >= 0 {
-        sp_close_fd(to_close)
-    }
-}
-
-fn sp_close(state chan pool.State) {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        <<
-    }
-    st.closed = 1
-    $idle_to_close := []int{}
-    for i in 0:st.idle.len {
-        idle_to_close.push(st.idle[i])
-    }
-    st.idle = []int{}
-    state <- st
-    for i in 0:idle_to_close.len {
-        sp_close_fd(idle_to_close[i])
+    << Pool{
+        host: strings.clone(&p.host),
+        port: p.port,
+        secure: p.secure,
+        endpoint: strings.clone(&p.endpoint),
+        auth_header: strings.clone(&p.auth_header),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&p.tls_server_name),
+        tls_root_ca_pem: strings.clone(&p.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&p.tls_cert_pem),
+        tls_key_pem: strings.clone(&p.tls_key_pem),
+        state: p.state,
+        max_idle: p.max_idle,
+        tls_pool: p.tls_pool.dup(),
+        plain_meta: p.plain_meta
     }
 }
 
 pub fn (p &Pool) get_conn() int {
-    if p.secure { << -1 }
-    cached := sp_take(p.state)
-    if cached == -2 { << -1 }
-    if cached >= 0 { << cached }
-    addr := p.host + ":" + str(p.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) { << -1 }
-    if !sp_adopt(p.state, fd) { << -1 }
-    << fd
+    $reused := false
+    << p.get_conn_ex($&reused)
 }
 
 pub fn (p &Pool) put_conn(fd int) {
     if p.secure { << }
-    sp_release(p.state, p.max_idle, fd, true)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
 }
 
 pub fn (p &Pool) discard_conn(fd int) {
     if p.secure { << }
-    sp_release(p.state, p.max_idle, fd, false)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
 }
 
 pub fn (p &Pool) search(index string, query_dsl string) SearchResult {
+    _ := validate_es_index(&index) >>>
+    valid_dsl := transport.validate_json_object_or_default(&query_dsl, "{\"query\":{\"match_all\":{}}}", "query_dsl") >>>
     if p.secure {
-        $c := p.get()
-        << c.search(index, query_dsl) >>>
+        $c := p.secure_client() >>>
+        << c.search(index, valid_dsl) >>>
     }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.search_at(fd, index, query_dsl, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := es_try_search_fd(p, fd, &index, &valid_dsl, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
     }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << SearchResult{total: 0, hits: []SearchHit{}, raw_json: ""}
 }
 
 pub fn (p &Pool) search_match(index string, field string, query_text string) SearchResult {
+    _ := validate_es_index(&index) >>>
     if p.secure {
-        $c := p.get()
+        $c := p.secure_client() >>>
         << c.search_match(index, field, query_text) >>>
     }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.search_match_at(fd, index, field, query_text, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := es_try_match_fd(p, fd, &index, &field, &query_text, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
     }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) get_doc(index string, id string) string {
-    if p.secure {
-        $c := p.get()
-        << c.get_doc(index, id) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.get_doc_at(fd, index, id, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) index_doc(index string, id string, doc_json string) string {
-    if p.secure {
-        $c := p.get()
-        << c.index_doc(index, id, doc_json) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.index_doc_at(fd, index, id, doc_json, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) delete_doc(index string, id string) bool {
-    if p.secure {
-        $c := p.get()
-        << c.delete_doc(index, id) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.delete_doc_at(fd, index, id, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) ping() bool {
-    if p.secure {
-        $c := p.get()
-        result := c.ping() >>> (err) { << false }
-        << result
-    }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    $c := p.get()
-    result := c.ping_at(fd, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) bulk(ndjson_body string) BulkResult {
-    if p.secure {
-        $c := p.get()
-        << c.bulk(ndjson_body) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.bulk_at(fd, ndjson_body, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) count(index string, query_dsl string) int {
-    if p.secure {
-        $c := p.get()
-        << c.count(index, query_dsl) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.count_at(fd, index, query_dsl, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) mget(index string, ids []string) string {
-    if p.secure {
-        $c := p.get()
-        << c.mget(index, ids) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.mget_at(fd, index, ids, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) search_aggs(index string, query_dsl string) AggSearchResult {
-    if p.secure {
-        $c := p.get()
-        << c.search_aggs(index, query_dsl) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.search_aggs_at(fd, index, query_dsl, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) cluster_health() string {
-    if p.secure {
-        $c := p.get()
-        << c.cluster_health() >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.cluster_health_at(fd, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << SearchResult{total: 0, hits: []SearchHit{}, raw_json: ""}
 }
 
 pub fn (p &Pool) close() {
-    sp_close(p.state)
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.tls_pool.close()
 }

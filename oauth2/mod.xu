@@ -22,6 +22,13 @@ pub struct Config {
     pub scopes []string
     pub use_basic_auth bool
     pub timeout_ns int
+    pub max_retries int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    pool transport.PoolCache
 }
 
 pub struct Token {
@@ -65,8 +72,48 @@ pub fn new_config(client_id string, client_secret string, token_url string) Conf
         redirect_url: "",
         scopes: []string{},
         use_basic_auth: true,
-        timeout_ns: transport.DEFAULT_TIMEOUT_NS
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        pool: transport.new_pool_cache(4)
     }
+}
+
+pub fn (c $&Config) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Config) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+fn (c &Config) build_tls_cfg(host &string) tls.Config {
+    << transport.build_tls_config_pem(
+        *host + "", c.tls_server_name + "",
+        c.tls_root_ca_pem + "", c.tls_cert_pem + "", c.tls_key_pem + "",
+        c.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn (c &Config) build_cache_key(ep &transport.Endpoint) string {
+    $sk := "0"
+    if c.tls_insecure_skip_verify { sk = "1" }
+    << ep.scheme + "://" + ep.host + ":" + str(ep.port) + "|" + sk + "|" + c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+pub fn (c &Config) idle_connections() int {
+    << c.pool.idle_count()
+}
+
+pub fn (c &Config) close() int {
+    << c.pool.close()
 }
 
 pub fn (t &Token) is_valid(skew_sec int) bool {
@@ -76,42 +123,41 @@ pub fn (t &Token) is_valid(skew_sec int) bool {
     << now_sec + skew_sec < t.expires_at_sec
 }
 
+fn strip_ctl_oauth(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b >= 32 && b != 127 { out.push_byte(b) }
+    }
+    << out
+}
+
 pub fn (t &Token) auth_header() string {
+    safe_tok := strip_ctl_oauth(&t.access_token)
     if t.token_type.len == 0 {
-        << "Bearer " + t.access_token
+        << "Bearer " + safe_tok
     }
     low := strings.to_lower(&t.token_type)
     if low == "bearer" {
-        << "Bearer " + t.access_token
+        << "Bearer " + safe_tok
     }
-    << t.token_type + " " + t.access_token
+    safe_tt := strip_ctl_oauth(&t.token_type)
+    if !transport.is_valid_http_token(&safe_tt) {
+        << "Bearer " + safe_tok
+    }
+    << safe_tt + " " + safe_tok
 }
 
-fn oa_json_str(doc &json.Doc, obj int, key string, def string) string {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_string(n) {
-        << doc.as_string(n) >>> (_) { << def }
-    }
-    << def
+fn oa_json_str(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
 }
 
-fn oa_json_int(doc &json.Doc, obj int, key string, def int) int {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_number(n) {
-        << doc.as_int(n) >>> (_) { << def }
-    }
-    << def
+fn oa_json_int(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
 }
 
-fn oa_json_bool(doc &json.Doc, obj int, key string, def bool) bool {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_bool(n) {
-        << doc.as_bool(n) >>> (_) { << def }
-    }
-    << def
+fn oa_json_bool(doc &json.ArenaDoc, obj int, key string, def bool) bool {
+    << transport.arena_bool_or(doc, obj, key, def)
 }
 
 fn oa_scopes_str(scopes &[]string) string {
@@ -129,14 +175,19 @@ fn oa_default_port(u &string) int {
 }
 
 fn oa_form_append(buf $&string, key string, val string) {
-    if buf.len > 0 { *buf = *buf + "&" }
-    *buf = *buf + url.query_escape(&key) + "=" + url.query_escape(&val)
+    if buf.len > 0 { buf.push_byte(38) }
+    kv := url.query_escape(&key) + "=" + url.query_escape(&val)
+    buf.push_str(kv)
 }
 
-fn oa_post_form(cfg &Config, target_url &string, keys &[]string, vals &[]string, send_client_auth bool) http.Response {
+fn oa_post_form_ex(cfg &Config, target_url &string, keys &[]string, vals &[]string, send_client_auth bool, allow_multi_retry bool) http.Response {
+    if cfg.is_closed() {
+        >> errors.new("oauth2: config is closed")
+    }
     if target_url.len == 0 {
         >> errors.new("oauth2: missing endpoint URL")
     }
+    _ := transport.validate_no_crlf_nul(target_url, "endpoint URL") >>>
     def_port := oa_default_port(target_url)
     ep := transport.parse_endpoint((*target_url) + "", def_port) >>>
     $path := ep.path + ""
@@ -148,6 +199,11 @@ fn oa_post_form(cfg &Config, target_url &string, keys &[]string, vals &[]string,
     $auth_hdr := ""
     if send_client_auth {
         if cfg.use_basic_auth && cfg.client_id.len > 0 {
+            _ := transport.validate_no_crlf_nul(&cfg.client_id, "client_id") >>>
+            _ := transport.validate_no_crlf_nul(&cfg.client_secret, "client_secret") >>>
+            if strings.contains(&cfg.client_id, ":") {
+                >> errors.new("oauth2: Basic auth client_id must not contain ':'")
+            }
             cred := cfg.client_id + ":" + cfg.client_secret
             auth_hdr = "Authorization: Basic " + base64.encode_to_string(cred) + "\r\n"
         } else {
@@ -161,25 +217,29 @@ fn oa_post_form(cfg &Config, target_url &string, keys &[]string, vals &[]string,
     } else if cfg.client_id.len > 0 {
         oa_form_append($&body, "client_id", cfg.client_id + "")
     }
+    if body.len > MAX_OAUTH_BODY_BYTES {
+        >> errors.new("oauth2: form body exceeds MAX_OAUTH_BODY_BYTES")
+    }
     $raw := "POST " + path + " HTTP/1.1\r\n"
     raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
-    raw = raw + "Accept: application/json\r\n"
+    raw = raw + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
     raw = raw + "Content-Type: application/x-www-form-urlencoded\r\n"
     raw = raw + auth_hdr
-    raw = raw + "Content-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + body
-    $wait := cfg.timeout_ns
-    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
-    tcfg := tls.new_config(ep.host + "")
-    << transport.request_raw_timeout(ep, tcfg, raw, "POST", wait) >>>
+    raw = raw + "Content-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+    ck := cfg.build_cache_key(&ep)
+    << oa_request_pooled_retry_ex(cfg, &ck, &ep, &raw, "POST", MAX_OAUTH_BODY_BYTES, allow_multi_retry) >>>
 }
 
-fn oa_check_error_json(status int, body &string) string {
-    doc := json.parse(body)
+fn oa_post_form(cfg &Config, target_url &string, keys &[]string, vals &[]string, send_client_auth bool) http.Response {
+    << oa_post_form_ex(cfg, target_url, keys, vals, send_client_auth, true) >>>
+}
+
+fn oa_check_error_json_doc(status int, doc &json.ArenaDoc) string {
     if doc.ok() && doc.is_dict(doc.root()) {
         root := doc.root()
-        ec := oa_json_str(&doc, root, "error", "")
+        ec := oa_json_str(doc, root, "error", "")
         if ec.len > 0 {
-            desc := oa_json_str(&doc, root, "error_description", "")
+            desc := oa_json_str(doc, root, "error_description", "")
             if desc.len > 0 { << ec + ": " + desc }
             << ec
         }
@@ -190,12 +250,17 @@ fn oa_check_error_json(status int, body &string) string {
     << ""
 }
 
+fn oa_check_error_json(status int, body &string) string {
+    doc := json.parse_arena(body)
+    << oa_check_error_json_doc(status, &doc)
+}
+
 fn parse_token_resp(status int, body &string, fallback_refresh string) Token {
-    err_msg := oa_check_error_json(status, body)
+    doc := json.parse_arena(body)
+    err_msg := oa_check_error_json_doc(status, &doc)
     if err_msg.len > 0 {
         >> errors.code(status, err_msg)
     }
-    doc := json.parse(body)
     if !doc.ok() || !doc.is_dict(doc.root()) {
         >> errors.new("oauth2: invalid token JSON response")
     }
@@ -204,11 +269,30 @@ fn parse_token_resp(status int, body &string, fallback_refresh string) Token {
     if at.len == 0 {
         >> errors.new("oauth2: missing access_token in response")
     }
+    if at.len > MAX_ID_TOKEN_BYTES {
+        >> errors.new("oauth2: access_token exceeds max size")
+    }
+    _ := transport.validate_no_crlf_nul(&at, "oauth2 access_token") >>>
     $tt := oa_json_str(&doc, root, "token_type", "Bearer")
     if tt.len == 0 { tt = "Bearer" }
+    if !transport.is_valid_http_token(&tt) {
+        >> errors.new("oauth2: invalid token_type in response")
+    }
     $rt := oa_json_str(&doc, root, "refresh_token", "")
     if rt.len == 0 && fallback_refresh.len > 0 { rt = fallback_refresh + "" }
+    if rt.len > MAX_ID_TOKEN_BYTES {
+        >> errors.new("oauth2: refresh_token exceeds max size")
+    }
+    _ := transport.validate_no_crlf_nul(&rt, "oauth2 refresh_token") >>>
+    idt := oa_json_str(&doc, root, "id_token", "")
+    if idt.len > MAX_ID_TOKEN_BYTES {
+        >> errors.new("oauth2: id_token exceeds max size")
+    }
+    _ := transport.validate_no_crlf_nul(&idt, "oauth2 id_token") >>>
     exp_in := oa_json_int(&doc, root, "expires_in", 0)
+    if exp_in < 0 {
+        >> errors.new("oauth2: negative expires_in in response")
+    }
     $exp_at := 0
     if exp_in > 0 {
         exp_at = time.now_time().unix() + exp_in
@@ -218,13 +302,21 @@ fn parse_token_resp(status int, body &string, fallback_refresh string) Token {
         token_type: tt,
         refresh_token: rt,
         scope: oa_json_str(&doc, root, "scope", ""),
-        id_token: oa_json_str(&doc, root, "id_token", ""),
+        id_token: idt,
         expires_in: exp_in,
         expires_at_sec: exp_at
     }
 }
 
+// Single-use authorization codes (RFC 6749 Section 4.1.2 / 10.5) must not be
+// replayed across multi-attempt HTTP 5xx / timeout retries once transmitted.
 pub fn exchange_code(cfg &Config, code string, code_verifier string) Token {
+    if code.len == 0 {
+        >> errors.new("oauth2: empty authorization code")
+    }
+    if code_verifier.len > 0 && !is_valid_pkce_verifier(&code_verifier) {
+        >> errors.new("oauth2: invalid PKCE code_verifier")
+    }
     $keys := ["grant_type", "code"]
     $vals := ["authorization_code", code]
     if cfg.redirect_url.len > 0 {
@@ -235,7 +327,7 @@ pub fn exchange_code(cfg &Config, code string, code_verifier string) Token {
         keys.push("code_verifier")
         vals.push(code_verifier)
     }
-    resp := oa_post_form(cfg, &cfg.token_url, &keys, &vals, true) >>>
+    resp := oa_post_form_ex(cfg, &cfg.token_url, &keys, &vals, true, false) >>>
     << parse_token_resp(resp.status_code, &resp.body, "") >>>
 }
 
@@ -264,123 +356,4 @@ pub fn refresh_token(cfg &Config, refresh_tok string) Token {
     }
     resp := oa_post_form(cfg, &cfg.token_url, &keys, &vals, true) >>>
     << parse_token_resp(resp.status_code, &resp.body, refresh_tok) >>>
-}
-
-pub fn request_device_code(cfg &Config) DeviceAuthResponse {
-    $keys := []string{}
-    $vals := []string{}
-    sc := oa_scopes_str(&cfg.scopes)
-    if sc.len > 0 {
-        keys.push("scope")
-        vals.push(sc)
-    }
-    resp := oa_post_form(cfg, &cfg.device_auth_url, &keys, &vals, false) >>>
-    err_msg := oa_check_error_json(resp.status_code, &resp.body)
-    if err_msg.len > 0 {
-        >> errors.code(resp.status_code, err_msg)
-    }
-    doc := json.parse(&resp.body)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        >> errors.new("oauth2: invalid device authorization response")
-    }
-    root := doc.root()
-    dc := oa_json_str(&doc, root, "device_code", "")
-    if dc.len == 0 {
-        >> errors.new("oauth2: missing device_code")
-    }
-    $iv := oa_json_int(&doc, root, "interval", 5)
-    if iv <= 0 { iv = 5 }
-    << DeviceAuthResponse{
-        device_code: dc,
-        user_code: oa_json_str(&doc, root, "user_code", ""),
-        verification_uri: oa_json_str(&doc, root, "verification_uri", ""),
-        verification_uri_complete: oa_json_str(&doc, root, "verification_uri_complete", ""),
-        expires_in: oa_json_int(&doc, root, "expires_in", 600),
-        interval: iv
-    }
-}
-
-pub fn poll_device_token_once(cfg &Config, device_code string) Token {
-    keys := ["grant_type", "device_code"]
-    vals := ["urn:ietf:params:oauth:grant-type:device_code", device_code]
-    resp := oa_post_form(cfg, &cfg.token_url, &keys, &vals, true) >>>
-    << parse_token_resp(resp.status_code, &resp.body, "") >>>
-}
-
-fn empty_token() Token {
-    << Token{access_token: "", token_type: "", refresh_token: "", scope: "", id_token: "", expires_in: 0, expires_at_sec: 0}
-}
-
-fn try_poll_device_once(cfg &Config, device_code &string, err_out $&string) Token {
-    *err_out = ""
-    << poll_device_token_once(cfg, (*device_code) + "") >>> (err) {
-        *err_out = err.msg()
-        << empty_token()
-    }
-}
-
-pub fn poll_device_token(cfg &Config, device_code string, interval_ms int, max_attempts int) Token {
-    $wait_ms := interval_ms
-    if wait_ms <= 0 { wait_ms = 100 }
-    $lim := max_attempts
-    if lim <= 0 { lim = 1 }
-    for attempt in 0:lim {
-        $err_msg := ""
-        tok := try_poll_device_once(cfg, &device_code, $&err_msg)
-        if err_msg.len == 0 && tok.access_token.len > 0 {
-            << tok
-        }
-        if strings.contains(&err_msg, "authorization_pending") {
-            if attempt + 1 >= lim { >> errors.new(err_msg) }
-            time.sleep(wait_ms * time.millisecond())
-            ->
-        }
-        if strings.contains(&err_msg, "slow_down") {
-            if attempt + 1 >= lim { >> errors.new(err_msg) }
-            wait_ms = wait_ms + wait_ms
-            time.sleep(wait_ms * time.millisecond())
-            ->
-        }
-        >> errors.new(err_msg)
-    }
-    >> errors.new("oauth2: device authorization timed out")
-}
-
-pub fn revoke_token(cfg &Config, token string, token_type_hint string) int {
-    $keys := ["token"]
-    $vals := [token]
-    if token_type_hint.len > 0 {
-        keys.push("token_type_hint")
-        vals.push(token_type_hint)
-    }
-    resp := oa_post_form(cfg, &cfg.revoke_url, &keys, &vals, true) >>>
-    if resp.status_code < 200 || resp.status_code >= 300 {
-        msg := oa_check_error_json(resp.status_code, &resp.body)
-        >> errors.code(resp.status_code, msg)
-    }
-    << resp.status_code
-}
-
-pub fn introspect_token(cfg &Config, token string) IntrospectResult {
-    keys := ["token"]
-    vals := [token]
-    resp := oa_post_form(cfg, &cfg.introspect_url, &keys, &vals, true) >>>
-    if resp.status_code < 200 || resp.status_code >= 300 {
-        msg := oa_check_error_json(resp.status_code, &resp.body)
-        >> errors.code(resp.status_code, msg)
-    }
-    doc := json.parse(&resp.body)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        >> errors.new("oauth2: invalid introspect JSON")
-    }
-    root := doc.root()
-    << IntrospectResult{
-        active: oa_json_bool(&doc, root, "active", false),
-        scope: oa_json_str(&doc, root, "scope", ""),
-        client_id: oa_json_str(&doc, root, "client_id", ""),
-        username: oa_json_str(&doc, root, "username", ""),
-        sub: oa_json_str(&doc, root, "sub", ""),
-        exp: oa_json_int(&doc, root, "exp", 0),
-        raw_json: resp.body + ""
-    }
 }

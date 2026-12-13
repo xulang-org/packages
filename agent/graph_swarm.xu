@@ -1,0 +1,343 @@
+@"github.com/xulang-org/packages/agent"
+
+#encoding/json
+#errors
+transport #github.com/xulang-org/packages/transport
+
+pub struct GraphNode {
+    pub name string
+    pub handler fn(&string) string
+}
+
+pub struct GraphEdge {
+    pub from string
+    pub to string
+}
+
+pub struct GraphCondEdge {
+    pub from string
+    pub router fn(&string) string
+}
+
+pub struct GraphParallelBranch {
+    pub name string
+    pub handler fn(&string) string
+}
+
+pub struct GraphFanOutNode {
+    pub name string
+    pub branches []GraphParallelBranch
+    pub reducer fn(&string, &[]string) string
+}
+
+pub struct StateGraph {
+    pub entry string
+    nodes []GraphNode
+    fanout_nodes []GraphFanOutNode
+    edges []GraphEdge
+    cond_edges []GraphCondEdge
+    interrupt_before []string
+}
+
+pub struct GraphStep {
+    pub step int
+    pub node string
+    pub input string
+    pub output string
+}
+
+pub struct GraphRunResult {
+    pub final_state string
+    pub steps []GraphStep
+    pub finished bool
+    pub last_node string
+    pub interrupted bool
+    pub next_node string
+}
+
+pub struct GraphCheckpoint {
+    pub next_node string
+    pub state string
+    pub last_node string
+    pub steps []GraphStep
+}
+
+pub fn new_state_graph(entry string) StateGraph {
+    << StateGraph{
+        entry: entry,
+        nodes: []GraphNode{},
+        fanout_nodes: []GraphFanOutNode{},
+        edges: []GraphEdge{},
+        cond_edges: []GraphCondEdge{},
+        interrupt_before: []string{}
+    }
+}
+
+pub fn (g $&StateGraph) add_interrupt_before(node string) {
+    if node.len > 0 { g.interrupt_before.push(node) }
+}
+
+pub fn (g $&StateGraph) add_node(name string, handler fn(&string) string) {
+    g.nodes.push(GraphNode{name: name, handler: handler})
+}
+
+pub fn (g $&StateGraph) add_parallel_node(name string, branch_names []string,
+                                          branch_handlers []fn(&string) string,
+                                          reducer fn(&string, &[]string) string) {
+    $branches := []GraphParallelBranch{}
+    for i in 0:branch_handlers.len {
+        $bname := "branch_" + str(i)
+        if i < branch_names.len && branch_names[i].len > 0 { bname = branch_names[i] + "" }
+        branches.push(GraphParallelBranch{name: bname, handler: branch_handlers[i]})
+    }
+    g.fanout_nodes.push(GraphFanOutNode{name: name, branches: branches, reducer: reducer})
+}
+
+pub fn (g $&StateGraph) add_edge(from string, to string) {
+    g.edges.push(GraphEdge{from: from, to: to})
+}
+
+pub fn (g $&StateGraph) add_conditional_edge(from string, router fn(&string) string) {
+    g.cond_edges.push(GraphCondEdge{from: from, router: router})
+}
+
+fn find_graph_node_idx(nodes &[]GraphNode, name &string) int {
+    for i in 0:nodes.len {
+        if nodes[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn find_graph_fanout_idx(nodes &[]GraphFanOutNode, name &string) int {
+    for i in 0:nodes.len {
+        if nodes[i].name == *name { << i }
+    }
+    << -1
+}
+
+struct GraphBranchOutcome {
+    idx int
+    name string
+    output string
+}
+
+fn run_graph_branch_worker(idx int, name string, h fn(&string) string, inp string, ch chan GraphBranchOutcome) {
+    $in_s := inp + ""
+    out := h(&in_s)
+    ch <- GraphBranchOutcome{idx: idx, name: name, output: out}
+}
+
+pub fn graph_state_get(state_json &string, key string, def string) string {
+    if state_json.len > MAX_CHECKPOINT_BYTES { << def }
+    doc := json.parse_arena(state_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << def }
+    << ck_str_or(&doc, doc.root(), key, def)
+}
+
+fn ck_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << doc.get(obj, &key)
+}
+
+fn ck_encode_or(doc &json.ArenaDoc, n int, def string) string {
+    if n < 0 { << def }
+    << transport.encode_arena_or(doc, n, def)
+}
+
+pub fn graph_state_set(state_json &string, key string, value string) string {
+    $parts := []string{}
+    $replaced := false
+    if state_json.len <= MAX_CHECKPOINT_BYTES {
+        doc := json.parse_arena(state_json)
+        if doc.ok() && doc.is_dict(doc.root()) {
+            root := doc.root()
+            keys := doc.dict_keys(root)
+            for i in 0:keys.len {
+                k := keys[i]
+                if k == key {
+                    parts.push(json.quote(&key) + ":" + json.quote(&value))
+                    replaced = true
+                } else {
+                    kn := ck_get_or(&doc, root, k)
+                    kenc := ck_encode_or(&doc, kn, "null")
+                    parts.push(json.quote(&k) + ":" + kenc)
+                }
+            }
+        }
+    }
+    if !replaced {
+        parts.push(json.quote(&key) + ":" + json.quote(&value))
+    }
+    $out := "{"
+    for i in 0:parts.len {
+        if i > 0 { out.push_byte(44) }
+        out.push_str(parts[i])
+    }
+    out.push_byte(125)
+    << out
+}
+
+fn graph_has_interrupt(list &[]string, node &string) bool {
+    for i in 0:list.len {
+        if list[i] == *node { << true }
+    }
+    << false
+}
+
+fn copy_graph_steps(src &[]GraphStep) []GraphStep {
+    $out := []GraphStep{}
+    out.reserve(src.len)
+    for i in 0:src.len {
+        s := &src[i]
+        out.push(GraphStep{
+            step: s.step,
+            node: s.node + "",
+            input: s.input + "",
+            output: s.output + ""
+        })
+    }
+    << out
+}
+
+fn run_graph_from(g &StateGraph, start_node string, initial_state string,
+                  prev_steps &[]GraphStep, initial_last_node string,
+                  max_steps int, skip_first_interrupt bool) GraphRunResult {
+    if initial_state.len > MAX_CHECKPOINT_BYTES {
+        >> errors.new("agent: StateGraph initial state exceeds max size")
+    }
+    if max_steps > MAX_GRAPH_STEPS {
+        >> errors.new("agent: StateGraph max_steps exceeds limit")
+    }
+    if prev_steps.len > MAX_GRAPH_STEPS {
+        >> errors.new("agent: StateGraph previous steps exceed limit")
+    }
+    $limit := max_steps
+    if limit <= 0 { limit = 32 }
+    $cur := start_node + ""
+    $state := initial_state + ""
+    $steps := copy_graph_steps(prev_steps)
+    $last_node := initial_last_node + ""
+    $finished := false
+
+    for s in 0:limit {
+        if cur.len == 0 || cur == "END" {
+            finished = true
+            <-
+        }
+        if steps.len >= MAX_GRAPH_STEPS {
+            >> errors.new("agent: StateGraph total recorded steps exceed limit")
+        }
+        if !(skip_first_interrupt && s == 0) && graph_has_interrupt(&g.interrupt_before, &cur) {
+            << GraphRunResult{
+                final_state: state,
+                steps: ~steps,
+                finished: false,
+                last_node: last_node,
+                interrupted: true,
+                next_node: cur
+            }
+        }
+        ni := find_graph_node_idx(&g.nodes, &cur)
+        inp := state + ""
+        $next_state := ""
+        if ni >= 0 {
+            h := g.nodes[ni].handler
+            next_state = h(&inp)
+            if next_state.len > MAX_CHECKPOINT_BYTES {
+                >> errors.new("agent: StateGraph node output exceeds max state size")
+            }
+            steps.push(GraphStep{
+                step: steps.len + 1,
+                node: cur + "",
+                input: inp,
+                output: next_state + ""
+            })
+        } else {
+            fi := find_graph_fanout_idx(&g.fanout_nodes, &cur)
+            if fi < 0 {
+                >> errors.new("agent: unknown StateGraph node: " + cur)
+            }
+            fo := &g.fanout_nodes[fi]
+            nb := fo.branches.len
+            if nb > MAX_TOOL_CALLS_PER_TURN {
+                >> errors.new("agent: StateGraph parallel branch count exceeds limit")
+            }
+            $branch_outputs := []string{}
+            for _ in 0:nb { branch_outputs.push("") }
+            if nb > 0 {
+                bch := chan GraphBranchOutcome{cap: nb}
+                for bi in 0:nb {
+                    br := &fo.branches[bi]
+                    xu run_graph_branch_worker(bi, br.name + "", br.handler, inp + "", bch)
+                }
+                for _ in 0:nb {
+                    res := <-bch
+                    if res.idx >= 0 && res.idx < nb {
+                        branch_outputs[res.idx] = res.output + ""
+                    }
+                }
+                for bi in 0:nb {
+                    steps.push(GraphStep{
+                        step: steps.len + 1,
+                        node: cur + "/" + fo.branches[bi].name,
+                        input: inp + "",
+                        output: branch_outputs[bi] + ""
+                    })
+                }
+            }
+            red := fo.reducer
+            next_state = red(&inp, &branch_outputs)
+            if next_state.len > MAX_CHECKPOINT_BYTES {
+                >> errors.new("agent: StateGraph reducer output exceeds max state size")
+            }
+            steps.push(GraphStep{
+                step: steps.len + 1,
+                node: cur + "",
+                input: inp,
+                output: next_state + ""
+            })
+        }
+        last_node = cur + ""
+        state = next_state
+
+        $nxt := ""
+        $has_cond := false
+        for ci in 0:g.cond_edges.len {
+            if g.cond_edges[ci].from == cur {
+                rfn := g.cond_edges[ci].router
+                nxt = rfn(&state)
+                has_cond = true
+                <-
+            }
+        }
+        if !has_cond {
+            for ei in 0:g.edges.len {
+                if g.edges[ei].from == cur {
+                    nxt = g.edges[ei].to + ""
+                    <-
+                }
+            }
+        }
+        cur = nxt
+        if cur.len == 0 || cur == "END" {
+            finished = true
+            <-
+        }
+    }
+
+    << GraphRunResult{
+        final_state: state,
+        steps: ~steps,
+        finished: finished,
+        last_node: last_node,
+        interrupted: false,
+        next_node: cur
+    }
+}
+
+pub fn (g &StateGraph) run(initial_state string, max_steps int) GraphRunResult {
+    if g.entry.len == 0 {
+        >> errors.new("agent: StateGraph entry node is empty")
+    }
+    empty := []GraphStep{}
+    << run_graph_from(g, g.entry + "", initial_state, &empty, "", max_steps, false) >>>
+}

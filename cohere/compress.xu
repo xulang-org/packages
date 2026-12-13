@@ -1,0 +1,140 @@
+@"github.com/xulang-org/packages/cohere"
+
+#encoding/json
+#errors
+#net/http
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+pub fn compress_chat_payload(plain_json &string, encoding string) string {
+    << transport.compress_http_body_limit(plain_json, encoding, MAX_REQUEST_BODY_BYTES) >>>
+}
+
+fn build_coh_comp_req(ep &transport.Endpoint, c &Client, suffix string, wire &string, enc &string) string {
+    _ := validate_cohere_headers(c) >>>
+    if transport.has_header_line(&c.extra_headers, "host") ||
+       transport.has_header_line(&c.extra_headers, "content-length") ||
+       transport.has_header_line(&c.extra_headers, "transfer-encoding") ||
+       transport.has_header_line(&c.extra_headers, "content-encoding") {
+        >> errors.new("cohere: extra_headers cannot override framing headers")
+    }
+    full_path := join_path(ep.path, suffix)
+    $raw := "POST " + full_path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    raw = raw + "Accept: application/json\r\n"
+    if !transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
+    raw = raw + "Content-Type: application/json\r\n"
+    if enc.len > 0 && wire.len > 0 {
+        raw = raw + "Content-Encoding: " + (*enc) + "\r\n"
+    }
+    if c.api_key.len > 0 { raw = raw + "Authorization: Bearer " + c.api_key + "\r\n" }
+    for hi in 0:c.extra_headers.len { raw = raw + c.extra_headers[hi] + "\r\n" }
+    raw = raw + "Content-Length: " + str(wire.len) + "\r\n"
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        raw = raw + "Connection: keep-alive\r\n\r\n"
+    } else {
+        raw = raw + "\r\n"
+    }
+    << raw + (*wire)
+}
+
+fn request_compressed_retry(c &Client, suffix string, plain_body &string, encoding string) http.Response {
+    if c.is_closed() { >> errors.new("cohere: client is closed") }
+    enc := transport.normalize_http_encoding(&encoding) >>>
+    if c.is_local() { << local_request_raw(c, &suffix, plain_body) >>> }
+    wire := compress_chat_payload(plain_body, enc + "") >>>
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_coh_comp_req(&ep, c, suffix, &wire, &enc) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := try_request_pooled(c, &cache_key, &ep, &raw_req, c.effective_timeout_ns(), $&err_msg)
+        if err_msg.len > 0 {
+            if attempt < max_r {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if is_retriable_status(resp.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+pub fn (c &Client) chat_compressed(req &ChatRequest, encoding string) ChatResponse {
+    body := encode_chat_body(req, false) >>>
+    _ := transport.normalize_http_encoding(&encoding) >>>
+    if c.local_mode() == 2 { << local_typed_chat(c, req) >>> }
+    resp := request_compressed_retry(c, "/v2/chat", &body, encoding) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("cohere: invalid JSON chat response")
+    }
+    root := doc.root()
+    $txt := ""
+    $tcs := []ToolCall{}
+    mn := doc_get_or(&doc, root, "message")
+    if mn >= 0 && doc.is_dict(mn) {
+        tcs = parse_tool_calls(&doc, mn)
+        cn := doc_get_or(&doc, mn, "content")
+        if cn >= 0 && doc.is_list(cn) {
+            cc := doc.count(cn)
+            for i in 0:cc {
+                blk := doc.at(cn, i)
+                if doc.is_dict(blk) {
+                    t := json_str_or(&doc, blk, "text", "")
+                    if t.len > 0 { txt = txt + t }
+                }
+            }
+        } else if cn >= 0 && doc.is_string(cn) {
+            txt = doc_as_str_or(&doc, cn, "")
+        }
+    }
+    $in_toks := 0
+    $out_toks := 0
+    un := doc_get_or(&doc, root, "usage")
+    if un >= 0 && doc.is_dict(un) {
+        tn := doc_get_or(&doc, un, "tokens")
+        if tn >= 0 && doc.is_dict(tn) {
+            in_toks = json_int_or(&doc, tn, "input_tokens", 0)
+            out_toks = json_int_or(&doc, tn, "output_tokens", 0)
+        } else {
+            bn := doc_get_or(&doc, un, "billed_units")
+            if bn >= 0 && doc.is_dict(bn) {
+                in_toks = json_int_or(&doc, bn, "input_tokens", 0)
+                out_toks = json_int_or(&doc, bn, "output_tokens", 0)
+            }
+        }
+    }
+    << ChatResponse{
+        id: json_str_or(&doc, root, "id", ""),
+        text: txt,
+        finish_reason: json_str_or(&doc, root, "finish_reason", ""),
+        tool_calls: ~tcs,
+        input_tokens: in_toks,
+        output_tokens: out_tokens_nonneg(out_toks)
+    }
+}
+
+pub fn (c &Client) chat_with_lz4(req &ChatRequest) ChatResponse {
+    << c.chat_compressed(req, ENCODING_LZ4) >>>
+}

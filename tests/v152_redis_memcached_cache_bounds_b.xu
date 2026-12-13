@@ -1,0 +1,378 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+memcached #"github.com/xulang-org/packages/memcached"
+redis #"github.com/xulang-org/packages/redis"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+        }
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v152_b: " + msg) }
+    << 0
+}
+fn read_quiet_fd(fd int, n int) string {
+    s := net.conn_read(fd, n) >>> (_) { << "" }
+    << s
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn wire_once_peer(fd int, resp string, drip_ms int, done chan int) {
+    _ := read_quiet_fd(fd, 4096)
+    if drip_ms > 0 {
+        for i in 0:resp.len {
+            time.sleep(drip_ms * 1000000)
+            if !write_all_fd(fd, resp[i:i + 1]) { <- }
+        }
+    } else if resp.len > 0 {
+        _ := write_all_fd(fd, resp)
+        _ := read_quiet_fd(fd, 64)
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn wire_two_peer(fd int, r1 string, r2 string, done chan int) {
+    _ := read_quiet_fd(fd, 4096)
+    if write_all_fd(fd, r1) {
+        req2 := read_quiet_fd(fd, 4096)
+        if req2.len > 0 {
+            _ := write_all_fd(fd, r2)
+            _ := read_quiet_fd(fd, 64)
+        }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_wire_fd(resp string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu wire_once_peer(pr[1], resp, drip_ms, done)
+    << pr[0]
+}
+fn spawn_wire_two_fd(r1 string, r2 string, done chan int) int {
+    pr := make_pair() >>>
+    xu wire_two_peer(pr[1], r1, r2, done)
+    << pr[0]
+}
+fn tls_wire_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, resp string, stale bool) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    if stale {
+        $mpc := pc
+        _ := mpc.close()
+        << 1
+    }
+    _ := sc.read(4096) >>>
+    if resp.len > 0 {
+        _ := sc.write(&resp) >>>
+    } else {
+        $mpc := pc
+        _ := mpc.close()
+    }
+    << 1
+}
+fn tls_wire_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, resp string, stale bool, done chan int) {
+    rc := tls_wire_run(pc, sc_txt, sk_txt, ca_txt, resp, stale) >>> (_) {
+        $mpc := pc
+        _ := mpc.close()
+        done <- 0
+        <<
+    }
+    done <- rc
+}
+fn expect_redis_do_err(p &redis.Pool, args []string) string {
+    _ := p.do(args) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_redis_setex_err(p &redis.Pool, sec int) string {
+    _ := p.set_ex("k", sec, "v") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_redis_incr_err(p &redis.Pool) string {
+    _ := p.incr("cnt") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_redis_zadd_err(c $&redis.Client, sc f64) string {
+    _ := c.zadd("zs", sc, "m") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_redis_tx_err(c $&redis.Client, tx $&redis.Pipeline) string {
+    _ := c.exec_tx(tx) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_redis_tls_incr_err(p &redis.TlsPool) string {
+    _ := p.incr("cnt") >>> (err) { << err.msg() }
+    << ""
+}
+fn test_redis_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d_r1 := chan int{cap: 1}
+    $rp := redis.new_pool("no-redial.invalid:6379", 4)
+    _ := rp.seed_fd(closed_local_fd() >>>) >>>
+    _ := rp.seed_fd(spawn_wire_two_fd("-WRONGTYPE Operation against wrong key\r\n", "$7\r\nhit-152\r\n", d_r1) >>>) >>>
+    assert_ok(strings.contains(&expect_redis_do_err(&rp, []string{}), "empty command") && strings.contains(&expect_redis_setex_err(&rp, 0), "positive") && rp.idle_count() == 2, "redis pre-borrow checks must not touch sockets") >>>
+    werr := expect_redis_incr_err(&rp)
+    assert_ok(strings.contains(&werr, "WRONGTYPE") && rp.idle_count() == 1, "redis pre-write stale failover + synchronous -WRONGTYPE must preserve socket: " + werr) >>>
+    val := rp.get_val("k1") >>>
+    assert_ok(val == "hit-152" && rp.idle_count() == 1, "redis reused socket after -WRONGTYPE failed: " + val) >>>
+    rp.close()
+    _ := <-d_r1
+
+    d_r2 := chan int{cap: 1}
+    $rp2 := redis.new_pool("no-redial.invalid:6379", 4)
+    _ := rp2.seed_fd(spawn_wire_fd("", 0, d_r2) >>>) >>>
+    _ := rp2.seed_fd(closed_local_fd() >>>) >>>
+    ierr := expect_redis_incr_err(&rp2)
+    _ := <-d_r2
+    assert_ok(ierr.len > 0 && rp2.idle_count() == 1, "redis.Pool.incr post-write read EOF must not replay onto fallback socket: " + ierr) >>>
+    rp2.close()
+
+    d_tx := chan int{cap: 1}
+    tx_wire := "+OK\r\n-ERR unknown subcommand\r\n+QUEUED\r\n-EXECABORT Transaction discarded because of previous errors.\r\n+PONG\r\n"
+    $tx_cli := redis.client_from_fd(spawn_wire_two_fd(tx_wire[0:tx_wire.len - 7], "+PONG\r\n", d_tx) >>>, "127.0.0.1:6379")
+    nan_v := 0.0 / 0.0
+    assert_ok(strings.contains(&expect_redis_zadd_err($&tx_cli, nan_v), "non-finite"), "redis zadd NaN score must fail pre-write") >>>
+    $tx := redis.new_pipeline()
+    tx.command(["BADCMD"])
+    tx.set("k2", "v2")
+    tx_err := expect_redis_tx_err($&tx_cli, $&tx)
+    pong := tx_cli.ping() >>>
+    _ := tx_cli.close()
+    _ := <-d_tx
+    assert_ok(strings.contains(&tx_err, "ERR unknown subcommand") && pong == "PONG", "exec_tx queued -ERR must drain all replies to keep stream aligned: " + tx_err) >>>
+
+    d_drip := chan int{cap: 1}
+    $rp_drip := redis.new_pool("no-redial.invalid:6379", 4)
+    rp_drip.set_timeout_ns(90000000)
+    _ := rp_drip.seed_fd(spawn_wire_fd("*2\r\n$3\r\nabc\r\n$3\r\ndef\r\n", 25, d_drip) >>>) >>>
+    t0 := time.now()
+    derr := expect_redis_do_err(&rp_drip, ["MGET", "a", "b"])
+    elapsed := time.now() - t0
+    _ := <-d_drip
+    assert_ok(derr.len > 0 && elapsed < 1500000000 && rp_drip.idle_count() == 0, "redis slow-drip aggregate must hit cumulative deadline: " + derr) >>>
+    rp_drip.close()
+
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp_s := net.pipe()
+    tp_l := net.pipe()
+    td_s := chan int{cap: 1}
+    td_l := chan int{cap: 1}
+    xu tls_wire_srv(tp_s.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", true, td_s)
+    xu tls_wire_srv(tp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", "$10\r\ntls-ok-152\r\n", false, td_l)
+    tc_s := transport.from_tls(tls.client_pipe(tp_s.c1, &ccfg) >>>)
+    tc_l := transport.from_tls(tls.client_pipe(tp_l.c1, &ccfg) >>>)
+    _ := <-td_s
+    $rtp := redis.new_tls_pool("rediss://localhost:6380", 4)
+    _ := rtp.seed_conn(tc_s) >>>
+    _ := rtp.seed_conn(tc_l) >>>
+    tval := rtp.get_val("tk") >>>
+    assert_ok(tval == "tls-ok-152" && rtp.idle_count() == 1 && (<-td_l) == 1, "redis.TlsPool mTLS half-open failover failed") >>>
+    _ := rtp.close()
+
+    tp_eof := net.pipe()
+    tp_fb := net.pipe()
+    td_eof := chan int{cap: 1}
+    td_fb := chan int{cap: 1}
+    xu tls_wire_srv(tp_eof.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", false, td_eof)
+    xu tls_wire_srv(tp_fb.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", true, td_fb)
+    tc_eof := transport.from_tls(tls.client_pipe(tp_eof.c1, &ccfg) >>>)
+    tc_fb := transport.from_tls(tls.client_pipe(tp_fb.c1, &ccfg) >>>)
+    _ := <-td_fb
+    $rtp2 := redis.new_tls_pool("rediss://localhost:6380", 4)
+    _ := rtp2.seed_conn(tc_eof) >>>
+    _ := rtp2.seed_conn(tc_fb) >>>
+    tierr := expect_redis_tls_incr_err(&rtp2)
+    _ := <-td_eof
+    assert_ok(tierr.len > 0 && rtp2.idle_count() == 1, "redis.TlsPool.incr post-write EOF must not replay: " + tierr) >>>
+    _ := rtp2.close()
+    << 0
+}
+fn expect_mc_set_err(p &memcached.Pool, k string, flags int, exp int) string {
+    _ := p.set_value(k, "v", flags, exp) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mc_get_err(p &memcached.Pool, k string) string {
+    _ := p.get_value(k) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mc_incr_err(p &memcached.Pool, k string, d int) string {
+    _ := p.incr(k, d) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mc_ver_err(p &memcached.Pool) string {
+    _ := p.version() >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mc_tls_incr_err(p &memcached.TlsPool) string {
+    _ := p.incr("cnt", 1) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_memcached_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d_m1 := chan int{cap: 1}
+    $mp := memcached.new_pool("no-redial.invalid:11211", 4)
+    _ := mp.seed_fd(closed_local_fd() >>>) >>>
+    _ := mp.seed_fd(spawn_wire_two_fd("END\r\n", "VALUE k1 0 6\r\nmc-152\r\nEND\r\n", d_m1) >>>) >>>
+    assert_ok(strings.contains(&expect_mc_set_err(&mp, "k1", -1, 0), "negative flags") && strings.contains(&expect_mc_incr_err(&mp, "k1", -5), "negative incr") && mp.idle_count() == 2, "memcached pre-borrow checks must not touch sockets") >>>
+    miss_err := expect_mc_get_err(&mp, "missing")
+    assert_ok(strings.contains(&miss_err, "key not found") && mp.idle_count() == 1, "memcached stale failover + cache miss must keep socket reusable: " + miss_err) >>>
+    hit := mp.get_value("k1") >>>
+    assert_ok(hit == "mc-152" && mp.idle_count() == 1, "memcached reused socket after cache miss failed: " + hit) >>>
+    mp.close()
+    _ := <-d_m1
+
+    d_m2 := chan int{cap: 1}
+    $mp2 := memcached.new_pool("no-redial.invalid:11211", 4)
+    _ := mp2.seed_fd(spawn_wire_fd("", 0, d_m2) >>>) >>>
+    _ := mp2.seed_fd(closed_local_fd() >>>) >>>
+    mierr := expect_mc_incr_err(&mp2, "cnt", 1)
+    _ := <-d_m2
+    assert_ok(mierr.len > 0 && mp2.idle_count() == 1, "memcached.Pool.incr post-write EOF must not replay onto fallback socket: " + mierr) >>>
+    mp2.close()
+
+    d_m3 := chan int{cap: 1}
+    d_m4 := chan int{cap: 1}
+    $mp3 := memcached.new_pool("no-redial.invalid:11211", 4)
+    _ := mp3.seed_fd(spawn_wire_fd("GARBAGE_NOT_VERSION\r\n", 0, d_m3) >>>) >>>
+    assert_ok(strings.contains(&expect_mc_ver_err(&mp3), "malformed version") && mp3.idle_count() == 0, "memcached malformed VERSION token must abort and evict") >>>
+    _ := <-d_m3
+    _ := mp3.seed_fd(spawn_wire_fd("BOGUS_STATUS\r\n", 0, d_m4) >>>) >>>
+    assert_ok(strings.contains(&expect_mc_set_err(&mp3, "k1", 0, 60), "unexpected storage") && mp3.idle_count() == 0, "memcached unexpected storage status must abort and evict") >>>
+    _ := <-d_m4
+    mp3.close()
+
+    d_mdrip := chan int{cap: 1}
+    $mp_drip := memcached.new_pool("no-redial.invalid:11211", 4)
+    mp_drip.set_timeout_ns(90000000)
+    _ := mp_drip.seed_fd(spawn_wire_fd("VALUE k1 0 8\r\n12345678\r\nEND\r\n", 25, d_mdrip) >>>) >>>
+    mt0 := time.now()
+    mderr := expect_mc_get_err(&mp_drip, "k1")
+    melapsed := time.now() - mt0
+    _ := <-d_mdrip
+    assert_ok(mderr.len > 0 && melapsed < 1500000000 && mp_drip.idle_count() == 0, "memcached slow-drip VALUE must hit total deadline: " + mderr) >>>
+    mp_drip.close()
+
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp_s := net.pipe()
+    tp_l := net.pipe()
+    td_s := chan int{cap: 1}
+    td_l := chan int{cap: 1}
+    xu tls_wire_srv(tp_s.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", true, td_s)
+    xu tls_wire_srv(tp_l.c2, sc_txt + "", sk_txt + "", ca_txt + "", "VALUE tk 0 9\r\nmc-tls-ok\r\nEND\r\n", false, td_l)
+    tc_s := transport.from_tls(tls.client_pipe(tp_s.c1, &ccfg) >>>)
+    tc_l := transport.from_tls(tls.client_pipe(tp_l.c1, &ccfg) >>>)
+    _ := <-td_s
+    $mtp := memcached.new_tls_pool("tls://localhost:11212", 4)
+    _ := mtp.seed_conn(tc_s) >>>
+    _ := mtp.seed_conn(tc_l) >>>
+    mval := mtp.get_val("tk") >>>
+    assert_ok(mval == "mc-tls-ok" && mtp.idle_count() == 1 && (<-td_l) == 1, "memcached.TlsPool mTLS half-open failover failed") >>>
+    _ := mtp.close()
+
+    tp_eof := net.pipe()
+    tp_fb := net.pipe()
+    td_eof := chan int{cap: 1}
+    td_fb := chan int{cap: 1}
+    xu tls_wire_srv(tp_eof.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", false, td_eof)
+    xu tls_wire_srv(tp_fb.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", true, td_fb)
+    tc_eof := transport.from_tls(tls.client_pipe(tp_eof.c1, &ccfg) >>>)
+    tc_fb := transport.from_tls(tls.client_pipe(tp_fb.c1, &ccfg) >>>)
+    _ := <-td_fb
+    $mtp2 := memcached.new_tls_pool("tls://localhost:11212", 4)
+    _ := mtp2.seed_conn(tc_eof) >>>
+    _ := mtp2.seed_conn(tc_fb) >>>
+    mtierr := expect_mc_tls_incr_err(&mtp2)
+    _ := <-td_eof
+    assert_ok(mtierr.len > 0 && mtp2.idle_count() == 1, "memcached.TlsPool.incr post-write EOF must not replay: " + mtierr) >>>
+    _ := mtp2.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    _ := test_redis_bounds(ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_memcached_bounds(ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v152_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v152_redis_memcached_cache_bounds_b")
+    << 0
+}

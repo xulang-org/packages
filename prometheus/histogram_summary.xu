@@ -1,0 +1,278 @@
+@"github.com/xulang-org/packages/prometheus"
+
+#math
+#sort
+
+pub const MAX_HISTOGRAM_BUCKETS = 256
+pub const MAX_SUMMARY_QUANTILES = 32
+
+struct HistogramSeries {
+    pub label_str string
+    pub counts []int
+    pub count int
+    pub sum f64
+}
+
+struct SummarySeries {
+    pub label_str string
+    pub values []f64
+    pub next_idx int
+    pub count int
+    pub sum f64
+}
+
+struct HistogramState {
+    pub buckets []f64
+    pub series []HistogramSeries
+    pub max_series int
+    pub dropped_series int
+}
+
+struct SummaryState {
+    pub quantiles []f64
+    pub series []SummarySeries
+    pub max_series int
+    pub dropped_series int
+}
+
+pub struct Histogram {
+    pub name string
+    pub help string
+    state chan HistogramState
+}
+
+pub struct Summary {
+    pub name string
+    pub help string
+    state chan SummaryState
+}
+
+pub fn default_buckets() []f64 {
+    $out := []f64{}
+    for i in 0:11 { out.push(DEFAULT_BUCKETS[i]) }
+    << out
+}
+
+pub fn new_histogram(name string, help string, buckets []f64) Histogram {
+    $src := []f64{}
+    if buckets.len == 0 {
+        for i in 0:11 { src.push(DEFAULT_BUCKETS[i]) }
+    } else {
+        for i in 0:buckets.len {
+            if src.len >= MAX_HISTOGRAM_BUCKETS { <- }
+            if !math.is_nan(buckets[i]) && !math.is_inf(buckets[i]) {
+                src.push(buckets[i])
+            }
+        }
+    }
+    sort.f64s($&src)
+    $dedup := []f64{}
+    for bi in 0:src.len {
+        if dedup.len == 0 || src[bi] != dedup[dedup.len - 1] {
+            dedup.push(src[bi])
+        }
+    }
+    ch := chan HistogramState{cap: 1}
+    ch <- HistogramState{buckets: ~dedup, series: []HistogramSeries{}, max_series: MAX_METRIC_SERIES, dropped_series: 0}
+    << Histogram{name: sanitize_metric_ident(&name), help: help, state: ch}
+}
+
+pub fn default_quantiles() []f64 {
+    $out := []f64{}
+    for i in 0:3 { out.push(DEFAULT_QUANTILES[i]) }
+    << out
+}
+
+pub fn new_summary(name string, help string, quantiles []f64) Summary {
+    $qs := []f64{}
+    if quantiles.len == 0 {
+        for i in 0:3 { qs.push(DEFAULT_QUANTILES[i]) }
+    } else {
+        for i in 0:quantiles.len {
+            if qs.len >= MAX_SUMMARY_QUANTILES { <- }
+            if !math.is_nan(quantiles[i]) && quantiles[i] >= 0.0 && quantiles[i] <= 1.0 {
+                qs.push(quantiles[i])
+            }
+        }
+    }
+    sort.f64s($&qs)
+    $dedup := []f64{}
+    for qi in 0:qs.len {
+        if dedup.len == 0 || qs[qi] != dedup[dedup.len - 1] {
+            dedup.push(qs[qi])
+        }
+    }
+    ch := chan SummaryState{cap: 1}
+    ch <- SummaryState{quantiles: ~dedup, series: []SummarySeries{}, max_series: MAX_METRIC_SERIES, dropped_series: 0}
+    << Summary{name: sanitize_metric_ident(&name), help: help, state: ch}
+}
+
+pub fn (h &Histogram) dup() Histogram {
+    << Histogram{name: h.name + "", help: h.help + "", state: h.state}
+}
+
+pub fn (s &Summary) dup() Summary {
+    << Summary{name: s.name + "", help: s.help + "", state: s.state}
+}
+
+pub fn (h &Histogram) set_max_series(limit int) {
+    $lim := limit
+    if lim <= 0 || lim > MAX_METRIC_SERIES { lim = MAX_METRIC_SERIES }
+    $st := <-h.state
+    st.max_series = lim
+    h.state <- st
+}
+
+pub fn (h &Histogram) dropped_series() int {
+    st := <-h.state
+    n := st.dropped_series
+    h.state <- st
+    << n
+}
+
+pub fn (s &Summary) set_max_series(limit int) {
+    $lim := limit
+    if lim <= 0 || lim > MAX_METRIC_SERIES { lim = MAX_METRIC_SERIES }
+    $st := <-s.state
+    st.max_series = lim
+    s.state <- st
+}
+
+pub fn (s &Summary) dropped_series() int {
+    st := <-s.state
+    n := st.dropped_series
+    s.state <- st
+    << n
+}
+
+pub fn (h $&Histogram) observe(v f64) {
+    empty_lbls := []Label{}
+    h.observe_labels(empty_lbls, v)
+}
+
+pub fn (h $&Histogram) observe_labels(labels []Label, v f64) {
+    if math.is_nan(v) || math.is_inf(v) { << }
+    lbl_str := format_labels_excluding(&labels, "le")
+    $st := <-h.state
+    $idx := -1
+    for i in 0:st.series.len {
+        if st.series[i].label_str == lbl_str {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        if st.series.len >= st.max_series {
+            st.dropped_series += 1
+            h.state <- st
+            <<
+        }
+        $cts := []int{}
+        for _ in 0:st.buckets.len { cts.push(0) }
+        st.series.push(HistogramSeries{label_str: lbl_str, counts: ~cts, count: 0, sum: 0.0})
+        idx = st.series.len - 1
+    }
+    st.series[idx].count += 1
+    st.series[idx].sum += v
+    for bi in 0:st.buckets.len {
+        if v <= st.buckets[bi] {
+            st.series[idx].counts[bi] += 1
+        }
+    }
+    h.state <- st
+}
+
+pub fn (s $&Summary) observe(v f64) {
+    empty_lbls := []Label{}
+    s.observe_labels(empty_lbls, v)
+}
+
+pub fn (s $&Summary) observe_labels(labels []Label, v f64) {
+    if math.is_nan(v) || math.is_inf(v) { << }
+    lbl_str := format_labels_excluding(&labels, "quantile")
+    $st := <-s.state
+    $idx := -1
+    for i in 0:st.series.len {
+        if st.series[i].label_str == lbl_str {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        if st.series.len >= st.max_series {
+            st.dropped_series += 1
+            s.state <- st
+            <<
+        }
+        st.series.push(SummarySeries{label_str: lbl_str, values: []f64{}, next_idx: 0, count: 0, sum: 0.0})
+        idx = st.series.len - 1
+    }
+    st.series[idx].count += 1
+    st.series[idx].sum += v
+    if st.series[idx].values.len < MAX_SUMMARY_SAMPLES {
+        st.series[idx].values.push(v)
+    } else {
+        nx := st.series[idx].next_idx
+        st.series[idx].values[nx] = v
+        st.series[idx].next_idx = (nx + 1) % MAX_SUMMARY_SAMPLES
+    }
+    s.state <- st
+}
+
+pub fn (h Histogram) format() string {
+    st := <-h.state
+    $out := "# HELP " + h.name + " " + escape_help(&h.help) + "\n"
+    out.push_str("# TYPE " + h.name + " histogram\n")
+    for i in 0:st.series.len {
+        sr := &st.series[i]
+        for bi in 0:st.buckets.len {
+            lbl := append_extra_label(&sr.label_str, "le", format_prom_f64(st.buckets[bi]))
+            out.push_str(h.name + "_bucket" + lbl + " " + str(sr.counts[bi]) + "\n")
+        }
+        inf_lbl := append_extra_label(&sr.label_str, "le", "+Inf")
+        out.push_str(h.name + "_bucket" + inf_lbl + " " + str(sr.count) + "\n")
+        out.push_str(h.name + "_sum" + sr.label_str + " " + format_prom_f64(sr.sum) + "\n")
+        out.push_str(h.name + "_count" + sr.label_str + " " + str(sr.count) + "\n")
+    }
+    h.state <- st
+    << out
+}
+
+fn sort_f64s(src &[]f64) []f64 {
+    $a := []f64{}
+    for i in 0:src.len { a.push(src[i]) }
+    sort.f64s($&a)
+    << a
+}
+
+fn compute_quantile(sorted &[]f64, q f64) f64 {
+    if sorted.len == 0 { << 0.0 }
+    if sorted.len == 1 { << sorted[0] }
+    if q <= 0.0 { << sorted[0] }
+    if q >= 1.0 { << sorted[sorted.len - 1] }
+    rank := q * f64(sorted.len - 1)
+    lo := int(rank)
+    hi := lo + 1
+    if hi >= sorted.len { << sorted[lo] }
+    frac := rank - f64(lo)
+    << sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+pub fn (s Summary) format() string {
+    st := <-s.state
+    $out := "# HELP " + s.name + " " + escape_help(&s.help) + "\n"
+    out.push_str("# TYPE " + s.name + " summary\n")
+    for i in 0:st.series.len {
+        sr := &st.series[i]
+        sorted := sort_f64s(&sr.values)
+        for qi in 0:st.quantiles.len {
+            qv := compute_quantile(&sorted, st.quantiles[qi])
+            lbl := append_extra_label(&sr.label_str, "quantile", format_prom_f64(st.quantiles[qi]))
+            out.push_str(s.name + lbl + " " + format_prom_f64(qv) + "\n")
+        }
+        out.push_str(s.name + "_sum" + sr.label_str + " " + format_prom_f64(sr.sum) + "\n")
+        out.push_str(s.name + "_count" + sr.label_str + " " + str(sr.count) + "\n")
+    }
+    s.state <- st
+    << out
+}

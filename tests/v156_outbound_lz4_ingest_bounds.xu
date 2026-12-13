@@ -1,0 +1,480 @@
+@main
+
+#compress/lz4
+#crypto/md5
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+chroma #"github.com/xulang-org/packages/chroma"
+es #"github.com/xulang-org/packages/elasticsearch"
+influx #"github.com/xulang-org/packages/influxdb"
+meili #"github.com/xulang-org/packages/meilisearch"
+milvus #"github.com/xulang-org/packages/milvus"
+otel #"github.com/xulang-org/packages/otel"
+qdrant #"github.com/xulang-org/packages/qdrant"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn write_tls_q(sc $&tls.Conn, data &string) { _ := sc.write(data) >>> (_) { << } }
+
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v156: " + msg) }
+    << 0
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+
+fn read_full_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    sep := strings.index_of(&buf, "\r\n\r\n")
+    hdrs := buf[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << buf }
+    while buf.len < sep + 4 + cl {
+        c := net.conn_read(fd, (sep + 4 + cl) - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+
+fn read_full_http_req_tls(sc $&tls.Conn) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sc.read(8192) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    sep := strings.index_of(&buf, "\r\n\r\n")
+    hdrs := buf[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << buf }
+    while buf.len < sep + 4 + cl {
+        c := sc.read((sep + 4 + cl) - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+
+fn http_json_resp(status string, body string) string {
+    << "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+}
+
+fn http_lz4_resp(status string, ctype string, extra_hdr string, plain_body string) string {
+    comp := lz4.compress(&plain_body)
+    << "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype + "\r\nContent-Encoding: lz4\r\n" + extra_hdr + "Content-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+}
+
+fn http_fd_capture_peer(fd int, replies []string, out chan []string) {
+    $reqs := []string{}
+    for i in 0:replies.len {
+        r := read_full_http_req_fd(fd)
+        if r.len == 0 { <- }
+        reqs.push(r)
+        if replies[i].len == 0 || !write_all_fd(fd, replies[i]) { <- }
+    }
+    close_fd_q(fd)
+    out <- reqs
+}
+
+fn spawn_http_fd(replies []string, out chan []string) int {
+    pr := make_pair() >>>
+    xu http_fd_capture_peer(pr[1], replies, out)
+    << pr[0]
+}
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn http_tls_multi_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan []string) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        out <- []string{}
+        <<
+    }
+    $sc := tls.server_pipe(pc, &scfg) >>> (_) {
+        out <- []string{}
+        <<
+    }
+    $reqs := []string{}
+    for i in 0:replies.len {
+        req := read_full_http_req_tls($&sc)
+        if req.len == 0 { <- }
+        reqs.push(req)
+        if replies[i].len == 0 { <- }
+        write_tls_q($&sc, &replies[i])
+    }
+    out <- reqs
+}
+
+fn spawn_http_tls_multi(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan []string) transport.Conn {
+    tp := net.pipe()
+    xu http_tls_multi_peer(tp.c2, sc_txt, sk_txt, ca_txt, replies, out)
+    raw_tc := tls.client_pipe(tp.c1, ccfg) >>>
+    << transport.from_tls(raw_tc)
+}
+
+fn http_tls_single_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, reply string, out chan string) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        out <- ""
+        <<
+    }
+    $sc := tls.server_pipe(pc, &scfg) >>> (_) {
+        out <- ""
+        <<
+    }
+    req := read_full_http_req_tls($&sc)
+    if req.len > 0 && reply.len > 0 { write_tls_q($&sc, &reply) }
+    out <- req
+}
+
+fn spawn_http_tls(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, reply string, out chan string) transport.Conn {
+    tp := net.pipe()
+    xu http_tls_single_peer(tp.c2, sc_txt, sk_txt, ca_txt, reply, out)
+    raw_tc := tls.client_pipe(tp.c1, ccfg) >>>
+    << transport.from_tls(raw_tc)
+}
+
+fn decode_http_lz4_req(raw_req &string, need_ae_lz4 bool) string {
+    sep := strings.index_of(raw_req, "\r\n\r\n")
+    if sep < 0 { << "" }
+    hdrs := (*raw_req)[0:sep] + ""
+    if transport.header_value(&hdrs, "content-encoding") != "lz4" { << "" }
+    if need_ae_lz4 && !strings.contains(&transport.header_value(&hdrs, "accept-encoding"), "lz4") { << "" }
+    body := (*raw_req)[(sep + 4):raw_req.len] + ""
+    << transport.lz4_decompress_limit(&body, 131072) >>> (_) { << "" }
+}
+
+fn expect_inf_err(p &influx.Pool, raw string, enc string) bool {
+    _ := p.write_raw_compressed(raw, enc) >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_put_err(p &s3.Pool, bkt string, key string) bool {
+    _ := p.put_object_lz4(bkt, key, "x", "text/plain") >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_get_bomb(p &s3.Pool, bkt string, key string, lim int) bool {
+    _ := p.get_object_limit(bkt, key, lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+
+fn expect_s3_dec_bomb(data &string, lim int) bool {
+    _ := s3.decompress_object_limit(data, "x-lz4", lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+
+fn expect_otel_comp_err(e $&otel.OtlpExporter, enc string) bool {
+    _ := e.set_compression(enc) >>> (_) { << true }
+    << false
+}
+
+fn expect_otel_export_err(e &otel.OtlpExporter, t $&otel.Tracer) bool {
+    _ := e.export_traces_lz4(t) >>> (_) { << true }
+    << false
+}
+
+fn test_influx_s3_otel_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    l1 := "cpu,host=node1 usage=42.5 1700000000000000000"
+    l2 := "cpu,host=node2 usage=17.0 1700000001000000000"
+    inf_reqs := chan []string{cap: 1}
+    $ip := influx.new_pool("http://no-redial.invalid:8086", "tok-156", "org1", "bkt1", 4)
+    fd_inf1 := spawn_http_fd(["HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"], inf_reqs) >>>
+    _ := ip.seed_fd(fd_inf1) >>>
+    _ := ip.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(expect_inf_err(&ip, "   ", "lz4") && expect_inf_err(&ip, l1 + "", "snappy99") && ip.idle_count() == 2, "influx pre-borrow validation") >>>
+    _ := assert_ok(ip.write_lines_lz4([l1 + "", l2 + ""]) >>> && ip.idle_count() == 1, "influx write_lines_lz4 stale failover") >>>
+    ip.close()
+    got_inf := <-inf_reqs
+    _ := assert_ok(got_inf.len == 1 && decode_http_lz4_req(&got_inf[0], true) == (l1 + "\n" + l2), "influx outbound lz4 body verified") >>>
+
+    inf_eof := chan []string{cap: 1}
+    $ip2 := influx.new_pool("http://no-redial.invalid:8086", "tok-156", "org1", "bkt1", 4)
+    _ := ip2.seed_fd(closed_local_fd() >>>) >>>
+    fd_inf2 := spawn_http_fd([""], inf_eof) >>>
+    _ := ip2.seed_fd(fd_inf2) >>>
+    _ := assert_ok(expect_inf_err(&ip2, "cpu,host=node1 usage=99.0", "lz4") && (<-inf_eof).len == 1 && ip2.idle_count() == 1, "influx server-ts post-write EOF non-replay") >>>
+    ip2.close()
+
+    inf_tls_ch := chan string{cap: 1}
+    $itp := influx.new_pool("https://localhost:8086", "tok-156", "org1", "bkt1", 4)
+    itp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tc_inf := spawn_http_tls(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", inf_tls_ch) >>>
+    _ := itp.seed_tls_conn(tc_inf) >>>
+    _ := assert_ok(itp.write_raw_lz4(l1 + "") >>>, "influx HTTPS mTLS write_raw_lz4") >>>
+    raw_itp := <-inf_tls_ch
+    _ := assert_ok(decode_http_lz4_req(&raw_itp, true) == l1, "influx HTTPS mTLS lz4 body verified") >>>
+    itp.close()
+
+    pat_s3 := "{\"event\":\"s3-lz4-object-record\",\"seq\":156}\n"
+    s3_doc := strings.repeat(&pat_s3, 40)
+    s3_comp := s3.compress_object_payload(&s3_doc, s3.ENCODING_LZ4) >>>
+    _ := assert_ok(s3.decompress_object_limit(&s3_comp, "x-lz4", 8192) >>> == s3_doc && expect_s3_dec_bomb(&s3_comp, 64), "s3 decompress_object_limit x-lz4 + bomb guard") >>>
+    s3_etag := "\"" + strings.to_lower(&md5.sum(s3_comp + "")) + "\""
+    s3_put_ok := "HTTP/1.1 200 OK\r\nETag: " + s3_etag + "\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    s3_reqs := chan []string{cap: 1}
+    $sp := s3.new_pool("http://no-redial.invalid:9000", "AKIA156", "secret156", "us-east-1", 4)
+    fd_s3 := spawn_http_fd([
+        s3_put_ok,
+        http_lz4_resp("200 OK", "application/json", "", s3_doc + ""),
+        http_lz4_resp("200 OK", "application/json", "", s3_doc + "")
+    ], s3_reqs) >>>
+    _ := sp.seed_fd(fd_s3) >>>
+    _ := sp.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(expect_s3_put_err(&sp, "Bad_Bucket", "k1") && sp.idle_count() == 2, "s3 pre-borrow bucket validation") >>>
+    got_et := sp.put_object_lz4("bkt-lz4", "events/batch.json", s3_doc + "", "application/json") >>>
+    _ := assert_ok(got_et == s3_etag && sp.idle_count() == 1, "s3 put_object_lz4 ETag match") >>>
+    got_obj := sp.get_object_limit("bkt-lz4", "events/batch.json", 8192) >>>
+    _ := assert_ok(got_obj == s3_doc && sp.idle_count() == 1, "s3 get_object_limit inbound lz4 decode") >>>
+    _ := assert_ok(expect_s3_get_bomb(&sp, "bkt-lz4", "events/batch.json", 256) && sp.idle_count() == 0, "s3 get_object_limit aborts lz4 bomb") >>>
+    sp.close()
+    s3_captured := <-s3_reqs
+    s3_expected_sha := s3.sha256_hex(s3_comp)
+    _ := assert_ok(s3_captured.len == 3 && decode_http_lz4_req(&s3_captured[0], false) == s3_doc && strings.contains(&s3_captured[0], "x-amz-content-sha256: " + s3_expected_sha) && strings.contains(&s3_captured[0], "content-encoding;content-md5;host;"), "s3 SigV4 signed compressed SHA256 + headers") >>>
+
+    $exp := otel.new_exporter("https://localhost:4318")
+    exp.max_retries = 0
+    exp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := assert_ok(expect_otel_comp_err($&exp, "snappy99"), "otel rejects unknown codec") >>>
+    _ := exp.set_compression("x-lz4") >>>
+    _ := assert_ok(exp.compression() == "lz4", "otel normalizes x-lz4") >>>
+    tr := otel.new_tracer("svc-156", "1.56.0")
+    $spn := tr.start_span("ingest.batch", 1)
+    spn.set_string("codec", "lz4")
+    tr.finish_span($&spn)
+
+    ot_all := chan []string{cap: 1}
+    tc_ot := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [
+        http_json_resp("503 Service Unavailable", "{}"),
+        http_json_resp("200 OK", "{}"),
+        http_json_resp("200 OK", "{}"),
+        http_json_resp("200 OK", "{}")
+    ], ot_all) >>>
+    _ := exp.seed_conn(tc_ot) >>>
+    $mtr := tr
+    _ := assert_ok(expect_otel_export_err(&exp, $&mtr) && mtr.pending_count() == 1 && mtr.dropped_count() == 0, "otel 503 transient failure requeues span") >>>
+    _ := assert_ok(exp.export_traces($&mtr) >>> == 200 && mtr.pending_count() == 0, "otel export_traces with default lz4 compression") >>>
+
+    mt := otel.new_meter("svc-156", "1.56.0")
+    mt.record_counter("lz4_bytes_total", "By", 512.0, &[]otel.Attr{})
+    $mmt := mt
+    _ := assert_ok(exp.export_metrics_lz4($&mmt) >>> == 200, "otel export_metrics_lz4") >>>
+
+    lg := otel.new_logger("svc-156", "1.56.0")
+    empty_sc := otel.empty_span_context()
+    lg.info("lz4-otel-log-entry", &empty_sc, &[]otel.Attr{})
+    $mlg := lg
+    _ := assert_ok(exp.export_logs_lz4($&mlg) >>> == 200 && exp.idle_connections() == 1, "otel export_logs_lz4 keep-alive reuse") >>>
+    ot_reqs := <-ot_all
+    _ := assert_ok(ot_reqs.len == 4, "otel captured 4 keep-alive mTLS requests") >>>
+    ot_dec1 := decode_http_lz4_req(&ot_reqs[1], true)
+    _ := assert_ok(strings.contains(&ot_dec1, "resourceSpans") && strings.contains(&ot_dec1, "ingest.batch"), "otel traces lz4 payload verified") >>>
+    _ := assert_ok(strings.contains(&decode_http_lz4_req(&ot_reqs[2], true), "resourceMetrics"), "otel metrics lz4 payload verified") >>>
+    _ := assert_ok(strings.contains(&decode_http_lz4_req(&ot_reqs[3], true), "resourceLogs"), "otel logs lz4 payload verified") >>>
+    _ := exp.close()
+    << 0
+}
+
+fn expect_es_err(p &es.Pool, body string) bool {
+    _ := p.bulk_lz4(body) >>> (_) { << true }
+    << false
+}
+
+fn expect_meili_err(p &meili.MeiliPool, uid string, docs string) bool {
+    _ := p.add_documents_task_lz4(uid, docs) >>> (_) { << true }
+    << false
+}
+
+fn expect_milvus_ins_err(p &milvus.MilvusPool, col string, ents []milvus.VectorEntity) bool {
+    _ := p.insert_lz4(col, ents) >>> (_) { << true }
+    << false
+}
+
+fn expect_chroma_add_err(p &chroma.Pool, col string, ids string, embs string) bool {
+    _ := p.add_items_lz4(col, ids, embs, "", "") >>> (_) { << true }
+    << false
+}
+
+fn test_search_and_vector_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    ndjson := "{\"index\":{\"_index\":\"logs\",\"_id\":\"1\"}}\n{\"msg\":\"alpha-lz4\"}\n"
+    es_ch := chan []string{cap: 1}
+    $esp := es.new_pool_api_key("http://no-redial.invalid:9200", "es-k", 4)
+    fd_es1 := spawn_http_fd([http_json_resp("200 OK", "{\"took\":2,\"errors\":false,\"items\":[{\"index\":{\"status\":201}}]}")], es_ch) >>>
+    _ := esp.seed_fd(fd_es1) >>>
+    _ := assert_ok(expect_es_err(&esp, "  ") && esp.idle_count() == 1, "es empty bulk precheck") >>>
+    bres := esp.bulk_lz4(ndjson + "") >>>
+    esp.close()
+    es_reqs := <-es_ch
+    _ := assert_ok(!bres.errors && bres.items_count == 1 && es_reqs.len == 1 && decode_http_lz4_req(&es_reqs[0], true) == ndjson, "es Pool.bulk_lz4 verified") >>>
+
+    es_eof := chan []string{cap: 1}
+    $esp2 := es.new_pool("http://no-redial.invalid:9200", 4)
+    _ := esp2.seed_fd(closed_local_fd() >>>) >>>
+    fd_es2 := spawn_http_fd([""], es_eof) >>>
+    _ := esp2.seed_fd(fd_es2) >>>
+    _ := assert_ok(expect_es_err(&esp2, ndjson) && (<-es_eof).len == 1 && esp2.idle_count() == 1, "es bulk_lz4 post-write EOF non-replay") >>>
+    esp2.close()
+
+    mdocs := "[{\"id\":1,\"title\":\"Xu 0.18.2 LZ4\"},{\"id\":2,\"title\":\"Bounded Codec\"}]"
+    ml_ch := chan []string{cap: 1}
+    $mlp := meili.new_pool("http://no-redial.invalid:7700", "mk-156", 4)
+    fd_ml := spawn_http_fd([http_json_resp("202 Accepted", "{\"taskUid\":88,\"status\":\"enqueued\"}")], ml_ch) >>>
+    _ := mlp.seed_fd(fd_ml) >>>
+    _ := assert_ok(expect_meili_err(&mlp, "bad/uid", mdocs + "") && expect_meili_err(&mlp, "books", "not-json") && mlp.idle_count() == 1, "meili pre-borrow checks") >>>
+    tuid := mlp.add_documents_task_lz4("books", mdocs + "") >>>
+    mlp.close()
+    ml_reqs := <-ml_ch
+    _ := assert_ok(tuid == 88 && ml_reqs.len == 1 && decode_http_lz4_req(&ml_reqs[0], true) == mdocs, "meili Pool.add_documents_task_lz4 verified") >>>
+
+    ml_tls_ch := chan string{cap: 1}
+    $mltp := meili.new_pool("https://localhost:7700", "mk-156", 4)
+    mltp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tc_ml := spawn_http_tls(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", http_json_resp("202 Accepted", "{\"taskUid\":89}"), ml_tls_ch) >>>
+    _ := mltp.seed_tls_conn(tc_ml) >>>
+    _ := assert_ok(mltp.add_documents_lz4("books", mdocs + "") >>>, "meili HTTPS mTLS add_documents_lz4") >>>
+    raw_mlt := <-ml_tls_ch
+    _ := assert_ok(decode_http_lz4_req(&raw_mlt, true) == mdocs, "meili HTTPS mTLS lz4 body verified") >>>
+    mltp.close()
+
+    qpts := [qdrant.Point{id: 7, vector: ["0.25", "0.75"], payload_json: "{\"tag\":\"lz4\"}"}]
+    bad_qpts := [qdrant.Point{id: 1, vector: ["NaN", "0.5"], payload_json: "{}"}]
+    qd_ch := chan []string{cap: 1}
+    $qdp := qdrant.new_pool("http://no-redial.invalid:6333", "qk-156", 4)
+    fd_qd := spawn_http_fd([http_json_resp("200 OK", "{\"result\":{\"status\":\"completed\"},\"status\":\"ok\"}")], qd_ch) >>>
+    _ := qdp.seed_fd(fd_qd) >>>
+    _ := qdp.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(!qdp.upsert_points_lz4("bad/col", qpts) && !qdp.upsert_points_lz4("vecs", bad_qpts) && qdp.idle_count() == 2, "qdrant pre-borrow checks") >>>
+    qpts2 := [qdrant.Point{id: 7, vector: ["0.25", "0.75"], payload_json: "{\"tag\":\"lz4\"}"}]
+    _ := assert_ok(qdp.upsert_points_lz4("vecs", qpts2) && qdp.idle_count() == 1, "qdrant Pool.upsert_points_lz4 stale failover") >>>
+    qdp.close()
+    qd_reqs := <-qd_ch
+    _ := assert_ok(qd_reqs.len == 1 && strings.contains(&decode_http_lz4_req(&qd_reqs[0], true), "\"points\":[{\"id\":7"), "qdrant outbound lz4 points JSON verified") >>>
+
+    ments := [milvus.VectorEntity{id: 11, vector: ["0.1", "0.9"], text: "milvus-lz4"}]
+    bad_ments := [milvus.VectorEntity{id: 12, vector: ["Inf", "0.9"], text: "bad"}]
+    mv_ch := chan []string{cap: 1}
+    $mvp := milvus.new_pool_auth("http://no-redial.invalid:19530", "mtok", 4)
+    fd_mv := spawn_http_fd([http_json_resp("200 OK", "{\"code\":0,\"data\":{\"insertCount\":1}}")], mv_ch) >>>
+    _ := mvp.seed_fd(fd_mv) >>>
+    _ := assert_ok(expect_milvus_ins_err(&mvp, "", bad_ments) && mvp.idle_count() == 1, "milvus pre-borrow checks") >>>
+    _ := assert_ok(mvp.insert_lz4("docs_vec", ments) >>> && mvp.idle_count() == 1, "milvus Pool.insert_lz4") >>>
+    mvp.close()
+    mv_reqs := <-mv_ch
+    _ := assert_ok(mv_reqs.len == 1 && strings.contains(&decode_http_lz4_req(&mv_reqs[0], true), "\"collectionName\":\"docs_vec\""), "milvus outbound lz4 JSON verified") >>>
+
+    mv_tls_ch := chan string{cap: 1}
+    $mvtp := milvus.new_pool_auth("https://localhost:19530", "mtok", 4)
+    mvtp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tc_mv := spawn_http_tls(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", http_json_resp("200 OK", "{\"code\":0,\"data\":{\"upsertCount\":1}}"), mv_tls_ch) >>>
+    _ := mvtp.seed_tls_conn(tc_mv) >>>
+    ments2 := [milvus.VectorEntity{id: 11, vector: ["0.1", "0.9"], text: "milvus-mtls-lz4"}]
+    _ := assert_ok(mvtp.upsert_lz4("docs_vec", ments2) >>>, "milvus HTTPS mTLS upsert_lz4") >>>
+    raw_mvt := <-mv_tls_ch
+    _ := assert_ok(strings.contains(&decode_http_lz4_req(&raw_mvt, true), "milvus-mtls-lz4"), "milvus HTTPS mTLS lz4 body verified") >>>
+    mvtp.close()
+
+    ch_ch := chan []string{cap: 1}
+    $chp := chroma.new_pool_v2("http://no-redial.invalid:8000", "t1", "db1", "ctok", 4)
+    fd_ch := spawn_http_fd([http_json_resp("201 Created", "{}")], ch_ch) >>>
+    _ := chp.seed_fd(fd_ch) >>>
+    _ := assert_ok(expect_chroma_add_err(&chp, "bad/col", "[\"1\"]", "[[0.1,0.2]]") && expect_chroma_add_err(&chp, "col1", "bad", "[[0.1]]") && chp.idle_count() == 1, "chroma pre-borrow checks") >>>
+    _ := assert_ok(chp.add_items_lz4("col1", "[\"id1\"]", "[[0.3,0.4]]", "[\"hello chroma lz4\"]", "[{\"k\":\"v\"}]") >>> && chp.idle_count() == 1, "chroma Pool.add_items_lz4") >>>
+    chp.close()
+    ch_reqs := <-ch_ch
+    _ := assert_ok(ch_reqs.len == 1 && strings.contains(&decode_http_lz4_req(&ch_reqs[0], true), "hello chroma lz4"), "chroma outbound lz4 JSON verified") >>>
+
+    ch_tls_ch := chan string{cap: 1}
+    $chtp := chroma.new_pool_v2("https://localhost:8000", "t1", "db1", "ctok", 4)
+    chtp.set_tls_pem(ca_txt + "", cc_txt, ck_txt, false)
+    tc_ch := spawn_http_tls(ccfg, sc_txt, sk_txt, ca_txt, http_json_resp("200 OK", "{}"), ch_tls_ch) >>>
+    _ := chtp.seed_tls_conn(tc_ch) >>>
+    _ := assert_ok(chtp.upsert_lz4("col1", "[\"id1\"]", "[[0.5,0.6]]", "[\"mtls chroma lz4\"]", "") >>>, "chroma HTTPS mTLS upsert_lz4") >>>
+    raw_cht := <-ch_tls_ch
+    _ := assert_ok(strings.contains(&decode_http_lz4_req(&raw_cht, true), "mtls chroma lz4"), "chroma HTTPS mTLS lz4 body verified") >>>
+    chtp.close()
+    << 0
+}
+
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_influx_s3_otel_lz4(&ccfg, ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_search_and_vector_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v156: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v156_outbound_lz4_ingest_bounds")
+    << 0
+}

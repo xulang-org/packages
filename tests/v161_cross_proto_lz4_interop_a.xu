@@ -1,0 +1,450 @@
+@main
+#compress/lz4
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#hash/xxhash
+#net
+#os
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+anthropic #"github.com/xulang-org/packages/anthropic"
+cassandra #"github.com/xulang-org/packages/cassandra"
+ch #"github.com/xulang-org/packages/clickhouse"
+chroma #"github.com/xulang-org/packages/chroma"
+cohere #"github.com/xulang-org/packages/cohere"
+consul #"github.com/xulang-org/packages/consul"
+es #"github.com/xulang-org/packages/elasticsearch"
+etcd #"github.com/xulang-org/packages/etcd"
+eval #"github.com/xulang-org/packages/eval"
+gateway #"github.com/xulang-org/packages/gateway"
+gemini #"github.com/xulang-org/packages/gemini"
+graphql #"github.com/xulang-org/packages/graphql"
+grpc #"github.com/xulang-org/packages/grpc"
+guardrails #"github.com/xulang-org/packages/guardrails"
+influx #"github.com/xulang-org/packages/influxdb"
+kafka #"github.com/xulang-org/packages/kafka"
+mcp #"github.com/xulang-org/packages/mcp"
+meili #"github.com/xulang-org/packages/meilisearch"
+memcached #"github.com/xulang-org/packages/memcached"
+milvus #"github.com/xulang-org/packages/milvus"
+mongo #"github.com/xulang-org/packages/mongodb"
+mqtt #"github.com/xulang-org/packages/mqtt"
+mysql #"github.com/xulang-org/packages/mysql"
+nacos #"github.com/xulang-org/packages/nacos"
+nats #"github.com/xulang-org/packages/nats"
+neo4j #"github.com/xulang-org/packages/neo4j"
+oauth2 #"github.com/xulang-org/packages/oauth2"
+openai #"github.com/xulang-org/packages/openai"
+otel #"github.com/xulang-org/packages/otel"
+postgres #"github.com/xulang-org/packages/postgres"
+prom #"github.com/xulang-org/packages/prometheus"
+prompt #"github.com/xulang-org/packages/prompt"
+qdrant #"github.com/xulang-org/packages/qdrant"
+rag #"github.com/xulang-org/packages/rag"
+redis #"github.com/xulang-org/packages/redis"
+rmq #"github.com/xulang-org/packages/rabbitmq"
+s3 #"github.com/xulang-org/packages/s3"
+smtp #"github.com/xulang-org/packages/smtp"
+sqlite #"github.com/xulang-org/packages/sqlite"
+synth #"github.com/xulang-org/packages/synth"
+transport #"github.com/xulang-org/packages/transport"
+ws #"github.com/xulang-org/packages/websocket"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v161_a: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+fn le32_s(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 24) & 255) }
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn finish_http_body_len(buf &string) int {
+    sep := strings.index_of(buf, "\r\n\r\n")
+    if sep < 0 { << -1 }
+    hdrs := (*buf)[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << sep + 4 }
+    << sep + 4 + cl
+}
+fn read_full_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while buf.len < need {
+        c := net.conn_read(fd, need - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn http_lz4_resp(status string, ctype string, plain_body string) string {
+    comp := lz4.compress(&plain_body)
+    << "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype + "\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+}
+fn http_multi_fd_peer(fd int, replies []string, out chan int) {
+    $cnt := 0
+    for i in 0:replies.len {
+        r := read_full_http_req_fd(fd)
+        if r.len == 0 { <- }
+        sep := strings.index_of(&r, "\r\n\r\n")
+        if sep < 0 { <- }
+        hdrs := r[0:sep] + ""
+        body := r[(sep + 4):r.len] + ""
+        if transport.header_value(&hdrs, "content-encoding") != "lz4" || !transport.inspect_lz4_frame(&body).valid { <- }
+        cnt += 1
+        if !write_all_fd(fd, replies[i]) { <- }
+    }
+    close_fd_q(fd)
+    out <- cnt
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn http_multi_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, reply string, out chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        $m0 := pc
+        _ := m0.close()
+        out <- 0
+        <<
+    }
+    $sc := tls.server_pipe(pc, &scfg) >>> (_) {
+        $m1 := pc
+        _ := m1.close()
+        out <- 0
+        <<
+    }
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sc.read(4096) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while need > 0 && buf.len < need {
+        c := sc.read(4096) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    sep := strings.index_of(&buf, "\r\n\r\n")
+    $cnt := 0
+    if sep > 0 {
+        body := buf[(sep + 4):buf.len] + ""
+        if transport.inspect_lz4_frame(&body).valid {
+            _ := sc.write(&reply) >>> (_) { << }
+            cnt = 1
+        }
+    }
+    $m2 := pc
+    _ := m2.close()
+    out <- cnt
+}
+fn expect_lz4_bomb(frame &string, lim int) bool {
+    _ := transport.lz4_decompress_limit(frame, lim) >>> (err) { << strings.contains(&err.msg(), "exceeds limit") }
+    << false
+}
+fn test_dependent_block_lz4_and_frame_inspector() int {
+    magic := string_from_byte(4) + string_from_byte(34) + string_from_byte(77) + string_from_byte(24)
+    desc := string_from_byte(68) + string_from_byte(64)
+    hc := string_from_byte((xxhash.sum32(&desc) >> 8) & 255)
+    seed := "0123456789abcdef"
+    blk1 := string_from_byte(240) + string_from_byte(1) + seed
+    blk2 := string_from_byte(15) + string_from_byte(16) + string_from_byte(0) + string_from_byte(13)
+    expected := seed + seed + seed
+    csum := le32_s(xxhash.sum32(&expected))
+    dep_frame := magic + desc + hc + le32_s(blk1.len) + blk1 + le32_s(blk2.len) + blk2 + le32_s(0) + csum
+    info := transport.inspect_lz4_frame(&dep_frame)
+    _ := assert_ok(transport.has_lz4_frame_magic(&dep_frame) && info.valid && !info.block_independent && info.content_checksum && info.block_max_bytes == 65536, "inspect_lz4_frame dependent frame") >>>
+    _ := assert_ok((transport.lz4_decompress_limit(&dep_frame, 256) >>>) == expected && transport.verify_lz4_roundtrip_limit(&dep_frame, &expected, 256), "dependent-block cross-boundary LZ4 decode") >>>
+    desc_b := string_from_byte(64) + string_from_byte(64)
+    hc_b := string_from_byte((xxhash.sum32(&desc_b) >> 8) & 255)
+    b_lit := string_from_byte(16) + "A"
+    $b_rle := string_from_byte(15) + string_from_byte(1) + string_from_byte(0)
+    for _ in 0:32 { b_rle = b_rle + string_from_byte(255) }
+    b_rle = b_rle + string_from_byte(0)
+    dep_bomb := magic + desc_b + hc_b + le32_s(b_lit.len) + b_lit + le32_s(b_rle.len) + b_rle + le32_s(0)
+    _ := assert_ok(expect_lz4_bomb(&dep_bomb, 128), "dependent-block LZ4 bomb aborted mid-sequence") >>>
+    skip_hdr := string_from_byte(80) + string_from_byte(42) + string_from_byte(77) + string_from_byte(24) + le32_s(4) + "META"
+    std_comp := transport.lz4_compress_limit(&expected, 1024) >>>
+    sk_stream := skip_hdr + std_comp
+    _ := assert_ok(transport.has_lz4_frame_magic(&sk_stream) && transport.inspect_lz4_frame(&sk_stream).valid && transport.verify_lz4_roundtrip_limit(&sk_stream, &expected, 256), "skippable + standard LZ4 frame interop") >>>
+    << 0
+}
+fn test_cross_protocol_storage_mq_rpc_interop() int {
+    quiet_rm("v161_interop.db")
+    quiet_rm("v161_interop.db-wal")
+    quiet_rm("v161_interop.db-shm")
+    quiet_rm("v161_eval.lz4")
+    quiet_rm("v161_sft.lz4")
+    pat := "xu-v161-cross-protocol-lz4-knowledge-chunk-"
+    doc_txt := strings.repeat(&pat, 16)
+    $st := rag.new_store(3)
+    vec := [0.6, 0.8, 0.0]
+    _ := st.add_chunk("ck1", "doc1", doc_txt + "", "spec.md", "{\"wave\":161}", &vec) >>>
+    _ := st.compact_vectors()
+    rag_lz4 := st.encode_lz4() >>>
+    $agm := agent.new_memory(3)
+    _ := agm.remember(doc_txt + "", "fact", &vec) >>>
+    ag_lz4 := agm.encode_lz4() >>>
+    p_lz4 := prompt.compress_prompt_lz4(&doc_txt) >>>
+    g_lz4 := guardrails.compress_text_lz4(&doc_txt) >>>
+    e_lz4 := eval.compress_dataset_lz4(&doc_txt) >>>
+    sy_lz4 := synth.compress_dataset_lz4(&doc_txt) >>>
+    gw_lz4 := gateway.compress_chat_request_lz4(&doc_txt) >>>
+    _ := assert_ok(transport.inspect_lz4_frame(&rag_lz4).valid && transport.inspect_lz4_frame(&ag_lz4).valid && transport.inspect_lz4_frame(&gw_lz4).valid, "RAG/Agent/Gateway LZ4 frame headers valid") >>>
+    _ := assert_ok((guardrails.decompress_text_lz4_limit(&p_lz4, 4096) >>>) == doc_txt && (eval.decompress_dataset_lz4_limit(&g_lz4, 4096) >>>) == doc_txt && (synth.decompress_dataset_lz4_limit(&e_lz4, 4096) >>>) == doc_txt && (prompt.decompress_prompt_lz4_limit(&sy_lz4, 4096) >>>) == doc_txt, "prompt<->guardrails<->eval<->synth LZ4 interop") >>>
+    ec := [eval.EvalCase{id: "c1", input: "q", expected: doc_txt + ""}]
+    sf := [synth.SftExample{instruction: "inst", input: "", output: doc_txt + "", system: "s"}]
+    _ := eval.save_cases_jsonl_lz4("v161_eval.lz4", &ec) >>>
+    _ := synth.save_sft_jsonl_lz4("v161_sft.lz4", &sf) >>>
+    _ := assert_ok(transport.inspect_lz4_frame(&(os.read("v161_eval.lz4") >>>)).valid && transport.inspect_lz4_frame(&(os.read("v161_sft.lz4") >>>)).valid, "eval/synth persisted files are valid RFC LZ4 frames") >>>
+    $sdb := sqlite.open_low_memory_pool("v161_interop.db", 256, 2, 1)
+    _ := sqlite.pool_init_lz4_table($&sdb, "interop_kv") >>>
+    _ := sqlite.pool_put_blob_lz4($&sdb, "interop_kv", "k1", &doc_txt) >>>
+    _ := assert_ok((sqlite.pool_get_blob_lz4_limit($&sdb, "interop_kv", "k1", 4096) >>>) == doc_txt, "sqlite pool put/get") >>>
+    _ := sdb.close() >>>
+    pg_wire := postgres.compress_bytea_lz4(&doc_txt) >>>
+    pg_hex := postgres.encode_bytea_hex_lz4(&doc_txt) >>>
+    my_lit := "X'" + pg_hex[2:pg_hex.len] + "'"
+    _ := assert_ok((mysql.decode_blob_hex_lz4_limit(&my_lit, 4096) >>>) == doc_txt && (sqlite.decode_blob_hex_lz4_limit(&my_lit, 4096) >>>) == doc_txt, "postgres \\x hex -> mysql/sqlite X'...' BLOB LZ4 interop") >>>
+    _ := assert_ok((redis.decompress_value_lz4_limit(&pg_wire, 4096) >>>) == doc_txt && (memcached.decompress_value_lz4_limit(&pg_wire, 4096) >>>) == doc_txt && (s3.decompress_object_limit(&pg_wire, "lz4", 4096) >>>) == doc_txt && (zookeeper.decompress_znode_lz4_limit(&pg_wire, 4096) >>>) == doc_txt && (smtp.decompress_attachment_lz4_limit(&pg_wire, 4096) >>>) == doc_txt, "postgres LZ4 wire -> redis/memcached/s3/zk/smtp direct decode") >>>
+    cql_blob := cassandra.val_blob_lz4(&doc_txt) >>>
+    cql_frame := cassandra.compress_cql_body_lz4(&doc_txt) >>>
+    att := smtp.new_lz4_attachment("chunk.txt", &doc_txt) >>>
+    _ := assert_ok((postgres.decompress_bytea_lz4_limit(&cql_blob.raw, 4096) >>>) == doc_txt && (cassandra.decompress_cql_body_lz4_limit(&cql_frame, 4096) >>>) == doc_txt && transport.has_lz4_frame_magic(&(cql_frame[4:cql_frame.len])), "cassandra blob & 4B-len CQLv4 LZ4 frame interop") >>>
+    _ := assert_ok(att.content_type == smtp.MIME_TYPE_LZ4 && (mysql.decompress_blob_lz4_limit(&att.data, 4096) >>>) == doc_txt, "smtp LZ4 attachment <-> mysql BLOB interop") >>>
+    m_doc := mongo.build_doc(mongo.bson_string("rag", doc_txt + ""))
+    m_wire := mongo.encode_op_compressed_lz4(101, 0, m_doc + "") >>>
+    _ := assert_ok(transport.inspect_lz4_frame(&(m_wire[25:m_wire.len])).valid && (mongo.decode_wire_msg_doc(m_wire) >>>) == m_doc, "mongodb OP_COMPRESSED inner RFC LZ4 frame verified") >>>
+    k_recs := [kafka.ProduceRecord{key: "k1", value: doc_txt + "", headers: []kafka.RecordHeader{}}]
+    k_batch := kafka.build_record_batch_multi_compressed(&k_recs, kafka.COMPRESSION_LZ4) >>>
+    _ := assert_ok(transport.inspect_lz4_frame(&(k_batch[61:k_batch.len])).valid, "kafka RecordBatch v2 offset-61 RFC LZ4 frame verified") >>>
+    n_lz := nats.compress_payload(&doc_txt, "lz4") >>>
+    r_lz := rmq.compress_delivery_payload(&doc_txt, "lz4") >>>
+    m_lz := mqtt.compress_payload(&doc_txt, "lz4") >>>
+    w_lz := ws.compress_payload_lz4(&doc_txt) >>>
+    $rmq_d := rmq.empty_delivery()
+    rmq_d.found = true
+    rmq_d.content_encoding = "lz4"
+    rmq_d.body = w_lz + ""
+    _ := assert_ok((mqtt.decompress_payload_limit(&n_lz, "lz4", 4096) >>>) == doc_txt && (ws.decompress_payload_lz4_limit(&r_lz, 4096) >>>) == doc_txt && (nats.decompress_payload_limit(&m_lz, "lz4", 4096) >>>) == doc_txt && (rmq.decompress_delivery_limit(&rmq_d, 4096) >>>) == doc_txt, "nats <-> rabbitmq <-> mqtt <-> websocket LZ4 cross-decode") >>>
+    g_msg := grpc.build_grpc_message_lz4(grpc.encode_string_field(1, doc_txt + "")) >>>
+    _ := assert_ok((g_msg[0] & 255) == 1 && transport.inspect_lz4_frame(&(g_msg[5:g_msg.len])).valid && grpc.get_string_field(transport.lz4_decompress_limit(&(g_msg[5:g_msg.len]), 4096) >>>, 1) == doc_txt, "grpc 5-byte framed LZ4 <-> transport.lz4_decompress_limit") >>>
+    << 0
+}
+fn mcp_tool_fn(args &string) mcp.ToolResult { << mcp.text_result("ok:" + (*args)) }
+fn mcp_srv_once(srv mcp.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+fn a2a_fn(tid &string, inp &string) string { << (*tid) + ":" + (*inp) }
+fn a2a_srv_once(srv a2a.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+fn gw_route_fn(path &string, body &string) string {
+    _ := path
+    $ans := "gw-interop"
+    if strings.contains(body, "rag-q") { ans = "gw-rag-lz4-ok" }
+    jb := "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + ans + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2,\"total_tokens\":4}}"
+    << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(jb.len) + "\r\n\r\n" + jb
+}
+fn gw_srv_once(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+fn spawn_single_lz4_fd(reply string, out chan int) int {
+    pr := make_pair() >>>
+    xu http_multi_fd_peer(pr[1], [reply], out)
+    << pr[0]
+}
+fn test_all_http_and_ai_lz4_packages(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    $gw := gateway.new_gateway()
+    gw.add_local_raw_route("r1", "m1", gw_route_fn, 1)
+    sg := gateway.share_gateway(~gw)
+    gpr := make_pair() >>>
+    gd := chan int{cap: 1}
+    xu gw_srv_once(sg.dup(), gpr[1], gd)
+    $oai := openai.new_client("http://no-redial.invalid:18080", "sk")
+    _ := oai.seed_conn(transport.from_fd(gpr[0]) >>>) >>>
+    ores := oai.chat_lz4(&openai.chat_request("m1", [openai.message("user", "rag-q")])) >>>
+    _ := oai.close()
+    _ := sg.close()
+    _ := <-gd
+    _ := assert_ok(ores.content == "gw-rag-lz4-ok", "openai <-> gateway LZ4") >>>
+    $msrv := mcp.new_server("m", "1.61.0")
+    msrv.add_tool("t1", "d", "{}", mcp_tool_fn)
+    mpr := make_pair() >>>
+    md := chan int{cap: 1}
+    xu mcp_srv_once(msrv.dup(), mpr[1], md)
+    $mcli := mcp.new_http_client("http://no-redial.invalid:18081/mcp")
+    _ := mcli.seed_conn(transport.from_fd(mpr[0]) >>>) >>>
+    mres := mcli.call_tool_lz4("t1", "{\"x\":1}") >>>
+    _ := mcli.close()
+    _ := msrv.close()
+    _ := <-md
+    _ := assert_ok(!mres.is_error && strings.contains(&mres.content[0].text, "ok:"), "mcp client<->server LZ4") >>>
+    asrv := a2a.new_server(a2a.new_agent_card("a", "d", "http://localhost", "1.61.0"), a2a_fn)
+    apr := make_pair() >>>
+    ad := chan int{cap: 1}
+    xu a2a_srv_once(asrv.dup(), apr[1], ad)
+    acli := a2a.new_client("http://no-redial.invalid:18082")
+    _ := acli.seed_conn(transport.from_fd(apr[0]) >>>) >>>
+    atask := acli.send_task_lz4("tk1", "go") >>>
+    _ := acli.close()
+    _ := asrv.close()
+    _ := <-ad
+    _ := assert_ok(atask.output == "tk1:go", "a2a client<->server LZ4") >>>
+    tp := net.pipe()
+    td := chan int{cap: 1}
+    xu http_multi_tls_peer(tp.c2, sc_txt, sk_txt, ca_txt + "", http_lz4_resp("200 OK", "application/json", "{\"id\":\"m\",\"model\":\"c\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"ant-ok\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"), td)
+    $ant := anthropic.new_client_with_base("https://localhost:8443", "ak")
+    ant.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := ant.seed_conn(transport.from_tls(tls.client_pipe(tp.c1, ccfg) >>>)) >>>
+    ares := ant.messages_lz4(&anthropic.messages_request("c", [anthropic.message("user", "hi")], 32)) >>>
+    _ := ant.close()
+    _ := assert_ok(ares.content == "ant-ok" && (<-td) == 1, "anthropic mTLS LZ4 frame verified") >>>
+    c_gem := chan int{cap: 1}
+    $gem := gemini.new_client_with_base("http://no-redial.invalid:8080", "gk")
+    _ := gem.seed_conn(transport.from_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem-ok\"}]},\"finishReason\":\"STOP\"}]}"), c_gem) >>>) >>>) >>>
+    _ := assert_ok((gem.generate_lz4(&gemini.generate_request("g", [gemini.user_text("u")])) >>>).text == "gem-ok" && (<-c_gem) == 1, "gemini LZ4") >>>
+    _ := gem.close()
+    c_coh := chan int{cap: 1}
+    $coh := cohere.new_client_with_base("http://no-redial.invalid:8080", "ck")
+    _ := coh.seed_conn(transport.from_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"id\":\"1\",\"finish_reason\":\"COMPLETE\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"coh-ok\"}]}}"), c_coh) >>>) >>>) >>>
+    _ := assert_ok((coh.chat_with_lz4(&cohere.chat_request("c", [cohere.message("user", "u")])) >>>).text == "coh-ok" && (<-c_coh) == 1, "cohere LZ4") >>>
+    _ := coh.close()
+    c_gql := chan int{cap: 1}
+    $gql := graphql.new_client("http://no-redial.invalid:8080/graphql")
+    _ := gql.seed_conn(transport.from_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"data\":{\"pong\":1}}"), c_gql) >>>) >>>) >>>
+    _ := assert_ok(!(gql.query_lz4("{ pong }", "") >>>).has_errors() && (<-c_gql) == 1, "graphql LZ4") >>>
+    _ := gql.close()
+    c_oa := chan int{cap: 1}
+    $ocfg := oauth2.new_config("id", "sec", "http://no-redial.invalid:8080/token")
+    _ := ocfg.seed_conn(transport.from_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"access_token\":\"oa-161\",\"token_type\":\"Bearer\",\"expires_in\":300}"), c_oa) >>>) >>>) >>>
+    _ := assert_ok((oauth2.client_credentials_lz4(&ocfg) >>>).access_token == "oa-161" && (<-c_oa) == 1, "oauth2 LZ4") >>>
+    _ := ocfg.close()
+    c_ot := chan int{cap: 1}
+    $oexp := otel.new_exporter("http://no-redial.invalid:4318")
+    _ := oexp.seed_conn(transport.from_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{}"), c_ot) >>>) >>>) >>>
+    _ := assert_ok((oexp.export_raw_traces_lz4("{\"resourceSpans\":[]}") >>>) == 200 && (<-c_ot) == 1, "otel LZ4") >>>
+    _ := oexp.close()
+    c1 := chan int{cap: 1}
+    $p_et := etcd.new_pool("http://no-redial.invalid:2379", 2)
+    _ := p_et.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"header\":{\"revision\":\"9\"}}"), c1) >>>) >>>
+    _ := assert_ok((p_et.put_lz4("/k", "v") >>>) == 0 && (<-c1) == 1, "etcd LZ4") >>>
+    p_et.close()
+    c2 := chan int{cap: 1}
+    $p_cs := consul.new_pool("http://no-redial.invalid:8500", "", 2)
+    _ := p_cs.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "true"), c2) >>>) >>>
+    _ := assert_ok(p_cs.put_kv_lz4("app/k", "v") && (<-c2) == 1, "consul LZ4") >>>
+    p_cs.close()
+    c3 := chan int{cap: 1}
+    $p_nc := nacos.new_pool("http://no-redial.invalid:8848", "", 2)
+    _ := p_nc.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "text/plain", "true"), c3) >>>) >>>
+    _ := assert_ok(p_nc.publish_config_lz4("a.yaml", "G", "k: v") && (<-c3) == 1, "nacos LZ4") >>>
+    p_nc.close()
+    c4 := chan int{cap: 1}
+    $p_ch := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 2)
+    _ := p_ch.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "text/tab-separated-values", "1\n"), c4) >>>) >>>
+    _ := assert_ok((p_ch.query_lz4("SELECT 1") >>>) == "1\n" && (<-c4) == 1, "clickhouse LZ4") >>>
+    p_ch.close()
+    c5 := chan int{cap: 1}
+    $p_in := influx.new_pool("http://no-redial.invalid:8086", "t", "o", "b", 2)
+    _ := p_in.seed_fd(spawn_single_lz4_fd("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", c5) >>>) >>>
+    _ := assert_ok((p_in.write_raw_lz4("m v=1 100") >>>) && (<-c5) == 1, "influxdb LZ4") >>>
+    p_in.close()
+    c6 := chan int{cap: 1}
+    $p_pr := prom.new_pool("http://no-redial.invalid:9091", 2)
+    _ := p_pr.seed_fd(spawn_single_lz4_fd("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", c6) >>>) >>>
+    _ := assert_ok((p_pr.push_replace_metrics_lz4("job1", "up 1\n") >>>) && (<-c6) == 1, "prometheus LZ4") >>>
+    p_pr.close()
+    c7 := chan int{cap: 1}
+    $p_ne := neo4j.new_pool("http://no-redial.invalid:7474", "neo4j", "p", "neo4j", 2)
+    _ := p_ne.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"results\":[{\"columns\":[\"n\"],\"data\":[{\"row\":[\"ok\"]}]}],\"errors\":[]}"), c7) >>>) >>>
+    _ := assert_ok((p_ne.query_lz4("RETURN 'ok' AS n", "") >>>).rows[0][0] == "ok" && (<-c7) == 1, "neo4j LZ4") >>>
+    p_ne.close()
+    c8 := chan int{cap: 1}
+    $p_es := es.new_pool("http://no-redial.invalid:9200", 2)
+    _ := p_es.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"took\":1,\"errors\":false,\"items\":[{\"index\":{\"status\":201}}]}"), c8) >>>) >>>
+    _ := assert_ok(!(p_es.bulk_lz4("{\"index\":{\"_index\":\"i\"}}\n{\"a\":1}\n") >>>).errors && (<-c8) == 1, "elasticsearch LZ4") >>>
+    p_es.close()
+    c9 := chan int{cap: 1}
+    $p_ml := meili.new_pool("http://no-redial.invalid:7700", "mk", 2)
+    _ := p_ml.seed_fd(spawn_single_lz4_fd(http_lz4_resp("202 Accepted", "application/json", "{\"taskUid\":7}"), c9) >>>) >>>
+    _ := assert_ok((p_ml.add_documents_task_lz4("idx", "[{\"id\":1}]") >>>) == 7 && (<-c9) == 1, "meilisearch LZ4") >>>
+    p_ml.close()
+    c10 := chan int{cap: 1}
+    $p_qd := qdrant.new_pool("http://no-redial.invalid:6333", "", 2)
+    _ := p_qd.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"status\":\"ok\"}"), c10) >>>) >>>
+    _ := assert_ok(p_qd.upsert_points_lz4("col", [qdrant.Point{id: 1, vector: ["0.5"], payload_json: "{}"}]) && (<-c10) == 1, "qdrant LZ4") >>>
+    p_qd.close()
+    c11 := chan int{cap: 1}
+    $p_mv := milvus.new_pool_auth("http://no-redial.invalid:19530", "tk", 2)
+    _ := p_mv.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{\"code\":0,\"data\":{}}"), c11) >>>) >>>
+    _ := assert_ok((p_mv.upsert_lz4("col", [milvus.VectorEntity{id: 1, vector: ["0.5"], text: "t"}]) >>>) && (<-c11) == 1, "milvus LZ4") >>>
+    p_mv.close()
+    c12 := chan int{cap: 1}
+    $p_cr := chroma.new_pool_v2("http://no-redial.invalid:8000", "t", "d", "", 2)
+    _ := p_cr.seed_fd(spawn_single_lz4_fd(http_lz4_resp("200 OK", "application/json", "{}"), c12) >>>) >>>
+    _ := assert_ok((p_cr.upsert_lz4("col", "[\"1\"]", "[[0.5]]", "[\"doc\"]", "") >>>) && (<-c12) == 1, "chroma LZ4") >>>
+    p_cr.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_dependent_block_lz4_and_frame_inspector() >>>
+    _ := test_cross_protocol_storage_mq_rpc_interop() >>>
+    _ := test_all_http_and_ai_lz4_packages(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v161_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v161_cross_proto_lz4_interop_a")
+    << 0
+}

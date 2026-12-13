@@ -4,25 +4,16 @@
 
 ## 运行依赖与迁移
 
-默认路径是纯 Xu 包 `sqlite_native`：运行时 `dlopen` 系统 `libsqlite3`（不再依赖 `sqlite.xulib` / `xu-c-1` 静态桥）。`xu.xun` 已去掉 `native: sqlite_native` 映射。
+默认路径是纯 Xu 包 `sqlite_native`：运行时 `dlopen` 系统 `libsqlite3`（不再依赖 `sqlite.xulib` / `xu-c-1` 静态桥）。原生资源通过内部整数句柄管理，必须调用 `close` 释放数据库；它幂等可重复调用，并通过 `SqliteConn.is_closed()` 与 `SqliteStmt.is_closed()` 暴露显式关闭状态查询。
 
-可选遗留构建：仓库内 `sqlite/native/` 仍可生成旧 xulib，但应用默认不走该路径。SQLite 源码身份见 [vendor/source.json](vendor/source.json)。
+## DSN 查询参数、嵌入式低内存配置与上下文截止时间中断
 
-原生资源通过内部整数句柄管理，文本和二进制结果先复制再交给 Xu。必须调用 `close` 释放数据库；它可重复调用。数据库打不开时，`ping`、`exec`、`query` 返回错误，连接无效。
+- **DSN 参数透传与受限内存/闪存保护（`parse_dsn_options`、`embedded_low_memory_options`）**：
+  - `sqlite.open("app.db?busy_timeout=3000&_journal_mode=WAL&_foreign_keys=on&_txlock=immediate")` 与 `file:...` URI 支持自动解析 `busy_timeout` / `_busy_timeout` / `timeout`、`_journal_mode=WAL`、`_foreign_keys` / `_fk`、`_txlock=immediate|exclusive` 以及 `_ro` / `mode=ro`；
+  - 面向嵌入式 SoC 与移动端后台受限 RAM/Flash 场景，提供 `embedded_low_memory_options(cache_kb)` 预设及 `_cache_size` / `cache_size_kb`（`[0, 1048576]` KiB）、`_synchronous`（严格白名单 `off|normal|full|extra`）、`_temp_store`（严格白名单 `default|file|memory`）、`_mmap_size`（`[0, 2147483648]` B）与 `_journal_size_limit`（`[0, 2147483648]` B）校验，非法枚举或超界参数在建连期立即报错并自动关闭底层 `sqlite_native` 句柄（零泄漏）；
+- **执行期 `context` 超时中断**：`SqliteConn` 与 `SqliteStmt` 的 `exec_context` / `query_context` 对携带 `deadline_ns` 的上下文自动动态收紧 `sqlite3_busy_timeout` 并启动截止时间监控协程调用 `sqlite_native.interrupt(handle)`，确保慢查询或行锁等待在截止时间到达时及时中断并统一返回 `"context deadline exceeded"`。
 
-本包属于根模块 `github.com/xulang-org/packages`，不独立发布模块版本；当前模块版本以根 `xu.xun` 为准。
-
-`SqliteTx` 新增事务标识与错误状态。应用通过 `begin`/`begin_tx` 获得事务，不应手工构造事务结构。
-
-## 引入
-
-```xun
-module: my_project
-require:
-  "github.com/xulang-org/packages": file:../path/to/packages
-```
-
-## 使用
+## 引入与使用
 
 ```xu
 @main
@@ -30,31 +21,19 @@ sqlite #github.com/xulang-org/packages/sqlite
 #database/sql/driver
 
 fn main() int {
-    conn := sqlite.open(":memory:")
+    conn := sqlite.open_with_options(":memory:", sqlite.embedded_low_memory_options(256))
     created := conn.exec("CREATE TABLE users (name TEXT)", []driver.NamedValue{})
-    if created.err.len > 0 { println(created.err)
-        conn.close()
+    if created.err.len > 0 { conn.close()
         << 1 }
-    tx := conn.begin()
-    args := [driver.NamedValue{name: "", ordinal: 1, value: "Alice"}]
-    inserted := conn.exec("INSERT INTO users VALUES (?)", args)
-    if inserted.err.len > 0 { tx.rollback()
-        conn.close()
-        << 2 }
-    if tx.commit().len > 0 { conn.close()
-        << 3 }
     conn.close()
     << 0
 }
 ```
 
-标准库入口是 `sql.open(sqlite.driver(), "app.db")`，不是按驱动名称注册。`prepare` 保存 SQL，执行时委托 SQLite 校验；`num_input()` 返回 `-1`，表示参数数量由后端确定。
+- **`v1.47.0` 低内存池化与原生脏事务回滚**：新增面向嵌入式与移动端的 `open_low_memory_pool(path, cache_size_kb, max_open, max_idle)`，钳制 `open_pool`/`open_pool_with_options` 容量上限（`MAX_POOL_OPEN_CONNS = 16384`、`MAX_POOL_IDLE_CONNS = 4096`），并在 `SqliteConn.reset_session`/`close` 中自动回滚通过原生 `BEGIN` 开启的未提交脏事务。
 
-## 数据与事务
+- **`v1.48.0` 断电快速自检与 WAL 闪存空间回收**：新增 `recovery.xu`，导出 `WalCheckpointStats`、`quick_check_conn`、`integrity_check_conn`、`wal_checkpoint_truncate` 与一键断电重放并截断 `.sqlite-wal` 的 `recover_and_verify_path`。
 
-- 参数由 SQLite 绑定，支持 `?` 和命名参数；命名参数使用不含前缀的 `NamedValue.name`，不能混用命名与位置参数。
-- `NamedValue.value` 是一次性 `temp`：每个实参只转换一次，SQL 中重复名称或不同前缀的同名参数复用转换结果；调用方不应再次使用已消费的参数盒子。
-- 整数、浮点、布尔、字符串、字节数组按类型传输；时间按 RFC 3339 文本存储。结果沿用 driver 的 `i:`/`f:`/`s:`/`y:`/`n:` 编码，保留空格、换行、NULL 与二进制。空结果仍带列名。
-- `begin_tx` 支持默认隔离级别 `0` 和 Serializable `6`，其他级别明确报错；只读事务使用 `PRAGMA query_only`。
-- 失败的 begin 不允许后续操作假装在事务中执行；结束失败事务或 `reset_session` 后可恢复。已结束的事务不能再次提交。重置连接会回滚未提交事务并恢复写入权限。
-- 单个输入/结果缓冲区和编码后的结果快照限制为 16 MiB。一次调用只允许一条 SQL 语句，可附加空语句和注释；拒绝内嵌 NUL 的 SQL/路径，文本参数可含 NUL。结果是内存快照。
+- **`v1.53.0` 事务回滚与只读标志生命周期隔离、词法级多语句事务追踪及脚本截止中断**：新增 `tx_query_only` 严格隔离连接级 `opts.read_only` 与只读事务临时 `PRAGMA query_only=ON`，确保 `reset_session`/`rollback` 绝不误关只读连接的保护且失败 `begin_tx` 绝不污染后续连接；修复 SQLite 因冲突自动回滚后调用 `tx.rollback()` 报错 `"no transaction is active"` 导致事务态卡死的问题，执行完毕后立即调用 `clear_bindings` 释放大对象绑定内存；为 `exec_script` 补齐跳过注释与引号的词法级 `BEGIN`/`COMMIT`/`ROLLBACK` 追踪、路径与 SQL 内嵌 NUL 字节拦截，以及带截止时间看门狗自动 `interrupt` 的 `SqliteConn.exec_script_context`。
+
+- **`v1.60.0` 原生 `SQLITE_BLOB` 大字段有界 LZ4 编解码与 WAL 池化键值存储**：新增 `sqlite/compress.xu`，提供严格对齐 `sqlite_native` `16 MiB` 快照上限的 `ENCODING_LZ4 = "lz4"`、`MAX_SQLITE_LZ4_BYTES = 16777216`、`compress_blob_lz4`、`decompress_blob_lz4_limit`、`encode_blob_hex_lz4`、`blob_sql_literal_lz4`（`X'...'`）、`decode_blob_hex_lz4_limit`、`blob_param_lz4`，以及带防注入表名/键名校验的 `driver.Conn`（`conn_init_lz4_table`、`conn_put_blob_lz4`、`conn_get_blob_lz4_limit`、`conn_delete_blob_lz4`、`conn_exec_blob_lz4`、`conn_query_blob_lz4_limit`）与 `database/sql.DB` 连接池（`pool_init_lz4_table`、`pool_put_blob_lz4`、`pool_get_blob_lz4_limit`、`pool_delete_blob_lz4`）事务安全有界 LZ4 读写接口。

@@ -1,0 +1,288 @@
+@"github.com/xulang-org/packages/openai"
+
+#errors
+#net/http
+transport #github.com/xulang-org/packages/transport
+
+struct OpenaiLocalHook {
+    mode int
+    raw_fn fn(&string, &string) string
+    chat_fn fn(&ChatRequest) ChatResponse
+    resp_fn fn(&ResponsesRequest) ResponsesResponse
+}
+
+fn noop_openai_raw_fn(path &string, body &string) string {
+    _ := path
+    _ := body
+    << ""
+}
+
+fn noop_openai_chat_fn(req &ChatRequest) ChatResponse {
+    _ := req
+    << ChatResponse{
+        id: "", model: "", content: "", reasoning_content: "", finish_reason: "",
+        tool_calls: []ToolCall{},
+        usage: Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn noop_openai_resp_fn(req &ResponsesRequest) ResponsesResponse {
+    _ := req
+    << ResponsesResponse{
+        id: "", model: "", status: "", output_text: "",
+        tool_calls: []ResponsesToolCall{},
+        usage: Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn new_openai_local_chan(mode int, rfn fn(&string, &string) string,
+                         cfn fn(&ChatRequest) ChatResponse,
+                         pfn fn(&ResponsesRequest) ResponsesResponse) chan OpenaiLocalHook {
+    ch := chan OpenaiLocalHook{cap: 1}
+    ch <- OpenaiLocalHook{mode: mode, raw_fn: rfn, chat_fn: cfn, resp_fn: pfn}
+    << ch
+}
+
+fn new_empty_openai_local() chan OpenaiLocalHook {
+    << new_openai_local_chan(0, noop_openai_raw_fn, noop_openai_chat_fn, noop_openai_resp_fn)
+}
+
+fn new_local_client_with_chan(ch chan OpenaiLocalHook) Client {
+    << Client{
+        base_url: "",
+        api_key: "",
+        timeout_ns: DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        extra_headers: []string{},
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        local: ch,
+        pool: transport.new_pool_cache(1)
+    }
+}
+
+pub fn new_local_client(handler fn(&string, &string) string) Client {
+    << new_local_client_with_chan(new_openai_local_chan(1, handler, noop_openai_chat_fn, noop_openai_resp_fn))
+}
+
+pub fn new_local_chat_client(handler fn(&ChatRequest) ChatResponse) Client {
+    << new_local_client_with_chan(new_openai_local_chan(2, noop_openai_raw_fn, handler, noop_openai_resp_fn))
+}
+
+pub fn new_local_responses_client(handler fn(&ResponsesRequest) ResponsesResponse) Client {
+    << new_local_client_with_chan(new_openai_local_chan(3, noop_openai_raw_fn, noop_openai_chat_fn, handler))
+}
+
+pub fn (c &Client) set_local_handler(handler fn(&string, &string) string) {
+    _ := <-c.local
+    c.local <- OpenaiLocalHook{mode: 1, raw_fn: handler, chat_fn: noop_openai_chat_fn, resp_fn: noop_openai_resp_fn}
+}
+
+pub fn (c &Client) set_local_chat_handler(handler fn(&ChatRequest) ChatResponse) {
+    _ := <-c.local
+    c.local <- OpenaiLocalHook{mode: 2, raw_fn: noop_openai_raw_fn, chat_fn: handler, resp_fn: noop_openai_resp_fn}
+}
+
+pub fn (c &Client) set_local_responses_handler(handler fn(&ResponsesRequest) ResponsesResponse) {
+    _ := <-c.local
+    c.local <- OpenaiLocalHook{mode: 3, raw_fn: noop_openai_raw_fn, chat_fn: noop_openai_chat_fn, resp_fn: handler}
+}
+
+fn (c &Client) local_mode() int {
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    pfn := hk.resp_fn
+    c.local <- OpenaiLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn, resp_fn: pfn}
+    << m
+}
+
+pub fn (c &Client) is_local() bool {
+    << c.local_mode() != 0
+}
+
+fn validate_local_openai_client(c &Client) int {
+    if c.is_closed() {
+        >> errors.new("openai: client is closed")
+    }
+    _ := transport.validate_http_header_value(&c.api_key, "api_key") >>>
+    _ := transport.validate_header_lines(&c.extra_headers) >>>
+    << 0
+}
+
+fn local_request_raw(c &Client, method &string, suffix &string, body &string, max_bytes int) http.Response {
+    _ := validate_local_openai_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    pfn := hk.resp_fn
+    c.local <- OpenaiLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn, resp_fn: pfn}
+    if m != 1 {
+        >> errors.new("openai: local typed client does not support raw endpoint " + (*suffix))
+    }
+    $target := (*suffix) + ""
+    if *method == "DELETE" {
+        target = "DELETE " + (*suffix)
+    }
+    raw_out := rfn(&target, body)
+    << transport.memory_http_response(&raw_out, max_bytes) >>>
+}
+
+fn local_open_stream(c &Client, suffix string, body &string) transport.HttpStream {
+    _ := validate_local_openai_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    pfn := hk.resp_fn
+    c.local <- OpenaiLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn, resp_fn: pfn}
+    if m != 1 {
+        >> errors.new("openai: local typed client does not support raw stream " + suffix)
+    }
+    raw_out := rfn(&suffix, body)
+    $hs := transport.memory_http_stream(&raw_out, c.effective_timeout_ns()) >>>
+    if hs.status_code >= 200 && hs.status_code < 300 {
+        << hs
+    }
+    err_body := hs.read_all_body_quiet()
+    _ := hs.close()
+    err_msg := extract_http_error_msg(hs.status_code, &err_body)
+    if hs.status_code != 0 {
+        >> errors.code(hs.status_code, err_msg)
+    }
+    >> errors.new(err_msg)
+}
+
+fn copy_chat_response(src &ChatResponse, def_model &string) ChatResponse {
+    $m := src.model + ""
+    if m.len == 0 { m = (*def_model) + "" }
+    << ChatResponse{
+        id: src.id + "",
+        model: m,
+        content: src.content + "",
+        reasoning_content: src.reasoning_content + "",
+        finish_reason: src.finish_reason + "",
+        tool_calls: copy_tcs(&src.tool_calls),
+        usage: src.usage
+    }
+}
+
+fn copy_responses_response(src &ResponsesResponse, def_model &string) ResponsesResponse {
+    $m := src.model + ""
+    if m.len == 0 { m = (*def_model) + "" }
+    << ResponsesResponse{
+        id: src.id + "",
+        model: m,
+        status: src.status + "",
+        output_text: src.output_text + "",
+        tool_calls: copy_resp_tcs(&src.tool_calls),
+        usage: src.usage
+    }
+}
+
+fn local_typed_chat(c &Client, req &ChatRequest) ChatResponse {
+    _ := validate_local_openai_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    pfn := hk.resp_fn
+    c.local <- OpenaiLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn, resp_fn: pfn}
+    out := cfn(req) >>>
+    << copy_chat_response(&out, &req.model)
+}
+
+fn local_typed_chat_stream(c &Client, req &ChatRequest, use_cb bool, on_delta fn(StreamDelta) bool,
+                           has_ch bool, delta_ch chan StreamDelta) ChatResponse {
+    out := local_typed_chat(c, req) >>>
+    $stopped_by_cb := false
+    has_payload := out.content.len > 0 || out.reasoning_content.len > 0 || out.tool_calls.len > 0 || out.finish_reason.len > 0
+    has_u := out.usage.total_tokens > 0 || out.usage.prompt_tokens > 0 || out.usage.completion_tokens > 0
+    if has_payload || has_u {
+        if use_cb {
+            sd_cb := StreamDelta{
+                content: out.content + "",
+                reasoning_content: out.reasoning_content + "",
+                finish_reason: out.finish_reason + "",
+                tool_calls: copy_tcs(&out.tool_calls),
+                has_usage: has_u,
+                usage: out.usage,
+                done: false
+            }
+            if !on_delta(sd_cb) { stopped_by_cb = true }
+        } else if has_ch {
+            delta_ch <- StreamDelta{
+                content: out.content + "",
+                reasoning_content: out.reasoning_content + "",
+                finish_reason: out.finish_reason + "",
+                tool_calls: copy_tcs(&out.tool_calls),
+                has_usage: has_u,
+                usage: out.usage,
+                done: false
+            }
+        }
+    }
+    if !stopped_by_cb {
+        emit_chat_done_delta(&out, use_cb, on_delta, has_ch, delta_ch)
+    }
+    << out
+}
+
+fn local_typed_responses(c &Client, req &ResponsesRequest) ResponsesResponse {
+    _ := validate_local_openai_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    pfn := hk.resp_fn
+    c.local <- OpenaiLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn, resp_fn: pfn}
+    out := pfn(req) >>>
+    << copy_responses_response(&out, &req.model)
+}
+
+fn local_typed_responses_stream(c &Client, req &ResponsesRequest, use_cb bool, on_event fn(ResponsesStreamEvent) bool,
+                                has_ch bool, ev_ch chan ResponsesStreamEvent) ResponsesResponse {
+    out := local_typed_responses(c, req) >>>
+    $stopped := false
+    if out.output_text.len > 0 {
+        emit_resp_ev(ResponsesStreamEvent{
+            event_type: "response.output_text.delta",
+            text_delta: out.output_text + "",
+            response_id: out.id + "",
+            status: out.status + "",
+            tool_calls: []ResponsesToolCall{},
+            has_usage: false,
+            usage: out.usage,
+            done: false
+        }, use_cb, on_event, has_ch, ev_ch, $&stopped)
+    }
+    if !stopped && out.tool_calls.len > 0 {
+        emit_resp_ev(ResponsesStreamEvent{
+            event_type: "response.output_item.done",
+            text_delta: "",
+            response_id: out.id + "",
+            status: out.status + "",
+            tool_calls: copy_resp_tcs(&out.tool_calls),
+            has_usage: false,
+            usage: out.usage,
+            done: false
+        }, use_cb, on_event, has_ch, ev_ch, $&stopped)
+    }
+    $dstop := false
+    emit_resp_ev(ResponsesStreamEvent{
+        event_type: "done",
+        text_delta: "",
+        response_id: out.id + "",
+        status: out.status + "",
+        tool_calls: copy_resp_tcs(&out.tool_calls),
+        has_usage: true,
+        usage: out.usage,
+        done: true
+    }, use_cb, on_event, has_ch, ev_ch, $&dstop)
+    << out
+}

@@ -1,8 +1,19 @@
 @"github.com/xulang-org/packages/memcached"
 
-#net
 #errors
+#net
+#os
 #strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_MC_VALUE_BYTES = 16777216
+pub const MAX_MC_LINE_BYTES = 65536
+pub const MAX_MC_BUF_BYTES = 16781312
+pub const MAX_MC_STATS_LINES = 4096
+pub const MAX_MC_ITEMS_COUNT = 4096
+pub const MAX_MC_TOTAL_VALUE_BYTES = 33554432
+pub const DEFAULT_MC_TIMEOUT_NS = 5000000000
 
 pub struct Client {
     pub fd int
@@ -10,32 +21,13 @@ pub struct Client {
     pub addr string
 }
 
-pub fn dial(addr string) Client {
-    fd := net.dial(strings.clone(&addr)) >>> (err) {
-        >> errors.new("memcached: dial failed: " + err.msg())
-    }
-    << Client{fd: fd, buf: "", addr: addr}
-}
-
-fn (c $&Client) fill() int {
-    chunk := net.conn_read(c.fd, 4096) >>> (err) {
-        >> errors.new("memcached: read error: " + err.msg())
-    }
-    if chunk.len == 0 {
-        >> errors.new("memcached: connection closed")
-    }
-    if c.buf.len + chunk.len > 16777216 {
-        >> errors.new("memcached: response size limit exceeded")
-    }
-    c.buf = c.buf + chunk
-    << chunk.len
-}
-
-fn find_crlf(s &string) int {
+pub fn find_crlf_from(s &string, start int) int {
     if s.len < 2 {
         << -1
     }
-    $i := 0
+    $i := start
+    if i < 0 { i = 0 }
+    if i > 0 { i = i - 1 }
     while i + 1 < s.len {
         if (s[i] & 255) == 13 && (s[i + 1] & 255) == 10 {
             << i
@@ -43,54 +35,6 @@ fn find_crlf(s &string) int {
         i = i + 1
     }
     << -1
-}
-
-pub fn (c $&Client) read_line() string {
-    while true {
-        idx := find_crlf(&c.buf)
-        if idx >= 0 {
-            line := c.buf[0:idx]
-            if idx + 2 < c.buf.len {
-                c.buf = c.buf[(idx + 2):c.buf.len]
-            } else {
-                c.buf = ""
-            }
-            << line
-        }
-        c.fill() >>>
-    }
-    << ""
-}
-
-pub fn (c $&Client) read_bytes(n int) string {
-    if n <= 0 {
-        << ""
-    }
-    while c.buf.len < n {
-        c.fill() >>>
-    }
-    res := c.buf[0:n]
-    if n < c.buf.len {
-        c.buf = c.buf[n:c.buf.len]
-    } else {
-        c.buf = ""
-    }
-    << res
-}
-
-pub fn (c $&Client) write_raw(data string) int {
-    $off := 0
-    while off < data.len {
-        part := data[off:data.len]
-        n := net.conn_write(c.fd, &part) >>> (err) {
-            >> errors.new("memcached: write failed: " + err.msg())
-        }
-        if n <= 0 {
-            >> errors.new("memcached: connection closed")
-        }
-        off = off + n
-    }
-    << 0
 }
 
 fn safe_close(fd int) {
@@ -101,10 +45,181 @@ fn safe_close(fd int) {
     }
 }
 
+pub fn is_mc_retriable_prewrite_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "read error") ||
+       strings.contains(&low, "exceed") || strings.contains(&low, "limit") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "malformed") ||
+       strings.contains(&low, "bad value") || strings.contains(&low, "unexpected") ||
+       strings.contains(&low, "negative") || strings.contains(&low, "out of bounds") ||
+       strings.contains(&low, "pool is closed") || strings.contains(&low, "tlspool is closed") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "client is closed") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor")
+}
+
+pub fn is_mc_retriable_stale_read_err(msg &string) bool {
+    if is_mc_retriable_prewrite_err(msg) { << true }
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "exceed") || strings.contains(&low, "limit") ||
+       strings.contains(&low, "lz4") || strings.contains(&low, "decompress") ||
+       strings.contains(&low, "truncated") || strings.contains(&low, "mismatch") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "malformed") ||
+       strings.contains(&low, "bad value") || strings.contains(&low, "unexpected") ||
+       strings.contains(&low, "negative") || strings.contains(&low, "out of bounds") ||
+       strings.contains(&low, "empty ") || strings.contains(&low, "deadline") ||
+       strings.contains(&low, "timeout") || strings.contains(&low, "timed out") ||
+       strings.contains(&low, "key not found") || strings.contains(&low, "client_error") ||
+       strings.contains(&low, "server_error") || strings.contains(&low, "server error") ||
+       strings.contains(&low, "pool is closed") || strings.contains(&low, "tlspool is closed") {
+        << false
+    }
+    << strings.contains(&low, "connection closed") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "read error") ||
+       strings.contains(&low, "eof") ||
+       strings.contains(&low, "reset")
+}
+
+pub fn dial_timeout(addr string, timeout_ns int) Client {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_MC_TIMEOUT_NS }
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("memcached: dial failed: " + err.msg())
+    }
+    transport.enable_fd_nosigpipe(fd)
+    _ := os.set_sock_timeout(fd, wait) >>> (_) { << Client{fd: fd, buf: "", addr: addr} }
+    << Client{fd: fd, buf: "", addr: addr}
+}
+
+pub fn dial(addr string) Client {
+    << dial_timeout(addr, DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+pub fn client_from_fd(fd int, addr string) Client {
+    if fd >= 0 { transport.enable_fd_nosigpipe(fd) }
+    << Client{fd: fd, buf: "", addr: addr}
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.fd < 0
+}
+
 pub fn (c $&Client) close() int {
     if c.fd >= 0 {
         safe_close(c.fd)
         c.fd = -1
     }
+    c.buf = ""
     << 0
+}
+
+fn (c $&Client) abort_conn() {
+    if c.fd >= 0 {
+        safe_close(c.fd)
+        c.fd = -1
+    }
+    c.buf = ""
+}
+
+fn (c $&Client) fill_deadline(timeout_ns int, deadline_ns int) int {
+    if c.fd < 0 { >> errors.new("memcached: client is closed") }
+    transport.enable_fd_nosigpipe(c.fd)
+    if timeout_ns > 0 {
+        rem := transport.fd_remaining_timeout_ns(timeout_ns, deadline_ns, "memcached") >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        _ := os.set_sock_timeout(c.fd, rem) >>> (_) { << 0 }
+    }
+    chunk := net.conn_read(c.fd, 4096) >>> (err) {
+        c.abort_conn()
+        >> errors.new("memcached: read error: " + err.msg())
+    }
+    if chunk.len == 0 {
+        c.abort_conn()
+        >> errors.new("memcached: connection closed")
+    }
+    if c.buf.len + chunk.len > MAX_MC_BUF_BYTES {
+        c.abort_conn()
+        >> errors.new("memcached: response size limit exceeded")
+    }
+    c.buf = c.buf + chunk
+    << chunk.len
+}
+
+fn (c $&Client) read_line_deadline(timeout_ns int, deadline_ns int) string {
+    if c.fd < 0 && c.buf.len == 0 { >> errors.new("memcached: client is closed") }
+    $scan_off := 0
+    while true {
+        idx := find_crlf_from(&c.buf, scan_off)
+        if idx >= 0 {
+            if idx > MAX_MC_LINE_BYTES {
+                c.abort_conn()
+                >> errors.new("memcached: response line exceeds limit")
+            }
+            line := c.buf[0:idx]
+            if idx + 2 < c.buf.len {
+                c.buf = c.buf[(idx + 2):c.buf.len]
+            } else {
+                c.buf = ""
+            }
+            << line
+        }
+        if c.buf.len > MAX_MC_LINE_BYTES {
+            c.abort_conn()
+            >> errors.new("memcached: response line exceeds limit")
+        }
+        scan_off = c.buf.len
+        c.fill_deadline(timeout_ns, deadline_ns) >>>
+    }
+    << ""
+}
+
+pub fn (c $&Client) read_line() string {
+    << c.read_line_deadline(DEFAULT_MC_TIMEOUT_NS, time.now() + DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) read_bytes_deadline(n int, timeout_ns int, deadline_ns int) string {
+    if n < 0 || n > MAX_MC_VALUE_BYTES + 2 {
+        c.abort_conn()
+        >> errors.new("memcached: read byte length out of bounds")
+    }
+    if n == 0 {
+        << ""
+    }
+    while c.buf.len < n {
+        c.fill_deadline(timeout_ns, deadline_ns) >>>
+    }
+    res := c.buf[0:n]
+    if n < c.buf.len {
+        c.buf = c.buf[n:c.buf.len]
+    } else {
+        c.buf = ""
+    }
+    << res
+}
+
+pub fn (c $&Client) read_bytes(n int) string {
+    << c.read_bytes_deadline(n, DEFAULT_MC_TIMEOUT_NS, time.now() + DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) write_raw_deadline(data &string, timeout_ns int, deadline_ns int) int {
+    if c.fd < 0 { >> errors.new("memcached: client is closed") }
+    _ := transport.write_fd_deadline(c.fd, data, timeout_ns, deadline_ns, "memcached") >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << 0
+}
+
+pub fn (c $&Client) write_raw(data string) int {
+    << c.write_raw_deadline(&data, DEFAULT_MC_TIMEOUT_NS, time.now() + DEFAULT_MC_TIMEOUT_NS) >>>
 }

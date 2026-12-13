@@ -1,0 +1,251 @@
+@"github.com/xulang-org/packages/vulkan_native"
+
+#ffi
+#errors
+
+pub const MAX_VULKAN_ALLOC_BYTES = 2147483648
+pub const MAX_VULKAN_F32_ELEMENTS = 536870912
+pub const MAX_VULKAN_MATRIX_DIM = 262144
+pub const MAX_VULKAN_BINDINGS = 64
+pub const MAX_SPIRV_WORDS = 1048576
+pub const MAX_VULKAN_WORKGROUPS = 16777215
+
+fn is_finite_vk(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+pub fn check_f32_elements(n int) int {
+    if n < 0 { >> errors.new("vulkan_native: negative element count") }
+    if n > MAX_VULKAN_F32_ELEMENTS { >> errors.new("vulkan_native: element count exceeds MAX_VULKAN_F32_ELEMENTS") }
+    << n * 4
+}
+
+pub fn check_matrix_bytes(rows int, cols int) int {
+    if rows < 0 || cols < 0 { >> errors.new("vulkan_native: negative GEMM dimensions") }
+    if rows > MAX_VULKAN_MATRIX_DIM || cols > MAX_VULKAN_MATRIX_DIM {
+        >> errors.new("vulkan_native: matrix dimension exceeds MAX_VULKAN_MATRIX_DIM")
+    }
+    if rows > 0 && cols > MAX_VULKAN_F32_ELEMENTS / rows {
+        >> errors.new("vulkan_native: matrix element count exceeds MAX_VULKAN_F32_ELEMENTS")
+    }
+    << rows * cols * 4
+}
+
+fn ensure_vk_buf_live(b &VulkanBuffer) int {
+    if b.closed { >> errors.new("vulkan_native: buffer closed") }
+    if !dev_token_alive(b.dev_token) { >> errors.new("vulkan_native: parent device closed") }
+    << 0
+}
+
+pub fn (b &VulkanBuffer) is_closed() bool {
+    << b.closed
+}
+
+pub fn (b &VulkanBuffer) is_device_alive() bool {
+    << !b.closed && dev_token_alive(b.dev_token)
+}
+
+pub fn (d &VulkanDevice) create_buffer(byte_len int) VulkanBuffer {
+    if d.closed || !dev_token_alive(d.dev_token) { >> errors.new("vulkan_native: device closed") }
+    if byte_len < 0 || byte_len > MAX_VULKAN_ALLOC_BYTES {
+        >> errors.new("vulkan_native: allocation size out of bounds")
+    }
+    $sz := byte_len
+    if sz == 0 { sz = 16 }
+    unsafe {
+        bci := ffi.calloc(56)
+        buf_box := ffi.calloc(8)
+        if ffi.is_null(bci) || ffi.is_null(buf_box) {
+            if !ffi.is_null(buf_box) { ffi.free(buf_box) }
+            if !ffi.is_null(bci) { ffi.free(bci) }
+            >> errors.new("vulkan_native: host alloc failed")
+        }
+        ffi.write_u32(bci, 0, u32(12)) // VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+        ffi.write_u64(bci, 24, u64(sz))
+        ffi.write_u32(bci, 32, u32(VK_BUF_USAGE_STORAGE))
+        rc1 := int(xv_vk_create_buffer(sym(SYM_VK_CREATE_BUFFER), d.device, bci, ffi.null(), buf_box))
+        buf := ffi.read_u64(buf_box, 0)
+        ffi.free(buf_box)
+        ffi.free(bci)
+        if rc1 != 0 { _ := vk_err("vkCreateBuffer", rc1) >>> }
+
+        req := ffi.calloc(24)
+        mai := ffi.calloc(32)
+        mem_box := ffi.calloc(8)
+        if ffi.is_null(req) || ffi.is_null(mai) || ffi.is_null(mem_box) {
+            if !ffi.is_null(mem_box) { ffi.free(mem_box) }
+            if !ffi.is_null(mai) { ffi.free(mai) }
+            if !ffi.is_null(req) { ffi.free(req) }
+            xv_vk_destroy_buffer(sym(SYM_VK_DESTROY_BUFFER), d.device, buf, ffi.null())
+            >> errors.new("vulkan_native: host alloc failed")
+        }
+        xv_vk_get_buf_mem_req(sym(SYM_VK_GET_BUF_MEM_REQ), d.device, buf, req)
+        alloc_sz := int(ffi.read_u64(req, 0))
+        ffi.free(req)
+        $msz := sz
+        if alloc_sz > msz { msz = alloc_sz }
+
+        ffi.write_u32(mai, 0, u32(5)) // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+        ffi.write_u64(mai, 16, u64(msz))
+        ffi.write_u32(mai, 24, u32(d.host_mem_type))
+        rc2 := int(xv_vk_alloc_memory(sym(SYM_VK_ALLOC_MEMORY), d.device, mai, ffi.null(), mem_box))
+        mem := ffi.read_u64(mem_box, 0)
+        ffi.free(mem_box)
+        ffi.free(mai)
+        if rc2 != 0 {
+            xv_vk_destroy_buffer(sym(SYM_VK_DESTROY_BUFFER), d.device, buf, ffi.null())
+            _ := vk_err("vkAllocateMemory", rc2) >>>
+        }
+
+        rc3 := int(xv_vk_bind_buf_mem(sym(SYM_VK_BIND_BUF_MEM), d.device, buf, mem, u64(0)))
+        if rc3 != 0 {
+            xv_vk_free_memory(sym(SYM_VK_FREE_MEMORY), d.device, mem, ffi.null())
+            xv_vk_destroy_buffer(sym(SYM_VK_DESTROY_BUFFER), d.device, buf, ffi.null())
+            _ := vk_err("vkBindBufferMemory", rc3) >>>
+        }
+
+        pp := ffi.calloc(8)
+        if ffi.is_null(pp) {
+            xv_vk_free_memory(sym(SYM_VK_FREE_MEMORY), d.device, mem, ffi.null())
+            xv_vk_destroy_buffer(sym(SYM_VK_DESTROY_BUFFER), d.device, buf, ffi.null())
+            >> errors.new("vulkan_native: host alloc failed")
+        }
+        rc4 := int(xv_vk_map_memory(sym(SYM_VK_MAP_MEMORY), d.device, mem, u64(0), u64(msz), u32(0), pp))
+        mapped := ffi.read_ptr(pp, 0)
+        ffi.free(pp)
+        if rc4 != 0 || ffi.is_null(mapped) {
+            xv_vk_free_memory(sym(SYM_VK_FREE_MEMORY), d.device, mem, ffi.null())
+            xv_vk_destroy_buffer(sym(SYM_VK_DESTROY_BUFFER), d.device, buf, ffi.null())
+            _ := vk_err("vkMapMemory", rc4) >>>
+        }
+        retain_dev_token(d.dev_token)
+        inc_live_handle()
+
+        << VulkanBuffer{
+            handle: buf,
+            memory: mem,
+            byte_len: byte_len,
+            mapped: mapped,
+            dev: d.device,
+            dev_token: d.dev_token,
+            closed: false
+        }
+    }
+}
+
+pub fn (d &VulkanDevice) create_f32_buffer(elements int) VulkanBuffer {
+    bytes := check_f32_elements(elements) >>>
+    << d.create_buffer(bytes) >>>
+}
+
+pub fn (b $&VulkanBuffer) write_bytes(data &string) int {
+    ensure_vk_buf_live(b) >>>
+    if data.len != b.byte_len { >> errors.new("vulkan_native: write_bytes length mismatch") }
+    if data.len == 0 { << 0 }
+    unsafe {
+        ffi.memcpy(b.mapped, ffi.str_ptr(data), data.len)
+    }
+    << 0
+}
+
+pub fn (b $&VulkanBuffer) write_u8(data &[]u8) int {
+    ensure_vk_buf_live(b) >>>
+    if data.len != b.byte_len { >> errors.new("vulkan_native: write_u8 length mismatch") }
+    if data.len == 0 { << 0 }
+    unsafe {
+        ffi.copy_bytes_to(b.mapped, data, 0, data.len)
+    }
+    << 0
+}
+
+pub fn (b $&VulkanBuffer) write_f32(values &[]f32) int {
+    ensure_vk_buf_live(b) >>>
+    if values.len * 4 != b.byte_len { >> errors.new("vulkan_native: write_f32 length mismatch") }
+    if values.len == 0 { << 0 }
+    unsafe {
+        ffi.memcpy(b.mapped, ffi.f32_ptr(values), values.len * 4)
+    }
+    << 0
+}
+
+pub fn (b $&VulkanBuffer) write_f32_bits(bits &[]int) int {
+    ensure_vk_buf_live(b) >>>
+    if bits.len * 4 != b.byte_len { >> errors.new("vulkan_native: write_f32_bits length mismatch") }
+    unsafe {
+        for i in 0:bits.len {
+            ffi.write_u32(b.mapped, i * 4, u32(bits[i]))
+        }
+    }
+    << 0
+}
+
+pub fn (b &VulkanBuffer) copy_f32(out $&[]f32) int {
+    ensure_vk_buf_live(b) >>>
+    n := b.byte_len / 4
+    if out.len != n { >> errors.new("vulkan_native: copy_f32 length mismatch") }
+    if n == 0 { << 0 }
+    unsafe {
+        ffi.memcpy(ffi.f32_mut_ptr(out), b.mapped, b.byte_len)
+    }
+    << 0
+}
+
+pub fn (b &VulkanBuffer) to_f32() []f32 {
+    ensure_vk_buf_live(b) >>>
+    n := b.byte_len / 4
+    $out := []f32{}
+    out.resize_zero(n)
+    b.copy_f32($&out) >>>
+    << out
+}
+
+pub fn (b &VulkanBuffer) copy_f32_bits(out $&[]int) int {
+    ensure_vk_buf_live(b) >>>
+    n := b.byte_len / 4
+    if out.len != n { >> errors.new("vulkan_native: copy_f32_bits length mismatch") }
+    unsafe {
+        for i in 0:n {
+            out[i] = int(ffi.read_u32(b.mapped, i * 4))
+        }
+    }
+    << 0
+}
+
+pub fn (b &VulkanBuffer) read_f32_bits() []int {
+    ensure_vk_buf_live(b) >>>
+    n := b.byte_len / 4
+    $out := []int{}
+    out.reserve(n)
+    for _ in 0:n { out.push(0) }
+    b.copy_f32_bits($&out) >>>
+    << out
+}
+
+pub fn (b $&VulkanBuffer) close() int {
+    if b.closed { << 0 }
+    b.closed = true
+    unsafe {
+        had_tok := !ffi.is_null(b.dev_token)
+        if dev_token_alive(b.dev_token) && !ffi.is_null(b.dev) {
+            if !ffi.is_null(b.mapped) && int(b.memory) != 0 {
+                xv_vk_unmap_memory(sym(SYM_VK_UNMAP_MEMORY), b.dev, b.memory)
+            }
+            if int(b.handle) != 0 {
+                xv_vk_destroy_buffer(sym(SYM_VK_DESTROY_BUFFER), b.dev, b.handle, ffi.null())
+            }
+            if int(b.memory) != 0 {
+                xv_vk_free_memory(sym(SYM_VK_FREE_MEMORY), b.dev, b.memory, ffi.null())
+            }
+        }
+        b.mapped = ffi.null()
+        b.handle = u64(0)
+        b.memory = u64(0)
+        b.dev = ffi.null()
+        if had_tok {
+            release_dev_token(b.dev_token)
+            b.dev_token = ffi.null()
+            dec_live_handle()
+        }
+    }
+    << 0
+}

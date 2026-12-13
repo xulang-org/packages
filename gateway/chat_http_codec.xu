@@ -1,0 +1,276 @@
+@"github.com/xulang-org/packages/gateway"
+
+#encoding/json
+#errors
+#math
+#time
+openai #"github.com/xulang-org/packages/openai"
+transport #"github.com/xulang-org/packages/transport"
+
+fn is_finite_gw_f64(v f64) bool {
+    << !math.is_nan(v) && !math.is_inf(v)
+}
+
+fn parse_one_chat_msg(doc &json.ArenaDoc, item int) openai.Message {
+    if item < 0 || !doc.is_dict(item) {
+        >> errors.new("gateway: message entry must be an object")
+    }
+    role := gw_doc_str(doc, item, "role", "")
+    if role.len == 0 {
+        >> errors.new("gateway: message missing role")
+    }
+    $content := ""
+    $parts := []openai.ContentPart{}
+    if transport.arena_has(doc, item, "content") {
+        cn := gw_doc_child(doc, item, "content")
+        if cn >= 0 && doc.is_string(cn) {
+            content = gw_doc_str(doc, item, "content", "")
+        } else if cn >= 0 && doc.is_list(cn) {
+            pcnt := doc.count(cn)
+            if pcnt > 256 { >> errors.new("gateway: message content parts exceed limit") }
+            for pi in 0:pcnt {
+                pn := doc.at(cn, pi)
+                if pn < 0 || !doc.is_dict(pn) { >> errors.new("gateway: content part must be object") }
+                pkind := gw_doc_str(doc, pn, "type", "text")
+                if pkind == "image_url" {
+                    $iurl := ""
+                    $idet := ""
+                    in_obj := gw_doc_child(doc, pn, "image_url")
+                    if in_obj >= 0 && doc.is_dict(in_obj) {
+                        iurl = gw_doc_str(doc, in_obj, "url", "")
+                        idet = gw_doc_str(doc, in_obj, "detail", "")
+                    } else {
+                        iurl = gw_doc_str(doc, pn, "image_url", "")
+                    }
+                    parts.push(openai.image_url_part(iurl, idet))
+                } else {
+                    parts.push(openai.text_part(gw_doc_str(doc, pn, "text", "")))
+                }
+            }
+        } else if cn >= 0 && !doc.is_null(cn) {
+            >> errors.new("gateway: message content must be string, array, or null")
+        }
+    }
+    tc_id := gw_doc_str(doc, item, "tool_call_id", "")
+    $tcs := []openai.ToolCall{}
+    if transport.arena_has(doc, item, "tool_calls") {
+        tarr := gw_doc_child(doc, item, "tool_calls")
+        if tarr < 0 || !doc.is_list(tarr) {
+            >> errors.new("gateway: tool_calls must be array")
+        }
+        tcnt := doc.count(tarr)
+        if tcnt > MAX_CHAT_TOOLS { >> errors.new("gateway: tool_calls exceed limit") }
+        for ti in 0:tcnt {
+            tn := doc.at(tarr, ti)
+            if tn < 0 || !doc.is_dict(tn) { >> errors.new("gateway: tool_call must be object") }
+            id := gw_doc_str(doc, tn, "id", "")
+            kind := gw_doc_str(doc, tn, "type", "function")
+            $fname := gw_doc_str(doc, tn, "name", "")
+            $fargs := gw_doc_str(doc, tn, "arguments", "{}")
+            fn_obj := gw_doc_child(doc, tn, "function")
+            if fn_obj >= 0 && doc.is_dict(fn_obj) {
+                fname = gw_doc_str(doc, fn_obj, "name", fname)
+                fargs = gw_doc_str(doc, fn_obj, "arguments", fargs)
+            }
+            tcs.push(openai.ToolCall{id: id, kind: kind, name: fname, arguments: fargs})
+        }
+    }
+    << openai.Message{role: role, content: content, parts: ~parts, tool_call_id: tc_id, tool_calls: ~tcs}
+}
+
+// parse_chat_completion_json parses an OpenAI-compatible chat completion JSON request
+// in a transport-agnostic manner (usable from HTTP servers, desktop/mobile UI bridges, or embedded IPC).
+pub fn parse_chat_completion_json(body &string, stream_out $&bool) openai.ChatRequest {
+    *stream_out = false
+    doc := json.parse_arena(body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("gateway: invalid chat completion JSON object")
+    }
+    root := doc.root()
+    if transport.arena_has(&doc, root, "stream") {
+        sn := gw_doc_child(&doc, root, "stream")
+        senc := transport.encode_arena_or(&doc, sn, "")
+        if senc != "true" && senc != "false" {
+            >> errors.new("gateway: stream field must be boolean")
+        }
+        *stream_out = senc == "true"
+    }
+    if !transport.arena_has(&doc, root, "messages") {
+        >> errors.new("gateway: missing messages array")
+    }
+    marr := gw_doc_child(&doc, root, "messages")
+    if marr < 0 || !doc.is_list(marr) {
+        >> errors.new("gateway: messages must be an array")
+    }
+    mcnt := doc.count(marr)
+    if mcnt <= 0 || mcnt > MAX_CHAT_MESSAGES {
+        >> errors.new("gateway: messages count must be in 1..4096")
+    }
+    $msgs := []openai.Message{}
+    msgs.reserve(mcnt)
+    for i in 0:mcnt {
+        msgs.push(parse_one_chat_msg(&doc, doc.at(marr, i)) >>>)
+    }
+    model := gw_doc_str(&doc, root, "model", "")
+    $req := openai.chat_request(model, ~msgs)
+    if transport.arena_has(&doc, root, "temperature") {
+        t := gw_doc_f64(&doc, root, "temperature", -1.0)
+        if !is_finite_gw_f64(t) || t < 0.0 || t > 2.0 {
+            >> errors.new("gateway: temperature out of range [0, 2]")
+        }
+        req.temperature = t
+        req.has_temperature = true
+    }
+    if transport.arena_has(&doc, root, "top_p") {
+        tp := gw_doc_f64(&doc, root, "top_p", -1.0)
+        if !is_finite_gw_f64(tp) || tp < 0.0 || tp > 1.0 {
+            >> errors.new("gateway: top_p out of range [0, 1]")
+        }
+        req.top_p = tp
+        req.has_top_p = true
+    }
+    if transport.arena_has(&doc, root, "max_tokens") {
+        mt := gw_doc_int(&doc, root, "max_tokens", -1)
+        if mt < 0 || mt > 1048576 { >> errors.new("gateway: invalid max_tokens") }
+        req.max_tokens = mt
+    }
+    if transport.arena_has(&doc, root, "max_completion_tokens") {
+        mct := gw_doc_int(&doc, root, "max_completion_tokens", -1)
+        if mct < 0 || mct > 1048576 { >> errors.new("gateway: invalid max_completion_tokens") }
+        req.max_completion_tokens = mct
+    }
+    if transport.arena_has(&doc, root, "tools") {
+        tarr := gw_doc_child(&doc, root, "tools")
+        if tarr < 0 || !doc.is_list(tarr) { >> errors.new("gateway: tools must be array") }
+        tcnt := doc.count(tarr)
+        if tcnt > MAX_CHAT_TOOLS { >> errors.new("gateway: tools count exceeds limit") }
+        for ti in 0:tcnt {
+            tn := doc.at(tarr, ti)
+            if tn < 0 || !doc.is_dict(tn) { >> errors.new("gateway: tool entry must be object") }
+            fn_obj := gw_doc_child(&doc, tn, "function")
+            $src_n := tn
+            if fn_obj >= 0 && doc.is_dict(fn_obj) { src_n = fn_obj }
+            tname := gw_doc_str(&doc, src_n, "name", "")
+            if tname.len == 0 { >> errors.new("gateway: tool missing name") }
+            tdesc := gw_doc_str(&doc, src_n, "description", "")
+            tparams := gw_doc_encode(&doc, src_n, "parameters", "{\"type\":\"object\"}")
+            req.tools.push(openai.tool(tname, tdesc, tparams))
+        }
+    }
+    if transport.arena_has(&doc, root, "stop") {
+        stn := gw_doc_child(&doc, root, "stop")
+        if stn >= 0 && doc.is_string(stn) {
+            req.stop.push(gw_doc_str(&doc, root, "stop", ""))
+        } else if stn >= 0 && doc.is_list(stn) {
+            scnt := doc.count(stn)
+            if scnt > 16 { >> errors.new("gateway: stop sequences exceed limit") }
+            for si in 0:scnt {
+                sn := doc.at(stn, si)
+                if sn < 0 || !doc.is_string(sn) { >> errors.new("gateway: stop entry must be string") }
+                sraw := transport.encode_arena_or(&doc, sn, "\"\"")
+                if sraw.len >= 2 { req.stop.push(sraw[1:sraw.len - 1]) }
+            }
+        } else if stn >= 0 && !doc.is_null(stn) {
+            >> errors.new("gateway: invalid stop field")
+        }
+    }
+    << req
+}
+
+fn encode_tool_calls_json(tcs &[]openai.ToolCall, include_index bool) string {
+    $out := "["
+    for i in 0:tcs.len {
+        if i > 0 { out = out + "," }
+        tc := &tcs[i]
+        $k := tc.kind + ""
+        if k.len == 0 { k = "function" }
+        out = out + "{"
+        if include_index { out = out + "\"index\":" + str(i) + "," }
+        out = out + "\"id\":" + json.quote(&tc.id) +
+              ",\"type\":" + json.quote(&k) +
+              ",\"function\":{\"name\":" + json.quote(&tc.name) +
+              ",\"arguments\":" + json.quote(&tc.arguments) + "}}"
+    }
+    << out + "]"
+}
+
+fn encode_usage_json(u &openai.Usage) string {
+    $tot := u.total_tokens
+    if tot <= 0 { tot = u.prompt_tokens + u.completion_tokens }
+    << "{\"prompt_tokens\":" + str(u.prompt_tokens) +
+       ",\"completion_tokens\":" + str(u.completion_tokens) +
+       ",\"total_tokens\":" + str(tot) + "}"
+}
+
+pub fn encode_chat_completion_json(resp &openai.ChatResponse) string {
+    $id := resp.id + ""
+    if id.len == 0 { id = "chatcmpl-xu-gw" }
+    $fr := resp.finish_reason + ""
+    if fr.len == 0 { fr = "stop" }
+    now_sec := time.now_time().unix_milli() / 1000
+    $msg := "{\"role\":\"assistant\",\"content\":" + json.quote(&resp.content)
+    if resp.reasoning_content.len > 0 {
+        msg = msg + ",\"reasoning_content\":" + json.quote(&resp.reasoning_content)
+    }
+    if resp.tool_calls.len > 0 {
+        msg = msg + ",\"tool_calls\":" + encode_tool_calls_json(&resp.tool_calls, false)
+    }
+    msg = msg + "}"
+    << "{\"id\":" + json.quote(&id) +
+       ",\"object\":\"chat.completion\",\"created\":" + str(now_sec) +
+       ",\"model\":" + json.quote(&resp.model) +
+       ",\"choices\":[{\"index\":0,\"message\":" + msg +
+       ",\"finish_reason\":" + json.quote(&fr) + "}]" +
+       ",\"usage\":" + encode_usage_json(&resp.usage) + "}"
+}
+
+pub fn encode_chat_completion_chunk_json(id &string, model &string, sd &openai.StreamDelta) string {
+    $cid := (*id) + ""
+    if cid.len == 0 { cid = "chatcmpl-xu-gw" }
+    now_sec := time.now_time().unix_milli() / 1000
+    $delta := "{"
+    $need_comma := false
+    if sd.content.len > 0 {
+        delta = delta + "\"content\":" + json.quote(&sd.content)
+        need_comma = true
+    }
+    if sd.reasoning_content.len > 0 {
+        if need_comma { delta = delta + "," }
+        delta = delta + "\"reasoning_content\":" + json.quote(&sd.reasoning_content)
+        need_comma = true
+    }
+    if sd.tool_calls.len > 0 {
+        if need_comma { delta = delta + "," }
+        delta = delta + "\"tool_calls\":" + encode_tool_calls_json(&sd.tool_calls, true)
+    }
+    delta = delta + "}"
+    $fr_json := "null"
+    if sd.finish_reason.len > 0 {
+        fr_json = json.quote(&sd.finish_reason)
+    }
+    $out := "{\"id\":" + json.quote(&cid) +
+            ",\"object\":\"chat.completion.chunk\",\"created\":" + str(now_sec) +
+            ",\"model\":" + json.quote(model) +
+            ",\"choices\":[{\"index\":0,\"delta\":" + delta +
+            ",\"finish_reason\":" + fr_json + "}]"
+    if sd.has_usage {
+        out = out + ",\"usage\":" + encode_usage_json(&sd.usage)
+    }
+    << out + "}"
+}
+
+// handle_chat_json executes a chat completion request synchronously from raw JSON
+// without requiring any HTTP/socket layer (suitable for embedded IPC, mobile FFI, or desktop UI).
+pub fn (g $&Gateway) handle_chat_json(body &string) string {
+    $want_stream := false
+    req := parse_chat_completion_json(body, $&want_stream) >>>
+    resp := g.chat_with_fallback(&req) >>>
+    << encode_chat_completion_json(&resp)
+}
+
+pub fn (s &SharedGateway) handle_chat_json(body &string) string {
+    $want_stream := false
+    req := parse_chat_completion_json(body, $&want_stream) >>>
+    resp := s.chat_with_fallback(&req) >>>
+    << encode_chat_completion_json(&resp)
+}

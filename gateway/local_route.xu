@@ -1,0 +1,105 @@
+@"github.com/xulang-org/packages/gateway"
+
+openai #"github.com/xulang-org/packages/openai"
+anthropic #"github.com/xulang-org/packages/anthropic"
+gemini #"github.com/xulang-org/packages/gemini"
+
+fn push_gw_local_client_route(g $&Gateway, name string, cli openai.Client, model string, weight int) {
+    $w := weight
+    if w <= 0 { w = 1 }
+    $rt := ProviderRoute{
+        name: name,
+        provider: "local",
+        client: ~cli,
+        anthropic_client: anthropic.new_client(""),
+        gemini_client: gemini.new_client(""),
+        model: model,
+        input_cost_per_1m: 0.0,
+        output_cost_per_1m: 0.0,
+        enabled: true,
+        weight: w,
+        consecutive_failures: 0,
+        circuit_open_until_ms: 0,
+        half_open_in_flight: false,
+        passthrough: empty_passthrough()
+    }
+    gw_lock(g)
+    if g.closed {
+        gw_unlock(g)
+        _ := rt.client.close()
+        _ := rt.anthropic_client.close()
+        _ := rt.gemini_client.close()
+        <<
+    }
+    gw_apply_saved_cfg_to_route(g, $&rt)
+    g.routes.push(~rt)
+    g.route_requests.push(0)
+    g.route_errors.push(0)
+    gw_unlock(g)
+}
+
+// add_local_route registers an in-memory zero-socket local inference route
+// (e.g. backed by llm_metal, gpu, or an embedded NPU HAL) for offline edge
+// execution or cloud-to-device circuit-breaker failover.
+pub fn (g $&Gateway) add_local_route(name string, model string,
+                                     handler fn(&openai.ChatRequest) openai.ChatResponse,
+                                     weight int) {
+    cli := openai.new_local_chat_client(handler)
+    push_gw_local_client_route(g, name, ~cli, model, weight)
+}
+
+// add_local_raw_route registers a raw JSON / SSE zero-socket local route
+// supporting custom multi-frame SSE streaming without opening network sockets.
+pub fn (g $&Gateway) add_local_raw_route(name string, model string,
+                                         handler fn(&string, &string) string,
+                                         weight int) {
+    cli := openai.new_local_client(handler)
+    push_gw_local_client_route(g, name, ~cli, model, weight)
+}
+
+pub fn new_local_gateway(name string, model string,
+                         handler fn(&openai.ChatRequest) openai.ChatResponse) Gateway {
+    $gw := new_gateway()
+    gw.add_local_route(name, model, handler, 1)
+    << gw
+}
+
+pub fn (g &Gateway) has_local_route() bool {
+    gw_lock_ro(g)
+    $found := false
+    for i in 0:g.routes.len {
+        rt := &g.routes[i]
+        if rt.enabled {
+            if rt.provider == "local" || rt.client.is_local() ||
+               rt.anthropic_client.is_local() || rt.gemini_client.is_local() {
+                found = true
+                <-
+            }
+        }
+    }
+    gw_unlock_ro(g)
+    << found
+}
+
+pub fn (s &SharedGateway) add_local_route(name string, model string,
+                                          handler fn(&openai.ChatRequest) openai.ChatResponse,
+                                          weight int) {
+    $gw := <-s.state_ch
+    gw.add_local_route(name, model, handler, weight)
+    s.state_ch <- ~gw
+}
+
+pub fn (s &SharedGateway) add_local_raw_route(name string, model string,
+                                              handler fn(&string, &string) string,
+                                              weight int) {
+    $gw := <-s.state_ch
+    gw.add_local_raw_route(name, model, handler, weight)
+    s.state_ch <- ~gw
+}
+
+pub fn (s &SharedGateway) has_local_route() bool {
+    gw := <-s.state_ch
+    ok := gw.has_local_route()
+    s.state_ch <- ~gw
+    << ok
+}

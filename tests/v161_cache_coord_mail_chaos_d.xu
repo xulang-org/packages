@@ -1,0 +1,284 @@
+@main
+#errors
+#ffi
+#net
+#os
+#strings
+memcached #"github.com/xulang-org/packages/memcached"
+redis #"github.com/xulang-org/packages/redis"
+smtp #"github.com/xulang-org/packages/smtp"
+transport #"github.com/xulang-org/packages/transport"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v161_d: " + msg) }
+    << 0
+}
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+struct OsFdPair {
+    r os.File
+    wfd int
+}
+fn make_os_fd_pair() OsFdPair {
+    $pp := os.pipe() >>>
+    w := $&pp.w
+    wfd := w.release_descriptor() >>>
+    r := $&pp.r
+    rf := r.take() >>>
+    << OsFdPair{r: rf, wfd: wfd}
+}
+fn drain_pipe_to_eof(r $&os.File) string {
+    $acc := ""
+    for {
+        chunk := r.read(256) >>> (_) { << acc }
+        if chunk.len == 0 { << acc }
+        acc = acc + chunk
+    }
+    << acc
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn rds_ro_peer(fd int, comp string, done chan int) {
+    $rc := redis.client_from_fd(fd, "local")
+    $cnt := 0
+    while true {
+        v := rc.read_value() >>> (_) { <- }
+        els := v.elements() >>> (_) { <- }
+        if els.len == 0 { <- }
+        cnt += 1
+        if !write_all_fd(fd, "$" + str(comp.len) + "\r\n" + comp + "\r\n") { <- }
+    }
+    _ := rc.close()
+    done <- cnt
+}
+fn expect_rds_pool_bomb(p &redis.Pool) bool {
+    _ := p.get_lz4_limit("k", 40) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn rds_chaos_worker(p redis.Pool, wid int, expected string, done chan int) {
+    if wid % 2 == 0 && !expect_rds_pool_bomb(&p) {
+        done <- 0
+        <<
+    }
+    got := p.get_lz4_limit("k", 8192) >>> (_) {
+        done <- 0
+        <<
+    }
+    if got == expected { done <- 1 } else { done <- 0 }
+}
+fn mc_ro_peer(fd int, comp string, done chan int) {
+    $cli := memcached.client_from_fd(fd, "local")
+    $cnt := 0
+    while true {
+        ln := cli.read_line() >>> (_) { <- }
+        if !strings.has_prefix(&ln, "get ") { <- }
+        cnt += 1
+        if !write_all_fd(fd, "VALUE k 16 " + str(comp.len) + "\r\n" + comp + "\r\nEND\r\n") { <- }
+    }
+    _ := cli.close()
+    done <- cnt
+}
+fn expect_mc_pool_bomb(p &memcached.Pool) bool {
+    _ := p.get_lz4_limit("k", 40) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn mc_chaos_worker(p memcached.Pool, wid int, expected string, done chan int) {
+    if wid % 2 == 0 && !expect_mc_pool_bomb(&p) {
+        done <- 0
+        <<
+    }
+    got := p.get_lz4_limit("k", 8192) >>> (_) {
+        done <- 0
+        <<
+    }
+    if got == expected { done <- 1 } else { done <- 0 }
+}
+fn zk_stat_bytes(dlen int) string {
+    $s := ""
+    for _ in 0:4 { s = s + zookeeper.zk_enc_i64(1) }
+    s = s + zookeeper.zk_enc_i32(1) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(0)
+    << s + zookeeper.zk_enc_i32(dlen) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+}
+fn zk_ro_peer(fd int, comp string, done chan int) {
+    lh := transport.read_fd_exact_deadline(fd, 4, 4, 0, 0, "zk") >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    _ := transport.read_fd_exact_deadline(fd, zookeeper.zk_dec_i32(&lh, 0), 4096, 0, 0, "zk") >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    cbody := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(88) + zookeeper.zk_enc_buf("0123456789abcdef") + string_from_byte(0)
+    if !write_all_fd(fd, zookeeper.zk_enc_i32(cbody.len) + cbody) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    $cnt := 0
+    while true {
+        fh := transport.read_fd_exact_deadline(fd, 4, 4, 0, 0, "zk") >>> (_) { <- }
+        fb := transport.read_fd_exact_deadline(fd, zookeeper.zk_dec_i32(&fh, 0), 65536, 0, 0, "zk") >>> (_) { <- }
+        xid := zookeeper.zk_dec_i32(&fb, 0)
+        op := zookeeper.zk_dec_i32(&fb, 4)
+        if op == zookeeper.OP_CLOSE { <- }
+        cnt += 1
+        rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(2) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_buf(comp + "") + zk_stat_bytes(comp.len)
+        if !write_all_fd(fd, zookeeper.zk_enc_i32(rb.len) + rb) { <- }
+    }
+    close_fd_q(fd)
+    done <- cnt
+}
+fn expect_zk_pool_bomb(p &zookeeper.Pool) bool {
+    _ := p.get_data_lz4_limit("/cfg", 40) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn zk_chaos_worker(p zookeeper.Pool, wid int, expected string, done chan int) {
+    if wid % 2 == 0 && !expect_zk_pool_bomb(&p) {
+        done <- 0
+        <<
+    }
+    nd := p.get_data_lz4_limit("/cfg", 8192) >>> (_) {
+        done <- 0
+        <<
+    }
+    if nd.data == expected { done <- 1 } else { done <- 0 }
+}
+fn smtp_send_peer(fd int, done chan int) {
+    if !write_all_fd(fd, "220 xu.local ESMTP\r\n") {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    $ok := 0
+    while true {
+        ln := transport.read_fd_crlf_line_deadline(fd, 4096, 0, 0, "smtp") >>> (_) { <- }
+        if strings.has_prefix(&ln, "EHLO") || strings.has_prefix(&ln, "MAIL FROM:") || strings.has_prefix(&ln, "RCPT TO:") || strings.has_prefix(&ln, "RSET") {
+            if !write_all_fd(fd, "250 OK\r\n") { <- }
+        } else if strings.has_prefix(&ln, "DATA") {
+            if !write_all_fd(fd, "354 End\r\n") { <- }
+            $d := ""
+            while !strings.has_suffix(&d, "\r\n.\r\n") {
+                p := read_q_fd(fd, 8192)
+                if p.len == 0 { <- }
+                d = d + p
+            }
+            if strings.contains(&d, "application/x-lz4") { ok += 1 }
+            if !write_all_fd(fd, "250 Queued\r\n") { <- }
+        } else if strings.has_prefix(&ln, "QUIT") {
+            _ := write_all_fd(fd, "221 Bye\r\n")
+            <-
+        }
+    }
+    close_fd_q(fd)
+    done <- ok
+}
+fn smtp_chaos_worker(p smtp.SmtpPool, wid int, raw string, done chan int) {
+    ok := p.send_attachment_lz4("a@xu.local", ["b@xu.local"], "S" + str(wid), "Body", "f.log", &raw) >>> (_) {
+        done <- 0
+        <<
+    }
+    if ok { done <- 1 } else { done <- 0 }
+}
+fn run_all() int {
+    pat := "binary-pool-concurrent-lz4-value-"
+    big := strings.repeat(&pat, 22)
+    r_comp := redis.compress_value_lz4(&big) >>>
+    $rp := redis.new_pool("no-redial.invalid:6379", 6)
+    _ := rp.seed_fd(closed_local_fd() >>>) >>>
+    rsrv := chan int{cap: 4}
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        xu rds_ro_peer(pr[1], r_comp + "", rsrv)
+        _ := rp.seed_fd(pr[0]) >>>
+    }
+    rwk := chan int{cap: 4}
+    for w in 0:4 { xu rds_chaos_worker(rp.dup(), w, big + "", rwk) }
+    for _ in 0:4 { _ := assert_ok((<-rwk) == 1, "redis.Pool 4-worker stale + bomb + read chaos") >>> }
+    rp.close()
+    for _ in 0:4 { _ := <-rsrv }
+    m_comp := memcached.compress_value_lz4(&big) >>>
+    $mp := memcached.new_pool("no-redial.invalid:11211", 6)
+    _ := mp.seed_fd(closed_local_fd() >>>) >>>
+    msrv := chan int{cap: 4}
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        xu mc_ro_peer(pr[1], m_comp + "", msrv)
+        _ := mp.seed_fd(pr[0]) >>>
+    }
+    mwk := chan int{cap: 4}
+    for w in 0:4 { xu mc_chaos_worker(mp.dup(), w, big + "", mwk) }
+    for _ in 0:4 { _ := assert_ok((<-mwk) == 1, "memcached.Pool 4-worker stale + bomb + read chaos") >>> }
+    mp.close()
+    for _ in 0:4 { _ := <-msrv }
+    z_comp := zookeeper.compress_znode_lz4(&big) >>>
+    $zp := zookeeper.open_pool("no-redial.invalid:2181", 6)
+    zp.put_session(zookeeper.Session{fd: closed_local_fd() >>>, host: "local", port: 2181, session_id: 1, timeout_ms: 2000, io_timeout_ns: 2000000000, password: "", last_zxid: 0, next_xid: 1, events: []zookeeper.WatchEvent{}})
+    zsrv := chan int{cap: 4}
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        xu zk_ro_peer(pr[1], z_comp + "", zsrv)
+        _ := zp.seed_fd(pr[0]) >>>
+    }
+    zwk := chan int{cap: 4}
+    for w in 0:4 { xu zk_chaos_worker(zp.dup(), w, big + "", zwk) }
+    for _ in 0:4 { _ := assert_ok((<-zwk) == 1, "zookeeper.Pool 4-worker stale + bomb + read chaos") >>> }
+    zp.close()
+    for _ in 0:4 { _ := <-zsrv }
+    $sp := smtp.open_pool("no-redial.invalid:1025", 6)
+    sp.put_conn(closed_local_fd() >>>)
+    ssrv := chan int{cap: 4}
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        xu smtp_send_peer(pr[1], ssrv)
+        _ := sp.seed_fd(pr[0]) >>>
+    }
+    swk := chan int{cap: 4}
+    for w in 0:4 { xu smtp_chaos_worker(sp.dup(), w, big + "", swk) }
+    for _ in 0:4 { _ := assert_ok((<-swk) == 1, "smtp.SmtpPool 4-worker pre-DATA stale failover + LZ4 MIME") >>> }
+    sp.close()
+    for _ in 0:4 { _ := <-ssrv }
+    $sp_eof := smtp.open_pool("no-redial.invalid:1025", 1)
+    $sop := make_os_fd_pair() >>>
+    sp_eof.put_conn(sop.wfd)
+    sp_eof.close()
+    sb := drain_pipe_to_eof($&sop.r)
+    _ := assert_ok(strings.has_prefix(&sb, "QUIT\r\n"), "SmtpPool close emits QUIT + kernel EOF") >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v161_d: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v161_cache_coord_mail_chaos_d")
+    << 0
+}

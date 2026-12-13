@@ -1,0 +1,200 @@
+@"github.com/xulang-org/packages/websocket"
+
+#errors
+#time
+
+pub fn (c WsClient) read_frame(fd int) Frame {
+    $wait := c.timeout_ns
+    $deadline_ns := 0
+    if wait > 0 { deadline_ns = time.now() + wait }
+    hdr := read_exact_deadline(fd, 2, wait, deadline_ns) >>>
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    herr := validate_ws_frame_header(b0, b1)
+    if herr.len > 0 {
+        safe_close(fd)
+        >> errors.new(herr)
+    }
+
+    fin := (b0 & 128) != 0
+    opcode := b0 & 15
+    masked := (b1 & 128) != 0
+    len_code := b1 & 127
+
+    $payload_len := len_code
+    if len_code == 126 {
+        ext := read_exact_deadline(fd, 2, wait, deadline_ns) >>>
+        payload_len = decode_ws_ext_len(126, &ext)
+    } else if len_code == 127 {
+        ext := read_exact_deadline(fd, 8, wait, deadline_ns) >>>
+        payload_len = decode_ws_ext_len(127, &ext)
+    }
+    if payload_len == -1 {
+        safe_close(fd)
+        >> errors.new("ws: non-minimal extended payload length")
+    }
+    if payload_len < 0 || payload_len > MAX_FRAME_BYTES {
+        safe_close(fd)
+        >> errors.new("ws: frame exceeds max size")
+    }
+    if opcode == OPCODE_CLOSE && payload_len == 1 {
+        safe_close(fd)
+        >> errors.new("ws: invalid 1-byte close frame payload")
+    }
+
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mbytes := read_exact_deadline(fd, 4, wait, deadline_ns) >>>
+        m0 = mbytes[0] & 255
+        m1 = mbytes[1] & 255
+        m2 = mbytes[2] & 255
+        m3 = mbytes[3] & 255
+    }
+
+    $payload := ""
+    if payload_len > 0 {
+        raw_payload := read_exact_deadline(fd, payload_len, wait, deadline_ns) >>>
+        if masked {
+            payload = apply_mask(raw_payload, m0, m1, m2, m3)
+        } else {
+            payload = raw_payload
+        }
+    }
+    apply_ws_fd_timeout(fd, wait)
+
+    if opcode == OPCODE_PING {
+        _ := c.send_pong(fd, payload) >>> (_) {
+            << Frame{fin: fin, opcode: opcode, masked: masked, payload: payload}
+        }
+    }
+
+    << Frame{
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        payload: payload
+    }
+}
+
+fn (c WsClient) send_close_silent(fd int, code int, reason string) int {
+    c.send_close(fd, code, reason) >>> (_) { << 0 }
+    << 0
+}
+
+pub fn (c WsClient) probe_fd(fd int, payload string) bool {
+    if fd < 0 || payload.len > MAX_CONTROL_PAYLOAD_BYTES { << false }
+    ok := c.send_ping(fd, payload + "") >>> (_) { << false }
+    if !ok { << false }
+    $steps := 0
+    while steps < 8 {
+        steps = steps + 1
+        f := c.read_frame(fd) >>> (_) { << false }
+        if f.opcode == OPCODE_PONG { << true }
+        if f.opcode == OPCODE_PING { -> }
+        if f.opcode == OPCODE_CLOSE { << false }
+        << false
+    }
+    << false
+}
+
+pub fn (c WsClient) read_message(fd int) Message {
+    $in_frag := false
+    $frag_opcode := 0
+    $frag_count := 0
+    $ctrl_count := 0
+    $acc := ""
+    while true {
+        f := c.read_frame(fd) >>>
+        if f.opcode == OPCODE_PING || f.opcode == OPCODE_PONG {
+            ctrl_count += 1
+            if ctrl_count > MAX_INTERLEAVED_CONTROL_FRAMES {
+                safe_close(fd)
+                >> errors.new("ws: too many interleaved control frames")
+            }
+            ->
+        }
+        if f.opcode == OPCODE_CLOSE {
+            if f.payload.len >= 2 {
+                ci := parse_close_payload(&f.payload)
+                if !is_valid_ws_close_code(ci.code) {
+                    _ := c.send_close_silent(fd, CLOSE_PROTOCOL_ERROR, "invalid close code")
+                    safe_close(fd)
+                    >> errors.new("ws: invalid wire close code: " + str(ci.code))
+                }
+                if ci.reason.len > 0 && !is_valid_ws_utf8(&ci.reason) {
+                    _ := c.send_close_silent(fd, CLOSE_INVALID_PAYLOAD, "invalid close utf-8")
+                    safe_close(fd)
+                    >> errors.new("ws: invalid UTF-8 in close reason")
+                }
+                _ := c.send_close_silent(fd, ci.code, ci.reason + "")
+                << Message{opcode: OPCODE_CLOSE, payload: f.payload, close_code: ci.code, close_reason: ci.reason}
+            }
+            _ := c.send_close_silent(fd, 0, "")
+            << Message{opcode: OPCODE_CLOSE, payload: "", close_code: 0, close_reason: ""}
+        }
+        if f.opcode == OPCODE_CONTINUATION {
+            if !in_frag {
+                safe_close(fd)
+                >> errors.new("ws: unexpected continuation frame")
+            }
+            frag_count += 1
+            if frag_count > MAX_FRAGMENT_FRAMES {
+                safe_close(fd)
+                >> errors.new("ws: fragmented message exceeds max frame count")
+            }
+            if acc.len + f.payload.len > MAX_FRAME_BYTES {
+                safe_close(fd)
+                >> errors.new("ws: message exceeds max size")
+            }
+            acc = acc + f.payload
+            if f.fin {
+                if frag_opcode == OPCODE_TEXT && !is_valid_ws_utf8(&acc) {
+                    _ := c.send_close_silent(fd, CLOSE_INVALID_PAYLOAD, "invalid utf-8")
+                    safe_close(fd)
+                    >> errors.new("ws: invalid UTF-8 in text message")
+                }
+                << Message{opcode: frag_opcode, payload: acc, close_code: 0, close_reason: ""}
+            }
+            ->
+        }
+        if in_frag {
+            safe_close(fd)
+            >> errors.new("ws: interleaved data frame during fragmentation")
+        }
+        if f.fin {
+            if f.opcode == OPCODE_TEXT && !is_valid_ws_utf8(&f.payload) {
+                _ := c.send_close_silent(fd, CLOSE_INVALID_PAYLOAD, "invalid utf-8")
+                safe_close(fd)
+                >> errors.new("ws: invalid UTF-8 in text message")
+            }
+            << Message{opcode: f.opcode, payload: f.payload, close_code: 0, close_reason: ""}
+        }
+        in_frag = true
+        frag_opcode = f.opcode
+        frag_count = 1
+        acc = f.payload + ""
+    }
+    << Message{opcode: 0, payload: "", close_code: 0, close_reason: ""}
+}
+
+pub fn (c WsClient) read_text(fd int) string {
+    $skipped := 0
+    while true {
+        m := c.read_message(fd) >>>
+        if m.opcode == OPCODE_TEXT {
+            << m.payload
+        }
+        if m.opcode == OPCODE_CLOSE {
+            >> errors.new("ws connection closed (" + str(m.close_code) + "): " + m.close_reason)
+        }
+        skipped += 1
+        if skipped > MAX_SKIPPED_MESSAGES {
+            safe_close(fd)
+            >> errors.new("ws: too many non-text messages while reading text")
+        }
+    }
+    << ""
+}

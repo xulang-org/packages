@@ -2,6 +2,7 @@
 
 #crypto/tls
 #errors
+#time
 transport #github.com/xulang-org/packages/transport
 
 pub struct TlsClient {
@@ -9,48 +10,117 @@ pub struct TlsClient {
     pub host string
     pub port int
     pub buf string
+    pub io_timeout_ns int
 }
 
-pub fn tls_connect(endpoint string, default_port int) TlsClient {
-    raw := endpoint + ""
-    ep := transport.parse_endpoint(raw + "", default_port) >>>
-    cfg := tls.new_config(ep.host + "")
-    << tls_connect_config(raw + "", default_port, cfg) >>>
-}
-
-pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+pub fn tls_connect_config_timeout(endpoint string, default_port int, cfg tls.Config, timeout_ns int) TlsClient {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_MC_TIMEOUT_NS }
     $ep := transport.parse_endpoint(endpoint, default_port) >>>
     ep.scheme = "tls"
     ep.secure = true
     host := ep.host + ""
     port := ep.port
-    tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
-    << TlsClient{conn: tc, host: host, port: port, buf: ""}
+    tc := transport.dial(ep, cfg, wait) >>>
+    << TlsClient{conn: tc, host: host, port: port, buf: "", io_timeout_ns: wait}
+}
+
+pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+    << tls_connect_config_timeout(endpoint, default_port, cfg, DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_timeout(endpoint string, default_port int, timeout_ns int) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := tls.new_config(ep.host + "")
+    << tls_connect_config_timeout(raw + "", default_port, cfg, timeout_ns) >>>
+}
+
+pub fn tls_connect(endpoint string, default_port int) TlsClient {
+    << tls_connect_timeout(endpoint, default_port, DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port, buf: "", io_timeout_ns: DEFAULT_MC_TIMEOUT_NS}
+}
+
+pub fn (c $&TlsClient) set_timeout_ns(timeout_ns int) {
+    if timeout_ns > 0 {
+        c.io_timeout_ns = timeout_ns
+    }
+}
+
+pub fn (c &TlsClient) timeout_ns() int {
+    if c.io_timeout_ns > 0 { << c.io_timeout_ns }
+    << DEFAULT_MC_TIMEOUT_NS
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
+    $tc := $&c.conn
+    if !tc.closed {
+        _ := tc.close() >>> (_) { << }
+    }
+    c.buf = ""
+}
+
+fn (c $&TlsClient) apply_deadline_ns(deadline_ns int) {
+    if c.conn.closed { << }
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    _ := tls_c.set_deadline(deadline_ns) >>> (_) { << }
 }
 
 pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("memcached: TLS client is closed") }
     $tc := $&c.conn
-    << tc.write_all(data) >>>
+    << tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> errors.new("memcached: TLS write failed: " + err.msg())
+    }
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("memcached: TLS client is closed") }
     $tc := $&c.conn
-    << tc.read(max) >>>
+    << tc.read(max) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("memcached: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("memcached: TLS client is closed") }
+    if need < 0 || need > MAX_MC_VALUE_BYTES {
+        c.abort_conn()
+        >> errors.new("memcached: invalid TLS read length")
+    }
     $out := ""
     while out.len < need {
         part := c.read(need - out.len) >>>
-        if part.len == 0 { >> errors.new("memcached: TLS connection closed") }
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("memcached: TLS connection closed")
+        }
         out = out + part
     }
     << out
 }
 
 pub fn (c $&TlsClient) close() int {
+    c.buf = ""
     $tc := $&c.conn
+    if tc.closed { << 0 }
     << tc.close() >>>
 }
 
@@ -73,13 +143,17 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
 }
 
 fn (c $&TlsClient) fill() int {
+    if c.conn.closed { >> errors.new("memcached: TLS client is closed") }
     chunk := c.read(4096) >>> (err) {
+        c.abort_conn()
         >> errors.new("memcached: TLS read error: " + err.msg())
     }
     if chunk.len == 0 {
+        c.abort_conn()
         >> errors.new("memcached: TLS connection closed")
     }
-    if c.buf.len + chunk.len > 16777216 {
+    if c.buf.len + chunk.len > MAX_MC_BUF_BYTES {
+        c.abort_conn()
         >> errors.new("memcached: response size limit exceeded")
     }
     c.buf = c.buf + chunk
@@ -87,9 +161,15 @@ fn (c $&TlsClient) fill() int {
 }
 
 pub fn (c $&TlsClient) read_line() string {
+    if c.conn.closed && c.buf.len == 0 { >> errors.new("memcached: TLS client is closed") }
+    $scan_off := 0
     while true {
-        idx := find_crlf(&c.buf)
+        idx := find_crlf_from(&c.buf, scan_off)
         if idx >= 0 {
+            if idx > MAX_MC_LINE_BYTES {
+                c.abort_conn()
+                >> errors.new("memcached: response line exceeds limit")
+            }
             line := c.buf[0:idx]
             if idx + 2 < c.buf.len {
                 c.buf = c.buf[(idx + 2):c.buf.len]
@@ -98,13 +178,22 @@ pub fn (c $&TlsClient) read_line() string {
             }
             << line
         }
+        if c.buf.len > MAX_MC_LINE_BYTES {
+            c.abort_conn()
+            >> errors.new("memcached: response line exceeds limit")
+        }
+        scan_off = c.buf.len
         c.fill() >>>
     }
     << ""
 }
 
 pub fn (c $&TlsClient) read_bytes(n int) string {
-    if n <= 0 { << "" }
+    if n < 0 || n > MAX_MC_VALUE_BYTES + 2 {
+        c.abort_conn()
+        >> errors.new("memcached: read byte length out of bounds")
+    }
+    if n == 0 { << "" }
     while c.buf.len < n {
         c.fill() >>>
     }
@@ -119,41 +208,90 @@ pub fn (c $&TlsClient) read_bytes(n int) string {
 
 fn (c $&TlsClient) read_items_loop() []Item {
     $items := []Item{}
+    $total_bytes := 0
     while true {
         line := c.read_line() >>>
         check_error_line(&line) >>>
         if line == "END" { <- }
-        tokens := split_space_tokens(&line)
-        if tokens.len >= 4 && tokens[0] == "VALUE" {
-            bytes_count := parse_int_or(tokens[3], 0)
-            if bytes_count < 0 || bytes_count > 16777216 {
-                >> errors.new("memcached: invalid value byte length")
-            }
-            data := c.read_bytes(bytes_count) >>>
-            tail := c.read_bytes(2) >>>
-            if tail != "\r\n" { >> errors.new("memcached: bad value CRLF") }
-            flags := parse_int_or(tokens[2], 0)
-            $cas_tok := 0
-            if tokens.len >= 5 { cas_tok = parse_int_or(tokens[4], 0) }
-            items.push(Item{key: tokens[1] + "", value: data, flags: flags, cas: cas_tok})
+        if items.len >= MAX_MC_ITEMS_COUNT {
+            c.abort_conn()
+            >> errors.new("memcached: item count exceeds limit")
         }
+        tokens := split_space_tokens(&line)
+        if tokens.len != 4 && tokens.len != 5 {
+            c.abort_conn()
+            >> errors.new("memcached: malformed VALUE response line")
+        }
+        if tokens[0] != "VALUE" {
+            c.abort_conn()
+            >> errors.new("memcached: unexpected response line in retrieval")
+        }
+        bytes_count := parse_mc_value_len(tokens[3]) >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if total_bytes + bytes_count > MAX_MC_TOTAL_VALUE_BYTES {
+            c.abort_conn()
+            >> errors.new("memcached: total value bytes exceed limit")
+        }
+        data := c.read_bytes(bytes_count) >>>
+        tail := c.read_bytes(2) >>>
+        if tail != "\r\n" {
+            c.abort_conn()
+            >> errors.new("memcached: bad value CRLF")
+        }
+        total_bytes = total_bytes + bytes_count
+        flags := parse_int_or(tokens[2], 0)
+        $cas_tok := 0
+        if tokens.len >= 5 { cas_tok = parse_int_or(tokens[4], 0) }
+        items.push(Item{key: tokens[1] + "", value: data, flags: flags, cas: cas_tok})
     }
     << items
 }
 
-pub fn (c $&TlsClient) set(key string, val string, flags int, exptime int) bool {
-    validate_key(&key) >>>
-    wire := "set " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + "\r\n" + val + "\r\n"
-    c.write_all(wire) >>>
-    line := c.read_line() >>>
+fn (c $&TlsClient) roundtrip_line(wire string) string {
+    c.apply_deadline_ns(time.now() + c.timeout_ns())
+    _ := c.write_all(wire) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    line := c.read_line() >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
     check_error_line(&line) >>>
+    << line
+}
+
+fn (c $&TlsClient) roundtrip_items(wire string) []Item {
+    c.apply_deadline_ns(time.now() + c.timeout_ns())
+    _ := c.write_all(wire) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    items := c.read_items_loop() >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    << items
+}
+
+pub fn (c $&TlsClient) set(key string, val string, flags int, exptime int) bool {
+    _ := validate_store_args(&key, &val, flags, exptime) >>>
+    wire := "set " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + "\r\n" + val + "\r\n"
+    line := c.roundtrip_line(wire) >>>
+    if !is_mc_storage_reply(&line) {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected storage response")
+    }
     << line == "STORED"
 }
 
 pub fn (c $&TlsClient) get(key string) string {
     validate_key(&key) >>>
-    c.write_all("get " + key + "\r\n") >>>
-    items := c.read_items_loop() >>>
+    items := c.roundtrip_items("get " + key + "\r\n") >>>
     for i in 0:items.len {
         if items[i].key == key { << items[i].value }
     }
@@ -162,8 +300,7 @@ pub fn (c $&TlsClient) get(key string) string {
 
 pub fn (c $&TlsClient) gets(key string) Item {
     validate_key(&key) >>>
-    c.write_all("gets " + key + "\r\n") >>>
-    items := c.read_items_loop() >>>
+    items := c.roundtrip_items("gets " + key + "\r\n") >>>
     for i in 0:items.len {
         if items[i].key == key { << items[i] }
     }
@@ -171,46 +308,61 @@ pub fn (c $&TlsClient) gets(key string) Item {
 }
 
 pub fn (c $&TlsClient) cas(key string, val string, flags int, exptime int, cas_token int) string {
-    validate_key(&key) >>>
+    _ := validate_store_args(&key, &val, flags, exptime) >>>
+    if cas_token < 0 { >> errors.new("memcached: negative cas token") }
     wire := "cas " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + " " + str(cas_token) + "\r\n" + val + "\r\n"
-    c.write_all(wire) >>>
-    line := c.read_line() >>>
-    check_error_line(&line) >>>
+    line := c.roundtrip_line(wire) >>>
+    if !is_mc_storage_reply(&line) {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected cas response")
+    }
     << line
 }
 
 pub fn (c $&TlsClient) delete(key string) bool {
     validate_key(&key) >>>
-    c.write_all("delete " + key + "\r\n") >>>
-    line := c.read_line() >>>
-    check_error_line(&line) >>>
+    line := c.roundtrip_line("delete " + key + "\r\n") >>>
+    if line != "DELETED" && line != "NOT_FOUND" {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected delete response")
+    }
     << line == "DELETED"
 }
 
 pub fn (c $&TlsClient) incr(key string, delta int) int {
     validate_key(&key) >>>
-    c.write_all("incr " + key + " " + str(delta) + "\r\n") >>>
-    line := c.read_line() >>>
-    check_error_line(&line) >>>
+    if delta < 0 { >> errors.new("memcached: negative incr delta") }
+    line := c.roundtrip_line("incr " + key + " " + str(delta) + "\r\n") >>>
     if line == "NOT_FOUND" { >> errors.new("memcached: key not found for incr: " + key) }
-    << parse_int(line) >>>
+    << parse_int(line) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
 }
 
 pub fn (c $&TlsClient) decr(key string, delta int) int {
     validate_key(&key) >>>
-    c.write_all("decr " + key + " " + str(delta) + "\r\n") >>>
-    line := c.read_line() >>>
-    check_error_line(&line) >>>
+    if delta < 0 { >> errors.new("memcached: negative decr delta") }
+    line := c.roundtrip_line("decr " + key + " " + str(delta) + "\r\n") >>>
     if line == "NOT_FOUND" { >> errors.new("memcached: key not found for decr: " + key) }
-    << parse_int(line) >>>
+    << parse_int(line) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
 }
 
 pub fn (c $&TlsClient) version() string {
-    c.write_all("version\r\n") >>>
-    line := c.read_line() >>>
+    line := c.roundtrip_line("version\r\n") >>>
     prefix := "VERSION "
-    if line.len >= prefix.len && line[0:prefix.len] == prefix {
-        << line[prefix.len:line.len]
+    if line.len <= prefix.len || line[0:prefix.len] != prefix {
+        c.abort_conn()
+        >> errors.new("memcached: malformed TLS version response")
     }
-    << line
+    << line[prefix.len:line.len]
+}
+
+pub fn (c $&TlsClient) ping() bool {
+    if c.conn.closed { << false }
+    v := c.version() >>> (_) { << false }
+    << v.len > 0 && !c.conn.closed && c.buf.len == 0
 }
