@@ -127,9 +127,8 @@ fn close_whisper_kv_4(ck $&[]metal.F16Matrix, cv $&[]metal.F16Matrix, sk $&[]met
     close_f16_vec(sv)
 }
 
-fn encode_mha_self(bat $&metal.Batch, a &WhisperAttnBlock, s $&WhisperWork,
-                   src &metal.F32Matrix, dst $&metal.F32Matrix, n_heads int, scale f64) int {
-    _ := bat.layernorm_f32($&s.nrm, src, &a.ln_w, &a.ln_b, 1e-5) >>>
+fn encode_mha_self(bat $&metal.Batch, a &WhisperAttnBlock, s $&WhisperWork, n_heads int, scale f64) int {
+    _ := bat.layernorm_f32($&s.nrm, &s.ha, &a.ln_w, &a.ln_b, 1e-5) >>>
     _ := bat.f32_to_f16($&s.h16, &s.nrm) >>>
     _ := bat.gemm_f16_nt($&s.q16, &s.h16, &a.wq) >>>
     _ := bat.f16_to_f32($&s.q32, &s.q16) >>>
@@ -144,12 +143,16 @@ fn encode_mha_self(bat $&metal.Batch, a &WhisperAttnBlock, s $&WhisperWork,
     _ := bat.gemm_f16_nt($&s.h16, &s.q16, &a.wo) >>>
     _ := bat.f16_to_f32($&s.pr, &s.h16) >>>
     _ := bat.add_f32($&s.ao, &s.pr, &a.bo) >>>
-    _ := bat.add_f32(dst, src, &s.ao) >>>
+    _ := bat.add_f32($&s.hb, &s.ha, &s.ao) >>>
     << 0
 }
 
-fn encode_mlp_res(bat $&metal.Batch, m &WhisperMlpBlock, s $&WhisperWork, src &metal.F32Matrix, dst $&metal.F32Matrix) int {
-    _ := bat.layernorm_f32($&s.nrm, src, &m.ln_w, &m.ln_b, 1e-5) >>>
+fn encode_mlp_res(bat $&metal.Batch, m &WhisperMlpBlock, s $&WhisperWork, ha_to_hb bool) int {
+    if ha_to_hb {
+        _ := bat.layernorm_f32($&s.nrm, &s.ha, &m.ln_w, &m.ln_b, 1e-5) >>>
+    } else {
+        _ := bat.layernorm_f32($&s.nrm, &s.hb, &m.ln_w, &m.ln_b, 1e-5) >>>
+    }
     _ := bat.f32_to_f16($&s.h16, &s.nrm) >>>
     _ := bat.gemm_f16_nt($&s.m16, &s.h16, &m.w0) >>>
     _ := bat.f16_to_f32($&s.m32, &s.m16) >>>
@@ -159,7 +162,11 @@ fn encode_mlp_res(bat $&metal.Batch, m &WhisperMlpBlock, s $&WhisperWork, src &m
     _ := bat.gemm_f16_nt($&s.h16, &s.m16, &m.w2) >>>
     _ := bat.f16_to_f32($&s.pr, &s.h16) >>>
     _ := bat.add_f32($&s.ao, &s.pr, &m.b2) >>>
-    _ := bat.add_f32(dst, src, &s.ao) >>>
+    if ha_to_hb {
+        _ := bat.add_f32($&s.hb, &s.ha, &s.ao) >>>
+    } else {
+        _ := bat.add_f32($&s.ha, &s.hb, &s.ao) >>>
+    }
     << 0
 }
 
@@ -167,8 +174,8 @@ fn (w &WhisperAsrEngine) record_encoder_layers(bat $&metal.Batch, x_in &metal.F3
                                                s $&WhisperWork, enc_out $&metal.F32Matrix, scale f64) int {
     _ := bat.add_f32($&s.ha, x_in, &w.enc_pos) >>>
     for li in 0:w.n_enc {
-        _ := encode_mha_self(bat, &w.enc_layers[li].attn, s, &s.ha, $&s.hb, w.n_heads, scale) >>>
-        _ := encode_mlp_res(bat, &w.enc_layers[li].mlp, s, &s.hb, $&s.ha) >>>
+        _ := encode_mha_self(bat, &w.enc_layers[li].attn, s, w.n_heads, scale) >>>
+        _ := encode_mlp_res(bat, &w.enc_layers[li].mlp, s, false) >>>
     }
     _ := bat.layernorm_f32(enc_out, &s.ha, &w.enc_ln_w, &w.enc_ln_b, 1e-5) >>>
     << 0
@@ -228,7 +235,7 @@ fn (w &WhisperAsrEngine) record_decoder_step(bat $&metal.Batch, s $&WhisperWork,
         _ := bat.add_f32($&s.ao, &s.pr, &ca.bo) >>>
         _ := bat.add_f32($&s.ha, &s.hb, &s.ao) >>>
 
-        _ := encode_mlp_res(bat, &w.dec_layers[li].mlp, s, &s.ha, $&s.hb) >>>
+        _ := encode_mlp_res(bat, &w.dec_layers[li].mlp, s, true) >>>
         _ := bat.scale_f32($&s.ha, &s.hb, 1.0) >>>
     }
     _ := bat.layernorm_f32($&s.nrm, &s.ha, &w.dec_ln_w, &w.dec_ln_b, 1e-5) >>>
@@ -282,7 +289,8 @@ fn (w &WhisperAsrEngine) decode_greedy(enc_out &metal.F32Matrix, lang_hint strin
         close_whisper_kv_4($&ck, $&cv, $&sk, $&sv)
         >> e
     }
-    _ := w.record_cross_kv_cache($&bat_c, enc_out, $&e16, $&tv[0], $&tv[1], $&ck, $&cv) >>> (e) {
+    $tv_sp := tv.split_mut(1)
+    _ := w.record_cross_kv_cache($&bat_c, enc_out, $&e16, $&tv_sp.left[0], $&tv_sp.right[0], $&ck, $&cv) >>> (e) {
         qclose_batch($&bat_c)
         close_temps($&tv)
         qclose_f16($&e16)
