@@ -1,0 +1,441 @@
+@main
+
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+a2a #"github.com/xulang-org/packages/a2a"
+gateway #"github.com/xulang-org/packages/gateway"
+graphql #"github.com/xulang-org/packages/graphql"
+mcp #"github.com/xulang-org/packages/mcp"
+websocket #"github.com/xulang-org/packages/websocket"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            if xu_target_os() == 0 {
+                ffi.write_u32(buf, 12, u32(1))
+                np := ffi.offset(buf, 12)
+                _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(4130), np, u32(4))
+                _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(4130), np, u32(4))
+            }
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v150_b: " + msg) }
+    << 0
+}
+
+fn close_fd_q(fd int) {
+    if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } }
+}
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn try_read_all_fd(fd int) string {
+    $out := ""
+    for {
+        ch := net.conn_read(fd, 4096) >>> (_) { <- }
+        if ch.len == 0 { <- }
+        out = out + ch
+    }
+    << out
+}
+
+fn ws_read_client_frame(fd int) websocket.Frame {
+    hdr := read_exact_fd(fd, 2)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    op := b0 & 15
+    masked := (b1 & 128) != 0
+    $n := b1 & 127
+    if n == 126 {
+        ext := read_exact_fd(fd, 2)
+        n = ((ext[0] & 255) << 8) | (ext[1] & 255)
+    }
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_fd(fd, 4)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_fd(fd, n)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: op, masked: masked, payload: pl}
+}
+
+fn gql_ws_sub_peer(fd int, mode int, close_cnt_ch chan int) {
+    f_init := ws_read_client_frame(fd)
+    if f_init.opcode != websocket.OPCODE_TEXT {
+        close_cnt_ch <- -1
+        <<
+    }
+    _ := write_all_fd(fd, websocket.build_frame(websocket.OPCODE_TEXT, "{\"type\":\"connection_ack\"}", true, false))
+    f_sub := ws_read_client_frame(fd)
+    if f_sub.opcode != websocket.OPCODE_TEXT {
+        close_cnt_ch <- -1
+        <<
+    }
+    if mode == 1 {
+        // Send mismatched subscription id "999", then matching id "1", then unexpected binary frame
+        _ := write_all_fd(fd, websocket.build_frame(websocket.OPCODE_TEXT, "{\"id\":\"999\",\"type\":\"next\",\"payload\":{\"data\":{\"v\":999}}}", true, false))
+        _ := write_all_fd(fd, websocket.build_frame(websocket.OPCODE_TEXT, "{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"v\":42}}}", true, false))
+        _ := write_all_fd(fd, websocket.build_frame(websocket.OPCODE_BINARY, "raw-bin", true, false))
+        _ := ws_read_client_frame(fd)
+        close_fd_q(fd)
+        close_cnt_ch <- 1
+        <<
+    }
+    // mode == 2: count how many OPCODE_CLOSE frames client emits on sub.close()
+    _ := write_all_fd(fd, websocket.build_frame(websocket.OPCODE_TEXT, "{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"ok\":true}}}", true, false))
+    $closes := 0
+    for _ in 0:6 {
+        f := ws_read_client_frame(fd)
+        if f.opcode < 0 { <- }
+        if f.opcode == websocket.OPCODE_CLOSE { closes += 1 }
+    }
+    close_fd_q(fd)
+    close_cnt_ch <- closes
+}
+
+fn test_graphql_subscription_bounds() int {
+    req := graphql.new_request("subscription { tick }")
+
+    // 1. Mismatched subscription id skipping + non-text WS frame surfaced as kind=="error"
+    p1 := make_pair() >>>
+    ch1 := chan int{cap: 1}
+    xu gql_ws_sub_peer(p1[1], 1, ch1)
+    $pool1 := websocket.open_pool("ws://gql.local:18082/graphql", 4)
+    pool1.set_timeout_ns(500000000)
+    _ := pool1.seed_fd(p1[0]) >>>
+    $sub1 := graphql.subscribe_on_pool(&pool1, "", &req) >>>
+    ev1 := sub1.next_event()
+    assert_ok(ev1.kind == "next" && strings.contains(&ev1.data_json, "42"), "mismatched sub id 999 must be skipped, delivering 42") >>>
+    ev2 := sub1.next_event()
+    _ := <-ch1
+    pool1.close()
+    assert_ok(ev2.kind == "error" && ev2.done && ev2.errors.len == 1 && strings.contains(&ev2.errors[0].message, "non-text"), "non-text WS frame must surface as SubscriptionEvent error") >>>
+
+    // 2. sub.close() must send exactly ONE OPCODE_CLOSE frame
+    p2 := make_pair() >>>
+    ch2 := chan int{cap: 1}
+    xu gql_ws_sub_peer(p2[1], 2, ch2)
+    $pool2 := websocket.open_pool("ws://gql.local:18082/graphql", 4)
+    pool2.set_timeout_ns(500000000)
+    _ := pool2.seed_fd(p2[0]) >>>
+    $sub2 := graphql.subscribe_on_pool(&pool2, "", &req) >>>
+    ev_ok := sub2.next_event()
+    sub2.close()
+    n_closes := <-ch2
+    pool2.close()
+    assert_ok(ev_ok.kind == "next" && n_closes == 1, "Subscription.close() must emit exactly 1 CLOSE frame, got " + str(n_closes)) >>>
+    << 0
+}
+
+fn mcp_mismatched_id_handler(req_json &string) string {
+    _ := req_json
+    << "{\"jsonrpc\":\"2.0\",\"id\":99999,\"result\":{\"tools\":[]}}"
+}
+
+fn expect_mcp_id_mismatch(c $&mcp.Client) string {
+    _ := c.list_tools() >>> (err) { << err.msg() }
+    << ""
+}
+
+fn mcp_serve_fd_worker(srv mcp.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn extract_http_hdr(raw &string, hlow string) string {
+    lines := strings.split(raw, "\r\n")
+    for i in 1:lines.len {
+        ln := lines[i] + ""
+        if ln.len == 0 { <- }
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, hlow + ":") {
+            v := ln[(hlow.len + 1):ln.len] + ""
+            << strings.trim_space(&v)
+        }
+    }
+    << ""
+}
+
+fn test_mcp_session_eviction_guard_and_id_matching() int {
+    // 1. Failed initialize flood must NOT allocate sessions or evict active valid session
+    $srv := mcp.new_server("v150-mcp", "1.0.0")
+    srv.set_max_sessions(1)
+    srv.set_timeout_ns(400000000)
+
+    p_init := make_pair() >>>
+    d_init := chan int{cap: 1}
+    xu mcp_serve_fd_worker(srv.dup(), p_init[0], d_init)
+    init_body := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+    init_req := "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + str(init_body.len) + "\r\nConnection: close\r\n\r\n" + init_body
+    _ := write_all_fd(p_init[1], init_req)
+    init_resp := try_read_all_fd(p_init[1])
+    close_fd_q(p_init[1])
+    _ := <-d_init
+    sid := extract_http_hdr(&init_resp, "mcp-session-id")
+    assert_ok(sid.len > 0 && srv.active_session_count() == 1, "valid MCP initialize must allocate 1 session") >>>
+
+    for _ in 0:4 {
+        p_bad := make_pair() >>>
+        d_bad := chan int{cap: 1}
+        xu mcp_serve_fd_worker(srv.dup(), p_bad[0], d_bad)
+        // Invalid params type ("bad" instead of object) triggers JSON-RPC error on initialize
+        bad_body := "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":\"not_an_object\"}"
+        bad_req := "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + str(bad_body.len) + "\r\nConnection: close\r\n\r\n" + bad_body
+        _ := write_all_fd(p_bad[1], bad_req)
+        bad_resp := try_read_all_fd(p_bad[1])
+        close_fd_q(p_bad[1])
+        _ := <-d_bad
+        bad_sid := extract_http_hdr(&bad_resp, "mcp-session-id")
+        assert_ok(bad_sid.len == 0, "failed initialize must not issue Mcp-Session-Id") >>>
+    }
+
+    // Verify original session sid is STILL active!
+    p_ping := make_pair() >>>
+    d_ping := chan int{cap: 1}
+    xu mcp_serve_fd_worker(srv.dup(), p_ping[0], d_ping)
+    ping_body := "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}"
+    ping_req := "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: " + sid + "\r\nContent-Type: application/json\r\nContent-Length: " + str(ping_body.len) + "\r\nConnection: close\r\n\r\n" + ping_body
+    _ := write_all_fd(p_ping[1], ping_req)
+    ping_resp := try_read_all_fd(p_ping[1])
+    close_fd_q(p_ping[1])
+    _ := <-d_ping
+    assert_ok(strings.contains(&ping_resp, "HTTP/1.1 200 OK") && srv.active_connections() == 0, "original MCP session must survive failed initialize flood") >>>
+    _ := srv.close()
+
+    // 2. MCP Client must reject mismatched JSON-RPC response id
+    $mcli := mcp.new_local_client(mcp_mismatched_id_handler)
+    merr := expect_mcp_id_mismatch($&mcli)
+    _ := mcli.close()
+    assert_ok(strings.contains(&merr, "response id mismatch"), "MCP client must reject mismatched JSON-RPC id: " + merr) >>>
+    << 0
+}
+
+fn a2a_noop_handler(tid &string, inp &string) string {
+    _ := tid
+    << "echo:" + (*inp)
+}
+
+fn a2a_flood_stream_handler(tid &string, inp &string, ch chan a2a.StreamChunk) string {
+    _ := tid
+    _ := inp
+    $blk := ""
+    s64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for _ in 0:512 { blk.push_str(s64) }
+    for _ in 0:18 {
+        ch <- a2a.StreamChunk{text: blk + "", done: false}
+    }
+    << "done"
+}
+
+fn a2a_serve_fd_worker(srv a2a.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn a2a_dummy_card() string {
+    << "{\"name\":\"a\",\"description\":\"d\",\"url\":\"http://x\",\"version\":\"1.0.0\"}"
+}
+
+fn a2a_mismatched_rpc(req_json &string) string {
+    _ := req_json
+    << "{\"jsonrpc\":\"2.0\",\"id\":\"wrong-99\",\"result\":{\"id\":\"t1\",\"state\":\"completed\",\"history\":[],\"artifacts\":[]}}"
+}
+
+fn expect_a2a_id_err(c &a2a.Client) string {
+    _ := c.get_task("t1") >>> (err) { << err.msg() }
+    << ""
+}
+
+fn test_a2a_slow_consumer_sse_and_id_matching() int {
+    card := a2a.new_agent_card("v150-a2a", "audit", "http://localhost", "1.0.0")
+    $srv := a2a.new_server(card, a2a_noop_handler)
+    srv.set_stream_handler(a2a_flood_stream_handler)
+    srv.set_timeout_ns(70000000)
+
+    sp := make_pair_buf(4096) >>>
+    done := chan int{cap: 1}
+    xu a2a_serve_fd_worker(srv.dup(), sp[0], done)
+    rpc := "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tasks/sendSubscribe\",\"params\":{\"id\":\"t_slow\",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"go\"}]}}}"
+    req := "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + str(rpc.len) + "\r\nConnection: close\r\n\r\n" + rpc
+    t0 := time.now()
+    _ := write_all_fd(sp[1], req)
+    // Peer deliberately reads 0 bytes to simulate zero-window stalled SSE consumer!
+    _ := <-done
+    elapsed := time.now() - t0
+    close_fd_q(sp[1])
+    assert_ok(elapsed < 2000000000 && srv.active_connections() == 0, "A2A stalled SSE consumer must time out and release active_connections slot") >>>
+    _ := srv.close()
+
+    lcli := a2a.new_local_client(a2a_dummy_card, a2a_mismatched_rpc)
+    aerr := expect_a2a_id_err(&lcli)
+    _ := lcli.close()
+    assert_ok(strings.contains(&aerr, "response id mismatch"), "A2A client must reject mismatched JSON-RPC id: " + aerr) >>>
+    << 0
+}
+
+fn gw_heavy_sse_local_route(path &string, body &string) string {
+    _ := path
+    _ := body
+    $s64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    $chunk_txt := ""
+    for _ in 0:32 { chunk_txt.push_str(s64) }
+    $sse := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+    line := "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json.quote(&chunk_txt) + "}}]}\n\n"
+    for _ in 0:160 { sse.push_str(line) }
+    sse.push_str("data: [DONE]\n\n")
+    << sse
+}
+
+fn gw_serve_fd_worker(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn gw_slowloris_peer(fd int, done chan int) {
+    _ := write_all_fd(fd, "POST /v1/chat/completions ")
+    rest := "HTTP/1.1\r\nHost: g\r\nContent-Length: 2\r\n\r\n{}"
+    for i in 0:rest.len {
+        time.sleep(35000000)
+        b := rest[i:i + 1]
+        if !write_all_fd(fd, b) { <- }
+    }
+    resp := try_read_all_fd(fd)
+    close_fd_q(fd)
+    if strings.contains(&resp, "408 Request Timeout") { done <- 1 } else { done <- 0 }
+}
+
+fn test_gateway_slowloris_and_stalled_sse_recovery() int {
+    $gw := gateway.new_gateway()
+    gw.add_local_raw_route("local-sse", "qwen-edge", gw_heavy_sse_local_route, 1)
+    sg := gateway.share_gateway(~gw)
+    sg.set_server_timeout_ns(90000000)
+    sg.set_max_concurrent_conns(2)
+
+    // 1. Slowloris 1-byte drip-feed on SharedGateway returns 408 and frees slot
+    p_slow := make_pair() >>>
+    srv_done1 := chan int{cap: 1}
+    cli_done1 := chan int{cap: 1}
+    xu gw_serve_fd_worker(sg.dup(), p_slow[0], srv_done1)
+    xu gw_slowloris_peer(p_slow[1], cli_done1)
+    got_408 := <-cli_done1
+    _ := <-srv_done1
+    assert_ok(got_408 == 1 && sg.active_connections() == 0, "SharedGateway Slowloris must return 408 and release slot") >>>
+
+    // 2. Stalled SSE consumer must time out write, drain upstream channel without deadlock, and release slot
+    p_sse := make_pair_buf(4096) >>>
+    srv_done2 := chan int{cap: 1}
+    xu gw_serve_fd_worker(sg.dup(), p_sse[0], srv_done2)
+    cbody := "{\"model\":\"qwen-edge\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    creq := "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " + str(cbody.len) + "\r\nConnection: close\r\n\r\n" + cbody
+    t0 := time.now()
+    _ := write_all_fd(p_sse[1], creq)
+    _ := <-srv_done2
+    elapsed := time.now() - t0
+    close_fd_q(p_sse[1])
+    assert_ok(elapsed < 2000000000 && sg.active_connections() == 0, "SharedGateway stalled SSE consumer must drain and release slot") >>>
+
+    // 3. Healthy /healthz probe succeeds right after slowloris & stalled SSE attacks
+    p_ok := make_pair() >>>
+    srv_done3 := chan int{cap: 1}
+    xu gw_serve_fd_worker(sg.dup(), p_ok[0], srv_done3)
+    _ := write_all_fd(p_ok[1], "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    hresp := try_read_all_fd(p_ok[1])
+    close_fd_q(p_ok[1])
+    _ := <-srv_done3
+    _ := sg.close()
+    assert_ok(strings.contains(&hresp, "200 OK") && strings.contains(&hresp, "\"ok\""), "SharedGateway healthy after slowloris/SSE stall recovery") >>>
+    << 0
+}
+
+fn run_all() int {
+    _ := test_graphql_subscription_bounds() >>>
+    _ := test_mcp_session_eviction_guard_and_id_matching() >>>
+    _ := test_a2a_slow_consumer_sse_and_id_matching() >>>
+    _ := test_gateway_slowloris_and_stalled_sse_recovery() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v150_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v150_gateway_rpc_slowloris_bounds_b")
+    << 0
+}

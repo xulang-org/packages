@@ -1,0 +1,297 @@
+@"github.com/xulang-org/packages/otel"
+
+#encoding/json
+#time
+
+pub const MAX_LOG_BODY_BYTES = 262144
+
+pub const SEVERITY_DEBUG = 5
+pub const SEVERITY_INFO = 9
+pub const SEVERITY_WARN = 13
+pub const SEVERITY_ERROR = 17
+
+pub struct LogRecord {
+    pub time_unix_nano int
+    pub severity_number int
+    pub severity_text string
+    pub body string
+    pub trace_id string
+    pub span_id string
+    pub attributes []Attr
+}
+
+struct LoggerState {
+    closed bool
+    resource_attrs []Attr
+    records []LogRecord
+    max_queue int
+    dropped int
+}
+
+struct DrainedLogsBatch {
+    records []LogRecord
+    payload string
+}
+
+pub struct Logger {
+    pub service_name string
+    pub service_version string
+    pub scope_name string
+    pub resource_attrs []Attr
+    state chan LoggerState
+}
+
+fn clone_log_record(r &LogRecord) LogRecord {
+    << LogRecord{
+        time_unix_nano: r.time_unix_nano,
+        severity_number: r.severity_number,
+        severity_text: r.severity_text + "",
+        body: otel_utf8_cap(&r.body, MAX_LOG_BODY_BYTES),
+        trace_id: r.trace_id + "",
+        span_id: r.span_id + "",
+        attributes: clone_attrs(&r.attributes)
+    }
+}
+
+pub fn new_logger(service_name string, service_version string) Logger {
+    $sn := service_name + ""
+    if sn.len == 0 { sn = "xulang-service" }
+    ch := chan LoggerState{cap: 1}
+    ch <- LoggerState{
+        closed: false,
+        resource_attrs: []Attr{},
+        records: []LogRecord{},
+        max_queue: DEFAULT_MAX_QUEUE,
+        dropped: 0
+    }
+    << Logger{
+        service_name: sn,
+        service_version: service_version,
+        scope_name: "xulang.packages.otel",
+        resource_attrs: []Attr{},
+        state: ch
+    }
+}
+
+pub fn (l &Logger) dup() Logger {
+    << Logger{
+        service_name: l.service_name + "",
+        service_version: l.service_version + "",
+        scope_name: l.scope_name + "",
+        resource_attrs: clone_attrs(&l.resource_attrs),
+        state: l.state
+    }
+}
+
+pub fn (l &Logger) is_closed() bool {
+    st := <-l.state
+    cl := st.closed
+    l.state <- st
+    << cl
+}
+
+pub fn (l &Logger) close() int {
+    $st := <-l.state
+    st.closed = true
+    st.records = []LogRecord{}
+    l.state <- st
+    << 0
+}
+
+pub fn (l &Logger) set_max_queue_size(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_QUEUE }
+    if lim > MAX_OTEL_QUEUE_CAP { lim = MAX_OTEL_QUEUE_CAP }
+    $st := <-l.state
+    if st.closed {
+        l.state <- st
+        <<
+    }
+    st.max_queue = lim
+    if st.records.len > lim {
+        drop_n := st.records.len - lim
+        $kept := []LogRecord{}
+        kept.reserve(lim)
+        for i in drop_n:st.records.len {
+            kept.push(clone_log_record(&st.records[i]))
+        }
+        st.records = ~kept
+        st.dropped += drop_n
+    }
+    l.state <- st
+}
+
+pub fn (l &Logger) dropped_count() int {
+    st := <-l.state
+    n := st.dropped
+    l.state <- st
+    << n
+}
+
+pub fn (l $&Logger) add_resource_attr(a Attr) {
+    if l.resource_attrs.len >= MAX_SPAN_ATTRS { << }
+    l.resource_attrs.push(clone_attr(&a))
+    $st := <-l.state
+    if !st.closed && st.resource_attrs.len < MAX_SPAN_ATTRS {
+        st.resource_attrs.push(clone_attr(&a))
+    }
+    l.state <- st
+}
+
+fn severity_label(sev int) string {
+    if sev >= SEVERITY_ERROR { << "ERROR" }
+    if sev >= SEVERITY_WARN { << "WARN" }
+    if sev >= SEVERITY_INFO { << "INFO" }
+    << "DEBUG"
+}
+
+pub fn (l &Logger) emit(severity int, body string, sc &SpanContext, attrs &[]Attr) {
+    $tid := ""
+    $sid := ""
+    if sc.is_valid() {
+        tid = sc.trace_id + ""
+        sid = sc.span_id + ""
+    }
+    rec := LogRecord{
+        time_unix_nano: time.now_time().unix_nano(),
+        severity_number: severity,
+        severity_text: severity_label(severity),
+        body: otel_utf8_cap(&body, MAX_LOG_BODY_BYTES),
+        trace_id: tid,
+        span_id: sid,
+        attributes: clone_attrs(attrs)
+    }
+    $st := <-l.state
+    if st.closed {
+        l.state <- st
+        <<
+    }
+    if st.max_queue > 0 && st.records.len >= st.max_queue {
+        drop_n := st.records.len - st.max_queue + 1
+        $kept := []LogRecord{}
+        if st.max_queue > 1 { kept.reserve(st.max_queue) }
+        for i in drop_n:st.records.len {
+            kept.push(clone_log_record(&st.records[i]))
+        }
+        st.records = ~kept
+        st.dropped += drop_n
+    }
+    st.records.push(rec)
+    l.state <- st
+}
+
+pub fn (l &Logger) info(body string, sc &SpanContext, attrs &[]Attr) {
+    l.emit(SEVERITY_INFO, body, sc, attrs)
+}
+
+pub fn (l &Logger) warn(body string, sc &SpanContext, attrs &[]Attr) {
+    l.emit(SEVERITY_WARN, body, sc, attrs)
+}
+
+pub fn (l &Logger) error(body string, sc &SpanContext, attrs &[]Attr) {
+    l.emit(SEVERITY_ERROR, body, sc, attrs)
+}
+
+pub fn (l &Logger) pending_count() int {
+    st := <-l.state
+    $n := 0
+    if !st.closed { n = st.records.len }
+    l.state <- st
+    << n
+}
+
+pub fn (l &Logger) clear() {
+    $st := <-l.state
+    st.records = []LogRecord{}
+    l.state <- st
+}
+
+fn encode_logs_payload(service_name &string, service_version &string, scope_name &string,
+                       rattrs &[]Attr, records &[]LogRecord) string {
+    $rarr := "["
+    for i in 0:records.len {
+        if i > 0 { rarr.push_byte(44) }
+        r := &records[i]
+        ts := str(r.time_unix_nano)
+        rarr.push_str("{\"timeUnixNano\":" + json.quote(&ts) +
+                 ",\"severityNumber\":" + str(r.severity_number) +
+                 ",\"severityText\":" + json.quote(&r.severity_text) +
+                 ",\"body\":{\"stringValue\":" + json.quote(&r.body) + "}" +
+                 ",\"attributes\":" + attrs_array_json(&r.attributes))
+        if r.trace_id.len > 0 {
+            rarr.push_str(",\"traceId\":" + json.quote(&r.trace_id))
+        }
+        if r.span_id.len > 0 {
+            rarr.push_str(",\"spanId\":" + json.quote(&r.span_id))
+        }
+        rarr.push_str("}")
+    }
+    rarr.push_str("]")
+    res_j := resource_json(service_name, service_version, rattrs)
+    << "{\"resourceLogs\":[{\"resource\":" + res_j +
+       ",\"scopeLogs\":[{\"scope\":{\"name\":" + json.quote(scope_name) + ",\"version\":\"1.43.0\"},\"logRecords\":" + rarr + "}]}]}"
+}
+
+pub fn (l &Logger) encode_logs_json() string {
+    st := <-l.state
+    $rattrs := clone_attrs(&st.resource_attrs)
+    $recs := []LogRecord{}
+    recs.reserve(st.records.len)
+    for i in 0:st.records.len { recs.push(clone_log_record(&st.records[i])) }
+    l.state <- st
+    if rattrs.len == 0 && l.resource_attrs.len > 0 {
+        rattrs = clone_attrs(&l.resource_attrs)
+    }
+    << encode_logs_payload(&l.service_name, &l.service_version, &l.scope_name, &rattrs, &recs)
+}
+
+fn (l &Logger) drain_logs_batch() DrainedLogsBatch {
+    $st := <-l.state
+    if st.closed || st.records.len == 0 {
+        l.state <- st
+        << DrainedLogsBatch{records: []LogRecord{}, payload: ""}
+    }
+    $rattrs := clone_attrs(&st.resource_attrs)
+    $recs := []LogRecord{}
+    recs.reserve(st.records.len)
+    for i in 0:st.records.len { recs.push(clone_log_record(&st.records[i])) }
+    st.records = []LogRecord{}
+    l.state <- st
+    if rattrs.len == 0 && l.resource_attrs.len > 0 {
+        rattrs = clone_attrs(&l.resource_attrs)
+    }
+    payload := encode_logs_payload(&l.service_name, &l.service_version, &l.scope_name, &rattrs, &recs)
+    << DrainedLogsBatch{records: recs, payload: payload}
+}
+
+fn (l &Logger) requeue_logs_front(records &[]LogRecord) {
+    if records.len == 0 { << }
+    $st := <-l.state
+    if st.closed {
+        l.state <- st
+        <<
+    }
+    total := records.len + st.records.len
+    $lim := st.max_queue
+    if lim <= 0 { lim = DEFAULT_MAX_QUEUE }
+    $drop_n := 0
+    if total > lim { drop_n = total - lim }
+    $merged := []LogRecord{}
+    for i in 0:records.len {
+        if i >= drop_n { merged.push(clone_log_record(&records[i])) }
+    }
+    for j in 0:st.records.len {
+        idx := records.len + j
+        if idx >= drop_n { merged.push(clone_log_record(&st.records[j])) }
+    }
+    st.records = ~merged
+    st.dropped += drop_n
+    l.state <- st
+}
+
+fn (l &Logger) add_dropped(n int) {
+    if n <= 0 { << }
+    $st := <-l.state
+    if !st.closed { st.dropped += n }
+    l.state <- st
+}

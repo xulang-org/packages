@@ -3,9 +3,13 @@
 #crypto/tls
 #encoding/json
 #errors
+#os
 #strings
+#time
 transport #"github.com/xulang-org/packages/transport"
 ws #"github.com/xulang-org/packages/websocket"
+
+pub const MAX_SUB_SKIP_FRAMES = 256
 
 pub struct SubscriptionEvent {
     pub kind string
@@ -24,6 +28,18 @@ pub struct Subscription {
     pub closed bool
 }
 
+pub fn (s &Subscription) is_closed() bool {
+    << s.closed
+}
+
+fn gql_ws_client_for(ws_endpoint string, timeout_ns int) ws.WsClient {
+    $cli := ws.new_client(ws_endpoint + "")
+    if timeout_ns > 0 {
+        cli.set_timeout_ns(timeout_ns)
+    }
+    << cli
+}
+
 fn clone_str_map_hdrs(headers &[]string) map[string]string {
     $m := map[string]string{}
     for i in 0:headers.len {
@@ -40,8 +56,40 @@ fn clone_str_map_hdrs(headers &[]string) map[string]string {
     << m
 }
 
+fn apply_sub_timeout(s $&Subscription) {
+    wait_ns := s.ws_client.timeout_ns
+    if wait_ns <= 0 { << }
+    if s.secure {
+        raw := $&s.tc.tls_conn
+        _ := raw.set_deadline(time.now() + wait_ns) >>> (_) { << }
+    } else if s.fd >= 0 {
+        _ := os.set_sock_timeout(s.fd, wait_ns) >>> (_) { << }
+    }
+}
+
+pub fn (s $&Subscription) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    wc := $&s.ws_client
+    wc.set_timeout_ns(ns)
+    apply_sub_timeout(s)
+}
+
+pub fn (s &Subscription) timeout_ns() int {
+    << s.ws_client.timeout_ns
+}
+
+pub fn (s $&Subscription) ping() bool {
+    if s.closed { << false }
+    apply_sub_timeout(s)
+    if s.secure {
+        << s.ws_client.probe_secure($&s.tc, "gql-ping")
+    }
+    << s.ws_client.probe_fd(s.fd, "gql-ping")
+}
+
 fn sub_send_text(s $&Subscription, txt string) bool {
     if s.closed { << false }
+    apply_sub_timeout(s)
     if s.secure {
         << s.ws_client.send_text_secure($&s.tc, txt)
     }
@@ -50,6 +98,7 @@ fn sub_send_text(s $&Subscription, txt string) bool {
 
 fn sub_read_text_msg(s $&Subscription, err_out $&string) string {
     *err_out = ""
+    apply_sub_timeout(s)
     if s.secure {
         msg := s.ws_client.read_message_secure($&s.tc) >>> (err) {
             *err_out = err.msg()
@@ -57,6 +106,10 @@ fn sub_read_text_msg(s $&Subscription, err_out $&string) string {
         }
         if msg.opcode == ws.OPCODE_CLOSE {
             *err_out = "closed"
+            << ""
+        }
+        if msg.opcode != ws.OPCODE_TEXT {
+            *err_out = "graphql: unexpected non-text WebSocket frame"
             << ""
         }
         << msg.payload
@@ -69,6 +122,10 @@ fn sub_read_text_msg(s $&Subscription, err_out $&string) string {
         *err_out = "closed"
         << ""
     }
+    if msg.opcode != ws.OPCODE_TEXT {
+        *err_out = "graphql: unexpected non-text WebSocket frame"
+        << ""
+    }
     << msg.payload
 }
 
@@ -77,12 +134,12 @@ fn select_ws_tls_cfg(has_tls bool, custom tls.Config, host string) tls.Config {
     << tls.new_config(host)
 }
 
-fn open_ws_sec_sub(ws_endpoint string, has_tls bool, custom tls.Config, opts ws.DialOptions) Subscription {
-    ws_cli := ws.new_client(ws_endpoint + "")
+fn open_ws_sec_sub(ws_endpoint string, has_tls bool, custom tls.Config, opts ws.DialOptions, timeout_ns int) Subscription {
+    ws_cli := gql_ws_client_for(ws_endpoint + "", timeout_ns)
     cfg := select_ws_tls_cfg(has_tls, custom, ws_cli.host + "")
-    tc_sec := ws_cli.connect_secure_opts(cfg, opts) >>>
+    tc_sec := ws_cli.clone_client().connect_secure_opts(cfg, opts) >>>
     << Subscription{
-        ws_client: ws.new_client(ws_endpoint + ""),
+        ws_client: ws_cli,
         fd: -1,
         tc: tc_sec,
         secure: true,
@@ -91,14 +148,14 @@ fn open_ws_sec_sub(ws_endpoint string, has_tls bool, custom tls.Config, opts ws.
     }
 }
 
-fn open_ws_plain_sub(ws_endpoint string, opts ws.DialOptions) Subscription {
-    ws_cli := ws.new_client(ws_endpoint + "")
-    dr := ws_cli.connect_with_options(opts) >>>
+fn open_ws_plain_sub(ws_endpoint string, opts ws.DialOptions, timeout_ns int) Subscription {
+    ws_cli := gql_ws_client_for(ws_endpoint + "", timeout_ns)
+    dr := ws_cli.clone_client().connect_with_options(opts) >>>
     if dr.fd < 0 {
         >> errors.new("graphql: WebSocket subscription handshake failed")
     }
     << Subscription{
-        ws_client: ws.new_client(ws_endpoint + ""),
+        ws_client: ws_cli,
         fd: dr.fd,
         tc: transport.closed_conn(),
         secure: false,
@@ -107,24 +164,37 @@ fn open_ws_plain_sub(ws_endpoint string, opts ws.DialOptions) Subscription {
     }
 }
 
+fn validate_init_payload_json(itrim &string) int {
+    if itrim.len == 0 { << 0 }
+    idoc := json.parse_arena(itrim)
+    if !idoc.ok() || !idoc.is_dict(idoc.root()) {
+        >> errors.new("graphql: init_payload_json must be a valid JSON object")
+    }
+    << 0
+}
+
 fn handshake_graphql_ws(sub_in Subscription, init_payload_json string, req &Request) Subscription {
     $sub := sub_in
-    // Send connection_init
+    req_json := encode_request_json(req) >>> (err) {
+        sub.close()
+        >> err
+    }
     $init_msg := "{\"type\":\"connection_init\"}"
     itrim := strings.trim_space(&init_payload_json)
     if itrim.len > 0 {
-        idoc := json.parse(&itrim)
-        if idoc.ok() {
-            init_msg = "{\"type\":\"connection_init\",\"payload\":" + itrim + "}"
+        _ := validate_init_payload_json(&itrim) >>> (err) {
+            sub.close()
+            >> err
         }
+        init_msg = "{\"type\":\"connection_init\",\"payload\":" + itrim + "}"
     }
     if !sub_send_text($&sub, init_msg) {
         sub.close()
         >> errors.new("graphql: failed to send connection_init")
     }
 
-    // Wait for connection_ack (answering any server ping)
     $acked := false
+    $doc := json.new_arena_doc(1024)
     for _ in 0:16 {
         $rerr := ""
         raw := sub_read_text_msg($&sub, $&rerr)
@@ -132,14 +202,20 @@ fn handshake_graphql_ws(sub_in Subscription, init_payload_json string, req &Requ
             sub.close()
             >> errors.new("graphql: subscription closed before connection_ack: " + rerr)
         }
-        doc := json.parse(&raw)
-        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
+        json.parse_arena_into($&doc, &raw)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            sub.close()
+            >> errors.new("graphql: malformed subscription handshake frame")
+        }
         typ := gql_json_str(&doc, doc.root(), "type", "")
         if typ == "connection_ack" {
             acked = true
             <-
         } else if typ == "ping" {
-            _ := sub_send_text($&sub, "{\"type\":\"pong\"}")
+            if !sub_send_text($&sub, "{\"type\":\"pong\"}") {
+                sub.close()
+                >> errors.new("graphql: failed to send pong during handshake")
+            }
         } else if typ == "connection_error" {
             sub.close()
             >> errors.new("graphql: subscription connection_error: " + raw)
@@ -150,8 +226,7 @@ fn handshake_graphql_ws(sub_in Subscription, init_payload_json string, req &Requ
         >> errors.new("graphql: did not receive connection_ack")
     }
 
-    // Send subscribe message
-    sub_msg := "{\"id\":\"1\",\"type\":\"subscribe\",\"payload\":" + encode_request_json(req) + "}"
+    sub_msg := "{\"id\":\"1\",\"type\":\"subscribe\",\"payload\":" + req_json + "}"
     if !sub_send_text($&sub, sub_msg) {
         sub.close()
         >> errors.new("graphql: failed to send subscribe")
@@ -159,8 +234,21 @@ fn handshake_graphql_ws(sub_in Subscription, init_payload_json string, req &Requ
     << sub
 }
 
-pub fn subscribe_with_tls(ws_endpoint string, tls_cfg tls.Config, has_tls bool,
-                          headers &[]string, init_payload_json string, req &Request) Subscription {
+fn closed_dummy_sub(ws_endpoint string) Subscription {
+    << Subscription{
+        ws_client: ws.new_client(ws_endpoint + ""),
+        fd: -1,
+        tc: transport.closed_conn(),
+        secure: false,
+        sub_id: "1",
+        closed: true
+    }
+}
+
+fn try_open_and_handshake_sub(ws_endpoint string, tls_cfg &tls.Config, has_tls bool,
+                              headers &[]string, init_payload_json string, req &Request,
+                              timeout_ns int, err_out $&string) Subscription {
+    *err_out = ""
     hdr_map := clone_str_map_hdrs(headers)
     opts := ws.DialOptions{
         headers: ~hdr_map,
@@ -169,99 +257,145 @@ pub fn subscribe_with_tls(ws_endpoint string, tls_cfg tls.Config, has_tls bool,
     }
     is_sec := strings.has_prefix(&ws_endpoint, "wss://")
     if is_sec {
-        s_sec := open_ws_sec_sub(ws_endpoint, has_tls, tls_cfg, opts) >>>
-        << handshake_graphql_ws(s_sec, init_payload_json, req) >>>
+        $tcopy := tls.new_config(tls_cfg.server_name + "")
+        if has_tls {
+            tcopy.insecure_skip_verify = tls_cfg.insecure_skip_verify
+            tcopy.cert_pem = tls_cfg.cert_pem + ""
+            tcopy.key_pem = tls_cfg.key_pem + ""
+            tcopy.root_cas = tls_cfg.root_cas.clone()
+        }
+        s_sec := open_ws_sec_sub(ws_endpoint + "", has_tls, tcopy, opts, timeout_ns) >>> (err) {
+            *err_out = err.msg()
+            << closed_dummy_sub(ws_endpoint + "")
+        }
+        << handshake_graphql_ws(s_sec, init_payload_json, req) >>> (err) {
+            *err_out = err.msg()
+            << closed_dummy_sub(ws_endpoint + "")
+        }
     }
-    s_plain := open_ws_plain_sub(ws_endpoint, opts) >>>
-    << handshake_graphql_ws(s_plain, init_payload_json, req) >>>
+    s_plain := open_ws_plain_sub(ws_endpoint + "", opts, timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << closed_dummy_sub(ws_endpoint + "")
+    }
+    << handshake_graphql_ws(s_plain, init_payload_json, req) >>> (err) {
+        *err_out = err.msg()
+        << closed_dummy_sub(ws_endpoint + "")
+    }
+}
+
+pub fn subscribe_with_options(ws_endpoint string, tls_cfg tls.Config, has_tls bool,
+                              headers &[]string, init_payload_json string, req &Request,
+                              timeout_ns int, max_retries int) Subscription {
+    _ := transport.validate_header_lines(headers) >>>
+    itrim := strings.trim_space(&init_payload_json)
+    _ := validate_init_payload_json(&itrim) >>>
+    _ := encode_request_json(req) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    $max_r := max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        sub := try_open_and_handshake_sub(ws_endpoint + "", &tls_cfg, has_tls, headers, init_payload_json + "", req, wait, $&err_msg)
+        if err_msg.len == 0 {
+            << sub
+        }
+        if attempt < max_r && !strings.contains(&err_msg, "connection_error") && !strings.contains(&err_msg, "malformed") {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    >> errors.new("graphql: subscription failed")
+}
+
+pub fn subscribe_with_tls(ws_endpoint string, tls_cfg tls.Config, has_tls bool,
+                          headers &[]string, init_payload_json string, req &Request) Subscription {
+    << subscribe_with_options(ws_endpoint, tls_cfg, has_tls, headers, init_payload_json, req, transport.DEFAULT_TIMEOUT_NS, 0) >>>
 }
 
 pub fn subscribe(ws_endpoint string, headers &[]string, init_payload_json string, req &Request) Subscription {
     << subscribe_with_tls(ws_endpoint, tls.new_config(""), false, headers, init_payload_json, req) >>>
 }
 
-pub fn (s $&Subscription) next_event() SubscriptionEvent {
-    if s.closed {
-        << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
+// subscribe_on_pool acquires a pre-upgraded or freshly dialed WebSocket/WSS
+// connection from a websocket.WsPool and performs a single safe redial if a
+// reused idle socket was half-open when sending connection_init.
+pub fn subscribe_on_pool(pool &ws.WsPool, init_payload_json string, req &Request) Subscription {
+    if pool.is_closed() {
+        >> errors.new("graphql: WsPool is closed")
     }
-    for {
-        $rerr := ""
-        raw := sub_read_text_msg(s, $&rerr)
-        if rerr.len > 0 {
-            s.close()
-            << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
+    itrim := strings.trim_space(&init_payload_json)
+    _ := validate_init_payload_json(&itrim) >>>
+    _ := encode_request_json(req) >>>
+    $wcli := pool.client.clone_client()
+    t_ns := pool.timeout_ns()
+    if t_ns > 0 { wcli.set_timeout_ns(t_ns) }
+    opts := ws.DialOptions{
+        headers: map[string]string{},
+        origin: "",
+        subprotocols: ["graphql-transport-ws"]
+    }
+    if wcli.secure {
+        $reused := false
+        tc_sec := pool.acquire_secure_ex($&reused) >>>
+        s_sec := Subscription{
+            ws_client: wcli.clone_client(),
+            fd: -1,
+            tc: tc_sec,
+            secure: true,
+            sub_id: "1",
+            closed: false
         }
-        if raw.len == 0 { -> }
-        doc := json.parse(&raw)
-        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-        root := doc.root()
-        typ := gql_json_str(&doc, root, "type", "")
-        eid := gql_json_str(&doc, root, "id", s.sub_id + "")
-        if typ == "ping" {
-            _ := sub_send_text(s, "{\"type\":\"pong\"}")
-            ->
-        }
-        if typ == "pong" {
-            ->
-        }
-        if typ == "complete" {
-            s.closed = true
-            << SubscriptionEvent{kind: "complete", id: eid, data_json: "", errors: []GraphQLError{}, done: true}
-        }
-        if typ == "next" {
-            $data_j := ""
-            $errs := []GraphQLError{}
-            if doc.has(root, "payload") {
-                pn := gql_doc_get(&doc, root, "payload")
-                if pn >= 0 && doc.is_dict(pn) {
-                    if doc.has(pn, "data") {
-                        dn := gql_doc_get(&doc, pn, "data")
-                        if dn >= 0 && !doc.is_null(dn) {
-                            data_j = gql_json_encode(&doc, dn, "")
-                        }
-                    }
-                    if doc.has(pn, "errors") {
-                        en := gql_doc_get(&doc, pn, "errors")
-                        errs = parse_errors_array(&doc, en)
-                    }
-                }
+        << handshake_graphql_ws(s_sec, init_payload_json + "", req) >>> (err) {
+            em := err.msg()
+            if !reused || !is_graphql_ws_stale_handshake_err(&em) || pool.is_closed() {
+                >> err
             }
-            << SubscriptionEvent{kind: "next", id: eid, data_json: data_j, errors: ~errs, done: false}
-        }
-        if typ == "error" {
-            $errs := []GraphQLError{}
-            if doc.has(root, "payload") {
-                pn := gql_doc_get(&doc, root, "payload")
-                errs = parse_errors_array(&doc, pn)
+            cfg := transport.build_tls_config_pem(
+                wcli.host + "", wcli.tls_server_name + "",
+                wcli.tls_root_ca_pem + "", wcli.tls_cert_pem + "", wcli.tls_key_pem + "",
+                wcli.tls_insecure_skip_verify
+            ) >>>
+            fresh_tc := wcli.clone_client().connect_secure_opts(cfg, opts) >>>
+            s_fresh := Subscription{
+                ws_client: wcli,
+                fd: -1,
+                tc: fresh_tc,
+                secure: true,
+                sub_id: "1",
+                closed: false
             }
-            s.closed = true
-            << SubscriptionEvent{kind: "error", id: eid, data_json: "", errors: ~errs, done: true}
+            << handshake_graphql_ws(s_fresh, init_payload_json, req) >>>
         }
     }
-    << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
-}
-
-fn clone_ws_cli(w &ws.WsClient) ws.WsClient {
-    << ws.WsClient{host: w.host + "", port: w.port, path: w.path + "", secure: w.secure}
-}
-
-fn sub_send_close_fd(wc &ws.WsClient, fd int) bool {
-    c := clone_ws_cli(wc)
-    << c.send_close(fd, ws.CLOSE_NORMAL, "bye") >>> (_) { << false }
-}
-
-pub fn (s $&Subscription) close() {
-    if !s.closed {
-        comp := "{\"id\":" + json.quote(&s.sub_id) + ",\"type\":\"complete\"}"
-        _ := sub_send_text(s, comp)
-        if s.secure {
-            _ := s.ws_client.send_close_secure($&s.tc, ws.CLOSE_NORMAL, "bye")
-            s.ws_client.close_secure($&s.tc)
-        } else if s.fd >= 0 {
-            _ := sub_send_close_fd(&s.ws_client, s.fd)
-            wc := clone_ws_cli(&s.ws_client)
-            wc.close_conn(s.fd)
+    $reused := false
+    fd := pool.acquire_plain_ex($&reused) >>>
+    s_plain := Subscription{
+        ws_client: wcli.clone_client(),
+        fd: fd,
+        tc: transport.closed_conn(),
+        secure: false,
+        sub_id: "1",
+        closed: false
+    }
+    << handshake_graphql_ws(s_plain, init_payload_json + "", req) >>> (err) {
+        em := err.msg()
+        if !reused || !is_graphql_ws_stale_handshake_err(&em) || pool.is_closed() {
+            >> err
         }
-        s.closed = true
+        dr := wcli.clone_client().connect_with_options(opts) >>>
+        s_fresh := Subscription{
+            ws_client: wcli,
+            fd: dr.fd,
+            tc: transport.closed_conn(),
+            secure: false,
+            sub_id: "1",
+            closed: false
+        }
+        << handshake_graphql_ws(s_fresh, init_payload_json, req) >>>
     }
 }

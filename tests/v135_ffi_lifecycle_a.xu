@@ -1,0 +1,291 @@
+@main
+
+#errors
+metal #"github.com/xulang-org/packages/metal"
+mn #"github.com/xulang-org/packages/metal_native"
+cuda #"github.com/xulang-org/packages/cuda_native"
+gpu #"github.com/xulang-org/packages/gpu"
+
+fn assert_true(cond bool, msg string) int {
+    if !cond { >> errors.new("ASSERT FAILED: " + msg) }
+    << 0
+}
+
+fn contains_sub(hay &string, needle string) bool {
+    if needle.len == 0 { << true }
+    if hay.len < needle.len { << false }
+    limit := hay.len - needle.len + 1
+    for i in 0:limit {
+        if (*hay)[i:i + needle.len] == needle { << true }
+    }
+    << false
+}
+
+fn expect_gpu_open_err(name string) bool {
+    $g := gpu.open_backend(name) >>> (_) { << true }
+    _ := g.close() >>> (_) { << false }
+    << false
+}
+
+fn expect_metal_name_err(d &metal.Device) bool {
+    _ := d.name() >>> (_) { << true }
+    << false
+}
+
+fn expect_cuda_open_err(ord int) bool {
+    $d := cuda.open(ord) >>> (_) { << true }
+    _ := d.close() >>> (_) { << false }
+    << false
+}
+
+fn expect_cuda_kernels_err(d $&cuda.CudaDevice) bool {
+    _ := d.ensure_llm_kernels() >>> (_) { << true }
+    << false
+}
+
+fn expect_cuda_add_err(d $&cuda.CudaDevice, dst $&cuda.CudaBuffer, a &cuda.CudaBuffer, b &cuda.CudaBuffer, n int) bool {
+    _ := d.add_f32(dst, a, b, n) >>> (_) { << true }
+    << false
+}
+
+fn expect_cuda_copy_from_err(dst $&cuda.CudaBuffer, src &cuda.CudaBuffer) bool {
+    _ := dst.copy_from(src) >>> (_) { << true }
+    << false
+}
+
+fn catch_cuda_to_f32_err(b &cuda.CudaBuffer) string {
+    _ := b.to_f32() >>> (err) { << err.msg() }
+    << ""
+}
+
+fn catch_cuda_get_fn_err(m &cuda.CudaModule, name string) string {
+    _ := m.get_function(name) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn test_metal_all_14_handles_and_snapshots() int {
+    assert_true(mn.device_release(0) == 0, "device_release(0) pre-load") >>>
+    assert_true(mn.buffer_release(-1) == 0, "buffer_release(-1) pre-load") >>>
+    assert_true(mn.fence_dispose(0) == 0, "fence_dispose(0) pre-load") >>>
+    assert_true(mn.matrix_f32_release(0) == 0, "matrix_f32_release(0) pre-load") >>>
+    assert_true(mn.batch_release(0) == 0, "batch_release(0) pre-load") >>>
+    assert_true(mn.matrix_f16_release(0) == 0, "matrix_f16_release(0) pre-load") >>>
+    assert_true(mn.matrix_q4_0_release(0) == 0, "matrix_q4_0_release(0) pre-load") >>>
+    assert_true(mn.matrix_q8_0_release(0) == 0, "matrix_q8_0_release(0) pre-load") >>>
+    assert_true(mn.matrix_q4_k_release(0) == 0, "matrix_q4_k_release(0) pre-load") >>>
+    assert_true(mn.matrix_q5_0_release(0) == 0, "matrix_q5_0_release(0) pre-load") >>>
+    assert_true(mn.matrix_q5_k_release(0) == 0, "matrix_q5_k_release(0) pre-load") >>>
+    assert_true(mn.matrix_q6_k_release(0) == 0, "matrix_q6_k_release(0) pre-load") >>>
+    assert_true(!mn.is_loaded(), "metal_native must not dlopen on <= 0 release") >>>
+
+    assert_true(metal.available(), "mock metal available") >>>
+    assert_true(mn.is_loaded(), "metal_native loaded after available()") >>>
+    assert_true(metal.live_handles() == 0, "initial metal live_handles == 0") >>>
+
+    // Fault 1: gpu.open_backend("metal") rolls back metal.Device when md.name() fails
+    _ := mn.device_info(0, 901)
+    assert_true(expect_gpu_open_err("metal"), "gpu.open_backend(metal) must fail when name() fails") >>>
+    assert_true(metal.live_handles() == 0, "metal live_handles == 0 after gpu.open_backend rollback") >>>
+
+    $d := metal.open() >>>
+    assert_true(!d.is_closed(), "metal Device open") >>>
+    assert_true(metal.live_handles() == 1, "live_handles == 1 after Device open") >>>
+
+    // Device.name() deterministically closes its temporary Snapshot on both error & success
+    _ := mn.device_info(0, 902)
+    assert_true(expect_metal_name_err(&d), "Device.name() propagates snapshot_byte failure") >>>
+    assert_true(metal.live_handles() == 1, "Device.name() error path closed temporary Snapshot") >>>
+
+    dname := d.name() >>>
+    assert_true(dname == "MockMetalGPU", "Device.name() == MockMetalGPU") >>>
+    assert_true(metal.live_handles() == 1, "Device.name() success path closed temporary Snapshot") >>>
+
+    // Exercise all 14 handle types: Device, Buffer, Snapshot, Fence, Batch, F32Matrix, F32Snapshot, F16, Q4, Q8, Q4K, Q5, Q5K, Q6K
+    $buf := d.buffer_i64(4) >>>
+    $b2 := d.buffer_i64(4) >>>
+    $bdst := d.buffer_i64(4) >>>
+    assert_true(!buf.is_closed(), "Buffer open") >>>
+    buf.put_all(&[10, 20, 30, 40]) >>>
+    b2.put_all(&[1, 2, 3, 4]) >>>
+    before_ints := metal.live_handles()
+    vals := buf.ints() >>>
+    assert_true(vals.len == 4 && vals[0] == 10 && vals[3] == 40, "Buffer.ints() roundtrip") >>>
+    assert_true(metal.live_handles() == before_ints, "Buffer.ints() deterministically closed temporary Snapshot") >>>
+
+    $snap := buf.snapshot() >>>
+    assert_true(!snap.is_closed(), "Snapshot open") >>>
+    snap.close() >>>
+    assert_true(snap.is_closed(), "Snapshot closed") >>>
+    snap.close() >>>
+
+    $fence := metal.madd_i64($&bdst, &buf, &b2, 2, 4) >>>
+    assert_true(!fence.is_closed(), "Fence open") >>>
+    fence.wait() >>>
+    fence.close() >>>
+    assert_true(fence.is_closed(), "Fence closed") >>>
+    fence.close() >>>
+
+    $mf32 := d.matrix_f32(2, 2) >>>
+    assert_true(!mf32.is_closed(), "F32Matrix open") >>>
+    empty_f32 := []f32{}
+    empty_u8 := []u8{}
+    $mf0 := d.matrix_f32(0, 0) >>>
+    mf0.write_f32(&empty_f32) >>>
+    mf0.write_u8(&empty_u8) >>>
+    mf0.close() >>>
+    assert_true(mf0.is_closed(), "empty F32Matrix closed") >>>
+    mf0.close() >>>
+
+    $fsnap := mf32.snapshot() >>>
+    assert_true(!fsnap.is_closed(), "F32Snapshot open") >>>
+    fsnap.close() >>>
+    assert_true(fsnap.is_closed(), "F32Snapshot closed") >>>
+    fsnap.close() >>>
+
+    $mf16 := d.matrix_f16(2, 2) >>>
+    $mq4 := d.matrix_q4_0(2, 32) >>>
+    $mq8 := d.matrix_q8_0(2, 32) >>>
+    $mq4k := d.matrix_q4_k(2, 256) >>>
+    $mq5 := d.matrix_q5_0(2, 32) >>>
+    $mq5k := d.matrix_q5_k(2, 256) >>>
+    $mq6k := d.matrix_q6_k(2, 256) >>>
+    assert_true(!mf16.is_closed() && !mq4.is_closed() && !mq8.is_closed() && !mq4k.is_closed() && !mq5.is_closed() && !mq5k.is_closed() && !mq6k.is_closed(), "quant/f16 matrices open") >>>
+
+    mf16.close() >>>
+    mf16.close() >>>
+    mq4.close() >>>
+    mq4.close() >>>
+    mq8.close() >>>
+    mq8.close() >>>
+    mq4k.close() >>>
+    mq4k.close() >>>
+    mq5.close() >>>
+    mq5.close() >>>
+    mq5k.close() >>>
+    mq5k.close() >>>
+    mq6k.close() >>>
+    mq6k.close() >>>
+    assert_true(mf16.is_closed() && mq4.is_closed() && mq8.is_closed() && mq4k.is_closed() && mq5.is_closed() && mq5k.is_closed() && mq6k.is_closed(), "quant/f16 matrices closed idempotently") >>>
+
+    $bat1 := d.begin_batch() >>>
+    assert_true(!bat1.is_closed(), "Batch 1 open") >>>
+    bat1.close() >>>
+    assert_true(bat1.is_closed(), "Batch 1 closed") >>>
+    bat1.close() >>>
+
+    $bat2 := d.begin_batch() >>>
+    $bf := bat2.commit() >>>
+    assert_true(bat2.is_closed(), "Batch.commit() marks Batch closed") >>>
+    bat2.close() >>>
+    bf.wait() >>>
+    bf.close() >>>
+    bf.close() >>>
+
+    mf32.close() >>>
+    mf32.close() >>>
+    bdst.close() >>>
+    b2.close() >>>
+    buf.close() >>>
+    buf.close() >>>
+    d.close() >>>
+    assert_true(d.is_closed(), "Device closed") >>>
+    d.close() >>>
+
+    assert_true(metal.live_handles() == 0, "all metal handles closed cleanly") >>>
+    assert_true(mn.device_info(0, 999) == 0, "zero double-close calls reached native Metal layer") >>>
+    << 0
+}
+
+fn test_cuda_lifecycle_tokens_and_rollbacks() int {
+    assert_true(!cuda.is_loaded(), "cuda_native not loaded before first query") >>>
+    assert_true(cuda.available(), "mock cuda available") >>>
+    assert_true(cuda.is_loaded(), "cuda_native loaded") >>>
+    assert_true(cuda.live_handles() == 0, "initial cuda live_handles == 0") >>>
+
+    assert_true(expect_cuda_open_err(91), "cuda.open(91) failed on cuStreamCreate as injected") >>>
+    assert_true(cuda.live_handles() == 0, "cuda live_handles == 0 after mid-open rollback") >>>
+
+    $d_nocb := cuda.open(92) >>>
+    d_nocb.close() >>>
+    d_nocb.close() >>>
+    assert_true(d_nocb.is_closed(), "d_nocb closed idempotently") >>>
+    assert_true(cuda.live_handles() == 0, "cuda live_handles == 0 after cublas fallback device close") >>>
+
+    $d_ctl := cuda.open(0) >>>
+    $arm_mod := d_ctl.load_module_ptx("__CTL_FAIL_NEXT_DEV_NAME__") >>>
+    arm_mod.close() >>>
+    d_ctl.close() >>>
+    assert_true(expect_gpu_open_err("cuda"), "gpu.open_backend(cuda) failed on injected name() error") >>>
+    assert_true(cuda.live_handles() == 0, "gpu.open_backend(cuda) rolled back CudaDevice") >>>
+
+    $d := cuda.open(0) >>>
+    cname := d.name() >>>
+    assert_true(cname == "MockCUDA-H100", "CudaDevice.name()") >>>
+    $ctl2 := d.load_module_ptx("__CTL_FAIL_7TH_FN__") >>>
+    ctl2.close() >>>
+    assert_true(expect_cuda_kernels_err($&d), "ensure_llm_kernels failed on 7th function lookup") >>>
+    d.ensure_llm_kernels() >>>
+    assert_true(cuda.live_handles() == 1, "internal llm_mod does not inflate user live_handles()") >>>
+
+    $a := d.alloc_f32(4) >>>
+    $b := d.alloc_f32(4) >>>
+    $dst := d.alloc_f32(4) >>>
+    $small := d.alloc_f32(2) >>>
+    a.write_f32(&[f32(1.0), f32(2.0), f32(3.0), f32(4.0)]) >>>
+    b.write_f32(&[f32(10.0), f32(20.0), f32(30.0), f32(40.0)]) >>>
+    d.add_f32($&dst, &a, &b, 4) >>>
+    out := dst.to_f32() >>>
+    assert_true(out.len == 4 && out[0] == f32(11.0) && out[3] == f32(44.0), "cuda add_f32 output") >>>
+
+    assert_true(expect_cuda_add_err($&d, $&small, &a, &b, 4), "check_cuda_buf rejects undersized buffer") >>>
+    small.close() >>>
+    small.close() >>>
+    assert_true(small.is_closed() && !small.is_device_alive(), "closed CudaBuffer flags") >>>
+    assert_true(expect_cuda_add_err($&d, $&dst, &small, &b, 2), "check_cuda_buf rejects closed CudaBuffer") >>>
+
+    $d2 := cuda.open(1) >>>
+    $other_buf := d2.alloc_f32(4) >>>
+    assert_true(expect_cuda_copy_from_err($&dst, &other_buf), "copy_from rejects cross-context CudaBuffer") >>>
+    other_buf.close() >>>
+    d2.close() >>>
+
+    $umod := d.load_module_ptx(".version 8.0\n.target sm_80\n") >>>
+    fn_add := umod.get_function("xu_add_f32") >>>
+    assert_true(fn_add.is_valid(), "CudaFunction.is_valid()") >>>
+    assert_true(a.is_device_alive() && !umod.is_closed(), "children alive before parent close") >>>
+    assert_true(cuda.live_handles() == 5, "device + 3 buffers + 1 module == 5 live handles") >>>
+
+    d.close() >>>
+    d.close() >>>
+    assert_true(d.is_closed(), "parent CudaDevice closed") >>>
+    assert_true(!a.is_device_alive(), "orphaned CudaBuffer reports !is_device_alive()") >>>
+
+    orphan_buf_msg := catch_cuda_to_f32_err(&a)
+    assert_true(contains_sub(&orphan_buf_msg, "parent device closed"), "orphaned CudaBuffer blocks read: " + orphan_buf_msg) >>>
+    orphan_mod_msg := catch_cuda_get_fn_err(&umod, "xu_add_f32")
+    assert_true(contains_sub(&orphan_mod_msg, "parent device closed"), "orphaned CudaModule blocks get_function: " + orphan_mod_msg) >>>
+
+    umod.close() >>>
+    umod.close() >>>
+    dst.close() >>>
+    b.close() >>>
+    a.close() >>>
+    a.close() >>>
+    assert_true(cuda.live_handles() == 0, "all cuda live_handles returned to 0 after out-of-order close") >>>
+    << 0
+}
+
+fn run_all() int {
+    test_metal_all_14_handles_and_snapshots() >>>
+    test_cuda_lifecycle_tokens_and_rollbacks() >>>
+    println("V135_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    run_all() >>> (err) {
+        eprintln("V135_PART_A_ERR: " + err.msg())
+        << 1
+    }
+    << 0
+}

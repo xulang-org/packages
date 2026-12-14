@@ -1,0 +1,493 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+agent #"github.com/xulang-org/packages/agent"
+cassandra #"github.com/xulang-org/packages/cassandra"
+memcached #"github.com/xulang-org/packages/memcached"
+openai #"github.com/xulang-org/packages/openai"
+rag #"github.com/xulang-org/packages/rag"
+redis #"github.com/xulang-org/packages/redis"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v159: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+fn write_raw_file(path string, content string) int {
+    quiet_rm(path + "")
+    $f := os.create(path + "") >>>
+    _ := f.write(content) >>>
+    _ := f.close() >>>
+    << 0
+}
+fn file_exists(path string) bool {
+    _ := os.read(path) >>> (_) { << false }
+    << true
+}
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn local_chat_echo(req &openai.ChatRequest) openai.ChatResponse {
+    $last := ""
+    if req.messages.len > 0 { last = req.messages[req.messages.len - 1].content + "" }
+    u := openai.Usage{prompt_tokens: 4, completion_tokens: 4, total_tokens: 8, cached_tokens: 0, reasoning_tokens: 0}
+    << openai.ChatResponse{id: "cmpl-159", model: req.model + "", content: "echo:" + last, reasoning_content: "", finish_reason: "stop", tool_calls: []openai.ToolCall{}, usage: u}
+}
+fn step_node_a(s &string) string { << agent.graph_state_set(s, "a", "done-a") }
+fn step_node_b(s &string) string { << agent.graph_state_set(s, "b", "done-b") }
+fn expect_rag_load_err(p string, lim int, needle string) bool {
+    _ := rag.load_lz4_limit(p, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_kg_load_err(p string, lim int, needle string) bool {
+    _ := rag.load_knowledge_graph_lz4_limit(p, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_ag_mem_err(p string, lim int, needle string) bool {
+    _ := agent.load_memory_lz4_limit(p, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_ag_sess_err(ag agent.Agent, p string, lim int, needle string) bool {
+    _ := agent.load_session_checkpoint_lz4_limit(ag, p, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_ag_graph_err(p string, lim int, needle string) bool {
+    _ := agent.load_graph_checkpoint_lz4_limit(p, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn test_rag_and_agent_snapshots_lz4() int {
+    pat := "xu-v159-compressible-rag-chunk-payload-"
+    big_txt := strings.repeat(&pat, 24)
+    $st := rag.new_store(3)
+    v1 := [1.0, 0.0, 0.0]
+    v2 := [0.0, 1.0, 0.0]
+    v3 := [0.0, 0.0, 1.0]
+    _ := st.add_chunk("c1", "d1", big_txt + "alpha", "doc.md", "{\"tier\":1}", &v1) >>>
+    _ := st.add_chunk("c2", "d1", big_txt + "beta", "doc.md", "{\"tier\":2}", &v2) >>>
+    _ := st.compact_vectors()
+    _ := st.save_json("store_v159.json") >>>
+    _ := st.save_lz4("store_v159.lz4") >>>
+    _ := assert_ok(st.is_compacted() && (os.read("store_v159.lz4") >>>).len < (os.read("store_v159.json") >>>).len, "rag compacted save_lz4 smaller than JSON") >>>
+    _ := st.add_chunk("c3", "d2", big_txt + "gamma", "doc2.md", "{\"tier\":3}", &v3) >>>
+    _ := st.save_lz4("store_v159.lz4") >>>
+    loaded2 := rag.load_lz4("store_v159.lz4") >>>
+    hits2 := loaded2.search(&v3, 1, "") >>>
+    _ := assert_ok(loaded2.len() == 3 && hits2.len == 1 && hits2[0].chunk.id == "c3", "rag load_lz4 roundtrip") >>>
+    _ := assert_ok(expect_rag_load_err("store_v159.lz4", 64, "exceeds limit") && expect_rag_load_err("store_v159.lz4", 0, "invalid LZ4"), "rag load_lz4_limit anti-bomb") >>>
+    _ := write_raw_file("store_v159.lz4", string_from_byte(4) + string_from_byte(34) + string_from_byte(77) + string_from_byte(24) + "corrupt-power-loss") >>>
+    rec_st := rag.load_lz4_recoverable("store_v159.lz4") >>>
+    _ := assert_ok(rec_st.len() == 2 && (rag.load_lz4("store_v159.lz4") >>>).len() == 2 && !file_exists("store_v159.lz4.tmp"), "rag load_lz4_recoverable .bak healing") >>>
+    $kg := rag.new_knowledge_graph()
+    kg.add_triple("Xu", "supports", "BoundedLZ4", "v159")
+    kg.add_triple("RAG", "persists", big_txt + "", "v159")
+    _ := kg.save_lz4("kg_v159.lz4") >>>
+    _ := assert_ok(expect_kg_load_err("kg_v159.lz4", 32, "exceeds limit"), "rag KG load_lz4_limit anti-bomb") >>>
+    _ := write_raw_file("kg_v159_tmp.lz4", "truncated") >>>
+    _ := write_raw_file("kg_v159_tmp.lz4.tmp", kg.encode_lz4() >>>) >>>
+    rec_kg := rag.load_knowledge_graph_lz4_recoverable("kg_v159_tmp.lz4") >>>
+    _ := assert_ok(rec_kg.len() == 2 && !file_exists("kg_v159_tmp.lz4.tmp") && (rag.load_knowledge_graph_lz4("kg_v159_tmp.lz4") >>>).len() == 2, "rag KG .tmp power-loss self-healing") >>>
+    $mem := agent.new_memory(3)
+    id1 := mem.remember(big_txt + "m1", "fact", &v1) >>>
+    _ := mem.remember(big_txt + "m2", "fact", &v2) >>>
+    _ := mem.remember(big_txt + "m3", "fact", &v3) >>>
+    _ := assert_ok(mem.forget(id1), "agent forget mem_1") >>>
+    _ := mem.compact() >>>
+    _ := mem.save_lz4("ag_mem.lz4") >>>
+    $loaded_mem := agent.load_memory_lz4("ag_mem.lz4") >>>
+    id4 := loaded_mem.remember("fourth", "fact", &v1) >>>
+    _ := assert_ok(loaded_mem.len() == 3 && id4 == "mem_4", "agent load_memory_lz4 next_id gap preservation") >>>
+    _ := loaded_mem.save_lz4("ag_mem.lz4") >>>
+    _ := assert_ok(expect_ag_mem_err("ag_mem.lz4", 64, "exceeds limit"), "agent load_memory_lz4_limit anti-bomb") >>>
+    _ := write_raw_file("ag_mem.lz4", "corrupt-mem") >>>
+    _ := assert_ok((agent.load_memory_lz4_recoverable("ag_mem.lz4") >>>).len() == 2 && (agent.load_memory_lz4("ag_mem.lz4") >>>).len() == 2, "agent load_memory_lz4_recoverable .bak healing") >>>
+    $sess := agent.new_session(agent.new_local_agent("local-159", local_chat_echo))
+    _ := sess.send(big_txt + "turn1") >>>
+    _ := sess.save_checkpoint_lz4("ag_sess.lz4") >>>
+    _ := sess.send("turn2") >>>
+    _ := sess.save_checkpoint_lz4("ag_sess.lz4") >>>
+    _ := assert_ok(expect_ag_sess_err(agent.new_local_agent("local-159", local_chat_echo), "ag_sess.lz4", 48, "exceeds limit"), "agent session lz4 bomb guard") >>>
+    _ := write_raw_file("ag_sess.lz4", "broken-sess") >>>
+    rec_sess := agent.load_session_checkpoint_lz4_recoverable(agent.new_local_agent("local-159", local_chat_echo), "ag_sess.lz4") >>>
+    _ := assert_ok(rec_sess.history().len == 2 && (agent.load_session_checkpoint_lz4(agent.new_local_agent("local-159", local_chat_echo), "ag_sess.lz4") >>>).history().len == 2, "agent session .bak recovery") >>>
+    $g := agent.new_state_graph("node_a")
+    g.add_node("node_a", step_node_a)
+    g.add_node("node_b", step_node_b)
+    g.add_edge("node_a", "node_b")
+    g.add_edge("node_b", "END")
+    g.add_interrupt_before("node_b")
+    ir := g.run("{\"seed\":\"" + big_txt + "\"}", 8) >>>
+    ckpt1 := agent.checkpoint_from_result(&ir)
+    _ := agent.save_graph_checkpoint_lz4(&ckpt1, "ag_graph.lz4") >>>
+    _ := assert_ok(ir.interrupted && expect_ag_graph_err("ag_graph.lz4", 48, "exceeds limit"), "agent graph lz4 bomb guard") >>>
+    _ := write_raw_file("ag_graph.lz4", "corrupt-graph") >>>
+    rec_ck := agent.load_graph_checkpoint_lz4_recoverable("ag_graph.lz4") >>>
+    fin := g.resume(&rec_ck, "", 8) >>>
+    _ := assert_ok(fin.finished && agent.graph_state_get(&fin.final_state, "b", "") == "done-b", "agent StateGraph lz4 recovery + resume") >>>
+    << 0
+}
+fn build_cql_rows_body(col_name string, val string) string {
+    $b := cassandra.encode_u32(cassandra.RESULT_KIND_ROWS) + cassandra.encode_u32(1) + cassandra.encode_u32(1)
+    b = b + cassandra.encode_u16(2) + "ks" + cassandra.encode_u16(3) + "tbl"
+    b = b + cassandra.encode_u16(col_name.len) + col_name + cassandra.encode_u16(cassandra.TYPE_VARCHAR)
+    << b + cassandra.encode_u32(1) + cassandra.encode_u32(val.len) + val
+}
+fn build_cql_ready_resp(stream int) string {
+    << string_from_byte(132) + string_from_byte(0) + cassandra.encode_u16(stream) + string_from_byte(cassandra.OPCODE_READY) + cassandra.encode_u32(0)
+}
+fn read_cql_req_fd(fd int, op_out $&int, flags_out $&int) string {
+    hdr := transport.read_fd_exact_deadline(fd, 9, cassandra.MAX_CQL_FRAME_BYTES, 0, 0, "cql-peer") >>> (_) { << "" }
+    *flags_out = hdr[1] & 255
+    *op_out = hdr[4] & 255
+    blen := cassandra.decode_i32_at(&hdr, 5)
+    if blen <= 0 { << "" }
+    raw := transport.read_fd_exact_deadline(fd, blen, cassandra.MAX_CQL_FRAME_BYTES, 0, 0, "cql-peer") >>> (_) { << "" }
+    if (*flags_out & cassandra.FLAG_COMPRESSION) != 0 {
+        << cassandra.decompress_cql_body_lz4_limit(&raw, cassandra.MAX_CQL_FRAME_BYTES) >>> (_) { << "" }
+    }
+    << raw
+}
+fn cql_plain_peer(fd int, mode int, big_val string, out chan int) {
+    $op := 0
+    $fl := 0
+    sb := read_cql_req_fd(fd, $&op, $&fl)
+    if op != cassandra.OPCODE_STARTUP || fl != 0 || !strings.contains(&sb, "lz4") {
+        close_fd_q(fd)
+        out <- 0
+        <<
+    }
+    _ := write_all_fd(fd, build_cql_ready_resp(1))
+    qb := read_cql_req_fd(fd, $&op, $&fl)
+    if qb.len > 0 && (fl & cassandra.FLAG_COMPRESSION) != 0 && mode == 1 {
+        _ := write_all_fd(fd, cassandra.build_resp_frame_lz4(cassandra.OPCODE_RESULT, 1, build_cql_rows_body("v", "cql-lz4-ok")) >>> (_) { << })
+        qb2 := read_cql_req_fd(fd, $&op, $&fl)
+        if qb2.len > 0 && (fl & cassandra.FLAG_COMPRESSION) != 0 {
+            _ := write_all_fd(fd, cassandra.build_resp_frame_lz4(cassandra.OPCODE_RESULT, 1, build_cql_rows_body("v", big_val)) >>> (_) { << })
+        }
+    }
+    close_fd_q(fd)
+    out <- 1
+}
+fn cql_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $tc := cassandra.tls_from_conn(transport.from_tls(tls.server_pipe(pc, &scfg) >>>), "localhost", 9042)
+    sh := tc.read_exact(9) >>>
+    sb := tc.read_exact(cassandra.decode_i32_at(&sh, 5)) >>>
+    if (sh[4] & 255) != cassandra.OPCODE_STARTUP || !strings.contains(&sb, "lz4") { << 0 }
+    _ := tc.write_all(build_cql_ready_resp(1)) >>>
+    for step in 0:3 {
+        qh := tc.read_exact(9) >>>
+        if (qh[1] & 1) == 0 { << 0 }
+        qraw := tc.read_exact(cassandra.decode_i32_at(&qh, 5)) >>>
+        _ := cassandra.decompress_cql_body_lz4_limit(&qraw, 65536) >>>
+        $rbody := cassandra.encode_u32(cassandra.RESULT_KIND_VOID)
+        if step == 0 { rbody = build_cql_rows_body("k", "mtls-cql-lz4") }
+        _ := tc.write_all(cassandra.build_resp_frame_lz4(cassandra.OPCODE_RESULT, 1, rbody) >>>) >>>
+    }
+    << 3
+}
+fn cql_tls_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int { << cql_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { << 0 } }
+fn cql_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, out chan int) { out <- cql_tls_safe(pc, sc_txt, sk_txt, ca_txt) }
+fn expect_cql_unneg_err() bool {
+    hdr := string_from_byte(132) + string_from_byte(1) + cassandra.encode_u16(1) + string_from_byte(8) + cassandra.encode_u32(4)
+    _ := cassandra.validate_cql_resp_header(&hdr, 1) >>> (err) { << err_has(err.msg(), "without negotiated compressor") }
+    << false
+}
+fn expect_cql_spoof_err() bool {
+    $good := cassandra.compress_cql_body_lz4(&"hello-cql-lz4") >>> (_) { << false }
+    bad := cassandra.encode_u32(99) + good[4:good.len]
+    _ := cassandra.decompress_cql_body_lz4_limit(&bad, 1024) >>> (err) { << err_has(err.msg(), "mismatch") }
+    << false
+}
+fn expect_cql_pool_q_err(p &cassandra.Pool, cql string, lim int, needle string) bool {
+    _ := p.query_lz4_limit(cql, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_cql_pool_exec_err(p &cassandra.Pool, cql string) bool {
+    _ := p.execute_lz4(cql) >>> (_) { << true }
+    << false
+}
+fn test_cassandra_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    _ := assert_ok(expect_cql_unneg_err() && expect_cql_spoof_err(), "cassandra unnegotiated guard + spoof length mismatch") >>>
+    pat := "cql-large-blob-value-lz4-"
+    blob_plain := strings.repeat(&pat, 20)
+    qv := cassandra.val_blob_lz4(&blob_plain) >>>
+    _ := assert_ok(qv.raw.len < blob_plain.len && (cassandra.decode_blob_lz4_limit(&qv.raw, 4096) >>>) == blob_plain, "cassandra val_blob_lz4 roundtrip") >>>
+    cql_pr := make_pair() >>>
+    cql_ch := chan int{cap: 1}
+    xu cql_plain_peer(cql_pr[1], 1, blob_plain, cql_ch)
+    $cp := cassandra.open_pool("no-redial.invalid:9042", "", 4)
+    cp.put_conn(closed_local_fd() >>>)
+    _ := cp.seed_fd_lz4(cql_pr[0]) >>>
+    _ := assert_ok(expect_cql_pool_q_err(&cp, "", 1024, "empty CQL") && expect_cql_pool_q_err(&cp, "SELECT 1", 0, "out of bounds") && cp.idle_count() == 2, "cassandra pre-borrow checks") >>>
+    rr := cp.query_lz4("SELECT v FROM ks.tbl WHERE id = 1") >>>
+    _ := assert_ok(rr.rows.len == 1 && rr.rows[0][0] == "cql-lz4-ok" && cp.idle_count() == 1, "cassandra Pool.query_lz4 stale failover + decode") >>>
+    _ := assert_ok(expect_cql_pool_q_err(&cp, "SELECT v FROM ks.tbl WHERE id = 2", 64, "out of bounds") && cp.idle_count() == 0 && (<-cql_ch) == 1, "cassandra LZ4 bomb evicts socket") >>>
+    cp.close()
+    eof_pr1 := make_pair() >>>
+    eof_pr2 := make_pair() >>>
+    eof_ch1 := chan int{cap: 1}
+    eof_ch2 := chan int{cap: 1}
+    xu cql_plain_peer(eof_pr1[1], 2, "", eof_ch1)
+    xu cql_plain_peer(eof_pr2[1], 1, "", eof_ch2)
+    $cp2 := cassandra.open_pool("no-redial.invalid:9042", "", 4)
+    _ := cp2.seed_fd_lz4(eof_pr1[0]) >>>
+    _ := cp2.seed_fd_lz4(eof_pr2[0]) >>>
+    _ := assert_ok(expect_cql_pool_exec_err(&cp2, "INSERT INTO ks.tbl (id, v) VALUES (1, 'x')") && (<-eof_ch1) == 1 && cp2.idle_count() == 1, "cassandra Pool.execute_lz4 INSERT post-write EOF non-replay") >>>
+    cp2.close()
+    _ := <-eof_ch2
+    tp := net.pipe()
+    tls_ch := chan int{cap: 1}
+    xu cql_tls_peer(tp.c2, sc_txt, sk_txt, ca_txt + "", tls_ch)
+    $ctp := cassandra.new_tls_pool("localhost:9042", "", 4)
+    ctp.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := ctp.seed_conn_lz4(transport.from_tls(tls.client_pipe(tp.c1, ccfg) >>>)) >>>
+    trr := ctp.query_lz4("SELECT k FROM ks.tbl") >>>
+    tex := ctp.execute_lz4("INSERT INTO ks.tbl (k) VALUES ('a')") >>>
+    bqs := [cassandra.BatchQuery{is_prepared: false, cql: "INSERT INTO ks.tbl (k) VALUES ('b')", stmt_id: "", values: []cassandra.QueryValue{}}]
+    tba := ctp.batch_lz4(cassandra.BATCH_LOGGED, &bqs, cassandra.CONSISTENCY_ONE) >>>
+    _ := assert_ok(trr.rows.len == 1 && trr.rows[0][0] == "mtls-cql-lz4" && tex == "VOID" && tba == "VOID" && ctp.idle_count() == 1 && (<-tls_ch) == 3, "cassandra TlsPool mTLS query_lz4/execute_lz4/batch_lz4") >>>
+    _ := ctp.close()
+    << 0
+}
+fn redis_plain_peer(fd int, drop_hset bool, out chan int) {
+    $store_v := ""
+    $ops := 0
+    $rc := redis.client_from_fd(fd, "local")
+    while true {
+        v := rc.read_value() >>> (_) { <- }
+        els := v.elements() >>> (_) { <- }
+        if els.len == 0 { <- }
+        ops += 1
+        cmd := strings.to_upper(&(els[0].as_string() >>> (_) { <- }))
+        if cmd == "SET" {
+            store_v = els[2].as_string() >>> (_) { <- }
+            _ := write_all_fd(fd, "+OK\r\n")
+        } else if cmd == "SETEX" {
+            store_v = els[3].as_string() >>> (_) { <- }
+            _ := write_all_fd(fd, "+OK\r\n")
+        } else if cmd == "GET" || cmd == "HGET" { _ := write_all_fd(fd, "$" + str(store_v.len) + "\r\n" + store_v + "\r\n") } else if cmd == "HSET" {
+            if drop_hset { <- }
+            store_v = els[3].as_string() >>> (_) { <- }
+            _ := write_all_fd(fd, ":1\r\n")
+        } else { <- }
+    }
+    _ := rc.close()
+    out <- ops
+}
+fn redis_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $rc := redis.tls_from_conn(transport.from_tls(tls.server_pipe(pc, &scfg) >>>), "localhost", 6379)
+    $sv := ""
+    for _ in 0:4 {
+        els := (rc.read_value() >>>).elements() >>>
+        cmd := els[0].as_string() >>>
+        if cmd == "SET" {
+            sv = els[2].as_string() >>>
+            _ := rc.write_all("+OK\r\n") >>>
+        } else if cmd == "HSET" {
+            sv = els[3].as_string() >>>
+            _ := rc.write_all(":1\r\n") >>>
+        } else { _ := rc.write_all("$" + str(sv.len) + "\r\n" + sv + "\r\n") >>> }
+    }
+    << 4
+}
+fn redis_tls_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int { << redis_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { << 0 } }
+fn redis_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, out chan int) { out <- redis_tls_safe(pc, sc_txt, sk_txt, ca_txt) }
+fn mc_plain_peer(fd int, drop_cas bool, out chan int) {
+    $sv := ""
+    $sf := 0
+    $ops := 0
+    $cli := memcached.client_from_fd(fd, "local")
+    while true {
+        line := cli.read_line() >>> (_) { <- }
+        ops += 1
+        if strings.has_prefix(&line, "set ") || strings.has_prefix(&line, "cas ") {
+            parts := strings.split(&line, " ")
+            sf = parse_int(parts[2]) >>> (_) { <- }
+            blen := parse_int(parts[4]) >>> (_) { <- }
+            sv = cli.read_bytes(blen) >>> (_) { <- }
+            _ := cli.read_bytes(2) >>> (_) { <- }
+            if drop_cas && strings.has_prefix(&line, "cas ") { <- }
+            _ := write_all_fd(fd, "STORED\r\n")
+        } else if line == "get miss" { _ := write_all_fd(fd, "END\r\n") } else if line == "get rawflag" { _ := write_all_fd(fd, "VALUE rawflag 1 3\r\nraw\r\nEND\r\n") } else if strings.has_prefix(&line, "gets ") { _ := write_all_fd(fd, "VALUE " + line[5:line.len] + " " + str(sf) + " " + str(sv.len) + " 77\r\n" + sv + "\r\nEND\r\n") } else if strings.has_prefix(&line, "get ") { _ := write_all_fd(fd, "VALUE " + line[4:line.len] + " " + str(sf) + " " + str(sv.len) + "\r\n" + sv + "\r\nEND\r\n") } else { <- }
+    }
+    _ := cli.close()
+    out <- ops
+}
+fn mc_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $mc := memcached.tls_from_conn(transport.from_tls(tls.server_pipe(pc, &scfg) >>>), "localhost", 11211)
+    $sv := ""
+    $sf := 0
+    for _ in 0:4 {
+        line := mc.read_line() >>>
+        if strings.has_prefix(&line, "set ") || strings.has_prefix(&line, "cas ") {
+            parts := strings.split(&line, " ")
+            sf = parse_int(parts[2]) >>>
+            blen := parse_int(parts[4]) >>>
+            sv = mc.read_bytes(blen) >>>
+            _ := mc.read_bytes(2) >>>
+            _ := mc.write_all("STORED\r\n") >>>
+        } else if strings.has_prefix(&line, "gets ") { _ := mc.write_all("VALUE " + line[5:line.len] + " " + str(sf) + " " + str(sv.len) + " 88\r\n" + sv + "\r\nEND\r\n") >>> } else { _ := mc.write_all("VALUE " + line[4:line.len] + " " + str(sf) + " " + str(sv.len) + "\r\n" + sv + "\r\nEND\r\n") >>> }
+    }
+    << 4
+}
+fn mc_tls_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int { << mc_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { << 0 } }
+fn mc_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, out chan int) { out <- mc_tls_safe(pc, sc_txt, sk_txt, ca_txt) }
+fn expect_rds_get_err(p &redis.Pool, k string, lim int, needle string) bool {
+    _ := p.get_lz4_limit(k, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_rds_setex_err(p &redis.Pool, k string, sec int) bool {
+    _ := p.set_ex_lz4(k, sec, "v") >>> (_) { << true }
+    << false
+}
+fn expect_rds_hset_err(p &redis.Pool, k string, f string, v string) bool {
+    _ := p.hset_lz4(k, f, v) >>> (_) { << true }
+    << false
+}
+fn expect_mc_get_err(p &memcached.Pool, k string, lim int, needle string) bool {
+    _ := p.get_lz4_limit(k, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_mc_cas_err(p &memcached.Pool, k string, tok int) bool {
+    _ := p.cas_lz4(k, "v", 0, 0, tok) >>> (_) { << true }
+    << false
+}
+fn test_redis_and_memcached_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    pat := "cache-large-value-lz4-payload-"
+    big := strings.repeat(&pat, 25)
+    rpr := make_pair() >>>
+    rch := chan int{cap: 1}
+    xu redis_plain_peer(rpr[1], false, rch)
+    $rp := redis.new_pool("no-redial.invalid:6379", 4)
+    _ := rp.seed_fd(closed_local_fd() >>>) >>>
+    _ := rp.seed_fd(rpr[0]) >>>
+    _ := assert_ok(expect_rds_setex_err(&rp, "", 10) && expect_rds_setex_err(&rp, "k", 0) && expect_rds_get_err(&rp, "k", 0, "invalid LZ4") && rp.idle_count() == 2, "redis pre-borrow validation") >>>
+    _ := assert_ok((rp.set_lz4("doc:159", big + "") >>>) == "OK" && rp.idle_count() == 1, "redis Pool.set_lz4 stale failover") >>>
+    _ := assert_ok(expect_rds_get_err(&rp, "doc:159", 64, "exceeds limit") && rp.idle_count() == 1, "redis get_lz4_limit bomb rejected while keeping clean conn") >>>
+    _ := assert_ok((rp.get_lz4("doc:159") >>>) == big && (rp.set_ex_lz4("doc:ttl", 30, big + "") >>>) == "OK", "redis get_lz4 + set_ex_lz4") >>>
+    _ := assert_ok((rp.hset_lz4("h:159", "f1", big + "") >>>) == 1 && (rp.hget_lz4_limit("h:159", "f1", 4096) >>>) == big, "redis hset_lz4 + hget_lz4_limit") >>>
+    rp.close()
+    _ := assert_ok((<-rch) == 6, "redis plain peer op count") >>>
+    re1 := make_pair() >>>
+    re2 := make_pair() >>>
+    rech1 := chan int{cap: 1}
+    rech2 := chan int{cap: 1}
+    xu redis_plain_peer(re1[1], true, rech1)
+    xu redis_plain_peer(re2[1], false, rech2)
+    $rp2 := redis.new_pool("no-redial.invalid:6379", 4)
+    _ := rp2.seed_fd(re1[0]) >>>
+    _ := rp2.seed_fd(re2[0]) >>>
+    _ := assert_ok(expect_rds_hset_err(&rp2, "h:eof", "f", big + "") && (<-rech1) == 1 && rp2.idle_count() == 1, "redis Pool.hset_lz4 post-write EOF non-replay") >>>
+    rp2.close()
+    _ := assert_ok((<-rech2) == 0, "redis backup conn untouched on HSET post-write EOF") >>>
+    rtp := net.pipe()
+    rtch := chan int{cap: 1}
+    xu redis_tls_peer(rtp.c2, sc_txt + "", sk_txt + "", ca_txt + "", rtch)
+    $rtls := redis.new_tls_pool("localhost:6379", 4)
+    rtls.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := rtls.seed_conn(transport.from_tls(tls.client_pipe(rtp.c1, ccfg) >>>)) >>>
+    _ := assert_ok((rtls.set_lz4("tk", big + "") >>>) == "OK" && (rtls.get_lz4("tk") >>>) == big && (rtls.hset_lz4("th", "tf", big + "") >>>) == 1 && (rtls.hget_lz4_limit("th", "tf", 4096) >>>) == big && (<-rtch) == 4, "redis TlsPool mTLS LZ4 roundtrip") >>>
+    _ := rtls.close()
+    mpr := make_pair() >>>
+    mch := chan int{cap: 1}
+    xu mc_plain_peer(mpr[1], false, mch)
+    $mp := memcached.new_pool("no-redial.invalid:11211", 4)
+    _ := mp.seed_fd(closed_local_fd() >>>) >>>
+    _ := mp.seed_fd(mpr[0]) >>>
+    _ := assert_ok(expect_mc_cas_err(&mp, "bad key", 1) && expect_mc_cas_err(&mp, "k", -1) && expect_mc_get_err(&mp, "k", 0, "invalid LZ4") && mp.idle_count() == 2, "memcached pre-borrow validation") >>>
+    _ := assert_ok((mp.set_lz4("mc:159", big + "", 3, 60) >>>) && mp.idle_count() == 1, "memcached Pool.set_lz4 stale failover") >>>
+    _ := assert_ok(expect_mc_get_err(&mp, "miss", 1024, "key not found") && expect_mc_get_err(&mp, "rawflag", 1024, "missing FLAG_LZ4") && expect_mc_get_err(&mp, "mc:159", 64, "exceeds limit") && mp.idle_count() == 1, "memcached miss/flag/bomb keep healthy conn") >>>
+    mit := mp.gets_lz4_limit("mc:159", 4096) >>>
+    _ := assert_ok(mit.value == big && mit.flags == (3 | memcached.FLAG_LZ4) && mit.cas == 77, "memcached gets_lz4_limit preserves flags|FLAG_LZ4 & CAS") >>>
+    _ := assert_ok((mp.cas_lz4("mc:159", big + "v2", 3, 60, mit.cas) >>>) == "STORED" && (mp.get_lz4("mc:159") >>>) == big + "v2", "memcached cas_lz4 + get_lz4") >>>
+    mp.close()
+    _ := assert_ok((<-mch) == 7, "memcached plain peer op count") >>>
+    me1 := make_pair() >>>
+    me2 := make_pair() >>>
+    mech1 := chan int{cap: 1}
+    mech2 := chan int{cap: 1}
+    xu mc_plain_peer(me1[1], true, mech1)
+    xu mc_plain_peer(me2[1], false, mech2)
+    $mp2 := memcached.new_pool("no-redial.invalid:11211", 4)
+    _ := mp2.seed_fd(me1[0]) >>>
+    _ := mp2.seed_fd(me2[0]) >>>
+    _ := assert_ok(expect_mc_cas_err(&mp2, "mc:cas", 99) && (<-mech1) == 1 && mp2.idle_count() == 1, "memcached Pool.cas_lz4 post-write EOF non-replay") >>>
+    mp2.close()
+    _ := assert_ok((<-mech2) == 0, "memcached backup conn untouched on CAS post-write EOF") >>>
+    mtp := net.pipe()
+    mtch := chan int{cap: 1}
+    xu mc_tls_peer(mtp.c2, sc_txt, sk_txt, ca_txt + "", mtch)
+    $mtls := memcached.new_tls_pool("localhost:11211", 4)
+    mtls.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := mtls.seed_conn(transport.from_tls(tls.client_pipe(mtp.c1, ccfg) >>>)) >>>
+    _ := assert_ok((mtls.set_lz4("mtk", big + "", 1, 60) >>>) && (mtls.gets_lz4("mtk") >>>).cas == 88 && (mtls.cas_lz4("mtk", big + "tls", 1, 60, 88) >>>) == "STORED" && (mtls.get_lz4_limit("mtk", 4096) >>>) == big + "tls" && (<-mtch) == 4, "memcached TlsPool mTLS set_lz4/gets_lz4/cas_lz4/get_lz4_limit") >>>
+    _ := mtls.close()
+    << 0
+}
+fn run_all() int {
+    _ := test_rag_and_agent_snapshots_lz4() >>>
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_cassandra_lz4(&ccfg, ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_redis_and_memcached_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v159: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v159_snapshot_cql_cache_lz4_bounds")
+    << 0
+}

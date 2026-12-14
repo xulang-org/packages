@@ -1,0 +1,423 @@
+@main
+
+#errors
+#ffi
+#net
+#os
+#strings
+openai #"github.com/xulang-org/packages/openai"
+anthropic #"github.com/xulang-org/packages/anthropic"
+gemini #"github.com/xulang-org/packages/gemini"
+cohere #"github.com/xulang-org/packages/cohere"
+ws #"github.com/xulang-org/packages/websocket"
+graphql #"github.com/xulang-org/packages/graphql"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_blocking_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v147_a: " + msg) }
+    << 0
+}
+
+fn make_ascii_str(n int, ch int) string {
+    $blk := ""
+    for _ in 0:1024 { blk.push_byte(ch) }
+    $out := ""
+    full := n / 1024
+    for _ in 0:full { out.push_str(blk) }
+    rem := n - full * 1024
+    for _ in 0:rem { out.push_byte(ch) }
+    << out
+}
+
+fn make_2049_strs() []string {
+    $out := []string{}
+    for _ in 0:2049 { out.push("x") }
+    << out
+}
+
+fn mock_oai_v147(path &string, body &string) string {
+    if *path == "/v1/chat/completions" {
+        if strings.contains(body, "overflow_tool_args") {
+            big := make_ascii_str(2200000, 97)
+            << "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"" + big + "\"}}]}}]}\n\n" +
+               "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"" + big + "\"}}]}}]}\n\n" +
+               "data: [DONE]\n\n"
+        }
+        if strings.contains(body, "\"input_audio\"") && strings.contains(body, "\"image_url\"") {
+            << "{\"id\":\"mm_ok\",\"model\":\"gpt-4o\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"mm-verified\"},\"finish_reason\":\"stop\"}]}"
+        }
+        << "{\"id\":\"c_ok\",\"model\":\"gpt-4o\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"
+    }
+    if *path == "/v1/responses" {
+        big := make_ascii_str(4200000, 98)
+        << "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"i1\",\"call_id\":\"c1\",\"name\":\"fn\",\"arguments\":\"" + big + "\"}}\n\n" +
+           "data: [DONE]\n\n"
+    }
+    << "{}"
+}
+
+fn ignore_oai_delta(d openai.StreamDelta) bool {
+    _ := d
+    << true
+}
+
+fn ignore_oai_resp_ev(ev openai.ResponsesStreamEvent) bool {
+    _ := ev
+    << true
+}
+
+fn expect_oai_chat_err(c &openai.Client, req &openai.ChatRequest) bool {
+    _ := c.chat(req) >>> (_) { << true }
+    << false
+}
+
+fn expect_oai_stream_err(c &openai.Client, req &openai.ChatRequest) bool {
+    _ := c.chat_stream(req, ignore_oai_delta) >>> (_) { << true }
+    << false
+}
+
+fn expect_oai_resp_stream_err(c &openai.Client, req &openai.ResponsesRequest) bool {
+    _ := c.responses_stream(req, ignore_oai_resp_ev) >>> (_) { << true }
+    << false
+}
+
+fn expect_oai_audio_err(c &openai.Client, data &string) bool {
+    _ := c.audio_transcriptions("whisper-1", "a.wav", data, "", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_oai_img_err(c &openai.Client, prompt string, n int) bool {
+    _ := c.images_generate("gpt-image-1", prompt, "1024x1024", n) >>> (_) { << true }
+    << false
+}
+
+fn expect_oai_emb_err(c &openai.Client, req &openai.EmbedRequest) bool {
+    _ := c.embeddings(req) >>> (_) { << true }
+    << false
+}
+
+fn expect_oai_rerank_err(c &openai.Client, docs &[]string) bool {
+    _ := c.rerank("rerank-1", "q", docs, 5) >>> (_) { << true }
+    << false
+}
+
+fn test_openai_multimodal_and_stream_bounds() int {
+    $oc := openai.new_local_client(mock_oai_v147)
+    valid_parts := [
+        openai.text_part("analyze image and audio"),
+        openai.image_base64_part("image/png", "iVBORw0KGgo=", "low"),
+        openai.audio_base64_part("wav", "UklGRg==")
+    ]
+    req_ok := openai.chat_request("gpt-4o", [openai.message_parts("user", valid_parts)])
+    res_ok := oc.chat(&req_ok) >>>
+    assert_ok(res_ok.content == "mm-verified", "openai valid multimodal image+audio") >>>
+
+    bad_mime := openai.chat_request("gpt-4o", [openai.message_parts("user", [openai.image_base64_part("badmime", "AAAA", "auto")])])
+    assert_ok(expect_oai_chat_err(&oc, &bad_mime), "openai reject malformed MIME") >>>
+    bad_detail := openai.chat_request("gpt-4o", [openai.message_parts("user", [openai.image_url_part("https://example.com/a.png", "ultra")])])
+    assert_ok(expect_oai_chat_err(&oc, &bad_detail), "openai reject invalid image detail") >>>
+    bad_scheme := openai.chat_request("gpt-4o", [openai.message_parts("user", [openai.image_url_part("ftp://example.com/a.png", "auto")])])
+    assert_ok(expect_oai_chat_err(&oc, &bad_scheme), "openai reject non-http image_url") >>>
+    bad_b64 := openai.chat_request("gpt-4o", [openai.message_parts("user", [openai.image_base64_part("image/png", "AA BB", "auto")])])
+    assert_ok(expect_oai_chat_err(&oc, &bad_b64), "openai reject whitespace in base64") >>>
+    bad_aud := openai.chat_request("gpt-4o", [openai.message_parts("user", [openai.audio_base64_part("badfmt", "UklGRg==")])])
+    assert_ok(expect_oai_chat_err(&oc, &bad_aud), "openai reject unsupported input_audio format") >>>
+    empty_aud_part := openai.chat_request("gpt-4o", [openai.message_parts("user", [openai.audio_base64_part("mp3", "")])])
+    assert_ok(expect_oai_chat_err(&oc, &empty_aud_part), "openai reject empty input_audio base64") >>>
+
+    empty_bytes := ""
+    assert_ok(expect_oai_audio_err(&oc, &empty_bytes), "openai reject empty audio_transcriptions") >>>
+    assert_ok(expect_oai_img_err(&oc, "", 1), "openai reject empty image prompt") >>>
+    assert_ok(expect_oai_img_err(&oc, "cat", 11), "openai reject n > MAX_IMAGE_GEN_COUNT") >>>
+    too_many := make_2049_strs()
+    assert_ok(expect_oai_rerank_err(&oc, &too_many), "openai reject >2048 rerank docs") >>>
+    ereq := openai.embed_request("text-embedding-3-small", make_2049_strs())
+    assert_ok(expect_oai_emb_err(&oc, &ereq), "openai reject >2048 embedding inputs") >>>
+
+    req_overflow := openai.chat_request("gpt-4o", [openai.message("user", "overflow_tool_args")])
+    assert_ok(expect_oai_stream_err(&oc, &req_overflow), "openai chat SSE reject >4MiB tool args") >>>
+    rreq_overflow := openai.new_responses_request("gpt-4o", "overflow")
+    assert_ok(expect_oai_resp_stream_err(&oc, &rreq_overflow), "openai Responses SSE reject >4MiB tool args") >>>
+    _ := oc.close()
+    << 0
+}
+
+fn mock_anth_v147(path &string, body &string) string {
+    _ := path
+    if strings.contains(body, "overflow_input_json") {
+        big := make_ascii_str(2200000, 120)
+        << "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"f\"}}\n\n" +
+           "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + big + "\"}}\n\n" +
+           "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" + big + "\"}}\n\n" +
+           "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    }
+    if strings.contains(body, "\"type\":\"document\"") {
+        << "{\"id\":\"m_doc\",\"model\":\"claude\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"doc-ok\"}]}"
+    }
+    << "{\"id\":\"m_1\",\"model\":\"claude\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}"
+}
+
+fn ignore_anth_ev(ev anthropic.StreamEvent) bool {
+    _ := ev
+    << true
+}
+
+fn expect_anth_err(c &anthropic.Client, req &anthropic.MessagesRequest) bool {
+    _ := c.messages(req) >>> (_) { << true }
+    << false
+}
+
+fn expect_anth_stream_err(c &anthropic.Client, req &anthropic.MessagesRequest) bool {
+    _ := c.messages_stream(req, ignore_anth_ev) >>> (_) { << true }
+    << false
+}
+
+fn mock_gem_v147(path &string, body &string) string {
+    if strings.contains(path, ":streamGenerateContent") {
+        big := make_ascii_str(4200000, 121)
+        << "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"fn\",\"args\":{\"blob\":\"" + big + "\"}}}]}}]}\n\n"
+    }
+    if strings.contains(body, "\"fileData\"") && strings.contains(body, "\"inlineData\"") {
+        << "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gem-mm-ok\"}]},\"finishReason\":\"STOP\"}]}"
+    }
+    << "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}"
+}
+
+fn ignore_gem_chunk(sc gemini.StreamChunk) bool {
+    _ := sc
+    << true
+}
+
+fn expect_gem_err(c &gemini.Client, req &gemini.GenerateRequest) bool {
+    _ := c.generate(req) >>> (_) { << true }
+    << false
+}
+
+fn expect_gem_stream_err(c &gemini.Client, req &gemini.GenerateRequest) bool {
+    _ := c.generate_stream(req, ignore_gem_chunk) >>> (_) { << true }
+    << false
+}
+
+fn mock_cohere_v147(path &string, body &string) string {
+    _ := path
+    _ := body
+    big := make_ascii_str(2200000, 122)
+    << "data: {\"type\":\"tool-call-start\",\"delta\":{\"message\":{\"tool_calls\":{\"id\":\"tc1\",\"function\":{\"name\":\"fn\",\"arguments\":\"" + big + "\"}}}}}\n\n" +
+       "data: {\"type\":\"tool-call-delta\",\"delta\":{\"message\":{\"tool_calls\":{\"function\":{\"arguments\":\"" + big + "\"}}}}}\n\n"
+}
+
+fn ignore_cohere_delta(d &string) bool {
+    _ := d
+    << true
+}
+
+fn expect_cohere_stream_err(c &cohere.Client, req &cohere.ChatRequest) bool {
+    _ := c.chat_stream(req, ignore_cohere_delta) >>> (_) { << true }
+    << false
+}
+
+fn expect_cohere_rerank_err(c &cohere.Client, docs &[]string) bool {
+    _ := c.rerank("rerank-v3", "q", docs, 3) >>> (_) { << true }
+    << false
+}
+
+fn test_anthropic_gemini_cohere_bounds() int {
+    $ac := anthropic.new_local_client(mock_anth_v147)
+    areq_ok := anthropic.messages_request("claude-sonnet", [
+        anthropic.message_blocks("user", [
+            anthropic.document_base64_block("application/pdf", "JVBERi0xLjQK"),
+            anthropic.text_block("summarize")
+        ])
+    ], 128)
+    ares := ac.messages(&areq_ok) >>>
+    assert_ok(ares.content == "doc-ok", "anthropic document_base64_block valid") >>>
+
+    areq_bad_mime := anthropic.messages_request("claude", [
+        anthropic.message_blocks("user", [anthropic.image_base64_block("image", "AAAA")])
+    ], 64)
+    assert_ok(expect_anth_err(&ac, &areq_bad_mime), "anthropic reject invalid media_type") >>>
+    areq_bad_url := anthropic.messages_request("claude", [
+        anthropic.message_blocks("user", [anthropic.image_url_block("ftp://host/x.png")])
+    ], 64)
+    assert_ok(expect_anth_err(&ac, &areq_bad_url), "anthropic reject non-http image_url") >>>
+    areq_overflow := anthropic.messages_request("claude", [anthropic.message("user", "overflow_input_json")], 64)
+    assert_ok(expect_anth_stream_err(&ac, &areq_overflow), "anthropic SSE reject >4MiB tool input_json") >>>
+    _ := ac.close()
+
+    $gc := gemini.new_local_client(mock_gem_v147)
+    greq_ok := gemini.generate_request("gemini-2.5-flash", [
+        gemini.content("user", [
+            gemini.inline_data_part("audio/wav", "UklGRg=="),
+            gemini.file_uri_part("video/mp4", "https://example.com/clip.mp4")
+        ])
+    ])
+    gres := gc.generate(&greq_ok) >>>
+    assert_ok(gres.text == "gem-mm-ok", "gemini inline_data + file_uri valid") >>>
+
+    greq_bad_mime := gemini.generate_request("gemini-2.5-flash", [
+        gemini.content("user", [gemini.inline_data_part("badmime", "UklGRg==")])
+    ])
+    assert_ok(expect_gem_err(&gc, &greq_bad_mime), "gemini reject invalid inline_data mime") >>>
+    greq_bad_uri := gemini.generate_request("gemini-2.5-flash", [
+        gemini.content("user", [gemini.file_uri_part("video/mp4", "bad uri with spaces")])
+    ])
+    assert_ok(expect_gem_err(&gc, &greq_bad_uri), "gemini reject spaces in file_uri") >>>
+    assert_ok(expect_gem_stream_err(&gc, &greq_ok), "gemini SSE reject >4MiB functionCall args") >>>
+    _ := gc.close()
+
+    $cc := cohere.new_local_client(mock_cohere_v147)
+    too_many := make_2049_strs()
+    assert_ok(expect_cohere_rerank_err(&cc, &too_many), "cohere reject >2048 rerank docs") >>>
+    creq := cohere.chat_request("command-r", [cohere.message("user", "hi")])
+    assert_ok(expect_cohere_stream_err(&cc, &creq), "cohere SSE reject >4MiB tool_call args") >>>
+    _ := cc.close()
+    << 0
+}
+
+fn ws_qwrite(fd int, data &string) {
+    $off := 0
+    while off < data.len {
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << }
+        if n <= 0 { << }
+        off += n
+    }
+}
+
+fn ws_qread(fd int, max_n int) {
+    _ := net.conn_read(fd, max_n) >>> (_) { << }
+}
+
+fn ws_qclose(fd int) {
+    _ := net.conn_close(fd) >>> (_) { << }
+}
+
+fn gql_ws_peer(sfd int, done chan int) {
+    ws_qread(sfd, 512)
+    ack := ws.build_frame(ws.OPCODE_TEXT, "{\"type\":\"connection_ack\"}", true, false)
+    ws_qwrite(sfd, &ack)
+    ws_qread(sfd, 512)
+    bad_bin := ws.build_frame(ws.OPCODE_BINARY, "{\"type\":\"next\"}", true, false)
+    ws_qwrite(sfd, &bad_bin)
+    ws_qread(sfd, 64)
+    ws_qclose(sfd)
+    done <- 1
+}
+
+fn expect_ws_read_msg_err(c &ws.WsClient, fd int) bool {
+    wc := c.clone_client()
+    _ := wc.read_message(fd) >>> (_) { << true }
+    << false
+}
+
+fn expect_ws_read_txt_err(c &ws.WsClient, fd int) bool {
+    wc := c.clone_client()
+    _ := wc.read_text(fd) >>> (_) { << true }
+    << false
+}
+
+fn test_websocket_and_graphql_stream_bounds() int {
+    cli := ws.new_client("ws://mock.local/ws")
+
+    // 1. Valid 3-fragment reassembly
+    sp1 := make_blocking_pair() >>>
+    pay1 := ws.build_frame(ws.OPCODE_TEXT, "hello-", false, false) +
+            ws.build_frame(ws.OPCODE_CONTINUATION, "frag-", false, false) +
+            ws.build_frame(ws.OPCODE_CONTINUATION, "world", true, false)
+    ws_qwrite(sp1[1], &pay1)
+    msg1 := cli.clone_client().read_text(sp1[0]) >>>
+    assert_ok(msg1 == "hello-frag-world", "websocket 3-fragment reassembly") >>>
+    ws_qclose(sp1[0])
+    ws_qclose(sp1[1])
+
+    // 2. Interleaved control frame flood (> 256 PONG frames)
+    sp2 := make_blocking_pair() >>>
+    $flood := ""
+    for _ in 0:260 {
+        flood.push_str(ws.build_frame(ws.OPCODE_PONG, "p", true, false))
+    }
+    ws_qwrite(sp2[1], &flood)
+    assert_ok(expect_ws_read_msg_err(&cli, sp2[0]), "websocket reject >256 interleaved control frames") >>>
+    ws_qclose(sp2[1])
+
+    // 3. Non-text binary flood during read_text (> 64 binary messages)
+    sp3 := make_blocking_pair() >>>
+    $bflood := ""
+    for _ in 0:66 {
+        bflood.push_str(ws.build_frame(ws.OPCODE_BINARY, "b", true, false))
+    }
+    ws_qwrite(sp3[1], &bflood)
+    assert_ok(expect_ws_read_txt_err(&cli, sp3[0]), "websocket read_text reject >64 binary frames") >>>
+    ws_qclose(sp3[1])
+
+    // 4. GraphQL subscription on seeded WsPool rejecting unexpected binary frame
+    sp4 := make_blocking_pair() >>>
+    gdone := chan int{cap: 1}
+    xu gql_ws_peer(sp4[1], gdone)
+    wpool := ws.open_pool("ws://mock.local/graphql", 4)
+    _ := wpool.seed_fd(sp4[0]) >>>
+    greq := graphql.new_request("subscription { tick }")
+    $sub := graphql.subscribe_on_pool(&wpool, "", &greq) >>>
+    ev := sub.next_event()
+    assert_ok(ev.done && sub.is_closed(), "graphql subscription close on unexpected binary frame") >>>
+    wpool.close()
+    _ := <-gdone
+    << 0
+}
+
+fn run() int {
+    test_openai_multimodal_and_stream_bounds() >>>
+    test_anthropic_gemini_cohere_bounds() >>>
+    test_websocket_and_graphql_stream_bounds() >>>
+    println("V147_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("V147_PART_A_ERR: " + err.msg())
+        << 1
+    }
+}

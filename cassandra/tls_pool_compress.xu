@@ -1,0 +1,331 @@
+@"github.com/xulang-org/packages/cassandra"
+
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+fn (c $&TlsClient) read_frame_stream_lz4(expected_stream int, max_body int) Frame {
+    lim := eff_cql_lz4_max(max_body) >>>
+    hdr := c.read_exact(9) >>>
+    body_len := validate_cql_resp_header_lz4(&hdr, expected_stream) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    ver := hdr[0] & 255
+    flags := hdr[1] & 255
+    stream := decode_i16_at(&hdr, 2)
+    opcode := hdr[4] & 255
+    $raw_body := ""
+    if body_len > 0 { raw_body = c.read_exact(body_len) >>> }
+    $body := ""
+    if (flags & FLAG_COMPRESSION) != 0 {
+        body = decompress_cql_body_lz4_limit(&raw_body, lim) >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+    } else {
+        if raw_body.len > lim {
+            c.abort_conn()
+            >> errors.new("cassandra: TLS frame body length exceeds max_bytes limit")
+        }
+        body = raw_body
+    }
+    << Frame{version: ver, flags: flags, stream: stream, opcode: opcode, body: body}
+}
+
+fn (c $&TlsClient) roundtrip_frame_lz4(pkt string, max_body int) Frame {
+    lim := eff_cql_lz4_max(max_body) >>>
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    c.apply_deadline_ns(time.now() + c.timeout_ns())
+    _ := c.write_all(pkt) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    resp := c.read_frame_stream_lz4(1, lim) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    << resp
+}
+
+pub fn (c $&TlsClient) startup_session_lz4(keyspace string, username string, password string) int {
+    resp := c.roundtrip_frame_lz4(build_startup_frame_lz4(), MAX_CQL_FRAME_BYTES) >>>
+    if resp.opcode == OPCODE_ERROR {
+        c.abort_conn()
+        >> errors.new("cassandra tls startup error: " + decode_cql_error(&resp.body))
+    }
+    if resp.opcode == OPCODE_AUTHENTICATE {
+        if username.len == 0 {
+            c.abort_conn()
+            >> errors.new("cassandra tls: authentication required")
+        }
+        auth_body := encode_u32(2 + username.len + password.len) + string_from_byte(0) + username + string_from_byte(0) + password
+        auth_pkt := build_frame_lz4(OPCODE_AUTH_RESPONSE, 1, auth_body) >>>
+        auth_resp := c.roundtrip_frame_lz4(auth_pkt, MAX_CQL_FRAME_BYTES) >>>
+        if auth_resp.opcode == OPCODE_ERROR {
+            c.abort_conn()
+            >> errors.new("cassandra tls auth error: " + decode_cql_error(&auth_resp.body))
+        }
+        if auth_resp.opcode != OPCODE_AUTH_SUCCESS {
+            c.abort_conn()
+            >> errors.new("cassandra tls: unexpected auth response opcode " + str(auth_resp.opcode))
+        }
+    } else if resp.opcode != OPCODE_READY {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected startup opcode " + str(resp.opcode))
+    }
+    if keyspace.len > 0 {
+        q_pkt := build_query_frame_lz4("USE " + keyspace + ";", 1) >>>
+        q_resp := c.roundtrip_frame_lz4(q_pkt, MAX_CQL_FRAME_BYTES) >>>
+        if q_resp.opcode == OPCODE_ERROR {
+            c.abort_conn()
+            >> errors.new("cassandra tls USE keyspace failed: " + decode_cql_error(&q_resp.body))
+        }
+        if q_resp.opcode != OPCODE_RESULT {
+            c.abort_conn()
+            >> errors.new("cassandra tls: unexpected USE keyspace opcode " + str(q_resp.opcode))
+        }
+    }
+    << 0
+}
+
+pub fn (c $&TlsClient) query_opts_lz4_limit(cql string, consistency int, values &[]QueryValue, page_size int, paging_state string, max_bytes int) RowsResult {
+    lim := eff_cql_lz4_max(max_bytes) >>>
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    pkt := build_query_frame_opts_lz4(cql, 1, consistency, values, page_size, paging_state) >>>
+    resp := c.roundtrip_frame_lz4(pkt, lim) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected query opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) query_lz4_limit(cql string, max_bytes int) RowsResult {
+    << c.query_opts_lz4_limit(cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "", max_bytes) >>>
+}
+
+pub fn (c $&TlsClient) query_lz4(cql string) RowsResult {
+    << c.query_lz4_limit(cql, MAX_CQL_FRAME_BYTES) >>>
+}
+
+pub fn (c $&TlsClient) execute_lz4(cql string) string {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    pkt := build_query_frame_lz4(cql, 1) >>>
+    resp := c.roundtrip_frame_lz4(pkt, MAX_CQL_FRAME_BYTES) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT || resp.body.len < 4 {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected execute opcode " + str(resp.opcode))
+    }
+    kind := decode_i32_at(&resp.body, 0)
+    if kind == RESULT_KIND_VOID { << "VOID" }
+    if kind == RESULT_KIND_SCHEMA_CHANGE { << "SCHEMA_CHANGE" }
+    if kind == RESULT_KIND_SET_KEYSPACE { << "SET_KEYSPACE" }
+    if kind == RESULT_KIND_ROWS { << "ROWS" }
+    << "OK"
+}
+
+pub fn (c $&TlsClient) batch_lz4(batch_type int, queries &[]BatchQuery, consistency int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    pkt := build_batch_frame_lz4(batch_type, queries, consistency, 1) >>>
+    resp := c.roundtrip_frame_lz4(pkt, MAX_CQL_FRAME_BYTES) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected batch opcode " + str(resp.opcode))
+    }
+    << "VOID"
+}
+
+pub fn (p &Pool) seed_fd_lz4(fd int) int {
+    if fd < 0 { >> errors.new("cassandra: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("cassandra: Pool is closed")
+    }
+    transport.enable_fd_nosigpipe(fd)
+    cli := clone_cass_client(&p.client)
+    _ := cli.init_session_fd_lz4_timeout(fd, p.timeout_ns()) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    p.put_conn(fd)
+    << 0
+}
+
+pub fn (p &Pool) query_lz4_limit(cql string, max_bytes int) RowsResult {
+    lim := eff_cql_lz4_max(max_bytes) >>>
+    _ := validate_pool_cql(&cql) >>>
+    readonly := is_cql_readonly_stmt(&cql)
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    res := clone_cass_client(&p.client).query_on_fd_lz4_limit_timeout(fd, ~cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "", lim, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        can_retry := (readonly && p.can_redial_readonly(reused, &m)) || (!readonly && p.can_redial_prewrite(reused, &m))
+        if !can_retry { >> err }
+        fd2 := p.checkout_fd() >>>
+        res2 := clone_cass_client(&p.client).query_on_fd_lz4_limit_timeout(fd2, cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "", lim, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &Pool) query_lz4(cql string) RowsResult {
+    << p.query_lz4_limit(cql, MAX_CQL_FRAME_BYTES) >>>
+}
+
+pub fn (p &Pool) execute_lz4(cql string) string {
+    _ := validate_pool_cql(&cql) >>>
+    readonly := is_cql_readonly_stmt(&cql)
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    res := clone_cass_client(&p.client).execute_on_fd_lz4_timeout(fd, ~cql, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        can_retry := (readonly && p.can_redial_readonly(reused, &m)) || (!readonly && p.can_redial_prewrite(reused, &m))
+        if !can_retry { >> err }
+        fd2 := p.checkout_fd() >>>
+        res2 := clone_cass_client(&p.client).execute_on_fd_lz4_timeout(fd2, cql, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &Pool) batch_lz4(batch_type int, queries &[]BatchQuery, consistency int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    wait := p.timeout_ns()
+    $reused := false
+    fd := p.checkout_fd_tracked($&reused) >>>
+    res := clone_cass_client(&p.client).batch_on_fd_lz4_timeout(fd, batch_type, queries, consistency, wait) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        if !p.can_redial_prewrite(reused, &m) { >> err }
+        fd2 := p.checkout_fd() >>>
+        res2 := clone_cass_client(&p.client).batch_on_fd_lz4_timeout(fd2, batch_type, queries, consistency, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_fd(fd2, &m2)
+            >> err2
+        }
+        p.put_conn(fd2)
+        << res2
+    }
+    p.put_conn(fd)
+    << res
+}
+
+pub fn (p &TlsPool) seed_conn_lz4(conn transport.Conn) int {
+    $c := tls_from_conn(conn, p.host + "", p.port)
+    if p.is_closed() {
+        quiet_close_cass_tls($&c)
+        >> errors.new("cassandra: TlsPool is closed")
+    }
+    c.set_timeout_ns(p.timeout_ns())
+    _ := c.startup_session_lz4(p.keyspace + "", p.username + "", p.password + "") >>> (err) {
+        quiet_close_cass_tls($&c)
+        >> err
+    }
+    p.put(c)
+    << 0
+}
+
+pub fn (p &TlsPool) query_lz4_limit(cql string, max_bytes int) RowsResult {
+    lim := eff_cql_lz4_max(max_bytes) >>>
+    _ := validate_pool_cql(&cql) >>>
+    readonly := is_cql_readonly_stmt(&cql)
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.query_lz4_limit(~cql, lim) >>> (err) {
+        m := err.msg()
+        can_retry := (readonly && p.can_redial_readonly_tls(reused, &c, &m)) || (!readonly && p.can_redial_prewrite_tls(reused, &c, &m))
+        if !can_retry {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.query_lz4_limit(cql, lim) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) query_lz4(cql string) RowsResult {
+    << p.query_lz4_limit(cql, MAX_CQL_FRAME_BYTES) >>>
+}
+
+pub fn (p &TlsPool) execute_lz4(cql string) string {
+    _ := validate_pool_cql(&cql) >>>
+    readonly := is_cql_readonly_stmt(&cql)
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.execute_lz4(~cql) >>> (err) {
+        m := err.msg()
+        can_retry := (readonly && p.can_redial_readonly_tls(reused, &c, &m)) || (!readonly && p.can_redial_prewrite_tls(reused, &c, &m))
+        if !can_retry {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.execute_lz4(cql) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) batch_lz4(batch_type int, queries &[]BatchQuery, consistency int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.batch_lz4(batch_type, queries, consistency) >>> (err) {
+        m := err.msg()
+        if !p.can_redial_prewrite_tls(reused, &c, &m) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.batch_lz4(batch_type, queries, consistency) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}

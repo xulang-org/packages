@@ -11,7 +11,8 @@ from pathlib import Path
 class TlsTransportTests(unittest.TestCase):
     def test_tls13_tls12_certificate_and_http_framing(self):
         root = Path(__file__).resolve().parents[1]
-        xu = root.parent / "xu" / "bin" / "xu"
+        xu_root = Path(os.environ.get("XU_ROOT", str(root.parent / "xu"))).resolve()
+        xu = Path(os.environ.get("XU", str(xu_root / "bin" / "xu"))).resolve()
         with tempfile.TemporaryDirectory(prefix="xu-tls-") as td:
             td = Path(td)
             key = td / "key.pem"
@@ -164,10 +165,16 @@ fn hostname_fails(ep transport.Endpoint, cfg tls.Config, req string) bool {{
 '''
             )
             (td / "xu.xun").write_text(
-                "module: \"example/tls\"\nversion: !ver 0.1.0\nxu: !ver 0.8.3\n"
-                f"require:\n  github.com/xulang-org/packages: file:{root}\n"
+                "module: \"example/tls\"\nversion: !ver 0.1.0\nxu: !ver 0.17.1\n"
+                f"require:\n  \"github.com/xulang-org/packages\": file:{root}\n"
             )
-            env = {**os.environ, "XUPATH": "", "XU_CACHE": str(td / "cache")}
+            env = {
+                **os.environ,
+                "XU_ROOT": str(xu_root),
+                "XU_STDLIB_ROOT": str(xu_root / "src"),
+                "XUPATH": "",
+                "XU_CACHE": str(td / "cache"),
+            }
             proc = subprocess.run(
                 [str(xu), "run", str(source)],
                 env=env,

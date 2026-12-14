@@ -1,0 +1,487 @@
+@main
+#compress/lz4
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+ch #"github.com/xulang-org/packages/clickhouse"
+mongo #"github.com/xulang-org/packages/mongodb"
+mqtt #"github.com/xulang-org/packages/mqtt"
+nats #"github.com/xulang-org/packages/nats"
+rmq #"github.com/xulang-org/packages/rabbitmq"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn drain_fd_q(fd int) { _ := net.conn_read(fd, 32) >>> (_) { << } }
+fn write_tls_q(sc $&tls.Conn, data &string) { _ := sc.write(data) >>> (_) { << } }
+fn mongo_lz4_reply_or_empty(req_id int, doc string) string { << mongo.encode_op_compressed_lz4(701, req_id, doc) >>> (_) { << "" } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v155: " + msg) }
+    << 0
+}
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn parse_nats_hpub_lz4(raw &string) string {
+    crlf := strings.index_of(raw, "\r\n")
+    if crlf < 0 || !strings.has_prefix(raw, "HPUB ") { << "" }
+    line := (*raw)[5:crlf] + ""
+    pts := strings.split(&line, " ")
+    if pts.len < 3 { << "" }
+    hlen := parse_int(pts[pts.len - 2]) >>> (_) { << "" }
+    tlen := parse_int(pts[pts.len - 1]) >>> (_) { << "" }
+    bs := crlf + 2
+    if raw.len < bs + tlen + 2 || hlen > tlen { << "" }
+    hdr_sec := (*raw)[bs:(bs + hlen)] + ""
+    if !strings.contains(&hdr_sec, "Content-Encoding: lz4\r\n") { << "" }
+    comp := (*raw)[(bs + hlen):(bs + tlen)] + ""
+    << nats.decompress_payload_limit(&comp, "lz4", 65536) >>> (_) { << "" }
+}
+fn decode_amqp_pub_lz4(raw &string) string {
+    if raw.len < 24 { << "" }
+    $off := 0
+    $ce := ""
+    $body := ""
+    for step in 0:3 {
+        _ := step
+        if off + 7 > raw.len { << "" }
+        ft := (*raw)[off] & 255
+        sz := rmq.decode_i32((*raw)[0:raw.len], off + 3)
+        if off + 8 + sz > raw.len || ((*raw)[off + 7 + sz] & 255) != rmq.FRAME_END { << "" }
+        pay := (*raw)[(off + 7):(off + 7 + sz)] + ""
+        if ft == rmq.FRAME_HEADER { ce = rmq.decode_basic_properties(&pay, 12).content_encoding }
+        else if ft == rmq.FRAME_BODY { body = pay }
+        off = off + 8 + sz
+    }
+    if ce != "lz4" || body.len == 0 { << "" }
+    $d := rmq.empty_delivery()
+    d.found = true
+    d.content_encoding = ce
+    d.body = body
+    << rmq.decompress_delivery_limit(&d, 65536) >>> (_) { << "" }
+}
+fn parse_mqtt_qos1_lz4(pkt &string, pid_out $&int) string {
+    if pkt.len < 7 { << "" }
+    $pos := 1
+    $rem := 0
+    $mult := 1
+    while pos < pkt.len {
+        b := (*pkt)[pos] & 255
+        pos += 1
+        rem = rem + ((b & 127) * mult)
+        mult = mult * 128
+        if (b & 128) == 0 { <- }
+    }
+    if pkt.len < pos + rem { << "" }
+    tlen := mqtt.decode_u16(pkt, pos)
+    if pos + 4 + tlen > pos + rem { << "" }
+    *pid_out = mqtt.decode_u16(pkt, pos + 2 + tlen)
+    comp := (*pkt)[(pos + 4 + tlen):(pos + rem)] + ""
+    << mqtt.decompress_payload_limit(&comp, "lz4", 65536) >>> (_) { << "" }
+}
+fn tls_capture_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, mode int, reply string, out chan string) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        out <- ""
+        <<
+    }
+    $sc := tls.server_pipe(pc, &scfg) >>> (_) {
+        out <- ""
+        <<
+    }
+    $raw := ""
+    $pid := 0
+    while true {
+        part := sc.read(8192) >>> (_) { <- }
+        if part.len == 0 { <- }
+        raw = raw + part
+        if mode == 0 && parse_nats_hpub_lz4(&raw).len > 0 { <- }
+        if mode == 1 && decode_amqp_pub_lz4(&raw).len > 0 { <- }
+        if mode == 2 && parse_mqtt_qos1_lz4(&raw, $&pid).len > 0 { <- }
+        if mode >= 3 { <- }
+    }
+    if mode == 2 && pid > 0 {
+        ack := mqtt.encode_pub_ctrl(64, pid)
+        write_tls_q($&sc, &ack)
+    } else if mode == 3 && reply.len > 0 {
+        write_tls_q($&sc, &reply)
+    } else if mode == 4 && raw.len >= 16 {
+        req_id := mongo.decode_i32_signed(&raw, 4)
+        rep := mongo_lz4_reply_or_empty(req_id, reply)
+        if rep.len > 0 { write_tls_q($&sc, &rep) }
+    }
+    out <- raw
+}
+fn spawn_tls_capture(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, mode int, reply string, out chan string) transport.Conn {
+    tp := net.pipe()
+    xu tls_capture_peer(tp.c2, sc_txt, sk_txt, ca_txt, mode, reply, out)
+    raw_tc := tls.client_pipe(tp.c1, ccfg) >>>
+    << transport.from_tls(raw_tc)
+}
+fn fd_capture_peer(fd int, mode int, out chan string) {
+    $raw := ""
+    $pid := 0
+    while true {
+        c := net.conn_read(fd, 4096) >>> (_) { <- }
+        if c.len == 0 { <- }
+        raw = raw + c
+        if mode == 0 && parse_nats_hpub_lz4(&raw).len > 0 { <- }
+        if mode == 1 && decode_amqp_pub_lz4(&raw).len > 0 { <- }
+        if mode == 2 && parse_mqtt_qos1_lz4(&raw, $&pid).len > 0 { <- }
+    }
+    if mode == 2 && pid > 0 { _ := write_all_fd(fd, mqtt.encode_pub_ctrl(64, pid)) }
+    close_fd_q(fd)
+    out <- raw
+}
+fn expect_nats_bomb(data &string, lim int) bool {
+    _ := nats.decompress_payload_limit(data, "lz4", lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn expect_nats_hm_bomb(hm &nats.HeaderMessage, lim int) bool {
+    _ := nats.decompress_header_msg_limit(hm, lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn expect_rmq_bomb(d &rmq.Delivery, lim int) bool {
+    _ := rmq.decompress_delivery_limit(d, lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn expect_mqtt_bomb(data &string, lim int) bool {
+    _ := mqtt.decompress_payload_limit(data, "lz4", lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn expect_mqtt_wildcard_err(p &mqtt.Pool, topic string, pay string) bool {
+    _ := p.publish_lz4(topic, pay, 1) >>> (_) { << true }
+    << false
+}
+fn test_mq_lz4(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string) int {
+    pat_n := "nats-v155-lz4-jetstream-event-"
+    src_n := strings.repeat(&pat_n, 60)
+    lz_n := nats.compress_payload(&src_n, nats.ENCODING_LZ4) >>>
+    xlz_n := nats.compress_payload(&src_n, "x-lz4") >>>
+    enc_x := "x-lz4"
+    _ := assert_ok(transport.decompress_body(&enc_x, &xlz_n, 8192) >>> == src_n, "transport decompress_body x-lz4") >>>
+    _ := assert_ok(nats.decompress_payload_limit(&lz_n, "lz4", 8192) >>> == src_n && expect_nats_bomb(&lz_n, 64), "nats lz4 roundtrip + bomb guard") >>>
+    $hdrs := map[string]string{}
+    hdrs["Content-Encoding"] = "x-lz4"
+    hm := nats.HeaderMessage{subject: "orders.lz4", sid: "1", reply_to: "", headers: hdrs, status_code: "", status_desc: "", data: xlz_n}
+    _ := assert_ok(nats.decompress_header_msg_limit(&hm, 8192) >>> == src_n && expect_nats_hm_bomb(&hm, 48), "nats HeaderMessage lz4 + bomb guard") >>>
+    pr_n := make_pair() >>>
+    ch_np := chan string{cap: 1}
+    xu fd_capture_peer(pr_n[1], 0, ch_np)
+    $np := nats.new_pool("no-redial.invalid:4222", 4)
+    np.put_conn(closed_local_fd() >>>)
+    np.put_conn(pr_n[0])
+    _ := np.publish_lz4("orders.lz4", src_n + "") >>>
+    raw_np := <-ch_np
+    _ := assert_ok(parse_nats_hpub_lz4(&raw_np) == src_n && np.idle_count() == 1, "nats.Pool.publish_lz4 failover + HPUB") >>>
+    np.close()
+    ch_nt := chan string{cap: 1}
+    tc_n := spawn_tls_capture(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", 0, "", ch_nt) >>>
+    $ntp := nats.new_tls_pool("tls://localhost:4222", 4)
+    ntp.put(nats.TlsNatsClient{tls: nats.tls_from_conn(tc_n, "localhost", 4222), buf: "", next_sid: 1, server_info: ""})
+    _ := ntp.publish_lz4("orders.mtls", src_n + "") >>>
+    raw_nt := <-ch_nt
+    _ := assert_ok(parse_nats_hpub_lz4(&raw_nt) == src_n && ntp.idle_count() == 1, "nats.TlsPool.publish_lz4 mTLS HPUB") >>>
+    _ := ntp.close()
+    pat_r := "amqp-091-lz4-order-payload-"
+    src_r := strings.repeat(&pat_r, 60)
+    props := rmq.compressed_publish_properties("x-lz4", "application/json") >>>
+    comp_r := rmq.compress_delivery_payload(&src_r, rmq.ENCODING_LZ4) >>>
+    $deliv := rmq.empty_delivery()
+    deliv.found = true
+    deliv.content_encoding = props.content_encoding
+    deliv.body = comp_r
+    _ := assert_ok(props.content_encoding == "lz4" && rmq.decompress_delivery_limit(&deliv, 8192) >>> == src_r && expect_rmq_bomb(&deliv, 48), "rmq lz4 props + roundtrip + bomb guard") >>>
+    pr_r := make_pair() >>>
+    ch_rp := chan string{cap: 1}
+    xu fd_capture_peer(pr_r[1], 1, ch_rp)
+    $rp := rmq.new_pool("127.0.0.1", 5672, "guest", "guest", "/", 4)
+    cfd_r := closed_local_fd() >>>
+    rp.put(rmq.Client{fd: cfd_r, host: "127.0.0.1", port: 5672, user: "guest", password: "guest", vhost: "/", channel_id: 1})
+    rp.put(rmq.Client{fd: pr_r[0], host: "127.0.0.1", port: 5672, user: "guest", password: "guest", vhost: "/", channel_id: 1})
+    _ := rp.publish_lz4("ex.orders", "rk.new", src_r + "") >>>
+    raw_rp := <-ch_rp
+    _ := assert_ok(decode_amqp_pub_lz4(&raw_rp) == src_r && rp.idle_count() == 1, "rabbitmq.Pool.publish_lz4 AMQP lz4") >>>
+    rp.close()
+    ch_rt := chan string{cap: 1}
+    tc_r := spawn_tls_capture(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", 1, "", ch_rt) >>>
+    $rtp := rmq.new_tls_pool("amqps://localhost:5671", 4)
+    rtp.put(rmq.tls_from_conn(tc_r, "localhost", 5671))
+    _ := rtp.publish_lz4("ex.mtls", "rk.tls", src_r + "") >>>
+    raw_rt := <-ch_rt
+    _ := assert_ok(decode_amqp_pub_lz4(&raw_rt) == src_r && rtp.idle_count() == 1, "rabbitmq.TlsPool.publish_lz4 mTLS AMQP lz4") >>>
+    _ := rtp.close()
+    pat_m := "mqtt-iot-lz4-telemetry-"
+    src_m := strings.repeat(&pat_m, 60)
+    lz_m := mqtt.compress_payload(&src_m, mqtt.ENCODING_LZ4) >>>
+    _ := assert_ok(mqtt.decompress_payload_limit(&lz_m, "x-lz4", 8192) >>> == src_m && expect_mqtt_bomb(&lz_m, 40), "mqtt lz4 roundtrip + bomb guard") >>>
+    pr_m := make_pair() >>>
+    ch_mp := chan string{cap: 1}
+    xu fd_capture_peer(pr_m[1], 2, ch_mp)
+    $mp := mqtt.new_pool("127.0.0.1:1883", "iot-lz4", 4)
+    cfd_m := closed_local_fd() >>>
+    mp.put(mqtt.Client{fd: cfd_m, addr: "127.0.0.1:1883", client_id: "iot-0", next_pid: 1})
+    mp.put(mqtt.Client{fd: pr_m[0], addr: "127.0.0.1:1883", client_id: "iot-1", next_pid: 1})
+    _ := assert_ok(expect_mqtt_wildcard_err(&mp, "iot/+/lz4", src_m + "") && mp.idle_count() == 2, "mqtt wildcard precheck") >>>
+    _ := mp.publish_lz4("iot/dev1/lz4", src_m + "", 1) >>>
+    raw_mp := <-ch_mp
+    $pid_p := 0
+    _ := assert_ok(parse_mqtt_qos1_lz4(&raw_mp, $&pid_p) == src_m && mp.idle_count() == 1, "mqtt.Pool.publish_lz4 QoS1") >>>
+    mp.close()
+    ch_mt := chan string{cap: 1}
+    tc_m := spawn_tls_capture(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", 2, "", ch_mt) >>>
+    $mtp := mqtt.new_tls_pool("mqtts://localhost:8883", "iot-tls", 4)
+    mtp.put(mqtt.TlsMqttClient{tls: mqtt.tls_from_conn(tc_m, "localhost", 8883), client_id: "iot-tls", next_pid: 1})
+    _ := mtp.publish_lz4("iot/mtls/lz4", src_m + "", 1) >>>
+    raw_mt := <-ch_mt
+    $pid_t := 0
+    _ := assert_ok(parse_mqtt_qos1_lz4(&raw_mt, $&pid_t) == src_m && mtp.idle_count() == 1, "mqtt.TlsPool.publish_lz4 mTLS QoS1") >>>
+    _ := mtp.close()
+    << 0
+}
+fn read_full_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    sep := strings.index_of(&buf, "\r\n\r\n")
+    hdrs := buf[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << buf }
+    while buf.len < sep + 4 + cl {
+        c := net.conn_read(fd, (sep + 4 + cl) - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn ch_verify_lz4_req(raw_req &string, expected_sql string) bool {
+    sep := strings.index_of(raw_req, "\r\n\r\n")
+    if sep < 0 { << false }
+    hdrs := (*raw_req)[0:sep] + ""
+    if transport.header_value(&hdrs, "content-encoding") != "lz4" || !strings.contains(&transport.header_value(&hdrs, "accept-encoding"), "lz4") { << false }
+    body := (*raw_req)[(sep + 4):raw_req.len] + ""
+    dec := transport.lz4_decompress_limit(&body, 65536) >>> (_) { << false }
+    << dec == expected_sql
+}
+fn ch_lz4_http_resp(raw_body string, enc_hdr string) string {
+    comp := lz4.compress(&raw_body)
+    << "HTTP/1.1 200 OK\r\nContent-Type: text/tab-separated-values\r\nContent-Encoding: " + enc_hdr + "\r\nContent-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+}
+fn ch_fd_peer(fd int, sql_sel string, reply_sel string, sql_ddl string, done chan int) {
+    r1 := read_full_http_req_fd(fd)
+    if !ch_verify_lz4_req(&r1, sql_sel) || !write_all_fd(fd, ch_lz4_http_resp(reply_sel, "lz4")) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    r2 := read_full_http_req_fd(fd)
+    ok2 := ch_verify_lz4_req(&r2, sql_ddl) && write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+    drain_fd_q(fd)
+    close_fd_q(fd)
+    if ok2 { done <- 1 } else { done <- 0 }
+}
+fn ch_eof_peer(fd int, done chan int) {
+    _ := read_full_http_req_fd(fd)
+    close_fd_q(fd)
+    done <- 1
+}
+fn expect_ch_exec_lz4_err(p &ch.Pool, sql string) bool {
+    _ := p.exec_lz4(sql) >>> (_) { << true }
+    << false
+}
+fn expect_mongo_decode_err(frame string, needle string) bool {
+    _ := mongo.decode_wire_msg_doc(frame) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_mongo_cmd_err(p &mongo.Pool, db string, cid int) bool {
+    _ := p.run_command_compressed(db, mongo.bson_int32("ping", 1), cid) >>> (_) { << true }
+    << false
+}
+fn mongo_lz4_fd_peer(fd int, reply_tag string, bad_frame string, done chan int) {
+    hdr := read_exact_fd(fd, 16)
+    if hdr.len != 16 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    mlen := mongo.decode_i32_signed(&hdr, 0)
+    req_id := mongo.decode_i32_signed(&hdr, 4)
+    body := read_exact_fd(fd, mlen - 16)
+    if bad_frame.len > 0 {
+        patched := bad_frame[0:8] + hdr[4:8] + bad_frame[12:bad_frame.len]
+        _ := write_all_fd(fd, patched)
+        close_fd_q(fd)
+        done <- 1
+        <<
+    }
+    if mongo.decode_i32_signed(&hdr, 12) != mongo.OP_COMPRESSED || body.len != mlen - 16 || (body[8] & 255) != mongo.COMPRESSOR_LZ4 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    req_doc := mongo.decode_wire_msg_doc(hdr + body) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    ok_doc := mongo.build_doc(mongo.bson_int32("ok", 1) + mongo.bson_string("codec", reply_tag))
+    rep := mongo.encode_op_compressed_lz4(501, req_id, ok_doc) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    ok := mongo.find_bson_string(req_doc, "$db") == "app" && write_all_fd(fd, rep)
+    drain_fd_q(fd)
+    close_fd_q(fd)
+    if ok { done <- 1 } else { done <- 0 }
+}
+fn test_clickhouse_and_mongo_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    q_sel := "SELECT number, toString(number) FROM system.numbers LIMIT 4"
+    q_ddl := "CREATE TABLE analytics_lz4 (id UInt64, tag String) ENGINE = MergeTree ORDER BY id"
+    tsv_out := "0\t0\n1\t1\n2\t2\n3\t3\n"
+    pr := make_pair() >>>
+    d_ch := chan int{cap: 1}
+    xu ch_fd_peer(pr[1], q_sel + "", tsv_out + "", q_ddl + "", d_ch)
+    $cp := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    _ := cp.seed_fd(pr[0]) >>>
+    _ := cp.seed_fd(closed_local_fd() >>>) >>>
+    got_tsv := cp.query_lz4(q_sel) >>>
+    _ := assert_ok(got_tsv == tsv_out && cp.idle_count() == 1, "clickhouse.Pool.query_lz4 stale failover + inbound lz4") >>>
+    _ := cp.exec_lz4(q_ddl) >>>
+    cp.close()
+    _ := assert_ok((<-d_ch) == 1, "clickhouse.Pool.exec_lz4 reused keep-alive roundtrip") >>>
+    pr_e := make_pair() >>>
+    d_eof := chan int{cap: 1}
+    xu ch_eof_peer(pr_e[1], d_eof)
+    $cp2 := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    _ := cp2.seed_fd(closed_local_fd() >>>) >>>
+    _ := cp2.seed_fd(pr_e[0]) >>>
+    _ := assert_ok(expect_ch_exec_lz4_err(&cp2, "INSERT INTO analytics_lz4 VALUES (1, 'a')") && (<-d_eof) == 1 && cp2.idle_count() == 1, "clickhouse mutating exec_lz4 post-write EOF non-replay") >>>
+    cp2.close()
+    q_tls := "SELECT 'mtls-clickhouse-lz4'"
+    ch_ct := chan string{cap: 1}
+    tc_c := spawn_tls_capture(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", 3, ch_lz4_http_resp("mtls-clickhouse-lz4\n", "x-lz4"), ch_ct) >>>
+    $ctp := ch.new_pool("https://localhost:8443", "default", "", "default", 4)
+    ctp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ctp.seed_tls_conn(tc_c) >>>
+    tls_tsv := ctp.query_lz4(q_tls + "") >>>
+    raw_ct := <-ch_ct
+    _ := assert_ok(tls_tsv == "mtls-clickhouse-lz4\n" && ch_verify_lz4_req(&raw_ct, q_tls), "clickhouse HTTPS mTLS query_lz4 x-lz4 roundtrip") >>>
+    ctp.close()
+    _ := assert_ok(mongo.COMPRESSOR_LZ4 == 4, "mongodb COMPRESSOR_LZ4 == 4") >>>
+    _ := mongo.validate_mongo_compressor_id(mongo.COMPRESSOR_LZ4) >>>
+    pat := "mongo-op-compressed-lz4-doc-"
+    doc := mongo.build_doc(mongo.bson_int32("ok", 1) + mongo.bson_string("payload", strings.repeat(&pat, 40)))
+    wire := mongo.encode_op_compressed_lz4(19, 7, doc + "") >>>
+    _ := assert_ok(mongo.decode_i32_signed(&wire, 12) == mongo.OP_COMPRESSED && (wire[24] & 255) == 4 && mongo.decode_wire_msg_doc(wire + "") >>> == doc, "mongodb encode_op_compressed_lz4 roundtrip") >>>
+    forged_small := wire[0:20] + mongo.encode_i32(24) + wire[24:wire.len]
+    forged_large := wire[0:20] + mongo.encode_i32(doc.len + 500) + wire[24:wire.len]
+    _ := assert_ok(expect_mongo_decode_err(forged_small + "", "lz4 decompress failed") && expect_mongo_decode_err(forged_large, "uncompressedSize mismatch"), "mongodb forged uncompressedSize bidirectional guard") >>>
+    pr_m := make_pair() >>>
+    d_mg := chan int{cap: 1}
+    xu mongo_lz4_fd_peer(pr_m[1], "plain-op-compressed-lz4", "", d_mg)
+    $mp := mongo.new_pool("no-redial.invalid:27017", 4)
+    mp.put_conn(pr_m[0])
+    _ := assert_ok(expect_mongo_cmd_err(&mp, "bad.db", 4) && expect_mongo_cmd_err(&mp, "app", 99) && mp.idle_count() == 1, "mongodb pre-borrow checks") >>>
+    rdoc := mp.run_command_lz4("app", mongo.bson_int32("ping", 1)) >>>
+    _ := assert_ok(mongo.find_bson_string(rdoc, "codec") == "plain-op-compressed-lz4" && (<-d_mg) == 1 && mp.idle_count() == 1, "mongodb.Pool.run_command_lz4") >>>
+    mp.close()
+    pr_bad := make_pair() >>>
+    d_bad := chan int{cap: 1}
+    xu mongo_lz4_fd_peer(pr_bad[1], "", forged_small, d_bad)
+    $mp_bad := mongo.new_pool("no-redial.invalid:27017", 4)
+    mp_bad.put_conn(pr_bad[0])
+    _ := assert_ok(expect_mongo_cmd_err(&mp_bad, "app", 4) && (<-d_bad) == 1 && mp_bad.idle_count() == 0, "mongodb forged OP_COMPRESSED aborts & evicts") >>>
+    mp_bad.close()
+    ch_mg_t := chan string{cap: 1}
+    ok_tls_doc := mongo.build_doc(mongo.bson_int32("ok", 1) + mongo.bson_string("codec", "mtls-op-compressed-lz4"))
+    tc_mg := spawn_tls_capture(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", 4, ok_tls_doc, ch_mg_t) >>>
+    $mg_tp := mongo.new_tls_pool("tls://localhost:27017", 4)
+    mg_tp.put(mongo.tls_from_conn(tc_mg, "localhost", 27017))
+    tdoc := mg_tp.run_command_lz4("app", mongo.bson_int32("ping", 1)) >>>
+    raw_mg_t := <-ch_mg_t
+    _ := assert_ok(mongo.find_bson_string(tdoc, "codec") == "mtls-op-compressed-lz4" && mongo.decode_i32_signed(&raw_mg_t, 12) == mongo.OP_COMPRESSED && (raw_mg_t[24] & 255) == 4 && mg_tp.idle_count() == 1, "mongodb.TlsPool.run_command_lz4 mTLS") >>>
+    _ := mg_tp.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_mq_lz4(&ccfg, sc + "", sk + "", ca + "") >>>
+    _ := test_clickhouse_and_mongo_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v155: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v155_mq_ch_mongo_lz4_bounds")
+    << 0
+}

@@ -1,0 +1,424 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strconv
+#strings
+#time
+chroma #"github.com/xulang-org/packages/chroma"
+clickhouse #"github.com/xulang-org/packages/clickhouse"
+consul #"github.com/xulang-org/packages/consul"
+elasticsearch #"github.com/xulang-org/packages/elasticsearch"
+etcd #"github.com/xulang-org/packages/etcd"
+influxdb #"github.com/xulang-org/packages/influxdb"
+meilisearch #"github.com/xulang-org/packages/meilisearch"
+milvus #"github.com/xulang-org/packages/milvus"
+nacos #"github.com/xulang-org/packages/nacos"
+neo4j #"github.com/xulang-org/packages/neo4j"
+oauth2 #"github.com/xulang-org/packages/oauth2"
+prometheus #"github.com/xulang-org/packages/prometheus"
+qdrant #"github.com/xulang-org/packages/qdrant"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+
+fn write_all_fd(fd int, data &string) bool {
+    $off := 0
+    while off < data.len {
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+
+fn parse_clen_fd(hdrs &string) int {
+    lines := strings.split(hdrs, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "content-length:") {
+            raw := strings.trim_space(&ln[15:ln.len])
+            << strconv.atoi(&raw) >>> (_) { << 0 }
+        }
+    }
+    << 0
+}
+
+fn read_http_fd(sfd int, buf $&string) string {
+    while !strings.contains(buf, "\r\n\r\n") {
+        ch := net.conn_read(sfd, 4096) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    hend := strings.index_of(buf, "\r\n\r\n")
+    hdrs := (*buf)[0:hend] + ""
+    total := hend + 4 + parse_clen_fd(&hdrs)
+    while (*buf).len < total {
+        ch := net.conn_read(sfd, 4096) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    msg := (*buf)[0:total] + ""
+    if total < (*buf).len { *buf = (*buf)[total:(*buf).len] + "" } else { *buf = "" }
+    << msg
+}
+
+fn ctrl_token_val() string {
+    << "tok" + string_from_byte(10) + "line2"
+}
+
+fn expect_etcd_err(c $&etcd.Client) bool {
+    _ := c.request("/v3/kv/range", "{}") >>> (_) { << true }
+    << false
+}
+
+fn expect_consul_err(c $&consul.Client) bool {
+    _ := c.request("GET", "/v1/kv/k", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_nacos_err(c nacos.Client) bool {
+    _ := c.request_with_headers("GET", "/nacos/v1/cs/configs", "", "Bad Header: 1\r\n") >>> (_) { << true }
+    << false
+}
+
+fn expect_qdrant_err(c $&qdrant.Client) bool {
+    _ := c.request("GET", "/collections", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_milvus_err(c milvus.MilvusClient) bool {
+    _ := c.do_request("POST", "/v2/vectordb/collections/list", "{}") >>> (_) { << true }
+    << false
+}
+
+fn expect_chroma_err(c chroma.Client) bool {
+    _ := c.request("GET", "/api/v2/heartbeat", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_clickhouse_err(c $&clickhouse.Client) bool {
+    _ := c.request("SELECT 1") >>> (_) { << true }
+    << false
+}
+
+fn expect_influx_err(c $&influxdb.Client) bool {
+    _ := c.request("GET", "/ping", "", "", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_es_err(c $&elasticsearch.Client) bool {
+    _ := c.request("GET", "/", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_meili_err(c meilisearch.MeiliClient) bool {
+    _ := c.do_request("GET", "/health", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_neo4j_params_err(c neo4j.Neo4jClient) bool {
+    _ := c.execute_params("RETURN $x", "[1,2,3]") >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_err(c $&s3.Client) bool {
+    _ := c.request("GET", "/b/k", "", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_pool_get_err(p &s3.Pool, b string, k string) bool {
+    _ := p.get_object(b, k) >>> (_) { << true }
+    << false
+}
+
+fn expect_oauth2_cc_err(cfg &oauth2.Config) bool {
+    _ := oauth2.client_credentials(cfg) >>> (_) { << true }
+    << false
+}
+
+fn verify_cloud_header_and_json_validation() int {
+    bv := ctrl_token_val()
+    ep_url := "https://localhost:8443"
+
+    $et := etcd.new_client_token(ep_url + "", bv + "")
+    et_ok := expect_etcd_err($&et)
+    _ := et.close()
+    if !et_ok { >> errors.new("etcd failed to reject control char in token") }
+
+    $cs := consul.new_client(ep_url + "", bv + "")
+    cs_ok := expect_consul_err($&cs)
+    _ := cs.close()
+    if !cs_ok { >> errors.new("consul failed to reject control char in token") }
+
+    nc := nacos.new_client(ep_url + "", "public")
+    nc_ok := expect_nacos_err(nc.clone_client())
+    _ := nc.close()
+    if !nc_ok { >> errors.new("nacos failed to reject invalid extra_headers") }
+
+    $qd := qdrant.new_client(ep_url + "", bv + "")
+    qd_ok := expect_qdrant_err($&qd)
+    _ := qd.close()
+    if !qd_ok { >> errors.new("qdrant failed to reject control char in api_key") }
+
+    mv := milvus.new_client_auth(ep_url + "", bv + "")
+    mv_ok := expect_milvus_err(mv.clone_client())
+    _ := mv.close()
+    if !mv_ok { >> errors.new("milvus failed to reject control char in token") }
+
+    chm := chroma.new_client_v2(ep_url + "", "t1", "d1", bv + "")
+    chm_ok := expect_chroma_err(chm.clone_client())
+    _ := chm.close()
+    if !chm_ok { >> errors.new("chroma failed to reject control char in auth_token") }
+
+    $ck := clickhouse.new_client(ep_url + "", "u1", bv + "", "default")
+    ck_ok := expect_clickhouse_err($&ck)
+    _ := ck.close()
+    if !ck_ok { >> errors.new("clickhouse failed to reject control char in password") }
+
+    $inf := influxdb.new_client(ep_url + "", bv + "", "org1", "b1")
+    inf_ok := expect_influx_err($&inf)
+    _ := inf.close()
+    if !inf_ok { >> errors.new("influxdb failed to reject control char in token") }
+
+    $es := elasticsearch.new_client_api_key(ep_url + "", bv + "")
+    es_ok := expect_es_err($&es)
+    _ := es.close()
+    if !es_ok { >> errors.new("elasticsearch failed to reject control char in api_key") }
+
+    ms := meilisearch.new_client(ep_url + "", bv + "")
+    ms_ok := expect_meili_err(ms.clone_client())
+    _ := ms.close()
+    if !ms_ok { >> errors.new("meilisearch failed to reject control char in api_key") }
+
+    nj := neo4j.new_client(ep_url + "", "neo4j", "pass", "neo4j")
+    nj_ok := expect_neo4j_params_err(nj.clone_client())
+    _ := nj.close()
+    if !nj_ok { >> errors.new("neo4j failed to reject non-object params_json") }
+
+    $s3c := s3.new_client(ep_url + "", "ak", "sk", "us-east-1")
+    s3c.set_session_token(bv + "")
+    s3_ok := expect_s3_err($&s3c)
+    _ := s3c.close()
+    if !s3_ok { >> errors.new("s3 failed to reject control char in session_token") }
+
+    $pr := prometheus.new_pusher(ep_url, "job1")
+    pr.set_auth_header(bv)
+    if pr.push("up 1\n") {
+        >> errors.new("prometheus Pusher failed to reject control char in auth_header")
+    }
+    _ := pr.close()
+    << 0
+}
+
+fn make_mtls_srv_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn oauth2_malformed_token_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_srv_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sconn.read(4096) >>> (_) { << }
+    bad_tok := ctrl_token_val()
+    body_json := "{\"access_token\":" + json.quote(&bad_tok) + ",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+    rep := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(body_json.len) + "\r\nConnection: close\r\n\r\n" + body_json
+    _ := sconn.write(&rep) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_oauth2_token_validation() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    $cfg := oauth2.new_config("cid", "csec", "https://localhost:8443/token")
+    cfg.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    cfg.set_tls_server_name("localhost")
+    cfg.set_max_retries(0)
+    pp := net.pipe()
+    done := chan int{cap: 1}
+    xu oauth2_malformed_token_srv(pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", done)
+    _ := cfg.seed_conn(transport.from_tls(tls.client_pipe(pp.c1, &ccfg) >>>)) >>>
+    rejected := expect_oauth2_cc_err(&cfg)
+    _ := <-done
+    _ := cfg.close()
+    if !rejected {
+        >> errors.new("oauth2 failed to reject control characters in access_token response")
+    }
+    << 0
+}
+
+fn s3_keepalive_and_large_srv(ln net.Listener, big_len int, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    r1 := read_http_fd(sfd, $&buf)
+    rep404 := "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    if !strings.has_prefix(&r1, "HEAD /missing-bucket ") || !write_all_fd(sfd, &rep404) {
+        done <- 0
+        <<
+    }
+    r2 := read_http_fd(sfd, $&buf)
+    if !strings.has_prefix(&r2, "HEAD /b1/missing-key ") || !write_all_fd(sfd, &rep404) {
+        done <- 0
+        <<
+    }
+    r3 := read_http_fd(sfd, $&buf)
+    if !strings.has_prefix(&r3, "GET /b1/big.bin ") {
+        done <- 0
+        <<
+    }
+    hdr200 := "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + str(big_len) + "\r\nConnection: keep-alive\r\n\r\n"
+    if !write_all_fd(sfd, &hdr200) {
+        done <- 0
+        <<
+    }
+    $blk := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz+/"
+    while blk.len < 65536 { blk = blk + blk }
+    $sent := 0
+    while sent < big_len {
+        if !write_all_fd(sfd, &blk) {
+            done <- 0
+            <<
+        }
+        sent += blk.len
+    }
+    r4 := read_http_fd(sfd, $&buf)
+    rep503 := "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy"
+    if !strings.has_prefix(&r4, "GET /b1/err ") || !write_all_fd(sfd, &rep503) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    time.sleep(10000000)
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_s3_404_keepalive_and_18mib_plain() int {
+    sp := "./v140_s3_plain.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    big_len := 18874368
+    done := chan int{cap: 1}
+    xu s3_keepalive_and_large_srv(ln, big_len, done)
+
+    c_live := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    time.sleep(5000000)
+
+    $pool := s3.open_pool("http://localhost:9000", "ak", "sk", "us-east-1", 4)
+    _ := pool.seed_fd(c_live.descriptor() >>>) >>>
+
+    if pool.bucket_exists("missing-bucket") || pool.plain_idle_count() != 1 {
+        >> errors.new("s3.Pool discarded healthy socket on 404 bucket_exists")
+    }
+    if pool.object_exists("b1", "missing-key") || pool.plain_idle_count() != 1 {
+        >> errors.new("s3.Pool discarded healthy socket on 404 object_exists")
+    }
+    got := pool.get_object("b1", "big.bin") >>>
+    if got.len != big_len || pool.plain_idle_count() != 1 {
+        >> errors.new("s3.Pool 18 MiB plaintext get_object or Keep-Alive reuse failed: len=" + str(got.len))
+    }
+    got_503_err := expect_s3_pool_get_err(&pool, "b1", "err")
+    if !got_503_err || pool.plain_idle_count() != 0 || (<-done) != 1 {
+        >> errors.new("s3.Pool must discard socket after 503 response")
+    }
+    pool.close()
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn es_404_then_200_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    _ := read_http_fd(sfd, $&buf)
+    b404 := "{\"result\":\"not_found\"}"
+    r1 := "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: " + str(b404.len) + "\r\nConnection: keep-alive\r\n\r\n" + b404
+    if !write_all_fd(sfd, &r1) {
+        done <- 0
+        <<
+    }
+    _ := read_http_fd(sfd, $&buf)
+    b200 := "{\"result\":\"deleted\"}"
+    r2 := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(b200.len) + "\r\nConnection: close\r\n\r\n" + b200
+    if !write_all_fd(sfd, &r2) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    time.sleep(5000000)
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_es_404_keepalive_and_close_eviction() int {
+    sp := "./v140_es_plain.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu es_404_then_200_srv(ln, done)
+
+    c_live := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    time.sleep(5000000)
+
+    $epool := elasticsearch.open_pool("http://localhost:9200", 4)
+    _ := epool.seed_fd(c_live.descriptor() >>>) >>>
+
+    if epool.delete_doc("idx1", "missing") || epool.plain_idle_count() != 1 {
+        >> errors.new("elasticsearch.Pool discarded healthy socket on 404 delete_doc")
+    }
+    if !epool.delete_doc("idx1", "present") || epool.plain_idle_count() != 0 || (<-done) != 1 {
+        >> errors.new("elasticsearch.Pool failed to reuse 404 socket or evict Connection: close socket")
+    }
+    epool.close()
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_cloud_header_and_json_validation() >>>
+    _ := verify_oauth2_token_validation() >>>
+    _ := verify_s3_404_keepalive_and_18mib_plain() >>>
+    _ := verify_es_404_keepalive_and_close_eviction() >>>
+    println("V140_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -1,0 +1,141 @@
+@"github.com/xulang-org/packages/prometheus"
+
+#errors
+#net
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub fn (p &Pusher) is_closed() bool {
+    << p.tls_pool.is_closed()
+}
+
+pub fn (p &Pusher) probe_http() bool {
+    if p.is_closed() { << false }
+    if !p.secure {
+        << p.ping()
+    }
+    ep := transport.Endpoint{scheme: "https", host: p.host + "", port: p.port, path: "/-/healthy", secure: true}
+    cfg := p.build_tls_cfg() >>> (_) { << false }
+    ck := p.tls_cache_key()
+    << p.tls_pool.probe_http(&ck, ep, cfg, p.effective_timeout_ns())
+}
+
+pub fn (p &Pusher) seed_conn(conn transport.Conn) int {
+    $mc := conn
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("prometheus: pusher is closed")
+    }
+    if !p.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("prometheus: cannot seed TLS conn on plaintext pusher")
+    }
+    ep := transport.Endpoint{scheme: "https", host: p.host + "", port: p.port, path: "/-/healthy", secure: true}
+    cfg := p.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := p.tls_cache_key()
+    << p.tls_pool.seed_conn(&ck, ep, cfg, p.effective_timeout_ns(), mc) >>>
+}
+
+pub fn (p $&Pool) set_tls_server_name(name string) {
+    p.tls_server_name = name + ""
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    transport.sp_set_ping_on_borrow(p.plain_meta, enable)
+    p.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    if p.secure { << p.tls_pool.ping_on_borrow() }
+    << transport.sp_ping_on_borrow(p.plain_meta)
+}
+
+pub fn (p &Pool) set_timeout_ns(ns int) {
+    transport.sp_set_timeout_ns(p.plain_meta, ns)
+}
+
+pub fn (p &Pool) timeout_ns() int {
+    << transport.sp_timeout_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) set_max_retries(n int) {
+    transport.sp_set_max_retries(p.plain_meta, n)
+}
+
+pub fn (p &Pool) max_retries() int {
+    << transport.sp_max_retries(p.plain_meta)
+}
+
+pub fn (p &Pool) ping() bool {
+    if p.is_closed() { << false }
+    if p.secure {
+        pusher := p.get_pusher("health")
+        << pusher.ping()
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        pusher := p.get_pusher("health")
+        ok := pusher.ping_on_fd(fd, $&reusable)
+        if ok {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << true
+        }
+        p.discard_conn(fd)
+        if reused { -> }
+        if attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        << false
+    }
+    << false
+}
+
+pub fn (p &Pool) probe_http() bool {
+    if p.is_closed() { << false }
+    if p.secure {
+        pusher := p.get_pusher("health")
+        << pusher.probe_http()
+    }
+    << p.ping()
+}
+
+fn (p &Pool) get_conn_ex(reused_out $&bool) int {
+    *reused_out = false
+    if p.secure { << -1 }
+    need_probe := transport.sp_ping_on_borrow(p.plain_meta)
+    for {
+        $wait_ns := 0
+        cached := transport.sp_take_ttl_ex(p.state, p.plain_meta, $&wait_ns)
+        if cached == -2 { << -1 }
+        if cached >= 0 {
+            if need_probe {
+                pusher := p.get_pusher("probe")
+                if !pusher.probe_head_at(cached) {
+                    p.discard_conn(cached)
+                    ->
+                }
+            }
+            *reused_out = true
+            << cached
+        }
+        $dial_wait := wait_ns
+        if dial_wait <= 0 { dial_wait = transport.DEFAULT_TIMEOUT_NS }
+        addr := p.host + ":" + str(p.port)
+        fd := net.dial_ns(addr, dial_wait) >>> (_) { << -1 }
+        prom_apply_fd_timeout(fd, dial_wait)
+        if !transport.sp_adopt(p.state, fd) { << -1 }
+        << fd
+    }
+    << -1
+}

@@ -1,0 +1,302 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+fn (s &MiniCpmStack) encode_qkv_mlp_tail(b $&metal.Batch, l &MiniCpmLayer, sc $&MiniCpmScratch) int {
+    _ := b.f32_to_f16($&sc.q_f16, &sc.attn_out) >>>
+    _ := b.gemm_f16_nt($&sc.h_f16, &sc.q_f16, &l.wo) >>>
+    _ := b.f16_to_f32($&sc.proj, &sc.h_f16) >>>
+    _ := b.add_f32($&sc.h_b, &sc.h_a, &sc.proj) >>>
+    _ := b.rmsnorm_f32($&sc.normed, &sc.h_b, &l.post_norm, s.rms_eps) >>>
+    _ := b.f32_to_f16($&sc.h_f16, &sc.normed) >>>
+    _ := b.gemm_f16_nt($&sc.mlp_f16, &sc.h_f16, &l.wg) >>>
+    _ := b.f16_to_f32($&sc.gate, &sc.mlp_f16) >>>
+    _ := b.gemm_f16_nt($&sc.mlp_f16, &sc.h_f16, &l.wu) >>>
+    _ := b.f16_to_f32($&sc.up, &sc.mlp_f16) >>>
+    _ := b.swiglu_f32($&sc.swiglu, &sc.gate, &sc.up) >>>
+    _ := b.f32_to_f16($&sc.mlp_f16, &sc.swiglu) >>>
+    _ := b.gemm_f16_nt($&sc.h_f16, &sc.mlp_f16, &l.wd) >>>
+    _ := b.f16_to_f32($&sc.proj, &sc.h_f16) >>>
+    _ := b.add_f32($&sc.h_a, &sc.h_b, &sc.proj) >>>
+    << 0
+}
+
+fn (s &MiniCpmStack) encode_qkv_proj(b $&metal.Batch, l &MiniCpmLayer, sc $&MiniCpmScratch, pos_offset int) int {
+    _ := b.rmsnorm_f32($&sc.normed, &sc.h_a, &l.in_norm, s.rms_eps) >>>
+    _ := b.f32_to_f16($&sc.h_f16, &sc.normed) >>>
+    _ := b.gemm_f16_nt($&sc.q_f16, &sc.h_f16, &l.wq) >>>
+    _ := b.f16_to_f32($&sc.q, &sc.q_f16) >>>
+    _ := b.gemm_f16_nt($&sc.k_f16, &sc.h_f16, &l.wk) >>>
+    _ := b.f16_to_f32($&sc.k, &sc.k_f16) >>>
+    _ := b.gemm_f16_nt($&sc.v_f16, &sc.h_f16, &l.wv) >>>
+    _ := b.f16_to_f32($&sc.v, &sc.v_f16) >>>
+    _ := b.rope_freqs_f32($&sc.q_rot, &sc.q, &s.inv_freq, pos_offset, s.head_dim, 1.0) >>>
+    _ := b.rope_freqs_f32($&sc.k_rot, &sc.k, &s.inv_freq, pos_offset, s.head_dim, 1.0) >>>
+    << 0
+}
+
+fn (s &MiniCpmStack) record_bidir_layers(bat $&metal.Batch, x &metal.F32Matrix, sc $&MiniCpmScratch, out $&metal.F32Matrix) int {
+    _ := bat.scale_f32($&sc.h_a, x, 1.0) >>>
+    attn_scale := 1.0 / math.sqrt(f64(s.head_dim))
+    for li in 0:s.n_layers {
+        _ := s.encode_qkv_proj(bat, &s.layers[li], sc, 0) >>>
+        _ := bat.f32_to_f16($&sc.k_f16, &sc.k_rot) >>>
+        _ := bat.f32_to_f16($&sc.v_f16, &sc.v) >>>
+        _ := bat.bidirectional_attention_f16($&sc.attn_out, &sc.q_rot, &sc.k_f16, &sc.v_f16,
+                                             s.n_heads, s.n_kv_heads, attn_scale) >>>
+        _ := s.encode_qkv_mlp_tail(bat, &s.layers[li], sc) >>>
+    }
+    _ := bat.rmsnorm_f32(out, &sc.h_a, &s.norm, s.rms_eps) >>>
+    << 0
+}
+
+pub fn (s &MiniCpmStack) forward_bidir(dev &metal.Device, x &metal.F32Matrix) metal.F32Matrix {
+    if s.closed { >> errors.new("voice_tts.voxcpm_tfm: stack closed") }
+    seq_len := x.rows() >>>
+    $sc := alloc_scratch(dev, seq_len, s.hidden, s.kv_dim, s.intermediate) >>>
+    $out := dev.matrix_f32(seq_len, s.hidden) >>> (err) { close_scratch($&sc)
+        >> err }
+    $bat := dev.begin_batch() >>> (err) { qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    _ := s.record_bidir_layers($&bat, x, $&sc, $&out) >>> (err) { qclose_batch($&bat)
+        qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    $f := bat.commit() >>> (err) { qclose_batch($&bat)
+        qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    close_scratch($&sc)
+    << out
+}
+
+pub struct MiniCpmPairWorkspace {
+    sc MiniCpmScratch
+    pub xm_a metal.F32Matrix
+    pub xm_b metal.F32Matrix
+    norm_a metal.F32Matrix
+    norm_b metal.F32Matrix
+    y16_a metal.F16Matrix
+    y16_b metal.F16Matrix
+    y32_a metal.F32Matrix
+    y32_b metal.F32Matrix
+    pub dst_a metal.F32Matrix
+    pub dst_b metal.F32Matrix
+    pub closed bool
+}
+
+pub fn (s &MiniCpmStack) alloc_pair_workspace(dev &metal.Device, seq_len int, out_dim int) MiniCpmPairWorkspace {
+    if seq_len <= 0 || out_dim <= 0 { >> errors.new("voice_tts.voxcpm_tfm: invalid pair workspace shape") }
+    $sc := alloc_scratch(dev, seq_len, s.hidden, s.kv_dim, s.intermediate) >>>
+    $xm_a := dev.matrix_f32(seq_len, s.hidden) >>> (e) { close_scratch($&sc)
+        >> e }
+    $xm_b := dev.matrix_f32(seq_len, s.hidden) >>> (e) { qclose_f32($&xm_a)
+        close_scratch($&sc)
+        >> e }
+    $nrm_a := dev.matrix_f32(seq_len, s.hidden) >>> (e) { qclose_f32_2($&xm_a, $&xm_b)
+        close_scratch($&sc)
+        >> e }
+    $nrm_b := dev.matrix_f32(seq_len, s.hidden) >>> (e) { qclose_f32_2($&xm_a, $&xm_b)
+        qclose_f32($&nrm_a)
+        close_scratch($&sc)
+        >> e }
+    $y32_a := dev.matrix_f32(seq_len, out_dim) >>> (e) { qclose_f32_4($&xm_a, $&xm_b, $&nrm_a, $&nrm_b)
+        close_scratch($&sc)
+        >> e }
+    $y32_b := dev.matrix_f32(seq_len, out_dim) >>> (e) { qclose_f32_4($&xm_a, $&xm_b, $&nrm_a, $&nrm_b)
+        qclose_f32($&y32_a)
+        close_scratch($&sc)
+        >> e }
+    $dst_a := dev.matrix_f32(seq_len, out_dim) >>> (e) { qclose_f32_4($&xm_a, $&xm_b, $&nrm_a, $&nrm_b)
+        qclose_f32_2($&y32_a, $&y32_b)
+        close_scratch($&sc)
+        >> e }
+    $dst_b := dev.matrix_f32(seq_len, out_dim) >>> (e) { qclose_f32_4($&xm_a, $&xm_b, $&nrm_a, $&nrm_b)
+        qclose_f32_2($&y32_a, $&y32_b)
+        qclose_f32($&dst_a)
+        close_scratch($&sc)
+        >> e }
+    $y16_a := dev.matrix_f16(seq_len, out_dim) >>> (e) { qclose_f32_4($&xm_a, $&xm_b, $&nrm_a, $&nrm_b)
+        qclose_f32_4($&y32_a, $&y32_b, $&dst_a, $&dst_b)
+        close_scratch($&sc)
+        >> e }
+    y16_b := dev.matrix_f16(seq_len, out_dim) >>> (e) { qclose_f16($&y16_a)
+        qclose_f32_4($&xm_a, $&xm_b, $&nrm_a, $&nrm_b)
+        qclose_f32_4($&y32_a, $&y32_b, $&dst_a, $&dst_b)
+        close_scratch($&sc)
+        >> e }
+    << MiniCpmPairWorkspace{
+        sc: sc,
+        xm_a: xm_a, xm_b: xm_b,
+        norm_a: nrm_a, norm_b: nrm_b,
+        y16_a: y16_a, y16_b: y16_b,
+        y32_a: y32_a, y32_b: y32_b,
+        dst_a: dst_a, dst_b: dst_b,
+        closed: false
+    }
+}
+
+pub fn close_pair_workspace(ws $&MiniCpmPairWorkspace) {
+    if ws.closed { << }
+    ws.closed = true
+    close_scratch($&ws.sc)
+    qclose_f32($&ws.xm_a)
+    qclose_f32($&ws.xm_b)
+    qclose_f32($&ws.norm_a)
+    qclose_f32($&ws.norm_b)
+    qclose_f16($&ws.y16_a)
+    qclose_f16($&ws.y16_b)
+    qclose_f32($&ws.y32_a)
+    qclose_f32($&ws.y32_b)
+    qclose_f32($&ws.dst_a)
+    qclose_f32($&ws.dst_b)
+}
+
+fn (s &MiniCpmStack) encode_bidir_pass(bat $&metal.Batch, xm &metal.F32Matrix, sc $&MiniCpmScratch,
+                                      norm_out $&metal.F32Matrix, y16 $&metal.F16Matrix,
+                                      y32 $&metal.F32Matrix, dst $&metal.F32Matrix,
+                                      w &metal.F16Matrix, b &metal.F32Matrix, has_bias bool) int {
+    _ := s.record_bidir_layers(bat, xm, sc, norm_out) >>>
+    _ := bat.f32_to_f16($&sc.h_f16, norm_out) >>>
+    _ := bat.gemm_f16_nt(y16, &sc.h_f16, w) >>>
+    _ := bat.f16_to_f32(y32, y16) >>>
+    if has_bias { _ := bat.add_f32(dst, y32, b) >>> } else { _ := bat.scale_f32(dst, y32, 1.0) >>> }
+    << 0
+}
+
+pub fn (s &MiniCpmStack) forward_bidir_linear_pair(dev &metal.Device, ws $&MiniCpmPairWorkspace,
+                                                   w &metal.F16Matrix, b &metal.F32Matrix, has_bias bool) int {
+    if s.closed || ws.closed { >> errors.new("voice_tts.voxcpm_tfm: closed") }
+    $bat := dev.begin_batch() >>>
+    _ := s.encode_bidir_pass($&bat, &ws.xm_a, $&ws.sc, $&ws.norm_a, $&ws.y16_a, $&ws.y32_a, $&ws.dst_a, w, b, has_bias) >>> (err) {
+        qclose_batch($&bat)
+        >> err
+    }
+    _ := s.encode_bidir_pass($&bat, &ws.xm_b, $&ws.sc, $&ws.norm_b, $&ws.y16_b, $&ws.y32_b, $&ws.dst_b, w, b, has_bias) >>> (err) {
+        qclose_batch($&bat)
+        >> err
+    }
+    $f := bat.commit() >>> (err) { qclose_batch($&bat)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    << 0
+}
+
+fn (s &MiniCpmStack) record_prefill_causal(bat $&metal.Batch, x &metal.F32Matrix, sc $&MiniCpmScratch,
+                                           kv $&MiniCpmKvCache, out $&metal.F32Matrix) int {
+    _ := bat.scale_f32($&sc.h_a, x, 1.0) >>>
+    attn_scale := 1.0 / math.sqrt(f64(s.head_dim))
+    for li in 0:s.n_layers {
+        _ := s.encode_qkv_proj(bat, &s.layers[li], sc, 0) >>>
+        _ := bat.f32_to_f16($&sc.k_f16, &sc.k_rot) >>>
+        _ := bat.f32_to_f16($&sc.v_f16, &sc.v) >>>
+        _ := bat.kv_cache_append_f16($&kv.k[li], &sc.k_rot, 0) >>>
+        _ := bat.kv_cache_append_f16($&kv.v[li], &sc.v, 0) >>>
+        _ := bat.causal_attention_f16($&sc.attn_out, &sc.q_rot, &sc.k_f16, &sc.v_f16,
+                                        s.n_heads, s.n_kv_heads, attn_scale) >>>
+        _ := s.encode_qkv_mlp_tail(bat, &s.layers[li], sc) >>>
+    }
+    _ := bat.rmsnorm_f32(out, &sc.h_a, &s.norm, s.rms_eps) >>>
+    << 0
+}
+
+pub fn (s &MiniCpmStack) prefill_causal(dev &metal.Device, x &metal.F32Matrix, kv $&MiniCpmKvCache) metal.F32Matrix {
+    if s.closed || kv.closed { >> errors.new("voice_tts.voxcpm_tfm: closed") }
+    seq_len := x.rows() >>>
+    if seq_len <= 0 || seq_len > kv.max_seq { >> errors.new("voice_tts.voxcpm_tfm: prefill exceeds kv.max_seq") }
+    $sc := alloc_scratch(dev, seq_len, s.hidden, s.kv_dim, s.intermediate) >>>
+    $out := dev.matrix_f32(seq_len, s.hidden) >>> (err) { close_scratch($&sc)
+        >> err }
+    $bat := dev.begin_batch() >>> (err) { qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    _ := s.record_prefill_causal($&bat, x, $&sc, kv, $&out) >>> (err) { qclose_batch($&bat)
+        qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    $f := bat.commit() >>> (err) { qclose_batch($&bat)
+        qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        qclose_f32($&out)
+        close_scratch($&sc)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    close_scratch($&sc)
+    kv.pos = seq_len
+    << out
+}
+
+fn (s &MiniCpmStack) record_step_causal(bat $&metal.Batch, x &metal.F32Matrix, kv $&MiniCpmKvCache,
+                                        pos int, out $&metal.F32Matrix) int {
+    _ := bat.scale_f32($&kv.step_sc.h_a, x, 1.0) >>>
+    attn_scale := 1.0 / math.sqrt(f64(s.head_dim))
+    for li in 0:s.n_layers {
+        _ := s.encode_qkv_proj(bat, &s.layers[li], $&kv.step_sc, pos) >>>
+        _ := bat.kv_cache_append_f16($&kv.k[li], &kv.step_sc.k_rot, pos) >>>
+        _ := bat.kv_cache_append_f16($&kv.v[li], &kv.step_sc.v, pos) >>>
+        _ := bat.attention_decode_f16($&kv.step_sc.attn_out, &kv.step_sc.q_rot, &kv.k[li], &kv.v[li],
+                                        pos + 1, s.n_heads, s.n_kv_heads, attn_scale) >>>
+        _ := s.encode_qkv_mlp_tail(bat, &s.layers[li], $&kv.step_sc) >>>
+    }
+    _ := bat.rmsnorm_f32(out, &kv.step_sc.h_a, &s.norm, s.rms_eps) >>>
+    << 0
+}
+
+pub fn (s &MiniCpmStack) step_causal(dev &metal.Device, x &metal.F32Matrix, kv $&MiniCpmKvCache) metal.F32Matrix {
+    if s.closed || kv.closed { >> errors.new("voice_tts.voxcpm_tfm: closed") }
+    if kv.pos < 0 || kv.pos >= kv.max_seq { >> errors.new("voice_tts.voxcpm_tfm: kv cache full") }
+    pos := kv.pos
+    $out := dev.matrix_f32(1, s.hidden) >>>
+    $bat := dev.begin_batch() >>> (err) { qclose_f32($&out)
+        >> err }
+    _ := s.record_step_causal($&bat, x, kv, pos, $&out) >>> (err) { qclose_batch($&bat)
+        qclose_f32($&out)
+        >> err }
+    $f := bat.commit() >>> (err) { qclose_batch($&bat)
+        qclose_f32($&out)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        qclose_f32($&out)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    kv.pos = pos + 1
+    << out
+}
+
+pub fn compute_longrope_inv_freq(head_dim int, rope_theta f64, factors &[]f64) []f32 {
+    if head_dim < 2 { << []f32{} }
+    half_d := head_dim / 2
+    $theta := rope_theta
+    if !is_finite_f64(theta) || theta <= 1.0 { theta = 10000.0 }
+    $out := []f32{}
+    out.reserve(half_d)
+    log_theta := math.log(theta)
+    denom_hd := f64(head_dim)
+    for j in 0:half_d {
+        base_inv := math.exp(-log_theta * (f64(2 * j) / denom_hd))
+        $fac := 1.0
+        if j < factors.len && is_finite_f64(factors[j]) && factors[j] > 0.0 { fac = factors[j] }
+        out.push(f32(base_inv / fac))
+    }
+    << out
+}

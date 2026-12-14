@@ -1,0 +1,336 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#encoding/json
+#errors
+#math
+#strconv
+metal #"github.com/xulang-org/packages/metal"
+
+pub struct VoxCpmPromptCache {
+    pub prompt_text string
+    pub patches []f32
+    pub n_patches int
+    pub feat_embeds []f32
+}
+
+pub struct VoxCpmEngine {
+    pub dev metal.Device
+    model_st StReader
+    pub tok VoxCpmTokenizer
+    pub vae VoxCpmAudioVae
+    pub base_lm MiniCpmStack
+    pub residual_lm MiniCpmStack
+    pub feat_encoder VoxCpmLocEnc
+    pub feat_decoder VoxCpmLocDiT
+    pub fsq FsqLayer
+    enc_to_lm_proj LinearF16
+    lm_to_dit_proj LinearF16
+    res_to_dit_proj LinearF16
+    stop_proj LinearF16
+    stop_head LinearF16
+    pub sample_rate int
+    pub patch_size int
+    pub feat_dim int
+    pub hidden int
+    pub audio_start_token int
+    pub default_cfg f64
+    pub kv_max_seq int
+    pub closed bool
+}
+
+fn jf64(doc &json.ArenaDoc, obj int, key string, def f64) f64 {
+    if obj < 0 || !doc.is_dict(obj) { << def }
+    n := doc.get(obj, &key)
+    if n < 0 { << def }
+    if doc.is_number(n) { << doc.as_f64(n) >>> (_) { << def } }
+    if doc.is_string(n) {
+        s := doc.as_string(n) >>> (_) { << def }
+        << strconv.parse_float(&s) >>> (_) { << def }
+    }
+    << def
+}
+
+fn jf64_arr(doc &json.ArenaDoc, obj int, key string) []f64 {
+    $out := []f64{}
+    if obj < 0 || !doc.is_dict(obj) { << out }
+    n := doc.get(obj, &key)
+    if n < 0 || !doc.is_list(n) { << out }
+    cnt := doc.count(n)
+    for i in 0:cnt {
+        out.push(doc.as_f64(doc.at(n, i)) >>> (_) { << []f64{} })
+    }
+    << out
+}
+
+fn resample_linear_f32(src &[]f32, src_sr int, dst_sr int) []f32 {
+    if src.len <= 0 || src.len > MAX_AUDIO_SAMPLES || src_sr <= 0 || src_sr > 384000 || dst_sr <= 0 || dst_sr > 384000 {
+        << []f32{}
+    }
+    if src_sr == dst_sr {
+        $cp := []f32{}
+        cp.reserve(src.len)
+        for i in 0:src.len {
+            $v := f64(src[i])
+            if !is_finite_f64(v) { v = 0.0 }
+            cp.push(f32(v))
+        }
+        << cp
+    }
+    ratio := f64(dst_sr) / f64(src_sr)
+    if !is_finite_f64(ratio) || ratio <= 0.0 { << []f32{} }
+    out_len := int(math.round(f64(src.len) * ratio))
+    if out_len <= 0 || out_len > MAX_AUDIO_SAMPLES { << []f32{} }
+    $out := []f32{}
+    out.resize_zero(out_len)
+    for i in 0:out_len {
+        pos := f64(i) / ratio
+        lo := int(pos)
+        if lo >= src.len - 1 {
+            $sv := f64(src[src.len - 1])
+            if !is_finite_f64(sv) { sv = 0.0 }
+            out[i] = f32(sv)
+        } else {
+            frac := pos - f64(lo)
+            $v0 := f64(src[lo])
+            $v1 := f64(src[lo + 1])
+            if !is_finite_f64(v0) { v0 = 0.0 }
+            if !is_finite_f64(v1) { v1 = 0.0 }
+            out[i] = f32(v0 * (1.0 - frac) + v1 * frac)
+        }
+    }
+    << out
+}
+
+pub fn empty_voxcpm_prompt() VoxCpmPromptCache {
+    << VoxCpmPromptCache{prompt_text: "", patches: []f32{}, n_patches: 0, feat_embeds: []f32{}}
+}
+
+fn qclose_dev(d $&metal.Device) {
+    _ := d.close() >>> (_) { << }
+}
+
+pub fn open_voxcpm_dir_with_backend(dir string, requested_backend string) VoxCpmEngine {
+    cfg_raw := read_text_mmap(dir + "/config.json") >>>
+    doc := json.parse_arena(&cfg_raw)
+    root := doc.root()
+    if !doc.ok() || !doc.is_dict(root) { >> errors.new("voice_tts.voxcpm: invalid config.json") }
+
+    lm_obj := doc.get(root, &"lm_config")
+    enc_obj := doc.get(root, &"encoder_config")
+    dit_obj := doc.get(root, &"dit_config")
+    cfm_obj := doc.get(dit_obj, &"cfm_config")
+    vae_obj := doc.get(root, &"audio_vae_config")
+    rope_obj := doc.get(lm_obj, &"rope_scaling")
+
+    hidden := jint(&doc, lm_obj, "hidden_size", 1024)
+    inter := jint(&doc, lm_obj, "intermediate_size", 4096)
+    lm_layers := jint(&doc, lm_obj, "num_hidden_layers", 24)
+    n_heads := jint(&doc, lm_obj, "num_attention_heads", 16)
+    n_kv := jint(&doc, lm_obj, "num_key_value_heads", 2)
+    rms_eps := jf64(&doc, lm_obj, "rms_norm_eps", 1e-5)
+    rope_theta := jf64(&doc, lm_obj, "rope_theta", 10000.0)
+    if hidden <= 0 || hidden > 16384 || inter <= 0 || inter > 65536 ||
+       lm_layers <= 0 || lm_layers > 128 || n_heads <= 0 || n_kv <= 0 ||
+       hidden % n_heads != 0 || n_heads % n_kv != 0 {
+        >> errors.new("voice_tts.voxcpm: invalid lm_config dimensions or attention heads")
+    }
+    head_dim := hidden / n_heads
+    if head_dim < 2 || (head_dim % 2) != 0 { >> errors.new("voice_tts.voxcpm: head_dim must be positive even") }
+    if !is_finite_f64(rms_eps) || rms_eps <= 0.0 || rms_eps > 1.0 ||
+       !is_finite_f64(rope_theta) || rope_theta <= 1.0 {
+        >> errors.new("voice_tts.voxcpm: invalid rms_norm_eps or rope_theta")
+    }
+    $short_factors := jf64_arr(&doc, rope_obj, "short_factor")
+    if short_factors.len != head_dim / 2 {
+        $def_f := []f64{}
+        for _ in 0:(head_dim / 2) { def_f.push(1.0) }
+        short_factors = def_f
+    } else {
+        for fi in 0:short_factors.len {
+            if !is_finite_f64(short_factors[fi]) || short_factors[fi] <= 0.0 {
+                >> errors.new("voice_tts.voxcpm: non-positive short_factor in rope_scaling")
+            }
+        }
+    }
+    inv_freq := compute_longrope_inv_freq(head_dim, rope_theta, &short_factors)
+
+    patch_size := jint(&doc, root, "patch_size", 4)
+    feat_dim := jint(&doc, root, "feat_dim", 64)
+    fsq_lat := jint(&doc, root, "scalar_quantization_latent_dim", 256)
+    fsq_scale := jf64(&doc, root, "scalar_quantization_scale", 9.0)
+    res_layers := jint(&doc, root, "residual_lm_num_layers", 8)
+    enc_layers := jint(&doc, enc_obj, "num_layers", 8)
+    enc_h := jint(&doc, enc_obj, "hidden_dim", hidden)
+    enc_ffn := jint(&doc, enc_obj, "ffn_dim", inter)
+    enc_heads := jint(&doc, enc_obj, "num_heads", n_heads)
+    dit_layers := jint(&doc, dit_obj, "num_layers", 8)
+    dit_h := jint(&doc, dit_obj, "hidden_dim", hidden)
+    dit_ffn := jint(&doc, dit_obj, "ffn_dim", inter)
+    dit_heads := jint(&doc, dit_obj, "num_heads", n_heads)
+    cfg_rate := jf64(&doc, cfm_obj, "inference_cfg_rate", 2.0)
+    sr := jint(&doc, vae_obj, "sample_rate", 44100)
+    $max_len := jint(&doc, root, "max_length", 2048)
+    if patch_size <= 0 || patch_size > 64 || feat_dim != 64 || fsq_lat <= 0 || fsq_lat > 16384 ||
+       !is_finite_f64(fsq_scale) || fsq_scale <= 0.0 || res_layers <= 0 || res_layers > 128 ||
+       enc_layers <= 0 || enc_layers > 128 || enc_h <= 0 || enc_ffn <= 0 || enc_heads <= 0 ||
+       enc_h % enc_heads != 0 || enc_h / enc_heads != head_dim ||
+       dit_layers <= 0 || dit_layers > 128 || dit_h <= 0 || dit_ffn <= 0 || dit_heads <= 0 ||
+       dit_h % dit_heads != 0 || dit_h / dit_heads != head_dim ||
+       !is_finite_f64(cfg_rate) || cfg_rate <= 0.0 || sr <= 0 || sr > 384000 || max_len < 16 {
+        >> errors.new("voice_tts.voxcpm: invalid model/encoder/dit/vae configuration")
+    }
+    if max_len > 8192 { max_len = 8192 }
+
+    tok := load_voxcpm_tokenizer(dir + "/tokenizer.json") >>>
+    _ := resolve_gpu_backend(requested_backend) >>>
+    $dev := metal.open() >>>
+    $vae := load_voxcpm_vae(&dev, dir + "/audiovae.safetensors") >>> (err) { qclose_dev($&dev)
+        >> err }
+    $st := open_st(dir + "/model.safetensors") >>> (err) { close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err }
+    $base_lm := load_minicpm_stack(&dev, &st, "base_lm.layers.", "base_lm.norm.weight",
+                                   lm_layers, hidden, inter, n_heads, n_kv, rms_eps, &inv_freq) >>> (err) {
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $res_lm := load_minicpm_stack(&dev, &st, "residual_lm.layers.", "residual_lm.norm.weight",
+                                  res_layers, hidden, inter, n_heads, n_kv, rms_eps, &inv_freq) >>> (err) {
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $feat_enc := load_voxcpm_loc_enc(&dev, &st, enc_layers, enc_h, enc_ffn, enc_heads, n_kv, feat_dim, rms_eps, &inv_freq) >>> (err) {
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $feat_dec := load_voxcpm_loc_dit(&dev, &st, dit_layers, dit_h, dit_ffn, dit_heads, n_kv, feat_dim, rms_eps, &inv_freq) >>> (err) {
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $fsq := load_fsq_layer(&dev, &st, fsq_scale, hidden, fsq_lat, hidden) >>> (err) {
+        close_voxcpm_loc_dit($&feat_dec)
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $e2lm := load_linear_f16(&dev, &st, "enc_to_lm_proj", enc_h, hidden, true) >>> (err) {
+        close_fsq_layer($&fsq)
+        close_voxcpm_loc_dit($&feat_dec)
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $l2dit := load_linear_f16(&dev, &st, "lm_to_dit_proj", hidden, dit_h, true) >>> (err) {
+        close_linear_f16($&e2lm)
+        close_fsq_layer($&fsq)
+        close_voxcpm_loc_dit($&feat_dec)
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $r2dit := load_linear_f16(&dev, &st, "res_to_dit_proj", hidden, dit_h, true) >>> (err) {
+        close_linear_f16($&l2dit)
+        close_linear_f16($&e2lm)
+        close_fsq_layer($&fsq)
+        close_voxcpm_loc_dit($&feat_dec)
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    $sproj := load_linear_f16(&dev, &st, "stop_proj", hidden, hidden, true) >>> (err) {
+        close_linear_f16($&r2dit)
+        close_linear_f16($&l2dit)
+        close_linear_f16($&e2lm)
+        close_fsq_layer($&fsq)
+        close_voxcpm_loc_dit($&feat_dec)
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+    shead := load_linear_f16(&dev, &st, "stop_head", hidden, 2, false) >>> (err) {
+        close_linear_f16($&sproj)
+        close_linear_f16($&r2dit)
+        close_linear_f16($&l2dit)
+        close_linear_f16($&e2lm)
+        close_fsq_layer($&fsq)
+        close_voxcpm_loc_dit($&feat_dec)
+        close_voxcpm_loc_enc($&feat_enc)
+        close_minicpm_stack($&res_lm)
+        close_minicpm_stack($&base_lm)
+        st.close()
+        close_voxcpm_vae($&vae)
+        qclose_dev($&dev)
+        >> err
+    }
+
+    << VoxCpmEngine{
+        dev: dev, model_st: st, tok: tok, vae: vae,
+        base_lm: base_lm, residual_lm: res_lm, feat_encoder: feat_enc, feat_decoder: feat_dec,
+        fsq: fsq, enc_to_lm_proj: e2lm, lm_to_dit_proj: l2dit, res_to_dit_proj: r2dit,
+        stop_proj: sproj, stop_head: shead,
+        sample_rate: sr, patch_size: patch_size, feat_dim: feat_dim, hidden: hidden,
+        audio_start_token: 101, default_cfg: cfg_rate, kv_max_seq: max_len, closed: false
+    }
+}
+
+pub fn open_voxcpm_dir(dir string) VoxCpmEngine {
+    << open_voxcpm_dir_with_backend(dir, BACKEND_AUTO) >>>
+}
+
+pub fn (e &VoxCpmEngine) is_closed() bool { << e.closed }
+
+pub fn (e $&VoxCpmEngine) close() {
+    if e.closed { << }
+    e.closed = true
+    close_st_ref($&e.model_st)
+    close_voxcpm_vae($&e.vae)
+    close_minicpm_stack($&e.base_lm)
+    close_minicpm_stack($&e.residual_lm)
+    close_voxcpm_loc_enc($&e.feat_encoder)
+    close_voxcpm_loc_dit($&e.feat_decoder)
+    close_fsq_layer($&e.fsq)
+    close_linear_f16($&e.enc_to_lm_proj)
+    close_linear_f16($&e.lm_to_dit_proj)
+    close_linear_f16($&e.res_to_dit_proj)
+    close_linear_f16($&e.stop_proj)
+    close_linear_f16($&e.stop_head)
+    qclose_dev($&e.dev)
+}
+
+fn (e $&VoxCpmEngine) drop() {
+    e.close()
+}

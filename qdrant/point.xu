@@ -4,6 +4,10 @@
 #strings
 #encoding/json
 #strconv
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_QDRANT_BATCH_POINTS = 4096
+pub const MAX_QDRANT_SEARCH_LIMIT = 16384
 
 pub struct Point {
     pub id int
@@ -26,33 +30,68 @@ pub struct ScrollResult {
 pub fn format_vector_f32(v &[]f32) []string {
     $out := []string{}
     for i in 0:v.len {
-        s := strconv.format_float(f64(v[i]), 103, -1) >>> (_) { << out }
-        out.push(s)
+        fv := f64(v[i])
+        if !(fv == fv && fv - fv == 0.0) {
+            out.push("0")
+        } else {
+            s := strconv.format_float(fv, 103, -1) >>> (_) { << out }
+            if s == "NaN" || s == "+Inf" || s == "-Inf" || s == "Inf" {
+                out.push("0")
+            } else {
+                out.push(s)
+            }
+        }
     }
     << out
 }
 
-fn format_vector_json(vec []string) string {
+fn format_vector_json_checked(vec &[]string) string {
+    if vec.len == 0 || vec.len > MAX_VECTOR_DIM {
+        >> errors.new("qdrant: invalid vector dimension")
+    }
     $res := "["
     $i := 0
     while i < vec.len {
         if i > 0 {
-            res = res + ","
+            res.push_byte(44)
         }
-        res = res + vec[i]
+        tok := strings.trim_space(&vec[i])
+        fv := strconv.parse_float(&tok) >>> (_) {
+            >> errors.new("qdrant: invalid float in vector")
+        }
+        if !(fv == fv && fv - fv == 0.0) {
+            >> errors.new("qdrant: non-finite float in vector")
+        }
+        if fv > 3.4028234663852886e+38 || fv < -3.4028234663852886e+38 {
+            >> errors.new("qdrant: vector float overflows float32")
+        }
+        res.push_str(tok)
         i = i + 1
     }
-    res = res + "]"
+    res.push_str("]")
     << res
 }
 
-fn parse_scored_points_list(d &json.Doc, nodes int, require_score bool) []ScoredPoint {
+fn validate_qdrant_json_array(raw &string, label string) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { >> errors.new("qdrant: empty JSON array in " + label) }
+    d := json.parse_arena(&trimmed)
+    if !d.ok() || !d.is_list(d.root()) {
+        >> errors.new("qdrant: invalid JSON array in " + label)
+    }
+    << trimmed
+}
+
+fn parse_scored_points_list(d &json.ArenaDoc, nodes int, require_score bool) []ScoredPoint {
+    k_id := "id"
+    k_score := "score"
+    k_payload := "payload"
     $results := []ScoredPoint{}
     for i in 0:d.count(nodes) {
         hit := d.at(nodes, i)
         if !d.is_dict(hit) { >> errors.new("qdrant: invalid scored point") }
-        id := d.get(hit, "id")
-        score := d.get(hit, "score")
+        id := d.get(hit, &k_id)
+        score := d.get(hit, &k_score)
         if id < 0 || !d.is_number(id) { >> errors.new("qdrant: this API requires integer ids") }
         $score_text := ""
         if require_score {
@@ -61,11 +100,10 @@ fn parse_scored_points_list(d &json.Doc, nodes int, require_score bool) []Scored
         } else if score >= 0 && d.is_number(score) {
             score_text = d.text(score)
         }
-        text := d.text(id)
-        value := strconv.atoi(&text) >>>
-        payload := d.get(hit, "payload")
+        value := d.as_int(id) >>>
+        payload := d.get(hit, &k_payload)
         $payload_json := ""
-        if payload >= 0 { payload_json = d.encode(payload) >>> }
+        if payload >= 0 { payload_json = transport.encode_arena_node(d, payload) >>> }
         results.push(ScoredPoint{id: value, score: score_text, payload_json: payload_json})
     }
     << results
@@ -77,10 +115,13 @@ pub fn (c $&Client) upsert_point(collection string, id int, vector []string, pay
 }
 
 fn (c $&Client) upsert_point_at(fd int, collection string, id int, vector []string, payload_json string, reusable $&bool) bool {
-    vec_json := format_vector_json(vector)
+    if id < 0 { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    vec_json := format_vector_json_checked(&vector) >>> (_) { << false }
     $body := "{\"points\":[{\"id\":" + str(id) + ",\"vector\":" + vec_json
     if payload_json.len > 0 {
-        body = body + ",\"payload\":" + payload_json
+        pj := transport.validate_json_object_or_default(&payload_json, "{}", "payload_json") >>> (_) { << false }
+        body = body + ",\"payload\":" + pj
     }
     body = body + "}]}"
 
@@ -96,17 +137,23 @@ pub fn (c $&Client) upsert_points(collection string, points []Point) bool {
 }
 
 fn (c $&Client) upsert_points_at(fd int, collection string, points []Point, reusable $&bool) bool {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    if points.len == 0 { << true }
+    if points.len > MAX_QDRANT_BATCH_POINTS { << false }
     $pts := "["
     for i in 0:points.len {
-        if i > 0 { pts = pts + "," }
+        if i > 0 { pts.push_byte(44) }
         p := &points[i]
-        $vcopy := []string{}
-        for j in 0:p.vector.len { vcopy.push(p.vector[j] + "") }
-        pts = pts + "{\"id\":" + str(p.id) + ",\"vector\":" + format_vector_json(vcopy)
-        if p.payload_json.len > 0 { pts = pts + ",\"payload\":" + p.payload_json }
-        pts = pts + "}"
+        if p.id < 0 { << false }
+        vj := format_vector_json_checked(&p.vector) >>> (_) { << false }
+        pts.push_str("{\"id\":" + str(p.id) + ",\"vector\":" + vj)
+        if p.payload_json.len > 0 {
+            pj := transport.validate_json_object_or_default(&p.payload_json, "{}", "payload_json") >>> (_) { << false }
+            pts.push_str(",\"payload\":" + pj)
+        }
+        pts.push_str("}")
     }
-    pts = pts + "]"
+    pts.push_str("]")
     body := "{\"points\":" + pts + "}"
     resp := c.request_at(fd, "PUT", "/collections/" + collection + "/points?wait=true", body, reusable) >>> (err) {
         << false
@@ -115,7 +162,11 @@ fn (c $&Client) upsert_points_at(fd int, collection string, points []Point, reus
 }
 
 pub fn (c $&Client) upsert_points_raw(collection string, points_body_json string) bool {
-    resp := c.request("PUT", "/collections/" + collection + "/points?wait=true", points_body_json) >>> (err) {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    trimmed := strings.trim_space(&points_body_json)
+    if trimmed.len == 0 { << false }
+    valid_body := transport.validate_json_object_or_default(&trimmed, "{}", "points_body_json") >>> (_) { << false }
+    resp := c.request("PUT", "/collections/" + collection + "/points?wait=true", valid_body) >>> (err) {
         << false
     }
     << resp.status_code == 200
@@ -135,13 +186,27 @@ pub fn (c $&Client) search_filtered(collection string, vector []string, filter_j
     << c.search_filtered_at(-1, collection, vector, filter_json, limit, score_threshold, with_payload, $&reusable) >>>
 }
 
+fn validate_qdrant_score_threshold(score_threshold &string) string {
+    st_trim := strings.trim_space(score_threshold)
+    st_v := strconv.parse_float(&st_trim) >>> (_) { >> errors.new("qdrant: invalid score_threshold") }
+    << transport.format_finite_json_f64(st_v, "score_threshold") >>>
+}
+
 fn (c $&Client) search_filtered_at(fd int, collection string, vector []string, filter_json string, limit int, score_threshold string, with_payload bool, reusable $&bool) []ScoredPoint {
-    vec_json := format_vector_json(vector)
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    if limit <= 0 || limit > MAX_QDRANT_SEARCH_LIMIT { >> errors.new("qdrant: search limit out of range") }
+    vec_json := format_vector_json_checked(&vector) >>>
     $wp := "false"
     if with_payload { wp = "true" }
     $body := "{\"vector\":" + vec_json + ",\"limit\":" + str(limit) + ",\"with_payload\":" + wp
-    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
-    if score_threshold.len > 0 { body = body + ",\"score_threshold\":" + score_threshold }
+    if filter_json.len > 0 {
+        fj := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+        body = body + ",\"filter\":" + fj
+    }
+    if score_threshold.len > 0 {
+        st_fmt := validate_qdrant_score_threshold(&score_threshold) >>>
+        body = body + ",\"score_threshold\":" + st_fmt
+    }
     body = body + "}"
 
     resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/search", body, reusable) >>>
@@ -150,18 +215,31 @@ fn (c $&Client) search_filtered_at(fd int, collection string, vector []string, f
     }
 
     raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("qdrant: invalid JSON: " + d.error()) }
-    nodes := d.get(d.root(), "result")
-    if nodes < 0 || !d.is_list(nodes) { >> errors.new("qdrant: missing result array") }
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("qdrant: invalid search JSON")
+    }
+    k_res := "result"
+    nodes := d.get(d.root(), &k_res)
+    if nodes < 0 || !d.is_list(nodes) {
+        *reusable = false
+        >> errors.new("qdrant: missing result array")
+    }
     << parse_scored_points_list(&d, nodes, true) >>>
 }
 
 pub fn (c $&Client) search_batch(collection string, searches_json string) string {
-    resp := c.request("POST", "/collections/" + collection + "/points/search/batch", searches_json) >>>
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    trimmed := strings.trim_space(&searches_json)
+    if trimmed.len == 0 { >> errors.new("qdrant: empty searches_json") }
+    valid_s := transport.validate_json_object_or_default(&trimmed, "{}", "searches_json") >>>
+    resp := c.request("POST", "/collections/" + collection + "/points/search/batch", valid_s) >>>
     if resp.status_code != 200 {
         >> errors.new("qdrant: search_batch failed (status " + str(resp.status_code) + "): " + resp.body)
     }
+    $keep := false
+    _ := qd_require_json_dict(&resp.body, $&keep, "search_batch") >>>
     << resp.body
 }
 
@@ -171,45 +249,75 @@ pub fn (c $&Client) scroll(collection string, filter_json string, limit int, off
 }
 
 fn (c $&Client) scroll_at(fd int, collection string, filter_json string, limit int, offset_json string, with_payload bool, reusable $&bool) ScrollResult {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    if limit < 0 || limit > MAX_QDRANT_SEARCH_LIMIT { >> errors.new("qdrant: scroll limit out of range") }
     $wp := "false"
     if with_payload { wp = "true" }
     $lim := limit
-    if lim <= 0 { lim = 10 }
+    if lim == 0 { lim = 10 }
     $body := "{\"limit\":" + str(lim) + ",\"with_payload\":" + wp
-    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
-    if offset_json.len > 0 { body = body + ",\"offset\":" + offset_json }
+    if filter_json.len > 0 {
+        fj := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+        body = body + ",\"filter\":" + fj
+    }
+    if offset_json.len > 0 {
+        ot := strings.trim_space(&offset_json)
+        od := json.parse_arena(&ot)
+        if !od.ok() { >> errors.new("qdrant: invalid offset_json") }
+        body = body + ",\"offset\":" + ot
+    }
     body = body + "}"
     resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/scroll", body, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("qdrant: scroll failed (status " + str(resp.status_code) + "): " + resp.body)
     }
     raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("qdrant: invalid scroll JSON: " + d.error()) }
-    res := d.get(d.root(), "result")
-    if res < 0 || !d.is_dict(res) { >> errors.new("qdrant: missing scroll result object") }
-    pts_node := d.get(res, "points")
-    if pts_node < 0 || !d.is_list(pts_node) { >> errors.new("qdrant: missing result.points array") }
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("qdrant: invalid scroll JSON")
+    }
+    k_res := "result"
+    k_pts := "points"
+    k_off := "next_page_offset"
+    res := d.get(d.root(), &k_res)
+    if res < 0 || !d.is_dict(res) {
+        *reusable = false
+        >> errors.new("qdrant: missing scroll result object")
+    }
+    pts_node := d.get(res, &k_pts)
+    if pts_node < 0 || !d.is_list(pts_node) {
+        *reusable = false
+        >> errors.new("qdrant: missing result.points array")
+    }
     pts := parse_scored_points_list(&d, pts_node, false) >>>
     $next_off := ""
-    off_node := d.get(res, "next_page_offset")
+    off_node := d.get(res, &k_off)
     if off_node >= 0 && !d.is_null(off_node) {
-        if d.is_string(off_node) { next_off = json.quote(&(d.as_string(off_node) >>>)) }
-        else { next_off = d.text(off_node) }
+        if d.is_string(off_node) {
+            os_s := d.as_string(off_node) >>>
+            next_off = json.quote(&os_s)
+        } else {
+            next_off = d.text(off_node)
+        }
     }
     << ScrollResult{points: pts, next_page_offset: next_off, raw_json: raw}
 }
 
 pub fn (c $&Client) get_points(collection string, ids_json string, with_payload bool, with_vector bool) string {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    ids_a := validate_qdrant_json_array(&ids_json, "ids_json") >>>
     $wp := "false"
     if with_payload { wp = "true" }
     $wv := "false"
     if with_vector { wv = "true" }
-    body := "{\"ids\":" + ids_json + ",\"with_payload\":" + wp + ",\"with_vector\":" + wv + "}"
+    body := "{\"ids\":" + ids_a + ",\"with_payload\":" + wp + ",\"with_vector\":" + wv + "}"
     resp := c.request("POST", "/collections/" + collection + "/points", body) >>>
     if resp.status_code != 200 {
         >> errors.new("qdrant: get_points failed (status " + str(resp.status_code) + "): " + resp.body)
     }
+    $keep := false
+    _ := qd_require_json_dict(&resp.body, $&keep, "get_points") >>>
     << resp.body
 }
 
@@ -219,7 +327,9 @@ pub fn (c $&Client) delete_points(collection string, ids_json string) bool {
 }
 
 fn (c $&Client) delete_points_at(fd int, collection string, ids_json string, reusable $&bool) bool {
-    body := "{\"points\":" + ids_json + "}"
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    ids_a := validate_qdrant_json_array(&ids_json, "ids_json") >>> (_) { << false }
+    body := "{\"points\":" + ids_a + "}"
     resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/delete?wait=true", body, reusable) >>> (err) {
         << false
     }
@@ -227,7 +337,11 @@ fn (c $&Client) delete_points_at(fd int, collection string, ids_json string, reu
 }
 
 pub fn (c $&Client) delete_points_by_filter(collection string, filter_json string) bool {
-    body := "{\"filter\":" + filter_json + "}"
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    trimmed := strings.trim_space(&filter_json)
+    if trimmed.len == 0 { << false }
+    fj := transport.validate_json_object_or_default(&trimmed, "{}", "filter_json") >>> (_) { << false }
+    body := "{\"filter\":" + fj + "}"
     resp := c.request("POST", "/collections/" + collection + "/points/delete?wait=true", body) >>> (err) {
         << false
     }
@@ -235,12 +349,18 @@ pub fn (c $&Client) delete_points_by_filter(collection string, filter_json strin
 }
 
 pub fn (c $&Client) set_payload(collection string, payload_json string, points_or_filter_json string) bool {
-    $body := "{\"payload\":" + payload_json
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    ptrim := strings.trim_space(&payload_json)
+    if ptrim.len == 0 { << false }
+    pj := transport.validate_json_object_or_default(&ptrim, "{}", "payload_json") >>> (_) { << false }
+    $body := "{\"payload\":" + pj
     trimmed := strings.trim_space(&points_or_filter_json)
     if trimmed.len > 0 && (trimmed[0] & 255) == 91 {
-        body = body + ",\"points\":" + trimmed
+        pa := validate_qdrant_json_array(&trimmed, "points") >>> (_) { << false }
+        body = body + ",\"points\":" + pa
     } else if trimmed.len > 0 {
-        body = body + ",\"filter\":" + trimmed
+        fo := transport.validate_json_object_or_default(&trimmed, "{}", "filter") >>> (_) { << false }
+        body = body + ",\"filter\":" + fo
     }
     body = body + "}"
     resp := c.request("POST", "/collections/" + collection + "/points/payload?wait=true", body) >>> (err) {
@@ -255,40 +375,65 @@ pub fn (c $&Client) count_points(collection string, filter_json string, exact bo
 }
 
 fn (c $&Client) count_points_at(fd int, collection string, filter_json string, exact bool, reusable $&bool) int {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
     $ex := "false"
     if exact { ex = "true" }
     $body := "{\"exact\":" + ex
-    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
+    if filter_json.len > 0 {
+        fj := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+        body = body + ",\"filter\":" + fj
+    }
     body = body + "}"
     resp := c.request_at(fd, "POST", "/collections/" + collection + "/points/count", body, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("qdrant: count_points failed (status " + str(resp.status_code) + "): " + resp.body)
     }
     raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("qdrant: invalid count JSON: " + d.error()) }
-    res := d.get(d.root(), "result")
-    cn := d.get(res, "count")
-    if cn < 0 || !d.is_number(cn) { >> errors.new("qdrant: missing result.count") }
-    ct := d.text(cn)
-    << strconv.atoi(&ct) >>>
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("qdrant: invalid count JSON")
+    }
+    k_res := "result"
+    k_cnt := "count"
+    res := d.get(d.root(), &k_res)
+    if res < 0 || !d.is_dict(res) {
+        *reusable = false
+        >> errors.new("qdrant: missing count result object")
+    }
+    cn := d.get(res, &k_cnt)
+    if cn < 0 || !d.is_number(cn) {
+        *reusable = false
+        >> errors.new("qdrant: missing result.count")
+    }
+    << d.as_int(cn) >>>
 }
 
 pub fn (c $&Client) recommend(collection string, positive_ids_json string, negative_ids_json string, filter_json string, limit int) []ScoredPoint {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    pos_a := validate_qdrant_json_array(&positive_ids_json, "positive_ids_json") >>>
+    if limit < 0 || limit > MAX_QDRANT_SEARCH_LIMIT { >> errors.new("qdrant: recommend limit out of range") }
     $lim := limit
-    if lim <= 0 { lim = 10 }
-    $body := "{\"positive\":" + positive_ids_json + ",\"limit\":" + str(lim) + ",\"with_payload\":true"
-    if negative_ids_json.len > 0 { body = body + ",\"negative\":" + negative_ids_json }
-    if filter_json.len > 0 { body = body + ",\"filter\":" + filter_json }
+    if lim == 0 { lim = 10 }
+    $body := "{\"positive\":" + pos_a + ",\"limit\":" + str(lim) + ",\"with_payload\":true"
+    if negative_ids_json.len > 0 {
+        neg_a := validate_qdrant_json_array(&negative_ids_json, "negative_ids_json") >>>
+        body = body + ",\"negative\":" + neg_a
+    }
+    if filter_json.len > 0 {
+        fj := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+        body = body + ",\"filter\":" + fj
+    }
     body = body + "}"
     resp := c.request("POST", "/collections/" + collection + "/points/recommend", body) >>>
     if resp.status_code != 200 {
         >> errors.new("qdrant: recommend failed (status " + str(resp.status_code) + "): " + resp.body)
     }
     raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("qdrant: invalid JSON: " + d.error()) }
-    nodes := d.get(d.root(), "result")
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_dict(d.root()) { >> errors.new("qdrant: invalid recommend JSON") }
+    k_res := "result"
+    nodes := d.get(d.root(), &k_res)
     if nodes < 0 || !d.is_list(nodes) { >> errors.new("qdrant: missing result array") }
     << parse_scored_points_list(&d, nodes, true) >>>
 }

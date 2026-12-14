@@ -1,0 +1,444 @@
+@"github.com/xulang-org/packages/rag"
+
+#encoding/json
+#errors
+#os
+#strconv
+#strings
+openai #github.com/xulang-org/packages/openai
+transport #github.com/xulang-org/packages/transport
+
+fn utf8_floor(s &string, idx int) int {
+    $k := idx
+    if k < 0 { << 0 }
+    if k > s.len { k = s.len }
+    while k > 0 && k < s.len && (((*s)[k] & 255) & 192) == 128 {
+        k -= 1
+    }
+    << k
+}
+
+pub fn chunk_text(text string, chunk_size int, overlap int) []string {
+    $out := []string{}
+    if text.len == 0 { << out }
+    $src := text
+    if src.len > MAX_RAG_TEXT_BYTES {
+        src = src[0:utf8_floor(&src, MAX_RAG_TEXT_BYTES)]
+    }
+    $cs := chunk_size
+    if cs <= 0 { cs = 512 }
+    $ov := overlap
+    if ov < 0 { ov = 0 }
+    if ov >= cs { ov = cs - 1 }
+    if ov < 0 { ov = 0 }
+    $pos := 0
+    while pos < src.len && out.len < MAX_RAG_CHUNKS {
+        $end := utf8_floor(&src, pos + cs)
+        if end <= pos { end = pos + 1 }
+        if end > src.len { end = src.len }
+        out.push(src[pos:end])
+        if end >= src.len { <- }
+        $next_pos := utf8_floor(&src, end - ov)
+        if next_pos <= pos { next_pos = end }
+        pos = next_pos
+    }
+    << out
+}
+
+fn find_last_sep(text &string, start int, end int, sep string) int {
+    if sep.len == 0 || end - start < sep.len { << -1 }
+    $i := end - sep.len
+    while i >= start {
+        $ok := true
+        for j in 0:sep.len {
+            if ((*text)[i + j] & 255) != (sep[j] & 255) {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i + sep.len }
+        i -= 1
+    }
+    << -1
+}
+
+fn find_last_sep_start(text &string, start int, end int, sep string) int {
+    if sep.len == 0 || end - start < sep.len { << -1 }
+    $i := end - sep.len
+    while i >= start {
+        $ok := true
+        for j in 0:sep.len {
+            if ((*text)[i + j] & 255) != (sep[j] & 255) {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i }
+        i -= 1
+    }
+    << -1
+}
+
+pub fn chunk_recursive(text string, max_chars int, overlap int) []string {
+    $out := []string{}
+    if text.len == 0 { << out }
+    $src := text
+    if src.len > MAX_RAG_TEXT_BYTES {
+        src = src[0:utf8_floor(&src, MAX_RAG_TEXT_BYTES)]
+    }
+    $mc := max_chars
+    if mc <= 0 { mc = 512 }
+    $ov := overlap
+    if ov < 0 { ov = 0 }
+    if ov >= mc { ov = mc - 1 }
+    if ov < 0 { ov = 0 }
+    $pos := 0
+    while pos < src.len && out.len < MAX_RAG_CHUNKS {
+        if src.len - pos <= mc {
+            piece := strings.trim_space(&src[pos:src.len])
+            if piece.len > 0 { out.push(piece) }
+            <-
+        }
+        limit := utf8_floor(&src, pos + mc)
+        $cut := find_last_sep(&src, pos + 1, limit, "\n\n")
+        if cut < 0 { cut = find_last_sep(&src, pos + 1, limit, "\n") }
+        if cut < 0 { cut = find_last_sep(&src, pos + 1, limit, ". ") }
+        if cut < 0 { cut = find_last_sep(&src, pos + 1, limit, " ") }
+        if cut <= pos { cut = limit }
+        if cut <= pos { cut = pos + 1 }
+        cut = utf8_floor(&src, cut)
+        piece := strings.trim_space(&src[pos:cut])
+        if piece.len > 0 { out.push(piece) }
+        $next_pos := utf8_floor(&src, cut - ov)
+        if next_pos <= pos { next_pos = cut }
+        pos = next_pos
+    }
+    << out
+}
+
+fn fmt_f32_or(v f32) string {
+    fv := f64(v)
+    if !rag_is_finite_f64(fv) { << "0.0" }
+    << strconv.format_float(fv, 102, 7) >>> (_) { << "0.0" }
+}
+
+pub fn (s &MemoryStore) get_chunk(idx int) Chunk {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    if idx < 0 || idx >= s.chunks.len {
+        >> errors.new("rag: chunk index out of range")
+    }
+    << copy_store_chunk(s, idx)
+}
+
+fn store_to_json_str(s &MemoryStore) string {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    $out := "{\"dim\":" + str(s.dim) + ",\"chunks\":["
+    for i in 0:s.chunks.len {
+        if i > 0 { out.push_byte(44) }
+        c := &s.chunks[i]
+        vec := store_vec_at(s, i)
+        meta := sanitize_chunk_metadata_json(&c.metadata_json) >>>
+        out.push_str("{\"id\":" + json.quote(&c.id) +
+            ",\"doc_id\":" + json.quote(&c.doc_id) +
+            ",\"text\":" + json.quote(&c.text) +
+            ",\"source\":" + json.quote(&c.source) +
+            ",\"metadata\":" + meta +
+            ",\"embedding\":[")
+        for j in 0:vec.len {
+            if j > 0 { out.push_byte(44) }
+            out.push_str(fmt_f32_or(vec[j]))
+        }
+        out.push_str("]}")
+        if out.len > MAX_RAG_JSON_BYTES {
+            >> errors.new("rag: serialized JSON store exceeds MAX_RAG_JSON_BYTES")
+        }
+    }
+    out.push_str("]}")
+    << out
+}
+
+pub fn (s &MemoryStore) save_json(path string) int {
+    out := store_to_json_str(s) >>>
+    _ := transport.atomic_write_file(path + "", &out, MAX_RAG_JSON_BYTES) >>>
+    << 0
+}
+
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn json_encode_or(doc &json.ArenaDoc, node int, def string) string {
+    << transport.encode_arena_or(doc, node, def)
+}
+
+fn parse_store_json_str(raw &string) MemoryStore {
+    if raw.len > MAX_RAG_JSON_BYTES {
+        >> errors.new("rag: JSON store file exceeds max size")
+    }
+    doc := json.parse_arena(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("rag: invalid JSON store file")
+    }
+    root := doc.root()
+    k_dim := "dim"
+    k_chunks := "chunks"
+    k_embedding := "embedding"
+    k_metadata := "metadata"
+    $dim := 0
+    if doc.has(root, &k_dim) {
+        dn := doc.get(root, &k_dim)
+        if !doc.is_number(dn) { >> errors.new("rag: invalid store dimension in JSON") }
+        dim = doc.as_int(dn) >>>
+        if dim < 0 || dim > MAX_RAG_DIM { >> errors.new("rag: store dimension out of range in JSON") }
+    }
+    $store := new_store(dim)
+    if doc.has(root, &k_chunks) {
+        arr := doc.get(root, &k_chunks)
+        if !doc.is_list(arr) {
+            >> errors.new("rag: invalid chunks array in JSON")
+        }
+        cnt := doc.count(arr)
+        if cnt > MAX_RAG_CHUNKS {
+            >> errors.new("rag: JSON store chunk count exceeds limit")
+        }
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            if item < 0 || !doc.is_dict(item) {
+                >> errors.new("rag: invalid chunk entry in JSON")
+            }
+            if !doc.has(item, &k_embedding) {
+                >> errors.new("rag: chunk missing embedding in JSON")
+            }
+            en := doc.get(item, &k_embedding)
+            if !doc.is_list(en) {
+                >> errors.new("rag: invalid chunk embedding in JSON")
+            }
+            ec := doc.count(en)
+            if ec <= 0 || ec > MAX_RAG_DIM {
+                >> errors.new("rag: chunk embedding dimension out of range in JSON")
+            }
+            $vec := []f64{}
+            vec.reserve(ec)
+            for j in 0:ec {
+                vn := doc.at(en, j)
+                if !doc.is_number(vn) {
+                    >> errors.new("rag: non-numeric embedding element in JSON")
+                }
+                fv := doc.as_f64(vn) >>>
+                if !rag_is_finite_f64(fv) {
+                    >> errors.new("rag: non-finite embedding element in JSON")
+                }
+                vec.push(fv)
+            }
+            if store.dim <= 0 && vec.len > 0 { store.dim = vec.len }
+            $meta := "{}"
+            if doc.has(item, &k_metadata) {
+                mn := doc.get(item, &k_metadata)
+                ms := json_encode_or(&doc, mn, "{}")
+                if ms.len > 0 { meta = ms }
+            }
+            _ := store.add_chunk(
+                json_str_or(&doc, item, "id", ""),
+                json_str_or(&doc, item, "doc_id", ""),
+                json_str_or(&doc, item, "text", ""),
+                json_str_or(&doc, item, "source", ""),
+                meta,
+                &vec
+            ) >>>
+        }
+    }
+    << store
+}
+
+pub fn load_json(path string) MemoryStore {
+    raw := os.read(path) >>>
+    << parse_store_json_str(&raw) >>>
+}
+
+fn index_pieces_with_embeddings(store $&MemoryStore, pieces &[]string, embs &[][]f64,
+                                doc_id &string, source &string, metadata_json &string) int {
+    if store.closed { >> errors.new("rag: memory store is closed") }
+    if embs.len != pieces.len {
+        >> errors.new("rag: embedding count mismatch")
+    }
+    $target_dim := store.dim
+    if target_dim <= 0 {
+        if embs[0].len <= 0 || embs[0].len > MAX_RAG_DIM {
+            >> errors.new("rag: embedding dimension out of range")
+        }
+        target_dim = embs[0].len
+    }
+    if pieces.len > MAX_RAG_CHUNKS || (store.max_cap <= 0 && store.chunks.len + pieces.len > MAX_RAG_CHUNKS) {
+        >> errors.new("rag: store chunk count limit exceeded")
+    }
+    for i in 0:pieces.len {
+        if embs[i].len != target_dim || !rag_is_finite_f64_vec(&embs[i]) {
+            >> errors.new("rag: invalid or mismatched embedding in batch")
+        }
+    }
+    if store.dim <= 0 { store.dim = target_dim }
+    for i in 0:pieces.len {
+        cid := (*doc_id) + "#" + str(i)
+        _ := store.add_chunk(cid, (*doc_id) + "", pieces[i] + "", (*source) + "", (*metadata_json) + "", &embs[i]) >>>
+    }
+    << pieces.len
+}
+
+pub fn index_document_local(store $&MemoryStore, embedder fn(&[]string) [][]f64,
+                            doc_id string, source string, text string,
+                            chunk_size int, overlap int, metadata_json string) int {
+    if store.closed { >> errors.new("rag: memory store is closed") }
+    if text.len > MAX_RAG_TEXT_BYTES || metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: document exceeds max text size")
+    }
+    pieces := chunk_text(text, chunk_size, overlap)
+    if pieces.len == 0 { << 0 }
+    embs := embedder(&pieces)
+    << index_pieces_with_embeddings(store, &pieces, &embs, &doc_id, &source, &metadata_json) >>>
+}
+
+pub fn index_document(store $&MemoryStore, client &openai.Client, embed_model string,
+                      doc_id string, source string, text string,
+                      chunk_size int, overlap int, metadata_json string) int {
+    if store.closed { >> errors.new("rag: memory store is closed") }
+    if text.len > MAX_RAG_TEXT_BYTES || metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: document exceeds max text size")
+    }
+    pieces := chunk_text(text, chunk_size, overlap)
+    if pieces.len == 0 { << 0 }
+    $inputs := []string{}
+    for i in 0:pieces.len {
+        inputs.push(pieces[i] + "")
+    }
+    req := openai.embed_request(embed_model, ~inputs)
+    resp := client.embeddings(&req) >>>
+    << index_pieces_with_embeddings(store, &pieces, &resp.embeddings, &doc_id, &source, &metadata_json) >>>
+}
+
+pub fn retrieve_local(store &MemoryStore, embed_one fn(&string) []f64,
+                      query string, top_k int, filter_doc_id string) []SearchHit {
+    if store.closed { >> errors.new("rag: memory store is closed") }
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: query exceeds max text size") }
+    q := query + ""
+    emb := embed_one(&q)
+    if emb.len == 0 { << []SearchHit{} }
+    << store.search(&emb, top_k, filter_doc_id) >>>
+}
+
+pub fn retrieve(store &MemoryStore, client &openai.Client, embed_model string,
+                query string, top_k int, filter_doc_id string) []SearchHit {
+    if store.closed { >> errors.new("rag: memory store is closed") }
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: query exceeds max text size") }
+    req := openai.embed_request(embed_model, [query])
+    resp := client.embeddings(&req) >>>
+    if resp.embeddings.len == 0 { << []SearchHit{} }
+    << store.search(&resp.embeddings[0], top_k, filter_doc_id) >>>
+}
+
+pub fn format_context(hits &[]SearchHit) string {
+    $out := ""
+    for i in 0:hits.len {
+        h := &hits[i]
+        if i > 0 { out.push_str("\n\n") }
+        sc := fmt_f64_or(h.score, "0.0")
+        $hdr := "[" + str(i + 1) + "] "
+        if h.chunk.source.len > 0 { hdr = hdr + h.chunk.source + " " }
+        hdr = hdr + "(score=" + sc + ")"
+        out.push_str(hdr + "\n" + h.chunk.text)
+    }
+    << out
+}
+
+fn meta_parse_f64_or(s &string, ok $&bool) f64 {
+    *ok = true
+    << strconv.parse_float(s) >>> (_) {
+        *ok = false
+        << 0.0
+    }
+}
+
+fn rag_node_str_or(doc &json.ArenaDoc, n int, def string) string {
+    << doc.as_string(n) >>> (_) { << def }
+}
+
+fn rag_node_f64_or(doc &json.ArenaDoc, n int, def f64) f64 {
+    << doc.as_f64(n) >>> (_) { << def }
+}
+
+fn rag_node_bool_or(doc &json.ArenaDoc, n int, def bool) bool {
+    << doc.as_bool(n) >>> (_) { << def }
+}
+
+fn chunk_matches_filters(c &Chunk, filters &[]MetaFilter) bool {
+    if filters.len == 0 { << true }
+    doc := json.parse_arena(&c.metadata_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    root := doc.root()
+    for fi in 0:filters.len {
+        flt := &filters[fi]
+        k := flt.key + ""
+        $has_key := doc.has(root, &k)
+        if flt.op == "ne" {
+            if !has_key { -> }
+        } else if !has_key {
+            << false
+        }
+        node := rag_doc_get_or(&doc, root, k)
+        if node < 0 {
+            if flt.op == "ne" { -> }
+            << false
+        }
+        $val_str := ""
+        $val_num := 0.0
+        $is_num := false
+        if doc.is_string(node) {
+            val_str = rag_node_str_or(&doc, node, "")
+        } else if doc.is_number(node) {
+            val_num = rag_node_f64_or(&doc, node, 0.0)
+            is_num = true
+            val_str = json_encode_or(&doc, node, "")
+        } else if doc.is_bool(node) {
+            bv := rag_node_bool_or(&doc, node, false)
+            if bv { val_str = "true" } else { val_str = "false" }
+        } else {
+            val_str = json_encode_or(&doc, node, "")
+        }
+        if flt.op == "eq" {
+            if val_str != flt.value { << false }
+        } else if flt.op == "ne" {
+            if val_str == flt.value { << false }
+        } else if flt.op == "contains" {
+            if !strings.contains(&val_str, flt.value + "") { << false }
+        } else if flt.op == "in" {
+            allowed := strings.split(&flt.value, ",")
+            $hit := false
+            for ai in 0:allowed.len {
+                if strings.trim_space(&allowed[ai]) == val_str {
+                    hit = true
+                    <-
+                }
+            }
+            if !hit { << false }
+        } else if flt.op == "gt" || flt.op == "lt" || flt.op == "gte" || flt.op == "lte" {
+            $ok_t := false
+            target_num := meta_parse_f64_or(&flt.value, $&ok_t)
+            if !ok_t || !rag_is_finite_f64(target_num) { << false }
+            if !is_num {
+                $ok_v := false
+                val_num = meta_parse_f64_or(&val_str, $&ok_v)
+                if !ok_v || !rag_is_finite_f64(val_num) { << false }
+            }
+            if flt.op == "gt" && !(val_num > target_num) { << false }
+            if flt.op == "lt" && !(val_num < target_num) { << false }
+            if flt.op == "gte" && !(val_num >= target_num) { << false }
+            if flt.op == "lte" && !(val_num <= target_num) { << false }
+        } else {
+            if val_str != flt.value { << false }
+        }
+    }
+    << true
+}

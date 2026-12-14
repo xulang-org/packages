@@ -1,0 +1,440 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn extract_ws_key(req &string) string {
+    lines := strings.split(req, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "sec-websocket-key:") {
+            raw := ln[18:ln.len] + ""
+            << strings.trim_space(&raw)
+        }
+    }
+    << ""
+}
+
+fn ws_read_client_frame_fd(sfd int) websocket.Frame {
+    hdr := read_exact_fd(sfd, 2)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    op := b0 & 15
+    masked := (b1 & 128) != 0
+    $n := b1 & 127
+    if n == 126 {
+        ext := read_exact_fd(sfd, 2)
+        n = ((ext[0] & 255) << 8) | (ext[1] & 255)
+    }
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_fd(sfd, 4)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_fd(sfd, n)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: op, masked: masked, payload: pl}
+}
+
+// 1. Plaintext websocket.WsPool (seed_raw_fd + interleaved PING during ping_on_borrow + echo_text + evict_expired + close)
+fn ws_plain_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $req := ""
+    while !strings.contains(&req, "\r\n\r\n") {
+        ch := net.conn_read(sfd, 1024) >>> (_) {
+            done <- 0
+            <<
+        }
+        if ch.len == 0 {
+            done <- 0
+            <<
+        }
+        req = req + ch
+    }
+    key := extract_ws_key(&req)
+    acc := websocket.compute_accept_key(key)
+    hs := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n"
+    if !write_all_fd(sfd, hs) {
+        done <- 0
+        <<
+    }
+
+    // Borrow probe PING from client -> server sends interleaved PING first, expects client PONG, then sends PONG!
+    f_ping := ws_read_client_frame_fd(sfd)
+    if f_ping.opcode != websocket.OPCODE_PING {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_PING, "srv-hb", true, false)) {
+        done <- 0
+        <<
+    }
+    f_cpong := ws_read_client_frame_fd(sfd)
+    if f_cpong.opcode != websocket.OPCODE_PONG || f_cpong.payload != "srv-hb" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_PONG, f_ping.payload, true, false)) {
+        done <- 0
+        <<
+    }
+
+    // Echo text frame
+    f_txt := ws_read_client_frame_fd(sfd)
+    if f_txt.opcode != websocket.OPCODE_TEXT || f_txt.payload != "hello-ws-127" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_TEXT, "echo:" + f_txt.payload, true, false)) {
+        done <- 0
+        <<
+    }
+
+    // Expect CLOSE frame from evict_expired()
+    f_cls := ws_read_client_frame_fd(sfd)
+    if f_cls.opcode == websocket.OPCODE_CLOSE {
+        done <- 1
+    } else {
+        done <- 0
+    }
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_ws_plain_pool() int {
+    sp := "./v127_ws.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu ws_plain_srv(ln, done)
+
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := websocket.open_pool("ws://ws.local:8080/chat", 4)
+    _ := pool.seed_raw_fd(cfd) >>>
+    if pool.idle_count() != 1 || pool.plain_idle_count() != 1 {
+        >> errors.new("WsPool seed_raw_fd idle_count != 1")
+    }
+    pool.set_ping_on_borrow(true)
+    reply := pool.dup().echo_text("hello-ws-127") >>>
+    if reply != "echo:hello-ws-127" || pool.idle_count() != 1 {
+        >> errors.new("WsPool echo_text or borrow-probe failed: " + reply)
+    }
+    pool.set_idle_ttl_ns(1)
+    time.sleep(2000000)
+    if pool.evict_expired() != 1 || pool.idle_count() != 0 || (<-done) != 1 {
+        >> errors.new("WsPool evict_expired failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.get_conn() != -1 {
+        >> errors.new("WsPool post-close guard failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 2. wss:// mTLS WsPool over net.pipe()
+fn read_exact_tls_srv(sconn $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := sconn.read(need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn ws_read_client_frame_tls(sconn $&tls.Conn) websocket.Frame {
+    hdr := read_exact_tls_srv(sconn, 2)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    op := b0 & 15
+    masked := (b1 & 128) != 0
+    n := b1 & 127
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_tls_srv(sconn, 4)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_tls_srv(sconn, n)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: op, masked: masked, payload: pl}
+}
+
+fn wss_mtls_pipe_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $req := ""
+    while !strings.contains(&req, "\r\n\r\n") {
+        ch := sconn.read(1024) >>> (_) {
+            done <- 0
+            <<
+        }
+        if ch.len == 0 {
+            done <- 0
+            <<
+        }
+        req = req + ch
+    }
+    key := extract_ws_key(&req)
+    acc := websocket.compute_accept_key(key)
+    hs := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n"
+    _ := sconn.write(&hs) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 1) ping() -> PING/PONG
+    fp1 := ws_read_client_frame_tls($&sconn)
+    if fp1.opcode != websocket.OPCODE_PING {
+        done <- 0
+        <<
+    }
+    pong1 := websocket.build_frame(websocket.OPCODE_PONG, fp1.payload, true, false)
+    _ := sconn.write(&pong1) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 2) ping_on_borrow PING/PONG before echo_binary
+    fp2 := ws_read_client_frame_tls($&sconn)
+    if fp2.opcode != websocket.OPCODE_PING {
+        done <- 0
+        <<
+    }
+    pong2 := websocket.build_frame(websocket.OPCODE_PONG, fp2.payload, true, false)
+    _ := sconn.write(&pong2) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 3) echo_binary
+    fb := ws_read_client_frame_tls($&sconn)
+    if fb.opcode != websocket.OPCODE_BINARY || fb.payload != "bin-127" {
+        done <- 0
+        <<
+    }
+    beresp := websocket.build_frame(websocket.OPCODE_BINARY, "ok:" + fb.payload, true, false)
+    _ := sconn.write(&beresp) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 4) CLOSE on pool.close()
+    fc := ws_read_client_frame_tls($&sconn)
+    if fc.opcode == websocket.OPCODE_CLOSE {
+        done <- 1
+    } else {
+        done <- 0
+    }
+}
+
+fn expect_wss_get_closed(p &websocket.WsPool) bool {
+    _ := p.get_secure_conn() >>> (_) { << true }
+    << false
+}
+
+fn verify_wss_mtls_pool(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    pp := net.pipe()
+    done := chan int{cap: 1}
+    xu wss_mtls_pipe_srv(pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", done)
+
+    $pool := websocket.open_pool("wss://localhost:8443/ws", 4)
+    pool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    cconn := tls.client_pipe(pp.c1, &ccfg) >>>
+    _ := pool.seed_raw_secure_conn(transport.Conn{fd: -1, tls_conn: cconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !pool.ping() || pool.idle_count() != 1 || pool.tls_idle_count() != 1 {
+        >> errors.new("wss WsPool ping failed")
+    }
+    pool.set_ping_on_borrow(true)
+    bout := pool.dup().echo_binary("bin-127") >>>
+    if bout != "ok:bin-127" || pool.idle_count() != 1 {
+        >> errors.new("wss WsPool echo_binary failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_wss_get_closed(&pool) || (<-done) != 1 {
+        >> errors.new("wss WsPool close lifecycle failed")
+    }
+    << 0
+}
+
+// 3. transport.ConnPool & transport.PoolCache (seed_conn, ping, evict_expired, is_closed, custom idle_ttl_ns across rotation)
+fn http_mtls_pipe_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $req := ""
+    while !strings.contains(&req, "\r\n\r\n") {
+        ch := sconn.read(1024) >>> (_) {
+            done <- 0
+            <<
+        }
+        if ch.len == 0 {
+            done <- 0
+            <<
+        }
+        req = req + ch
+    }
+    resp := "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\npool127"
+    _ := sconn.write(&resp) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn expect_connpool_acquire_closed(p &transport.ConnPool) bool {
+    _ := p.acquire() >>> (_) { << true }
+    << false
+}
+
+fn verify_transport_pools(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    pp := net.pipe()
+    done := chan int{cap: 1}
+    xu http_mtls_pipe_srv(pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", done)
+
+    ep1 := transport.parse_endpoint("https://localhost:8443", 443) >>>
+    $cp := transport.new_conn_pool_pem(ep1, "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false, 4, transport.DEFAULT_TIMEOUT_NS) >>>
+    cconn := tls.client_pipe(pp.c1, &ccfg) >>>
+    _ := cp.seed_conn(transport.Conn{fd: -1, tls_conn: cconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !cp.ping() || cp.idle_count() != 1 || cp.is_closed() {
+        >> errors.new("transport.ConnPool seed_conn or ping failed")
+    }
+    hresp := cp.dup().request("GET /health HTTP/1.1\r\nHost: localhost:8443\r\nConnection: keep-alive\r\n\r\n", "GET") >>>
+    if hresp.body != "pool127" || cp.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("transport.ConnPool Keep-Alive request failed")
+    }
+    cp.set_idle_ttl_ns(1)
+    time.sleep(2000000)
+    if cp.evict_expired() != 1 || cp.idle_count() != 0 {
+        >> errors.new("transport.ConnPool evict_expired failed")
+    }
+    _ := cp.close()
+    if !cp.is_closed() || !expect_connpool_acquire_closed(&cp) {
+        >> errors.new("transport.ConnPool post-close guard failed")
+    }
+
+    // PoolCache custom idle_ttl_ns inheritance across endpoint rotation
+    $pc := transport.new_pool_cache(4)
+    pc.set_idle_ttl_ns(333000000)
+    if pc.idle_ttl_ns() != 333000000 || pc.has_active_pool() {
+        >> errors.new("PoolCache initial state mismatch")
+    }
+    k1 := "https://localhost:8443"
+    ep1b := transport.parse_endpoint("https://localhost:8443", 443) >>>
+    ccfg1 := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    p1 := pc.get_pool(&k1, ep1b, ccfg1, transport.DEFAULT_TIMEOUT_NS)
+    if !pc.has_active_pool() || p1.idle_ttl_ns() != 333000000 {
+        >> errors.new("PoolCache did not apply custom idle_ttl_ns to first pool")
+    }
+    ep2 := transport.parse_endpoint("https://localhost:9443", 443) >>>
+    ccfg2 := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    k2 := "https://localhost:9443"
+    p2 := pc.dup().get_pool(&k2, ep2, ccfg2, transport.DEFAULT_TIMEOUT_NS)
+    if !p1.is_closed() || p2.idle_ttl_ns() != 333000000 {
+        >> errors.new("PoolCache rotation did not close old pool or preserve idle_ttl_ns")
+    }
+    _ := pc.close()
+    if pc.has_active_pool() || !p2.is_closed() {
+        >> errors.new("PoolCache.close did not close active pool")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+
+    _ := verify_ws_plain_pool() >>>
+    _ := verify_wss_mtls_pool(ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    _ := verify_transport_pools(ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    println("V127_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import http.server
 import json
 import os
@@ -509,6 +511,8 @@ fn main() int {{
 
             exe = build_xu_no_codesign(work, "metal_v118_check", src_text)
             res = subprocess.run([str(exe)], capture_output=True, text=True, env=metal_env(work), timeout=60)
+            if res.returncode != 0 and ("device or platform unavailable" in res.stderr or "Metal GPU unavailable" in res.stderr):
+                self.skipTest("Metal device unavailable on host")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("METAL_LLM_OK", res.stdout)
         finally:

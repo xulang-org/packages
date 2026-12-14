@@ -6,6 +6,52 @@
 #strings
 #errors
 
+fn has_http_ctl(s &string) bool {
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b == 0 || b == 10 || b == 13 { << true }
+    }
+    << false
+}
+
+fn sanitize_http_line_val(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b != 0 && b != 10 && b != 13 {
+            out.push_byte(b)
+        }
+    }
+    << out
+}
+
+pub fn validate_dial_options(host &string, path &string, opts &DialOptions) string {
+    if has_http_ctl(host) || has_http_ctl(path) {
+        << "ws: invalid control characters in host or path"
+    }
+    if strings.contains(path, " ") {
+        << "ws: invalid whitespace in request path"
+    }
+    if has_http_ctl(&opts.origin) {
+        << "ws: invalid control characters in Origin"
+    }
+    for i in 0:opts.subprotocols.len {
+        sp := opts.subprotocols[i] + ""
+        if sp.len == 0 || has_http_ctl(&sp) {
+            << "ws: invalid subprotocol token"
+        }
+    }
+    for k, v in opts.headers {
+        if k.len == 0 || has_http_ctl(&k) || strings.contains(&k, ":") || strings.contains(&k, " ") {
+            << "ws: invalid header name"
+        }
+        if has_http_ctl(&v) {
+            << "ws: invalid control characters in header value"
+        }
+    }
+    << ""
+}
+
 pub fn compute_accept_key(sec_key string) string {
     magic := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     h := sha1.sum(sec_key + magic)
@@ -16,15 +62,17 @@ pub fn compute_accept_key(sec_key string) string {
 }
 
 pub fn build_handshake_request(host string, port int, path string, sec_key string) string {
-    $p := path
+    $p := sanitize_http_line_val(&path)
     if p.len == 0 {
         p = "/"
     }
+    shost := sanitize_http_line_val(&host)
+    skey := sanitize_http_line_val(&sec_key)
     $req := "GET " + p + " HTTP/1.1\r\n"
-    req = req + "Host: " + host + ":" + str(port) + "\r\n"
+    req = req + "Host: " + shost + ":" + str(port) + "\r\n"
     req = req + "Upgrade: websocket\r\n"
     req = req + "Connection: Upgrade\r\n"
-    req = req + "Sec-WebSocket-Key: " + sec_key + "\r\n"
+    req = req + "Sec-WebSocket-Key: " + skey + "\r\n"
     req = req + "Sec-WebSocket-Version: 13\r\n\r\n"
     << req
 }
@@ -56,27 +104,34 @@ pub struct FullHandshakeResult {
 }
 
 pub fn build_handshake_request_opts(host string, port int, path string, sec_key string, opts &DialOptions) string {
-    $p := path
+    $p := sanitize_http_line_val(&path)
     if p.len == 0 { p = "/" }
+    shost := sanitize_http_line_val(&host)
+    skey := sanitize_http_line_val(&sec_key)
     $req := "GET " + p + " HTTP/1.1\r\n"
-    req = req + "Host: " + host + ":" + str(port) + "\r\n"
+    req = req + "Host: " + shost + ":" + str(port) + "\r\n"
     req = req + "Upgrade: websocket\r\n"
     req = req + "Connection: Upgrade\r\n"
-    req = req + "Sec-WebSocket-Key: " + sec_key + "\r\n"
+    req = req + "Sec-WebSocket-Key: " + skey + "\r\n"
     req = req + "Sec-WebSocket-Version: 13\r\n"
     if opts.origin.len > 0 {
-        req = req + "Origin: " + opts.origin + "\r\n"
+        req = req + "Origin: " + sanitize_http_line_val(&opts.origin) + "\r\n"
     }
     if opts.subprotocols.len > 0 {
         $sp := ""
         for i in 0:opts.subprotocols.len {
             if i > 0 { sp = sp + ", " }
-            sp = sp + opts.subprotocols[i]
+            tok := opts.subprotocols[i] + ""
+            sp = sp + sanitize_http_line_val(&tok)
         }
         req = req + "Sec-WebSocket-Protocol: " + sp + "\r\n"
     }
     for k, v in opts.headers {
-        req = req + k + ": " + v + "\r\n"
+        sk := sanitize_http_line_val(&k)
+        sv := sanitize_http_line_val(&v)
+        if sk.len > 0 && !strings.contains(&sk, ":") && !strings.contains(&sk, " ") {
+            req = req + sk + ": " + sv + "\r\n"
+        }
     }
     << req + "\r\n"
 }
@@ -116,54 +171,9 @@ pub fn parse_handshake_response_full(resp string) FullHandshakeResult {
 }
 
 pub fn parse_handshake_response(resp string) HandshakeResult {
-    $code := 0
-    $accept := ""
-
-    // Check status line: e.g. "HTTP/1.1 101 Switching Protocols"
-    sp1 := strings.index_of(&resp, " ")
-    if sp1 >= 0 {
-        after_sp1 := resp[(sp1 + 1):resp.len]
-        sp2 := strings.index_of(&after_sp1, " ")
-        if sp2 > 0 {
-            code_str := after_sp1[0:sp2]
-            p_code := parse_int(code_str) >>> (err) {
-                code = 0
-                << HandshakeResult{status_code: 0, accept_key: ""}
-            }
-            code = p_code
-        }
-    }
-
-    // Look for Sec-WebSocket-Accept
-    needle := "sec-websocket-accept:"
-    needle_len := needle.len
-    $lower_resp := ""
-    for i in 0:resp.len {
-        c := resp[i] & 255
-        if c >= 65 && c <= 90 {
-            lower_resp = lower_resp + string_from_byte(c + 32)
-        } else {
-            lower_resp = lower_resp + string_from_byte(c)
-        }
-    }
-
-    idx := strings.index_of(&lower_resp, needle)
-    if idx >= 0 {
-        start := idx + needle_len
-        $end := start
-        while end < resp.len {
-            c := resp[end] & 255
-            if c == 13 || c == 10 {
-                <-
-            }
-            end = end + 1
-        }
-        raw_val := resp[start:end]
-        accept = strings.trim_space(&raw_val)
-    }
-
+    full := parse_handshake_response_full(resp)
     << HandshakeResult{
-        status_code: code,
-        accept_key: accept
+        status_code: full.status_code,
+        accept_key: full.accept_key
     }
 }

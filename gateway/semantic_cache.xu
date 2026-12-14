@@ -1,0 +1,364 @@
+@"github.com/xulang-org/packages/gateway"
+
+#encoding/json
+#errors
+#strconv
+#time
+#tensor
+openai #"github.com/xulang-org/packages/openai"
+
+pub const MAX_SEMANTIC_CACHE_DIM = 65536
+
+struct RouteMetricSnap {
+    name string
+    provider string
+    model string
+    reqs int
+    errs int
+}
+
+fn gw_is_finite_f64(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+fn gw_is_finite_vec(v &[]f32) bool {
+    if v.len == 0 || v.len > MAX_SEMANTIC_CACHE_DIM { << false }
+    for i in 0:v.len {
+        if !gw_is_finite_f64(f64(v[i])) { << false }
+    }
+    << true
+}
+
+fn gw_prom_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        ch := (*s)[i] & 255
+        if ch == 92 { out.push_str("\\\\") }
+        else if ch == 34 { out.push_str("\\\"") }
+        else if ch == 10 { out.push_str("\\n") }
+        else if ch == 13 { out.push_str("\\r") }
+        else { out.push_byte(ch) }
+    }
+    << out
+}
+
+fn copy_gw_f32(src &[]f32) []f32 {
+    $out := []f32{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn copy_gw_cache_entry(ce &SemanticCacheEntry) SemanticCacheEntry {
+    << SemanticCacheEntry{
+        key_text: ce.key_text + "",
+        scope_key: ce.scope_key + "",
+        embedding: copy_gw_f32(&ce.embedding),
+        response_content: ce.response_content + "",
+        model: ce.model + "",
+        created_at_ms: ce.created_at_ms
+    }
+}
+
+fn gw_cache_scope_key(req &openai.ChatRequest) string {
+    $sys := ""
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "system" {
+            if sys.len > 0 { sys.push_str("\n") }
+            sys.push_str(req.messages[i].content)
+        }
+    }
+    << req.model + "|" + str(req.tools.len) + "|" + sys
+}
+
+fn encode_cache_entry_json(model &string, scope_key &string, key_text &string, resp_content &string, emb &[]f32, expires_ms int) string {
+    $s := "{\"model\":" + json.quote(model) +
+          ",\"scope_key\":" + json.quote(scope_key) +
+          ",\"key_text\":" + json.quote(key_text) +
+          ",\"response_content\":" + json.quote(resp_content) +
+          ",\"expires_ms\":" + str(expires_ms) +
+          ",\"embedding\":["
+    for i in 0:emb.len {
+        if i > 0 { s.push_str(",") }
+        s.push_str(gw_fmt_f64(f64(emb[i])))
+    }
+    s.push_str("]}")
+    << s
+}
+
+pub fn (g $&Gateway) chat_cached(req &openai.ChatRequest, query_emb &[]f32) openai.ChatResponse {
+    gw_lock(g)
+    is_cl := g.closed
+    cache_on := g.cache_enabled
+    redis_on := g.redis_enabled
+    redis_pfx := g.redis_prefix + ""
+    max_ent := g.cache_max_entries
+    thresh := g.cache_threshold
+    ttl_sec := g.cache_ttl_sec
+    gw_unlock(g)
+    if is_cl {
+        >> errors.new("gateway: gateway is closed")
+    }
+    if query_emb.len > MAX_SEMANTIC_CACHE_DIM {
+        >> errors.new("gateway: embedding dimension exceeds limit")
+    }
+    vec_ok := gw_is_finite_vec(query_emb)
+    now_ms := time.now_time().unix_milli()
+    scope_key := gw_cache_scope_key(req)
+    if cache_on && vec_ok {
+        if redis_on {
+            ckey := redis_pfx + "cache:entries"
+            raw_list := gw_redis_lrange(g, ckey, max_ent - 1)
+            $best_sim := -2.0
+            $best_model := ""
+            $best_content := ""
+            $ed := json.new_arena_doc(2048)
+            for i in 0:raw_list.len {
+                json.parse_arena_into($&ed, &raw_list[i])
+                if !ed.ok() || !ed.is_dict(ed.root()) { -> }
+                er := ed.root()
+                exp := gw_doc_int(&ed, er, "expires_ms", 0)
+                if exp > 0 && exp <= now_ms { -> }
+                sk := gw_doc_str(&ed, er, "scope_key", "")
+                if sk.len > 0 && sk != scope_key { -> }
+                em_node := gw_doc_child(&ed, er, "embedding")
+                if em_node < 0 || !ed.is_list(em_node) || ed.count(em_node) != query_emb.len { -> }
+                $emb := []f32{}
+                emb.reserve(query_emb.len)
+                $valid_e := true
+                for j in 0:query_emb.len {
+                    en := ed.at(em_node, j)
+                    if en < 0 || !ed.is_number(en) {
+                        valid_e = false
+                        <-
+                    }
+                    fv := ed.as_f64(en) >>> (_) {
+                        valid_e = false
+                        <-
+                    }
+                    f32_v := f32(fv)
+                    if !gw_is_finite_f64(fv) || !gw_is_finite_f64(f64(f32_v)) {
+                        valid_e = false
+                        <-
+                    }
+                    emb.push(f32_v)
+                }
+                if !valid_e || emb.len != query_emb.len { -> }
+                sim := f64(tensor.cosine_similarity_f32(&emb, query_emb, query_emb.len))
+                if gw_is_finite_f64(sim) && sim > best_sim {
+                    best_sim = sim
+                    best_model = gw_doc_str(&ed, er, "model", "")
+                    best_content = gw_doc_str(&ed, er, "response_content", "")
+                }
+            }
+            if best_sim >= thresh {
+                gw_lock(g)
+                g.stats.total_requests += 1
+                g.stats.cache_hits += 1
+                gw_unlock(g)
+                gw_record_stats_req(g, true, false, false, 0, 0, 0.0)
+                << openai.ChatResponse{
+                    id: "cache_hit",
+                    model: best_model,
+                    content: best_content,
+                    reasoning_content: "",
+                    finish_reason: "stop",
+                    tool_calls: []openai.ToolCall{},
+                    usage: openai.Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+                }
+            }
+        } else {
+            gw_lock(g)
+            $best_idx := -1
+            $best_sim := -2.0
+            for i in 0:g.cache.len {
+                ce := &g.cache[i]
+                if g.cache_ttl_sec > 0 && ce.created_at_ms > 0 && now_ms - ce.created_at_ms >= g.cache_ttl_sec * 1000 {
+                    ->
+                }
+                if ce.scope_key != scope_key {
+                    ->
+                }
+                if ce.embedding.len == query_emb.len && gw_is_finite_vec(&ce.embedding) {
+                    sim := f64(tensor.cosine_similarity_f32(&ce.embedding, query_emb, query_emb.len))
+                    if gw_is_finite_f64(sim) && sim > best_sim {
+                        best_sim = sim
+                        best_idx = i
+                    }
+                }
+            }
+            if best_idx >= 0 && best_sim >= g.cache_threshold {
+                g.stats.total_requests += 1
+                g.stats.cache_hits += 1
+                hit_model := g.cache[best_idx].model + ""
+                hit_content := g.cache[best_idx].response_content + ""
+                gw_unlock(g)
+                << openai.ChatResponse{
+                    id: "cache_hit",
+                    model: hit_model,
+                    content: hit_content,
+                    reasoning_content: "",
+                    finish_reason: "stop",
+                    tool_calls: []openai.ToolCall{},
+                    usage: openai.Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+                }
+            }
+            gw_unlock(g)
+        }
+    }
+    resp := g.chat_with_fallback(req) >>>
+    if cache_on && vec_ok {
+        $last_u := ""
+        if req.messages.len > 0 { last_u = req.messages[req.messages.len - 1].content + "" }
+        new_entry := SemanticCacheEntry{
+            key_text: last_u + "",
+            scope_key: scope_key + "",
+            embedding: copy_gw_f32(query_emb),
+            response_content: resp.content + "",
+            model: resp.model + "",
+            created_at_ms: now_ms
+        }
+        entry_bytes := gw_cache_entry_bytes(&new_entry)
+        if entry_bytes <= MAX_SEMANTIC_CACHE_ENTRY_BYTES {
+            if redis_on {
+                exp_ms := now_ms + ttl_sec * 1000
+                payload := encode_cache_entry_json(&resp.model, &scope_key, &last_u, &resp.content, query_emb, exp_ms)
+                gw_redis_lpush_trim_ex(g, redis_pfx + "cache:entries", payload, max_ent, ttl_sec)
+            }
+            gw_lock(g)
+            $cap_lim := g.cache_max_entries
+            if cap_lim <= 0 { cap_lim = 128 }
+            if cap_lim > MAX_SEMANTIC_CACHE_ENTRIES { cap_lim = MAX_SEMANTIC_CACHE_ENTRIES }
+            $max_b := g.cache_max_bytes
+            if max_b <= 0 { max_b = DEFAULT_SEMANTIC_CACHE_MAX_BYTES }
+            if entry_bytes <= max_b {
+                $live := []SemanticCacheEntry{}
+                $live_bytes := 0
+                for i in 0:g.cache.len {
+                    ce := &g.cache[i]
+                    if g.cache_ttl_sec > 0 && ce.created_at_ms > 0 && now_ms - ce.created_at_ms >= g.cache_ttl_sec * 1000 {
+                        ->
+                    }
+                    live.push(copy_gw_cache_entry(ce))
+                    live_bytes += gw_cache_entry_bytes(ce)
+                }
+                $drop_idx := 0
+                while drop_idx < live.len && ((live.len - drop_idx) >= cap_lim || (live_bytes + entry_bytes) > max_b) {
+                    live_bytes -= gw_cache_entry_bytes(&live[drop_idx])
+                    drop_idx += 1
+                }
+                if drop_idx > 0 {
+                    $trimmed := []SemanticCacheEntry{}
+                    for i in drop_idx:live.len {
+                        trimmed.push(copy_gw_cache_entry(&live[i]))
+                    }
+                    live = ~trimmed
+                }
+                live.push(~new_entry)
+                g.cache = ~live
+            }
+            gw_unlock(g)
+        }
+    }
+    << resp
+}
+
+pub fn (g &Gateway) get_stats() GatewayStats {
+    gw_lock_ro(g)
+    redis_on := g.redis_enabled
+    redis_pfx := g.redis_prefix + ""
+    local_st := GatewayStats{
+        total_requests: g.stats.total_requests,
+        cache_hits: g.stats.cache_hits,
+        fallbacks: g.stats.fallbacks,
+        failed_requests: g.stats.failed_requests,
+        total_prompt_tokens: g.stats.total_prompt_tokens,
+        total_completion_tokens: g.stats.total_completion_tokens,
+        estimated_cost_usd: g.stats.estimated_cost_usd
+    }
+    gw_unlock_ro(g)
+    if redis_on {
+        kvs := gw_redis_hgetall_str(g, redis_pfx + "stats")
+        if kvs.len >= 2 {
+            $st := GatewayStats{
+                total_requests: 0, cache_hits: 0, fallbacks: 0, failed_requests: 0,
+                total_prompt_tokens: 0, total_completion_tokens: 0, estimated_cost_usd: 0.0
+            }
+            $i := 0
+            while i + 1 < kvs.len {
+                k := kvs[i]
+                val_idx := i + 1
+                v := gw_parse_int_or(&kvs[val_idx], 0)
+                if k == "total_requests" { st.total_requests = v }
+                else if k == "cache_hits" { st.cache_hits = v }
+                else if k == "fallbacks" { st.fallbacks = v }
+                else if k == "failed_requests" { st.failed_requests = v }
+                else if k == "total_prompt_tokens" { st.total_prompt_tokens = v }
+                else if k == "total_completion_tokens" { st.total_completion_tokens = v }
+                else if k == "estimated_cost_micro_usd" { st.estimated_cost_usd = f64(v) / 1000000.0 }
+                i += 2
+            }
+            << st
+        }
+    }
+    << local_st
+}
+
+fn gw_fmt_f64(v f64) string {
+    if !gw_is_finite_f64(v) { << "0.0" }
+    << strconv.format_float(v, 102, 6) >>> (_) { << "0.0" }
+}
+
+pub fn (g &Gateway) format_metrics_prometheus() string {
+    st := g.get_stats()
+    gw_lock_ro(g)
+    $snaps := []RouteMetricSnap{}
+    snaps.reserve(g.routes.len)
+    for i in 0:g.routes.len {
+        rt := &g.routes[i]
+        $rcnt := 0
+        if i < g.route_requests.len { rcnt = g.route_requests[i] }
+        $ecnt := 0
+        if i < g.route_errors.len { ecnt = g.route_errors[i] }
+        snaps.push(RouteMetricSnap{
+            name: rt.name + "",
+            provider: rt.provider + "",
+            model: rt.model + "",
+            reqs: rcnt,
+            errs: ecnt
+        })
+    }
+    gw_unlock_ro(g)
+    cost_s := gw_fmt_f64(st.estimated_cost_usd)
+    $out := "# TYPE xu_gateway_requests_total counter\n" +
+            "xu_gateway_requests_total " + str(st.total_requests) + "\n" +
+            "# TYPE xu_gateway_cache_hits_total counter\n" +
+            "xu_gateway_cache_hits_total " + str(st.cache_hits) + "\n" +
+            "# TYPE xu_gateway_fallbacks_total counter\n" +
+            "xu_gateway_fallbacks_total " + str(st.fallbacks) + "\n" +
+            "# TYPE xu_gateway_failed_total counter\n" +
+            "xu_gateway_failed_total " + str(st.failed_requests) + "\n" +
+            "# TYPE xu_gateway_prompt_tokens_total counter\n" +
+            "xu_gateway_prompt_tokens_total " + str(st.total_prompt_tokens) + "\n" +
+            "# TYPE xu_gateway_completion_tokens_total counter\n" +
+            "xu_gateway_completion_tokens_total " + str(st.total_completion_tokens) + "\n" +
+            "# TYPE xu_gateway_estimated_cost_usd gauge\n" +
+            "xu_gateway_estimated_cost_usd " + cost_s + "\n"
+    if snaps.len > 0 {
+        out.push_str("# TYPE xu_gateway_route_requests_total counter\n")
+        for i in 0:snaps.len {
+            rt := &snaps[i]
+            out.push_str("xu_gateway_route_requests_total{route=\"" + gw_prom_escape(&rt.name) +
+                  "\",provider=\"" + gw_prom_escape(&rt.provider) +
+                  "\",model=\"" + gw_prom_escape(&rt.model) + "\"} " + str(rt.reqs) + "\n")
+        }
+        out.push_str("# TYPE xu_gateway_route_errors_total counter\n")
+        for i in 0:snaps.len {
+            rt := &snaps[i]
+            out.push_str("xu_gateway_route_errors_total{route=\"" + gw_prom_escape(&rt.name) +
+                  "\",provider=\"" + gw_prom_escape(&rt.provider) +
+                  "\",model=\"" + gw_prom_escape(&rt.model) + "\"} " + str(rt.errs) + "\n")
+        }
+    }
+    << out
+}

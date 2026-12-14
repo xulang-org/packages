@@ -5,6 +5,10 @@
 #crypto/rand
 
 pub const MAX_FRAME_BYTES = 16777216
+pub const MAX_CONTROL_PAYLOAD_BYTES = 125
+pub const MAX_FRAGMENT_FRAMES = 4096
+pub const MAX_INTERLEAVED_CONTROL_FRAMES = 256
+pub const MAX_SKIPPED_MESSAGES = 64
 pub const CLOSE_NORMAL = 1000
 pub const CLOSE_GOING_AWAY = 1001
 pub const CLOSE_PROTOCOL_ERROR = 1002
@@ -26,10 +30,59 @@ pub struct Frame {
     pub payload string
 }
 
+fn is_valid_ws_opcode(opcode int) bool {
+    << opcode == OPCODE_CONTINUATION || opcode == OPCODE_TEXT || opcode == OPCODE_BINARY ||
+       opcode == OPCODE_CLOSE || opcode == OPCODE_PING || opcode == OPCODE_PONG
+}
+
+fn validate_ws_frame_header(b0 int, b1 int) string {
+    if (b0 & 112) != 0 {
+        << "ws: non-zero RSV bits without negotiated extension"
+    }
+    opcode := b0 & 15
+    if !is_valid_ws_opcode(opcode) {
+        << "ws: reserved opcode " + str(opcode)
+    }
+    fin := (b0 & 128) != 0
+    len_code := b1 & 127
+    if opcode >= 8 {
+        if !fin {
+            << "ws: fragmented control frame"
+        }
+        if len_code > MAX_CONTROL_PAYLOAD_BYTES {
+            << "ws: control frame payload exceeds 125 bytes"
+        }
+    }
+    << ""
+}
+
+// Decodes 2-byte (len_code=126) or 8-byte (len_code=127) extended payload length.
+// Returns -1 for non-minimal encoding and -2 for overflow / > MAX_FRAME_BYTES.
+fn decode_ws_ext_len(len_code int, ext &string) int {
+    if len_code == 126 {
+        if ext.len != 2 { << -1 }
+        n := ((ext[0] & 255) << 8) | (ext[1] & 255)
+        if n < 126 { << -1 }
+        << n
+    }
+    if len_code == 127 {
+        if ext.len != 8 { << -1 }
+        if (ext[0] & 128) != 0 { << -2 }
+        if (ext[0] & 255) != 0 || (ext[1] & 255) != 0 || (ext[2] & 255) != 0 || (ext[3] & 255) != 0 {
+            << -2
+        }
+        n := ((ext[4] & 255) << 24) | ((ext[5] & 255) << 16) | ((ext[6] & 255) << 8) | (ext[7] & 255)
+        if n < 65536 { << -1 }
+        if n > MAX_FRAME_BYTES { << -2 }
+        << n
+    }
+    << len_code
+}
+
 // Builds a WebSocket frame according to RFC 6455
 pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
     $b0 := opcode & 15
-    if fin {
+    if fin || opcode >= 8 {
         b0 = b0 | 128
     }
 
@@ -38,7 +91,12 @@ pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
         mask_flag = 128
     }
 
-    n := payload.len
+    $body := payload
+    if opcode >= 8 && body.len > MAX_CONTROL_PAYLOAD_BYTES {
+        body = body[0:MAX_CONTROL_PAYLOAD_BYTES] + ""
+    }
+
+    n := body.len
     $hdr := string_from_byte(b0)
 
     if n <= 125 {
@@ -52,7 +110,6 @@ pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
     } else {
         b1 := mask_flag | 127
         hdr = hdr + string_from_byte(b1)
-        // 8 bytes big endian
         $k := 7
         while k >= 0 {
             byte_val := (n >> (k * 8)) & 255
@@ -62,10 +119,9 @@ pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
     }
 
     if !mask {
-        << hdr + payload
+        << hdr + body
     }
 
-    // Mask payload with 4-byte random key (RFC 6455 §5.3)
     $m0 := 0x4a
     $m1 := 0x8b
     $m2 := 0x2c
@@ -81,7 +137,7 @@ pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
 
     $masked_data := []int{}
     for i in 0:n {
-        b := payload[i] & 255
+        b := body[i] & 255
         rem := i % 4
         $mk := m0
         if rem == 1 {
@@ -97,7 +153,6 @@ pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
     << hdr + mask_bytes + string_from_bytes(masked_data)
 }
 
-// Unmasks or masks payload given 4-byte mask
 pub fn apply_mask(payload string, m0 int, m1 int, m2 int, m3 int) string {
     n := payload.len
     $unmasked := []int{}
@@ -127,7 +182,11 @@ pub fn build_close_payload(code int, reason string) string {
     $c := code
     if c <= 0 { c = CLOSE_NORMAL }
     $out := string_from_byte((c >> 8) & 255) + string_from_byte(c & 255)
-    if reason.len > 0 { out = out + reason }
+    if reason.len > 0 {
+        $r := reason
+        if r.len > 123 { r = r[0:123] + "" }
+        out = out + r
+    }
     << out
 }
 

@@ -1,0 +1,319 @@
+@"github.com/xulang-org/packages/gateway"
+
+openai #"github.com/xulang-org/packages/openai"
+anthropic #"github.com/xulang-org/packages/anthropic"
+gemini #"github.com/xulang-org/packages/gemini"
+
+fn clone_gw_passthrough(pt &ProviderPassthrough) ProviderPassthrough {
+    << ProviderPassthrough{
+        anthropic_cache_system: pt.anthropic_cache_system,
+        anthropic_cache_control: pt.anthropic_cache_control + "",
+        anthropic_thinking_budget: pt.anthropic_thinking_budget,
+        anthropic_extra_body_json: pt.anthropic_extra_body_json + "",
+        gemini_safety_settings_json: pt.gemini_safety_settings_json + "",
+        gemini_thinking_budget: pt.gemini_thinking_budget,
+        gemini_extra_body_json: pt.gemini_extra_body_json + "",
+        openai_extra_body_json: pt.openai_extra_body_json + ""
+    }
+}
+
+fn gw_snapshot_route(g $&Gateway, i int, ok_out $&bool) ProviderRoute {
+    gw_lock(g)
+    if g.closed || i < 0 || i >= g.routes.len {
+        gw_unlock(g)
+        *ok_out = false
+        << ProviderRoute{
+            name: "", provider: "", client: openai.new_client("", ""),
+            anthropic_client: anthropic.new_client(""), gemini_client: gemini.new_client(""),
+            model: "", input_cost_per_1m: 0.0, output_cost_per_1m: 0.0, enabled: false, weight: 1,
+            consecutive_failures: 0, circuit_open_until_ms: 0, half_open_in_flight: false,
+            passthrough: empty_passthrough()
+        }
+    }
+    rt := &g.routes[i]
+    snap := ProviderRoute{
+        name: rt.name + "",
+        provider: rt.provider + "",
+        client: rt.client.clone_client(),
+        anthropic_client: rt.anthropic_client.clone_client(),
+        gemini_client: rt.gemini_client.clone_client(),
+        model: rt.model + "",
+        input_cost_per_1m: rt.input_cost_per_1m,
+        output_cost_per_1m: rt.output_cost_per_1m,
+        enabled: rt.enabled,
+        weight: rt.weight,
+        consecutive_failures: 0,
+        circuit_open_until_ms: 0,
+        half_open_in_flight: false,
+        passthrough: clone_gw_passthrough(&rt.passthrough)
+    }
+    gw_unlock(g)
+    *ok_out = true
+    << snap
+}
+
+fn gw_pick_weighted_start(g $&Gateway, now_ms int, count_out $&int) int {
+    gw_lock(g)
+    n := g.routes.len
+    *count_out = n
+    if n <= 0 || g.closed {
+        gw_unlock(g)
+        << 0
+    }
+    $names := []string{}
+    $weights := []int{}
+    $elig := []bool{}
+    for i in 0:n {
+        rt := &g.routes[i]
+        names.push(rt.name + "")
+        $w := rt.weight
+        if w <= 0 { w = 1 }
+        weights.push(w)
+        elig.push(rt.enabled && rt.circuit_open_until_ms <= now_ms)
+    }
+    redis_on := g.redis_enabled
+    gw_unlock(g)
+
+    if redis_on {
+        for i in 0:n {
+            if elig[i] && gw_redis_cb_open(g, &names[i], now_ms) {
+                elig[i] = false
+            }
+        }
+    }
+    $total_w := 0
+    for i in 0:n {
+        if elig[i] { total_w += weights[i] }
+    }
+    if total_w <= 0 { << 0 }
+    gw_lock(g)
+    slot := g.rr_cursor % total_w
+    g.rr_cursor += 1
+    gw_unlock(g)
+    $acc := 0
+    for i in 0:n {
+        if elig[i] {
+            acc += weights[i]
+            if slot < acc { << i }
+        }
+    }
+    << 0
+}
+
+fn gw_route_set_idle_ttl(rt $&ProviderRoute, ttl_ns int) {
+    if rt.provider == "anthropic" {
+        rt.anthropic_client.set_idle_ttl_ns(ttl_ns)
+        <<
+    }
+    if rt.provider == "gemini" {
+        rt.gemini_client.set_idle_ttl_ns(ttl_ns)
+        <<
+    }
+    rt.client.set_idle_ttl_ns(ttl_ns)
+}
+
+fn gw_route_set_pob(rt $&ProviderRoute, enable bool) {
+    if rt.provider == "anthropic" {
+        rt.anthropic_client.set_ping_on_borrow(enable)
+        <<
+    }
+    if rt.provider == "gemini" {
+        rt.gemini_client.set_ping_on_borrow(enable)
+        <<
+    }
+    rt.client.set_ping_on_borrow(enable)
+}
+
+fn gw_route_set_timeout(rt $&ProviderRoute, ns int) {
+    if ns <= 0 { << }
+    if rt.provider == "anthropic" {
+        ac := $&rt.anthropic_client
+        ac.set_timeout_ns(ns)
+        <<
+    }
+    if rt.provider == "gemini" {
+        gc := $&rt.gemini_client
+        gc.set_timeout_ns(ns)
+        <<
+    }
+    oc := $&rt.client
+    oc.set_timeout_ns(ns)
+}
+
+fn gw_route_set_retries(rt $&ProviderRoute, n int) {
+    if n < 0 { << }
+    if rt.provider == "anthropic" {
+        ac := $&rt.anthropic_client
+        ac.set_max_retries(n)
+        <<
+    }
+    if rt.provider == "gemini" {
+        gc := $&rt.gemini_client
+        gc.set_max_retries(n)
+        <<
+    }
+    oc := $&rt.client
+    oc.set_max_retries(n)
+}
+
+fn gw_apply_saved_cfg_to_route(g &Gateway, rt $&ProviderRoute) {
+    if g.has_cfg_idle_ttl {
+        gw_route_set_idle_ttl(rt, g.cfg_idle_ttl_ns)
+    }
+    if g.has_cfg_ping_on_borrow {
+        gw_route_set_pob(rt, g.cfg_ping_on_borrow)
+    }
+    if g.cfg_route_timeout_ns > 0 {
+        gw_route_set_timeout(rt, g.cfg_route_timeout_ns)
+    }
+    if g.cfg_route_max_retries >= 0 {
+        gw_route_set_retries(rt, g.cfg_route_max_retries)
+    }
+}
+
+pub fn (g $&Gateway) set_idle_ttl_ns(ttl_ns int) {
+    if ttl_ns < 0 { << }
+    gw_lock(g)
+    g.has_cfg_idle_ttl = true
+    g.cfg_idle_ttl_ns = ttl_ns
+    for i in 0:g.routes.len {
+        gw_route_set_idle_ttl($&g.routes[i], ttl_ns)
+    }
+    redis_on := g.redis_enabled
+    rpool := g.redis_pool.dup()
+    gw_unlock(g)
+    if redis_on {
+        rpool.set_idle_ttl_ns(ttl_ns)
+    }
+}
+
+pub fn (g &Gateway) idle_ttl_ns() int {
+    gw_lock_ro(g)
+    v := g.cfg_idle_ttl_ns
+    gw_unlock_ro(g)
+    << v
+}
+
+pub fn (g $&Gateway) evict_expired() int {
+    $evicted := 0
+    gw_lock(g)
+    for i in 0:g.routes.len {
+        rt := &g.routes[i]
+        if rt.provider == "anthropic" {
+            evicted += rt.anthropic_client.evict_expired()
+        } else if rt.provider == "gemini" {
+            evicted += rt.gemini_client.evict_expired()
+        } else {
+            evicted += rt.client.evict_expired()
+        }
+    }
+    redis_on := g.redis_enabled
+    rpool := g.redis_pool.dup()
+    gw_unlock(g)
+    if redis_on {
+        evicted += rpool.evict_expired()
+    }
+    << evicted
+}
+
+pub fn (g $&Gateway) set_ping_on_borrow(enable bool) {
+    gw_lock(g)
+    g.has_cfg_ping_on_borrow = true
+    g.cfg_ping_on_borrow = enable
+    for i in 0:g.routes.len {
+        gw_route_set_pob($&g.routes[i], enable)
+    }
+    redis_on := g.redis_enabled
+    rpool := g.redis_pool.dup()
+    gw_unlock(g)
+    if redis_on {
+        rpool.set_ping_on_borrow(enable)
+    }
+}
+
+pub fn (g &Gateway) ping_on_borrow() bool {
+    gw_lock_ro(g)
+    v := g.cfg_ping_on_borrow
+    gw_unlock_ro(g)
+    << v
+}
+
+pub fn (g $&Gateway) set_route_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    gw_lock(g)
+    g.cfg_route_timeout_ns = ns
+    for i in 0:g.routes.len {
+        gw_route_set_timeout($&g.routes[i], ns)
+    }
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) route_timeout_ns() int {
+    gw_lock_ro(g)
+    v := g.cfg_route_timeout_ns
+    gw_unlock_ro(g)
+    << v
+}
+
+pub fn (g $&Gateway) set_route_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    gw_lock(g)
+    g.cfg_route_max_retries = v
+    for i in 0:g.routes.len {
+        gw_route_set_retries($&g.routes[i], v)
+    }
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) route_max_retries() int {
+    gw_lock_ro(g)
+    $v := g.cfg_route_max_retries
+    gw_unlock_ro(g)
+    if v < 0 { << 0 }
+    << v
+}
+
+pub fn (g &Gateway) idle_connections() int {
+    gw_lock_ro(g)
+    $total := 0
+    for i in 0:g.routes.len {
+        rt := &g.routes[i]
+        if rt.provider == "anthropic" {
+            total += rt.anthropic_client.idle_connections()
+        } else if rt.provider == "gemini" {
+            total += rt.gemini_client.idle_connections()
+        } else {
+            total += rt.client.idle_connections()
+        }
+    }
+    redis_on := g.redis_enabled
+    rpool := g.redis_pool.dup()
+    gw_unlock_ro(g)
+    if redis_on {
+        total += rpool.idle_count()
+    }
+    << total
+}
+
+pub fn (g &Gateway) is_closed() bool {
+    gw_lock_ro(g)
+    v := g.closed
+    gw_unlock_ro(g)
+    << v
+}
+
+pub fn (g $&Gateway) close() int {
+    gw_lock(g)
+    g.closed = true
+    g.cache = []SemanticCacheEntry{}
+    for i in 0:g.routes.len {
+        rt := &g.routes[i]
+        _ := rt.client.close()
+        _ := rt.anthropic_client.close()
+        _ := rt.gemini_client.close()
+    }
+    gw_unlock(g)
+    g.close_redis()
+    << 0
+}

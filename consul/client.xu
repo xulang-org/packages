@@ -3,9 +3,14 @@
 #net
 #net/http
 #crypto/tls
+#crypto/x509
 #errors
+#os
 #strings
+#time
 transport #github.com/xulang-org/packages/transport
+
+pub const MAX_KV_VALUE_BYTES = 16777216
 
 pub struct Response {
     pub status_code int
@@ -17,6 +22,14 @@ pub struct Client {
     pub port int
     pub secure bool
     pub token string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
 }
 
 fn parse_int_def(s string, def int) int {
@@ -37,12 +50,138 @@ fn safe_close(fd int) {
     }
 }
 
+fn consul_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+        }
+    }
+}
+
+fn consul_base_client(host string, port int, secure bool, max_idle int) Client {
+    << Client{
+        host: host,
+        port: port,
+        secure: secure,
+        token: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        token: strings.clone(&c.token),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn consul_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("consul: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + consul_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
 fn parse_endpoint(raw string) Client {
     if strings.has_prefix(&raw, "https://") {
         ep := transport.parse_endpoint(raw, 8500) >>> (err) {
-            << Client{host: "127.0.0.1", port: 8500, secure: true, token: ""}
+            << consul_base_client("127.0.0.1", 8500, true, 8)
         }
-        << Client{host: ep.host, port: ep.port, secure: true, token: ""}
+        << consul_base_client(ep.host, ep.port, true, 8)
     }
     $ep := raw
     prefix_http := "http://"
@@ -69,7 +208,7 @@ fn parse_endpoint(raw string) Client {
             host = ep
         }
     }
-    << Client{host: host, port: port, secure: false, token: ""}
+    << consul_base_client(host, port, false, 8)
 }
 
 pub fn new_client(endpoint string, token string) Client {
@@ -78,33 +217,99 @@ pub fn new_client(endpoint string, token string) Client {
     << c
 }
 
-pub fn (c $&Client) request(method string, path string, body string) Response {
-    if c.secure {
-        $p := path
-        if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
-        $req := method + " " + p + " HTTP/1.1\r\n"
-        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
-        if c.token.len > 0 { req = req + "X-Consul-Token: " + c.token + "\r\n" }
-        req = req + "Content-Type: application/json\r\n"
-        req = req + "Content-Length: " + str(body.len) + "\r\n"
-        req = req + "Connection: close\r\n\r\n"
-        if body.len > 0 { req = req + body }
-        ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
-        cfg := tls.new_config(c.host + "")
-        resp := transport.request_raw(ep, cfg, req, method + "") >>>
-        << Response{status_code: resp.status_code, body: resp.body}
+fn consul_try_tls_once(c &Client, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
     }
-    addr := c.host + ":" + str(c.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) {
-        >> errors.new("consul: dial failed: " + err.msg())
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_KV_VALUE_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
     }
+}
+
+fn consul_try_plain_once(c $&Client, addr &string, method &string, path &string, body &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "consul: dial failed: " + err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    consul_apply_fd_timeout(fd, wait)
     $reusable := false
-    result := c.request_on_fd(fd, method, path, body, $&reusable) >>> (err) {
+    res := c.request_on_fd(fd, (*method) + "", (*path) + "", (*body) + "", $&reusable) >>> (err) {
         safe_close(fd)
-        >> err
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
     }
     safe_close(fd)
-    << result
+    << res
+}
+
+fn consul_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+pub fn (c $&Client) request(method string, path string, body string) Response {
+    if c.is_closed() { >> errors.new("consul: client is closed") }
+    if body.len > MAX_KV_VALUE_BYTES { >> errors.new("consul: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "X-Consul-Token") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    if c.secure {
+        $req := method + " " + p + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        if c.token.len > 0 { req = req + "X-Consul-Token: " + c.token + "\r\n" }
+        if body.len > 0 || method != "HEAD" {
+            req = req + "Content-Type: application/json\r\n"
+            req = req + "Content-Length: " + str(body.len) + "\r\n"
+        }
+        req = req + "Connection: keep-alive\r\n\r\n"
+        if body.len > 0 { req = req + body }
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := consul_try_tls_once(c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body}
+            }
+            if attempt < max_r && consul_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := consul_try_plain_once(c, &addr, &method, &p, &body, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && consul_should_retry_resp(&err_msg, res.status_code) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: ""}
 }
 
 fn (c $&Client) request_at(fd int, method string, path string, body string, reusable $&bool) Response {
@@ -118,40 +323,30 @@ fn (c $&Client) request_at(fd int, method string, path string, body string, reus
 
 fn (c $&Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
     *reusable = false
+    if c.is_closed() { >> errors.new("consul: client is closed") }
+    if body.len > MAX_KV_VALUE_BYTES { >> errors.new("consul: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "X-Consul-Token") >>>
 
     $p := path
-    if p.len == 0 || (p[0] & 255) != 47 {
-        p = "/" + p
-    }
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
 
     $req := method + " " + p + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
     if c.token.len > 0 {
         req = req + "X-Consul-Token: " + c.token + "\r\n"
     }
-    req = req + "Content-Type: application/json\r\n"
-    req = req + "Content-Length: " + str(body.len) + "\r\n"
+    if body.len > 0 || method != "HEAD" {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+    }
     req = req + "Connection: keep-alive\r\n\r\n"
-    if body.len > 0 {
-        req = req + body
-    }
+    if body.len > 0 { req = req + body }
 
-    $off := 0
-    while off < req.len {
-        part := req[off:req.len]
-        n := net.conn_write(fd, &part) >>> (err) {
-            >> errors.new("consul: write failed: " + err.msg())
-        }
-        if n <= 0 {
-            >> errors.new("consul: connection closed during write")
-        }
-        off = off + n
-    }
-
-    resp := http.read_response(fd, method + "") >>> (err) {
-        >> err
-    }
-    *reusable = resp.status_code >= 200 && resp.status_code < 300 && resp.reusable(method)
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_KV_VALUE_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
     << Response{status_code: resp.status_code, body: resp.body}
 }
 
@@ -165,6 +360,14 @@ fn (c $&Client) ping_at(fd int, reusable $&bool) bool {
         << false
     }
     << resp.status_code == 200 && resp.body.len > 0
+}
+
+fn (c $&Client) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.request_on_fd(fd, "HEAD", "/v1/status/leader", "", $&reusable) >>> (_) {
+        << false
+    }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
 }
 
 pub fn (c $&Client) leader() string {

@@ -1,0 +1,260 @@
+@"github.com/xulang-org/packages/eval"
+
+#encoding/json
+#errors
+#os
+#strings
+openai #github.com/xulang-org/packages/openai
+
+fn eval_unique_content_tokens(s &string) []string {
+    raw := eval_tokenize(s)
+    $out := []string{}
+    $seen := map[string]bool{}
+    for i in 0:raw.len {
+        w := &raw[i]
+        if w.len < 3 { -> }
+        if *w == "the" || *w == "and" || *w == "for" || *w == "are" ||
+           *w == "was" || *w == "what" || *w == "how" || *w == "with" { -> }
+        wk := (*w) + ""
+        if !seen.get_or(wk, false) {
+            seen[wk] = true
+            out.push(wk)
+        }
+    }
+    << out
+}
+
+fn split_sentences_eval(s &string) []string {
+    lim := eval_utf8_floor(s, MAX_EVAL_TEXT_BYTES)
+    $out := []string{}
+    $start := 0
+    for i in 0:(lim + 1) {
+        $is_sep := i == lim
+        if !is_sep {
+            ch := (*s)[i] & 255
+            is_sep = ch == 46 || ch == 33 || ch == 63 || ch == 10
+        }
+        if is_sep {
+            if i > start {
+                raw_piece := (*s)[start:i]
+                piece := strings.trim_space(&raw_piece)
+                if piece.len > 0 { out.push(piece) }
+            }
+            start = i + 1
+            if out.len >= MAX_EVAL_TOKENS { <- }
+        }
+    }
+    << out
+}
+
+fn token_cov_ratio(needle_toks &[]string, haystack_toks &[]string) f64 {
+    if needle_toks.len == 0 { << 1.0 }
+    if haystack_toks.len == 0 { << 0.0 }
+    $hay_set := map[string]bool{}
+    for j in 0:haystack_toks.len {
+        hay_set[haystack_toks[j] + ""] = true
+    }
+    $hits := 0
+    for i in 0:needle_toks.len {
+        if hay_set.get_or(needle_toks[i] + "", false) {
+            hits += 1
+        }
+    }
+    << f64(hits) / f64(needle_toks.len)
+}
+
+pub fn rag_context_precision(retrieved_texts &[]string, ground_truth &string) f64 {
+    if retrieved_texts.len == 0 { << 0.0 }
+    gt_toks := eval_unique_content_tokens(ground_truth)
+    if gt_toks.len == 0 { << 1.0 }
+    $rel_hits := 0
+    $prec_sum := 0.0
+    for k in 0:retrieved_texts.len {
+        c_toks := eval_unique_content_tokens(&retrieved_texts[k])
+        if token_cov_ratio(&c_toks, &gt_toks) >= 0.25 || token_cov_ratio(&gt_toks, &c_toks) >= 0.25 {
+            rel_hits += 1
+            prec_sum += f64(rel_hits) / f64(k + 1)
+        }
+    }
+    if rel_hits == 0 { << 0.0 }
+    << prec_sum / f64(rel_hits)
+}
+
+pub fn rag_context_recall(retrieved_texts &[]string, ground_truth &string) f64 {
+    gt_toks := eval_unique_content_tokens(ground_truth)
+    if gt_toks.len == 0 { << 1.0 }
+    if retrieved_texts.len == 0 { << 0.0 }
+    $ctx_toks := []string{}
+    for k in 0:retrieved_texts.len {
+        ts := eval_unique_content_tokens(&retrieved_texts[k])
+        for i in 0:ts.len { ctx_toks.push(ts[i] + "") }
+    }
+    << token_cov_ratio(&gt_toks, &ctx_toks)
+}
+
+pub fn rag_faithfulness(answer &string, retrieved_texts &[]string) f64 {
+    sents := split_sentences_eval(answer)
+    if sents.len == 0 { << 1.0 }
+    if retrieved_texts.len == 0 { << 0.0 }
+    $ctx_toks := []string{}
+    for k in 0:retrieved_texts.len {
+        ts := eval_unique_content_tokens(&retrieved_texts[k])
+        for i in 0:ts.len { ctx_toks.push(ts[i] + "") }
+    }
+    $tot := 0.0
+    $cnt := 0
+    for si in 0:sents.len {
+        stoks := eval_unique_content_tokens(&sents[si])
+        if stoks.len > 0 {
+            tot += token_cov_ratio(&stoks, &ctx_toks)
+            cnt += 1
+        }
+    }
+    if cnt == 0 { << 1.0 }
+    << tot / f64(cnt)
+}
+
+pub fn rag_answer_relevancy(question &string, answer &string) f64 {
+    atoks := eval_unique_content_tokens(answer)
+    if atoks.len == 0 { << 0.0 }
+    qtoks := eval_unique_content_tokens(question)
+    if qtoks.len == 0 { << 1.0 }
+    q_cov := token_cov_ratio(&qtoks, &atoks)
+    a_prec := token_cov_ratio(&atoks, &qtoks)
+    if q_cov + a_prec <= 0.0 { << 0.0 }
+    blend := 0.5 * q_cov + 0.5 * a_prec
+    if q_cov + blend <= 0.0 { << 0.0 }
+    << (2.0 * q_cov * blend) / (q_cov + blend)
+}
+
+pub fn evaluate_rag_triad(question &string, answer &string,
+                          retrieved_texts &[]string, ground_truth &string) RagasReport {
+    cp := rag_context_precision(retrieved_texts, ground_truth)
+    cr := rag_context_recall(retrieved_texts, ground_truth)
+    fa := rag_faithfulness(answer, retrieved_texts)
+    ar := rag_answer_relevancy(question, answer)
+    << RagasReport{
+        context_precision: cp,
+        context_recall: cr,
+        faithfulness: fa,
+        answer_relevancy: ar,
+        overall: (cp + cr + fa + ar) / 4.0
+    }
+}
+
+pub fn evaluate_rag_judge_local(handler fn(&string, &string) string, question string,
+                                answer string, retrieved_texts &[]string) RagasReport {
+    _ := validate_ragas_inputs(&question, &answer, retrieved_texts) >>>
+    sys := "You are a Ragas RAG evaluator. Score 0.0..1.0 and respond ONLY with JSON: {\"context_precision\":<num>,\"context_recall\":<num>,\"faithfulness\":<num>,\"answer_relevancy\":<num>}."
+    usr := build_ragas_prompt_user(&question, &answer, retrieved_texts)
+    if usr.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: ragas judge input exceeds max size")
+    }
+    raw := handler(&sys, &usr)
+    << parse_ragas_judge_json(&raw) >>>
+}
+
+pub fn evaluate_rag_judge_openai(client &openai.Client, model string, question string,
+                                 answer string, retrieved_texts &[]string) RagasReport {
+    _ := validate_ragas_inputs(&question, &answer, retrieved_texts) >>>
+    sys := "You are a Ragas RAG evaluator. Score 0.0..1.0 and respond ONLY with JSON: {\"context_precision\":<num>,\"context_recall\":<num>,\"faithfulness\":<num>,\"answer_relevancy\":<num>}."
+    usr := build_ragas_prompt_user(&question, &answer, retrieved_texts)
+    if usr.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: ragas judge input exceeds max size")
+    }
+    $req := openai.chat_request(model, [openai.message("system", sys), openai.message("user", usr)])
+    req.response_format_json = "{\"type\":\"json_object\"}"
+    resp := client.chat(&req) >>>
+    << parse_ragas_judge_json(&resp.content) >>>
+}
+
+pub struct PairwiseResult {
+    pub winner string
+    pub reasoning string
+}
+
+pub fn pass_at_k(n int, c int, k int) f64 {
+    if n <= 0 || c <= 0 || k <= 0 { << 0.0 }
+    $cc := c
+    if cc > n { cc = n }
+    if n - cc < k { << 1.0 }
+    $prob_fail := 1.0
+    for i in 0:k {
+        denom := n - i
+        if denom <= 0 { << 1.0 }
+        prob_fail = prob_fail * (f64(n - cc - i) / f64(denom))
+    }
+    << clamp_unit_score(1.0 - prob_fail)
+}
+
+pub fn compare_local(handler fn(&string, &string) string, question string,
+                     answer_a string, answer_b string, rubric string) PairwiseResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer_a.len > MAX_EVAL_TEXT_BYTES ||
+       answer_b.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: pairwise compare input exceeds max size")
+    }
+    sys := "You are an impartial pairwise evaluator. Compare Answer A and Answer B against the rubric and respond ONLY with JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer A:\n" + answer_a + "\n\nAnswer B:\n" + answer_b + "\n\nRubric:\n" + rubric
+    raw := handler(&sys, &usr)
+    << parse_pairwise_judge_json(&raw) >>>
+}
+
+pub fn compare_local_debiased(handler fn(&string, &string) string, question string,
+                              answer_a string, answer_b string, rubric string) PairwiseResult {
+    fwd := compare_local(handler, question + "", answer_a + "", answer_b + "", rubric + "") >>>
+    rev := compare_local(handler, question + "", answer_b + "", answer_a + "", rubric + "") >>>
+    << merge_debiased_pairwise(&fwd, &rev)
+}
+
+pub fn compare_openai(client &openai.Client, model string, question string,
+                      answer_a string, answer_b string, rubric string) PairwiseResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer_a.len > MAX_EVAL_TEXT_BYTES ||
+       answer_b.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: pairwise compare input exceeds max size")
+    }
+    sys := "You are an impartial pairwise evaluator. Compare Answer A and Answer B against the rubric and respond ONLY with JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer A:\n" + answer_a + "\n\nAnswer B:\n" + answer_b + "\n\nRubric:\n" + rubric
+    $req := openai.chat_request(model + "", [openai.message("system", sys), openai.message("user", usr)])
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_format_json = "{\"type\":\"json_object\"}"
+    resp := client.chat(&req) >>>
+    << parse_pairwise_judge_json(&resp.content) >>>
+}
+
+pub fn compare_openai_debiased(client &openai.Client, model string, question string,
+                               answer_a string, answer_b string, rubric string) PairwiseResult {
+    fwd := compare_openai(client, model + "", question + "", answer_a + "", answer_b + "", rubric + "") >>>
+    rev := compare_openai(client, model + "", question + "", answer_b + "", answer_a + "", rubric + "") >>>
+    << merge_debiased_pairwise(&fwd, &rev)
+}
+
+pub fn load_cases_jsonl(path string) []EvalCase {
+    raw := os.read(path + "") >>>
+    if raw.len > MAX_DATASET_BYTES {
+        >> errors.new("eval: JSONL dataset exceeds max size")
+    }
+    lines := strings.split(&raw, "\n")
+    $out := []EvalCase{}
+    $doc := json.new_arena_doc(2048)
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if out.len >= MAX_EVAL_CASES {
+            >> errors.new("eval: JSONL dataset exceeds max case count")
+        }
+        json.parse_arena_into($&doc, &ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("eval: invalid JSONL line " + str(i + 1))
+        }
+        root := doc.root()
+        $cid := eval_json_str_or(&doc, root, "id", "")
+        if cid.len == 0 { cid = "case_" + str(out.len + 1) }
+        $inp := eval_json_str_or(&doc, root, "input", "")
+        if inp.len == 0 { inp = eval_json_str_or(&doc, root, "question", "") }
+        $exp := eval_json_str_or(&doc, root, "expected", "")
+        if exp.len == 0 { exp = eval_json_str_or(&doc, root, "ground_truth", "") }
+        out.push(EvalCase{id: cid, input: inp, expected: exp})
+    }
+    << out
+}

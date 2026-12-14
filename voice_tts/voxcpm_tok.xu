@@ -1,0 +1,243 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#encoding/json
+#errors
+
+pub struct VoxCpmTokenizer {
+    pub vocab map[string]int
+    pub merges map[string]int
+    pub byte_ids [256]int
+    pub unk_id int
+}
+
+fn tok_utf8_step(s &string, off int) int {
+    b0 := s[off] & 255
+    if (b0 & 0x80) == 0 { << 1 }
+    if (b0 & 0xE0) == 0xC0 && off + 1 < s.len { << 2 }
+    if (b0 & 0xF0) == 0xE0 && off + 2 < s.len { << 3 }
+    if (b0 & 0xF8) == 0xF0 && off + 3 < s.len { << 4 }
+    << 1
+}
+
+fn tok_utf8_cp(s &string, off int, step int) int {
+    b0 := s[off] & 255
+    if step == 1 { << b0 }
+    if step == 2 {
+        b1 := s[off + 1] & 255
+        << ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    }
+    if step == 3 {
+        b1 := s[off + 1] & 255
+        b2 := s[off + 2] & 255
+        << ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+    }
+    if step == 4 {
+        b1 := s[off + 1] & 255
+        b2 := s[off + 2] & 255
+        b3 := s[off + 3] & 255
+        << ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+    }
+    << b0
+}
+
+fn tok_hex_byte(b int) string {
+    hex := "0123456789ABCDEF"
+    hi := (b >> 4) & 15
+    lo := b & 15
+    << "<0x" + hex[hi:hi + 1] + hex[lo:lo + 1] + ">"
+}
+
+fn tok_normalize(text &string) string {
+    if text.len <= 0 { << "" }
+    $out := "▁"
+    for i in 0:text.len {
+        if text[i] == 32 {
+            out = out + "▁"
+        } else {
+            out.push_byte(text[i] & 255)
+        }
+    }
+    << out
+}
+
+fn tok_strip_sp(s &string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        step := tok_utf8_step(s, i)
+        if step == 3 && (s[i] & 255) == 0xE2 && (s[i + 1] & 255) == 0x96 && (s[i + 2] & 255) == 0x81 {
+            i += 3
+        } else {
+            for k in 0:step {
+                out.push_byte(s[i + k] & 255)
+            }
+            i += step
+        }
+    }
+    << out
+}
+
+fn tok_all_cjk_chars(s &string) []string {
+    $chars := []string{}
+    $i := 0
+    while i < s.len {
+        step := tok_utf8_step(s, i)
+        cp := tok_utf8_cp(s, i, step)
+        if cp < 0x4E00 || cp > 0x9FFF {
+            << []string{}
+        }
+        chars.push(s[i:i + step])
+        i += step
+    }
+    << chars
+}
+
+pub fn load_voxcpm_tokenizer(path string) VoxCpmTokenizer {
+    raw := read_text_mmap(path + "") >>>
+
+    doc := json.parse_arena(&raw)
+    root := doc.root()
+    if !doc.ok() || !doc.is_dict(root) {
+        >> errors.new("voice_tts.voxcpm_tok: invalid tokenizer.json")
+    }
+    model := doc.get(root, &"model")
+    if model < 0 || !doc.is_dict(model) {
+        >> errors.new("voice_tts.voxcpm_tok: missing model in tokenizer.json")
+    }
+    vnode := doc.get(model, &"vocab")
+    mnode := doc.get(model, &"merges")
+    if vnode < 0 || !doc.is_dict(vnode) || mnode < 0 || !doc.is_list(mnode) {
+        >> errors.new("voice_tts.voxcpm_tok: missing vocab/merges")
+    }
+
+    $vocab := map[string]int{}
+    vcnt := doc.count(vnode)
+    for i in 0:vcnt {
+        ch := doc.at(vnode, i)
+        k := doc.key(ch)
+        idv := doc.as_int(ch) >>>
+        vocab[k] = idv
+    }
+
+    added := doc.get(root, &"added_tokens")
+    if added >= 0 && doc.is_list(added) {
+        acnt := doc.count(added)
+        for i in 0:acnt {
+            item := doc.at(added, i)
+            if item >= 0 && doc.is_dict(item) {
+                cn := doc.get(item, &"content")
+                idn := doc.get(item, &"id")
+                if cn >= 0 && idn >= 0 {
+                    cstr := doc.as_string(cn) >>>
+                    cid := doc.as_int(idn) >>>
+                    if vocab.get_or(cstr + "", -1) < 0 {
+                        vocab[cstr] = cid
+                    }
+                }
+            }
+        }
+    }
+
+    $merges := map[string]int{}
+    mcnt := doc.count(mnode)
+    for rank in 0:mcnt {
+        ms := doc.as_string(doc.at(mnode, rank)) >>>
+        merges[ms] = rank
+    }
+
+    $byte_ids := [256]int{}
+    for b in 0:256 {
+        btok := tok_hex_byte(b)
+        byte_ids[b] = vocab.get_or(btok, 0)
+    }
+    unk_str := "<unk>"
+    unk := vocab.get_or(unk_str, 0)
+    << VoxCpmTokenizer{vocab: ~vocab, merges: ~merges, byte_ids: byte_ids, unk_id: unk}
+}
+
+fn (t &VoxCpmTokenizer) push_piece_ids(out $&[]int, piece &string) {
+    clean := tok_strip_sp(piece)
+    if clean.len >= 4 {
+        cjk := tok_all_cjk_chars(&clean)
+        if cjk.len >= 2 && t.vocab.get_or(clean + "", -1) >= 0 {
+            for ci in 0:cjk.len {
+                ch := cjk[ci]
+                tid := t.vocab.get_or(ch + "", -1)
+                if tid >= 0 {
+                    out.push(tid)
+                } else {
+                    for bi in 0:ch.len {
+                        out.push(t.byte_ids[ch[bi] & 255])
+                    }
+                }
+            }
+            <<
+        }
+    }
+    tid := t.vocab.get_or(piece + "", -1)
+    if tid >= 0 {
+        out.push(tid)
+        <<
+    }
+    for bi in 0:piece.len {
+        out.push(t.byte_ids[piece[bi] & 255])
+    }
+}
+
+pub fn (t &VoxCpmTokenizer) encode(text string) []int {
+    norm := tok_normalize(&text)
+    if norm.len <= 0 { << []int{} }
+
+    $syms := []string{}
+    $off := 0
+    while off < norm.len {
+        step := tok_utf8_step(&norm, off)
+        ch := norm[off:off + step]
+        if t.vocab.get_or(ch + "", -1) >= 0 {
+            syms.push(ch)
+        } else {
+            for bi in 0:step {
+                syms.push(tok_hex_byte(norm[off + bi] & 255))
+            }
+        }
+        off += step
+    }
+
+    while syms.len >= 2 {
+        $best_rank := 2147483647
+        $best_a := ""
+        $best_b := ""
+        for i in 0:(syms.len - 1) {
+            pair := syms[i] + " " + syms[i + 1]
+            rk := t.merges.get_or(pair, 2147483647)
+            if rk < best_rank {
+                best_rank = rk
+                best_a = syms[i]
+                best_b = syms[i + 1]
+            }
+        }
+        if best_rank >= 2147483647 { <- }
+        merged := best_a + best_b
+        $next := []string{}
+        next.reserve(syms.len)
+        $i := 0
+        while i < syms.len {
+            if i + 1 < syms.len && syms[i] == best_a && syms[i + 1] == best_b {
+                next.push(merged)
+                i += 2
+            } else {
+                next.push(syms[i])
+                i += 1
+            }
+        }
+        syms = ~next
+    }
+
+    $ids := []int{}
+    ids.reserve(syms.len)
+    for i in 0:syms.len {
+        p := syms[i]
+        t.push_piece_ids($&ids, &p)
+    }
+    << ids
+}

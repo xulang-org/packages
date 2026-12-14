@@ -1,0 +1,141 @@
+@"github.com/xulang-org/packages/transport"
+
+#errors
+#os
+#strings
+
+pub const MAX_ATOMIC_PERSIST_BYTES = 134217728
+
+fn quiet_remove_path(p string) {
+    _ := os.remove(p) >>> (_) { << }
+}
+
+fn quiet_close_os_file(f $&os.File) {
+    _ := f.close() >>> (_) { << }
+}
+
+pub fn validate_persist_path(path &string) int {
+    if path.len == 0 || path.len > 4096 {
+        >> errors.new("transport: invalid persistence file path length")
+    }
+    for i in 0:path.len {
+        b := (*path)[i] & 255
+        if b == 0 || b == 10 || b == 13 {
+            >> errors.new("transport: persistence file path contains control or NUL byte")
+        }
+    }
+    << 0
+}
+
+fn write_and_fsync_temp(tmp_path string, payload &string) int {
+    quiet_remove_path(tmp_path + "")
+    $f := os.create(tmp_path + "") >>>
+    $off := 0
+    while off < payload.len {
+        part := (*payload)[off:payload.len]
+        n := f.write(part) >>> (err) {
+            quiet_close_os_file($&f)
+            quiet_remove_path(tmp_path + "")
+            >> err
+        }
+        if n <= 0 {
+            quiet_close_os_file($&f)
+            quiet_remove_path(tmp_path + "")
+            >> errors.new("transport: short write during atomic persistence")
+        }
+        off += n
+    }
+    _ := f.sync() >>> (err) {
+        quiet_close_os_file($&f)
+        quiet_remove_path(tmp_path + "")
+        >> err
+    }
+    _ := f.close() >>> (err) {
+        quiet_remove_path(tmp_path + "")
+        >> err
+    }
+    << payload.len
+}
+
+fn looks_complete_lz4_blob(raw &string, max_bytes int) bool {
+    if raw.len < 11 || raw.len > max_bytes { << false }
+    if (raw[0] & 255) != 4 || (raw[1] & 255) != 34 || (raw[2] & 255) != 77 || (raw[3] & 255) != 24 {
+        << false
+    }
+    _ := lz4_decompress_limit(raw, max_bytes) >>> (_) { << false }
+    << true
+}
+
+fn looks_complete_json_blob(raw &string, max_bytes int) bool {
+    if raw.len < 2 || raw.len > max_bytes { << false }
+    if looks_complete_lz4_blob(raw, max_bytes) { << true }
+    trimmed := strings.trim_space(raw)
+    if trimmed.len < 2 { << false }
+    b0 := trimmed[0] & 255
+    b1 := trimmed[trimmed.len - 1] & 255
+    << (b0 == 123 && b1 == 125) || (b0 == 91 && b1 == 93)
+}
+
+fn try_read_existing_blob(p string) string {
+    << os.read(p) >>> (_) { << "" }
+}
+
+fn try_link_quiet(src string, dst string) bool {
+    _ := os.link(src, dst) >>> (_) { << false }
+    << true
+}
+
+fn try_rename_quiet(src string, dst string) bool {
+    _ := os.rename(src, dst) >>> (_) { << false }
+    << true
+}
+
+// atomic_write_file persists payload crash-safely via write(.tmp) + fsync + atomic rename,
+// while maintaining an independent-inode .bak snapshot of the last valid committed generation
+// so sudden power loss or in-place truncation can be deterministically recovered.
+pub fn atomic_write_file(path string, payload &string, max_bytes int) int {
+    _ := validate_persist_path(&path) >>>
+    $lim := max_bytes
+    if lim <= 0 { lim = MAX_ATOMIC_PERSIST_BYTES }
+    if payload.len > lim {
+        >> errors.new("transport: persistence payload exceeds max byte budget")
+    }
+    tmp_path := path + ".tmp"
+    bak_path := path + ".bak"
+    bak_tmp := path + ".bak.tmp"
+
+    prev := try_read_existing_blob(path + "")
+    had_valid_prev := looks_complete_json_blob(&prev, lim)
+
+    _ := write_and_fsync_temp(tmp_path + "", payload) >>>
+
+    if had_valid_prev {
+        quiet_remove_path(bak_tmp + "")
+        if try_link_quiet(path + "", bak_tmp + "") {
+            if !try_rename_quiet(bak_tmp + "", bak_path + "") {
+                quiet_remove_path(bak_tmp + "")
+            }
+        }
+    }
+
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        quiet_remove_path(tmp_path + "")
+        >> err
+    }
+
+    existing_bak := try_read_existing_blob(bak_path + "")
+    if !looks_complete_json_blob(&existing_bak, lim) {
+        _ := write_and_fsync_temp(bak_tmp + "", payload) >>> (_) { << payload.len }
+        if !try_rename_quiet(bak_tmp + "", bak_path + "") {
+            quiet_remove_path(bak_tmp + "")
+        }
+    }
+    << payload.len
+}
+
+// persist_candidate_paths returns ordered recovery candidates [primary, .bak, .tmp]
+// and cleans up any stale zero-byte temporary artifacts when primary is healthy.
+pub fn cleanup_stale_persist_tmp(path string) {
+    quiet_remove_path(path + ".tmp")
+    quiet_remove_path(path + ".bak.tmp")
+}

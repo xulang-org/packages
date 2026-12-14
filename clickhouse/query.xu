@@ -4,6 +4,7 @@
 #encoding/json
 #strconv
 #strings
+transport #github.com/xulang-org/packages/transport
 
 pub struct ColumnMeta {
     pub name string
@@ -65,7 +66,36 @@ pub fn (c $&Client) ping() bool {
     << resp.status_code == 200
 }
 
+fn validate_ch_table_ident(table &string) int {
+    if table.len == 0 || table.len > 256 {
+        >> errors.new("clickhouse: invalid table identifier length")
+    }
+    parts := strings.split(table, ".")
+    if parts.len > 2 {
+        >> errors.new("clickhouse: invalid qualified table identifier")
+    }
+    for pi in 0:parts.len {
+        seg := &parts[pi]
+        if seg.len == 0 { >> errors.new("clickhouse: empty table identifier segment") }
+        b0 := (*seg)[0] & 255
+        if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95) {
+            >> errors.new("clickhouse: invalid table identifier character")
+        }
+        for i in 1:seg.len {
+            b := (*seg)[i] & 255
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+                >> errors.new("clickhouse: invalid table identifier character")
+            }
+        }
+    }
+    << 0
+}
+
 pub fn (c $&Client) insert(table string, values_sql string) int {
+    _ := validate_ch_table_ident(&table) >>>
+    if strings.trim_space(&values_sql).len == 0 {
+        >> errors.new("clickhouse: empty values_sql")
+    }
     sql_text := "INSERT INTO " + table + " VALUES " + values_sql
     << c.exec(sql_text) >>>
 }
@@ -135,11 +165,19 @@ fn (c $&Client) query_json_each_row_at(fd int, sql_query string, reusable $&bool
         >> errors.new("clickhouse: query_json_each_row failed (status " + str(resp.status_code) + "): " + resp.body)
     }
     lines := strings.split(&resp.body, "\n")
+    $ad := json.new_arena_doc(4096)
     $out := []string{}
     for i in 0:lines.len {
         line := lines[i]
         trimmed := strings.trim_space(&line)
-        if trimmed.len > 0 { out.push(trimmed) }
+        if trimmed.len > 0 {
+            json.parse_arena_into($&ad, &trimmed)
+            if !ad.ok() || !ad.is_dict(ad.root()) {
+                *reusable = false
+                >> errors.new("clickhouse: invalid JSONEachRow line in response")
+            }
+            out.push(trimmed)
+        }
     }
     << out
 }
@@ -149,45 +187,55 @@ pub fn (c $&Client) query_json(sql_query string) JsonQueryResult {
     << c.query_json_at(-1, sql_query, $&reusable) >>>
 }
 
+fn ch_require_json_dict(d &json.ArenaDoc) int {
+    if !d.ok() { >> errors.new("clickhouse: invalid JSON result: " + d.error()) }
+    root := d.root()
+    if !d.is_dict(root) { >> errors.new("clickhouse: JSON result root must be object") }
+    << root
+}
+
 fn (c $&Client) query_json_at(fd int, sql_query string, reusable $&bool) JsonQueryResult {
     resp := c.request_at_with_query(fd, "default_format=JSON", sql_query, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("clickhouse: query_json failed (status " + str(resp.status_code) + "): " + resp.body)
     }
     raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("clickhouse: invalid JSON result: " + d.error()) }
+    d := json.parse_arena(&raw)
+    root := ch_require_json_dict(&d) >>> (err) {
+        *reusable = false
+        >> err
+    }
+    mnode := transport.arena_get(&d, root, "meta")
+    dnode := transport.arena_get(&d, root, "data")
+    if mnode < 0 || !d.is_list(mnode) || dnode < 0 || !d.is_list(dnode) {
+        *reusable = false
+        >> errors.new("clickhouse: missing meta or data array in JSON result")
+    }
     $meta := []ColumnMeta{}
-    mnode := d.get(d.root(), "meta")
-    if mnode >= 0 && d.is_list(mnode) {
-        for i in 0:d.count(mnode) {
-            col := d.at(mnode, i)
-            if d.is_dict(col) {
-                $cname := ""
-                $ctyp := ""
-                nn := d.get(col, "name")
-                if nn >= 0 && d.is_string(nn) { cname = d.as_string(nn) >>> }
-                tn := d.get(col, "type")
-                if tn >= 0 && d.is_string(tn) { ctyp = d.as_string(tn) >>> }
-                meta.push(ColumnMeta{name: cname, typ: ctyp})
-            }
+    for i in 0:d.count(mnode) {
+        col := d.at(mnode, i)
+        if d.is_dict(col) {
+            $cname := ""
+            $ctyp := ""
+            nn := transport.arena_get(&d, col, "name")
+            if nn >= 0 && d.is_string(nn) { cname = d.as_string(nn) >>> }
+            tn := transport.arena_get(&d, col, "type")
+            if tn >= 0 && d.is_string(tn) { ctyp = d.as_string(tn) >>> }
+            meta.push(ColumnMeta{name: cname, typ: ctyp})
         }
     }
     $data := []string{}
-    dnode := d.get(d.root(), "data")
-    if dnode >= 0 && d.is_list(dnode) {
-        for i in 0:d.count(dnode) {
-            data.push(d.encode(d.at(dnode, i)) >>>)
-        }
+    for i in 0:d.count(dnode) {
+        data.push(transport.encode_arena_node(&d, d.at(dnode, i)) >>>)
     }
     $rows_n := data.len
-    rn := d.get(d.root(), "rows")
+    rn := transport.arena_get(&d, root, "rows")
     if rn >= 0 && d.is_number(rn) {
         rt := d.text(rn)
         rows_n = strconv.atoi(&rt) >>>
     }
     $rbl := 0
-    rbln := d.get(d.root(), "rows_before_limit_at_least")
+    rbln := transport.arena_get(&d, root, "rows_before_limit_at_least")
     if rbln >= 0 && d.is_number(rbln) {
         rblt := d.text(rbln)
         rbl = strconv.atoi(&rblt) >>>
@@ -195,16 +243,16 @@ fn (c $&Client) query_json_at(fd int, sql_query string, reusable $&bool) JsonQue
     $elapsed := ""
     $read_rows := 0
     $read_bytes := 0
-    snode := d.get(d.root(), "statistics")
+    snode := transport.arena_get(&d, root, "statistics")
     if snode >= 0 && d.is_dict(snode) {
-        eln := d.get(snode, "elapsed")
+        eln := transport.arena_get(&d, snode, "elapsed")
         if eln >= 0 && d.is_number(eln) { elapsed = d.text(eln) }
-        rrn := d.get(snode, "rows_read")
+        rrn := transport.arena_get(&d, snode, "rows_read")
         if rrn >= 0 && d.is_number(rrn) {
             rrt := d.text(rrn)
             read_rows = strconv.atoi(&rrt) >>>
         }
-        rbn := d.get(snode, "bytes_read")
+        rbn := transport.arena_get(&d, snode, "bytes_read")
         if rbn >= 0 && d.is_number(rbn) {
             rbt := d.text(rbn)
             read_bytes = strconv.atoi(&rbt) >>>
@@ -229,10 +277,15 @@ pub fn (c $&Client) insert_json_each_row(table string, json_rows []string) int {
 }
 
 fn (c $&Client) insert_json_each_row_at(fd int, table string, json_rows []string, reusable $&bool) int {
+    _ := validate_ch_table_ident(&table) >>>
     if json_rows.len == 0 { << 0 }
     $body := ""
     for i in 0:json_rows.len {
-        body = body + json_rows[i] + "\n"
+        row_trim := strings.trim_space(&json_rows[i])
+        if row_trim.len == 0 { >> errors.new("clickhouse: empty JSONEachRow entry") }
+        obj := transport.validate_json_object_or_default(&row_trim, "{}", "JSONEachRow") >>>
+        body.push_str(obj)
+        body.push_byte(10)
     }
     q := "INSERT INTO " + table + " FORMAT JSONEachRow"
     qs := "query=" + ch_url_encode(&q)
@@ -247,10 +300,10 @@ fn escape_tsv_cell(s &string) string {
     $out := ""
     for i in 0:s.len {
         c := (*s)[i] & 255
-        if c == 9 { out = out + "\\t" }
-        else if c == 10 { out = out + "\\n" }
-        else if c == 13 { out = out + "\\r" }
-        else if c == 92 { out = out + "\\\\" }
+        if c == 9 { out.push_str("\\t") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 92 { out.push_str("\\\\") }
         else { out.push_byte(c) }
     }
     << out
@@ -262,16 +315,17 @@ pub fn (c $&Client) insert_tsv(table string, rows [][]string) int {
 }
 
 fn (c $&Client) insert_tsv_at(fd int, table string, rows [][]string, reusable $&bool) int {
+    _ := validate_ch_table_ident(&table) >>>
     if rows.len == 0 { << 0 }
     $body := ""
     for r in 0:rows.len {
         row := &rows[r]
         for col in 0:row.len {
-            if col > 0 { body = body + "\t" }
+            if col > 0 { body.push_byte(9) }
             cell := row[col]
-            body = body + escape_tsv_cell(&cell)
+            body.push_str(escape_tsv_cell(&cell))
         }
-        body = body + "\n"
+        body.push_byte(10)
     }
     q := "INSERT INTO " + table + " FORMAT TabSeparated"
     qs := "query=" + ch_url_encode(&q)

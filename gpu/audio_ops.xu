@@ -1,0 +1,366 @@
+@"github.com/xulang-org/packages/gpu"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+fn is_finite_f32_scalar(x f64) bool {
+    if !is_finite_f64(x) { << false }
+    b := math.float32_bits(x)
+    << ((b >> 23) & 255) != 255
+}
+
+fn check_conv1d_shapes(dev &Device, dst &F32Matrix, x &F32Matrix, weight &F32Matrix,
+                       ksize int, stride int, pad_left int, pad_right int, dilation int, groups int) int {
+    check_f32_3(dev, dst, x, weight) >>>
+    if ksize <= 0 || ksize > 65536 || stride <= 0 || stride > 65536 ||
+       dilation <= 0 || dilation > 65536 || groups <= 0 || groups > MAX_MATRIX_DIM ||
+       pad_left < 0 || pad_left > MAX_MATRIX_DIM || pad_right < 0 || pad_right > MAX_MATRIX_DIM {
+        >> errors.new("gpu: conv1d parameters out of bounds")
+    }
+    c_in := x.n_rows
+    l_in := x.n_cols
+    c_out := weight.n_rows
+    if c_in <= 0 || l_in <= 0 || c_out <= 0 || (c_in % groups) != 0 || (c_out % groups) != 0 {
+        >> errors.new("gpu: conv1d channel/group mismatch")
+    }
+    ic_pg := c_in / groups
+    if ic_pg > MAX_MATRIX_DIM / ksize || weight.n_cols != ic_pg * ksize {
+        >> errors.new("gpu: conv1d weight shape mismatch")
+    }
+    eff_k := dilation * (ksize - 1) + 1
+    padded := l_in + pad_left + pad_right
+    if padded < eff_k {
+        >> errors.new("gpu: conv1d input shorter than effective kernel")
+    }
+    l_out := (padded - eff_k) / stride + 1
+    if l_out <= 0 || l_out > MAX_MATRIX_DIM || dst.n_rows != c_out || dst.n_cols != l_out {
+        >> errors.new("gpu: conv1d dst shape mismatch")
+    }
+    << l_out
+}
+
+fn check_conv_t1d_shapes(dev &Device, dst &F32Matrix, x &F32Matrix, weight &F32Matrix,
+                         ksize int, stride int, padding int, out_padding int, groups int, crop_right int) int {
+    check_f32_3(dev, dst, x, weight) >>>
+    if ksize <= 0 || ksize > 65536 || stride <= 0 || stride > 65536 ||
+       groups <= 0 || groups > MAX_MATRIX_DIM || padding < 0 || padding > MAX_MATRIX_DIM ||
+       out_padding < 0 || out_padding >= stride || crop_right < 0 || crop_right > MAX_MATRIX_DIM {
+        >> errors.new("gpu: conv_transpose1d parameters out of bounds")
+    }
+    c_in := x.n_rows
+    l_in := x.n_cols
+    c_out := dst.n_rows
+    if c_in <= 0 || l_in <= 0 || c_out <= 0 || weight.n_rows != c_in ||
+       (c_in % groups) != 0 || (c_out % groups) != 0 {
+        >> errors.new("gpu: conv_transpose1d channel/group mismatch")
+    }
+    oc_pg := c_out / groups
+    if oc_pg > MAX_MATRIX_DIM / ksize || weight.n_cols != oc_pg * ksize {
+        >> errors.new("gpu: conv_transpose1d weight shape mismatch")
+    }
+    if (l_in - 1) > MAX_MATRIX_DIM / stride {
+        >> errors.new("gpu: conv_transpose1d output length overflow")
+    }
+    l_out := (l_in - 1) * stride - 2 * padding + ksize + out_padding - crop_right
+    if l_out <= 0 || l_out > MAX_MATRIX_DIM || dst.n_cols != l_out {
+        >> errors.new("gpu: conv_transpose1d dst shape mismatch")
+    }
+    << l_out
+}
+
+fn run_conv1d_impl(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix,
+                   bias &F32Matrix, has_bias bool,
+                   ksize int, stride int, pad_left int, pad_right int, dilation int, groups int) int {
+    l_out := check_conv1d_shapes(dev, dst, x, weight, ksize, stride, pad_left, pad_right, dilation, groups) >>>
+    if has_bias {
+        check_f32_mat(dev, bias) >>>
+        if bias.n_rows * bias.n_cols != dst.n_rows {
+            >> errors.new("gpu: conv1d bias shape mismatch")
+        }
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        if pad_left == pad_right {
+            if has_bias {
+                $f := metal.conv1d_f32(dm, &x.metal_mat[0], &weight.metal_mat[0], &bias.metal_mat[0],
+                                       ksize, stride, pad_left, dilation, groups) >>>
+                << wait_metal($&f) >>>
+            }
+            $f := metal.conv1d_f32_nobias(dm, &x.metal_mat[0], &weight.metal_mat[0],
+                                          ksize, stride, pad_left, dilation, groups) >>>
+            << wait_metal($&f) >>>
+        }
+        if has_bias {
+            $f := metal.conv1d_f32_asym(dm, &x.metal_mat[0], &weight.metal_mat[0], &bias.metal_mat[0],
+                                        ksize, stride, pad_left, pad_right, dilation, groups) >>>
+            << wait_metal($&f) >>>
+        }
+        $f := metal.conv1d_f32_asym_nobias(dm, &x.metal_mat[0], &weight.metal_mat[0],
+                                           ksize, stride, pad_left, pad_right, dilation, groups) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        $empty_b := []int{}
+        if has_bias {
+            cpu_conv1d_f32($&dst.cpu_bits, &x.cpu_bits, &weight.cpu_bits, &bias.cpu_bits, true,
+                           x.n_rows, x.n_cols, dst.n_rows, l_out, ksize, stride, pad_left, dilation, groups)
+            << 0
+        }
+        cpu_conv1d_f32($&dst.cpu_bits, &x.cpu_bits, &weight.cpu_bits, &empty_b, false,
+                       x.n_rows, x.n_cols, dst.n_rows, l_out, ksize, stride, pad_left, dilation, groups)
+        << 0
+    }
+    xb := x.bits() >>>
+    wb := weight.bits() >>>
+    $bb := []int{}
+    if has_bias { bb = bias.bits() >>> }
+    $db := alloc_zero_bits(dst.n_rows * l_out)
+    cpu_conv1d_f32($&db, &xb, &wb, &bb, has_bias,
+                   x.n_rows, x.n_cols, dst.n_rows, l_out, ksize, stride, pad_left, dilation, groups)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn conv1d_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix, bias &F32Matrix,
+                  ksize int, stride int, padding int, dilation int, groups int) int {
+    << run_conv1d_impl(dev, dst, x, weight, bias, true, ksize, stride, padding, padding, dilation, groups) >>>
+}
+
+pub fn conv1d_f32_nobias(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix,
+                         ksize int, stride int, padding int, dilation int, groups int) int {
+    << run_conv1d_impl(dev, dst, x, weight, x, false, ksize, stride, padding, padding, dilation, groups) >>>
+}
+
+pub fn conv1d_f32_asym(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix, bias &F32Matrix,
+                       ksize int, stride int, pad_left int, pad_right int, dilation int, groups int) int {
+    << run_conv1d_impl(dev, dst, x, weight, bias, true, ksize, stride, pad_left, pad_right, dilation, groups) >>>
+}
+
+pub fn conv1d_f32_asym_nobias(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix,
+                              ksize int, stride int, pad_left int, pad_right int, dilation int, groups int) int {
+    << run_conv1d_impl(dev, dst, x, weight, x, false, ksize, stride, pad_left, pad_right, dilation, groups) >>>
+}
+
+fn run_conv_t1d_impl(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix,
+                     bias &F32Matrix, has_bias bool,
+                     ksize int, stride int, padding int, out_padding int, groups int, crop_right int) int {
+    l_out := check_conv_t1d_shapes(dev, dst, x, weight, ksize, stride, padding, out_padding, groups, crop_right) >>>
+    if has_bias {
+        check_f32_mat(dev, bias) >>>
+        if bias.n_rows * bias.n_cols != dst.n_rows {
+            >> errors.new("gpu: conv_transpose1d bias shape mismatch")
+        }
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        if crop_right == 0 {
+            if has_bias {
+                $f := metal.conv_transpose1d_f32(dm, &x.metal_mat[0], &weight.metal_mat[0], &bias.metal_mat[0],
+                                                 ksize, stride, padding, out_padding, groups) >>>
+                << wait_metal($&f) >>>
+            }
+            $f := metal.conv_transpose1d_f32_nobias(dm, &x.metal_mat[0], &weight.metal_mat[0],
+                                                    ksize, stride, padding, out_padding, groups) >>>
+            << wait_metal($&f) >>>
+        }
+        if has_bias {
+            $f := metal.conv_transpose1d_f32_crop(dm, &x.metal_mat[0], &weight.metal_mat[0], &bias.metal_mat[0],
+                                                  ksize, stride, padding, out_padding, groups, crop_right) >>>
+            << wait_metal($&f) >>>
+        }
+        $f := metal.conv_transpose1d_f32_crop_nobias(dm, &x.metal_mat[0], &weight.metal_mat[0],
+                                                     ksize, stride, padding, out_padding, groups, crop_right) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        $empty_b := []int{}
+        if has_bias {
+            cpu_conv_transpose1d_f32($&dst.cpu_bits, &x.cpu_bits, &weight.cpu_bits, &bias.cpu_bits, true,
+                                     x.n_rows, x.n_cols, dst.n_rows, l_out, ksize, stride, padding, groups)
+            << 0
+        }
+        cpu_conv_transpose1d_f32($&dst.cpu_bits, &x.cpu_bits, &weight.cpu_bits, &empty_b, false,
+                                 x.n_rows, x.n_cols, dst.n_rows, l_out, ksize, stride, padding, groups)
+        << 0
+    }
+    xb := x.bits() >>>
+    wb := weight.bits() >>>
+    $bb := []int{}
+    if has_bias { bb = bias.bits() >>> }
+    $db := alloc_zero_bits(dst.n_rows * l_out)
+    cpu_conv_transpose1d_f32($&db, &xb, &wb, &bb, has_bias,
+                             x.n_rows, x.n_cols, dst.n_rows, l_out, ksize, stride, padding, groups)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn conv_transpose1d_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix, bias &F32Matrix,
+                            ksize int, stride int, padding int, out_padding int, groups int) int {
+    << run_conv_t1d_impl(dev, dst, x, weight, bias, true, ksize, stride, padding, out_padding, groups, 0) >>>
+}
+
+pub fn conv_transpose1d_f32_nobias(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix,
+                                   ksize int, stride int, padding int, out_padding int, groups int) int {
+    << run_conv_t1d_impl(dev, dst, x, weight, x, false, ksize, stride, padding, out_padding, groups, 0) >>>
+}
+
+pub fn conv_transpose1d_f32_crop(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix, bias &F32Matrix,
+                                 ksize int, stride int, padding int, out_padding int, groups int, crop_right int) int {
+    << run_conv_t1d_impl(dev, dst, x, weight, bias, true, ksize, stride, padding, out_padding, groups, crop_right) >>>
+}
+
+pub fn conv_transpose1d_f32_crop_nobias(dev $&Device, dst $&F32Matrix, x &F32Matrix, weight &F32Matrix,
+                                        ksize int, stride int, padding int, out_padding int, groups int, crop_right int) int {
+    << run_conv_t1d_impl(dev, dst, x, weight, x, false, ksize, stride, padding, out_padding, groups, crop_right) >>>
+}
+
+pub fn snake_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, alpha &F32Matrix, beta &F32Matrix) int {
+    check_f32_3(dev, dst, x, alpha) >>>
+    check_f32_mat(dev, beta) >>>
+    check_same_shape_2(dst, x) >>>
+    c := x.n_rows
+    l := x.n_cols
+    if alpha.n_rows * alpha.n_cols != c || beta.n_rows * beta.n_cols != c {
+        >> errors.new("gpu: snake alpha/beta channel shape mismatch")
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.snake_f32(dm, &x.metal_mat[0], &alpha.metal_mat[0], &beta.metal_mat[0]) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        cpu_snake_f32($&dst.cpu_bits, &x.cpu_bits, &alpha.cpu_bits, &beta.cpu_bits, false, c, l)
+        << 0
+    }
+    xb := x.bits() >>>
+    ab := alpha.bits() >>>
+    bb := beta.bits() >>>
+    $db := alloc_zero_bits(c * l)
+    cpu_snake_f32($&db, &xb, &ab, &bb, false, c, l)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn snake_classic_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, alpha &F32Matrix) int {
+    check_f32_3(dev, dst, x, alpha) >>>
+    check_same_shape_2(dst, x) >>>
+    c := x.n_rows
+    l := x.n_cols
+    if alpha.n_rows * alpha.n_cols != c {
+        >> errors.new("gpu: snake_classic alpha channel shape mismatch")
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.snake_classic_f32(dm, &x.metal_mat[0], &alpha.metal_mat[0]) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        cpu_snake_f32($&dst.cpu_bits, &x.cpu_bits, &alpha.cpu_bits, &alpha.cpu_bits, true, c, l)
+        << 0
+    }
+    xb := x.bits() >>>
+    ab := alpha.bits() >>>
+    $db := alloc_zero_bits(c * l)
+    cpu_snake_f32($&db, &xb, &ab, &ab, true, c, l)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn leaky_relu_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, slope f64) int {
+    check_f32_2(dev, dst, x) >>>
+    check_same_shape_2(dst, x) >>>
+    if !is_finite_f32_scalar(slope) {
+        >> errors.new("gpu: non-finite leaky_relu slope")
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.leaky_relu_f32(dm, &x.metal_mat[0], slope) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        cpu_leaky_relu_f32($&dst.cpu_bits, &x.cpu_bits, slope)
+        << 0
+    }
+    xb := x.bits() >>>
+    $db := alloc_zero_bits(x.n_rows * x.n_cols)
+    cpu_leaky_relu_f32($&db, &xb, slope)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn tanh_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix) int {
+    check_f32_2(dev, dst, x) >>>
+    check_same_shape_2(dst, x) >>>
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.tanh_f32(dm, &x.metal_mat[0]) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        cpu_tanh_f32($&dst.cpu_bits, &x.cpu_bits)
+        << 0
+    }
+    xb := x.bits() >>>
+    $db := alloc_zero_bits(x.n_rows * x.n_cols)
+    cpu_tanh_f32($&db, &xb)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn adaln_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, scale &F32Matrix, shift &F32Matrix, eps f64) int {
+    check_f32_3(dev, dst, x, scale) >>>
+    check_f32_mat(dev, shift) >>>
+    check_same_shape_2(dst, x) >>>
+    if !is_finite_f32_scalar(eps) || eps <= 0.0 {
+        >> errors.new("gpu: adaln eps must be positive finite")
+    }
+    rows := x.n_rows
+    cols := x.n_cols
+    if scale.n_cols != cols || (scale.n_rows != 1 && scale.n_rows != rows) ||
+       shift.n_cols != cols || (shift.n_rows != 1 && shift.n_rows != rows) {
+        >> errors.new("gpu: adaln scale/shift shape mismatch")
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.adaln_f32(dm, &x.metal_mat[0], &scale.metal_mat[0], &shift.metal_mat[0], eps) >>>
+        << wait_metal($&f) >>>
+    }
+    if dev.backend == BACKEND_CPU {
+        cpu_adaln_f32($&dst.cpu_bits, &x.cpu_bits, &scale.cpu_bits, &shift.cpu_bits,
+                      rows, cols, scale.n_rows, shift.n_rows, eps)
+        << 0
+    }
+    xb := x.bits() >>>
+    scb := scale.bits() >>>
+    shb := shift.bits() >>>
+    $db := alloc_zero_bits(rows * cols)
+    cpu_adaln_f32($&db, &xb, &scb, &shb, rows, cols, scale.n_rows, shift.n_rows, eps)
+    << dst.write_bits(&db) >>>
+}
+
+pub fn rope_freqs_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, inv_freq &F32Matrix,
+                      pos_offset int, head_dim int, scale f64) int {
+    check_f32_3(dev, dst, x, inv_freq) >>>
+    check_same_shape_2(dst, x) >>>
+    if pos_offset < 0 || head_dim <= 0 || (head_dim % 2) != 0 || (x.n_cols % head_dim) != 0 {
+        >> errors.new("gpu: invalid rope_freqs pos_offset or head_dim")
+    }
+    if !is_finite_f32_scalar(scale) {
+        >> errors.new("gpu: non-finite rope_freqs scale")
+    }
+    half_d := head_dim / 2
+    if inv_freq.n_rows * inv_freq.n_cols != half_d {
+        >> errors.new("gpu: rope_freqs inv_freq shape mismatch")
+    }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.rope_freqs_f32(dm, &x.metal_mat[0], &inv_freq.metal_mat[0], pos_offset, head_dim, scale) >>>
+        << wait_metal($&f) >>>
+    }
+    n_heads := x.n_cols / head_dim
+    if dev.backend == BACKEND_CPU {
+        cpu_rope_freqs_f32($&dst.cpu_bits, &x.cpu_bits, &inv_freq.cpu_bits,
+                           x.n_rows, n_heads, head_dim, pos_offset, scale)
+        << 0
+    }
+    xb := x.bits() >>>
+    fb := inv_freq.bits() >>>
+    $db := alloc_zero_bits(x.n_rows * x.n_cols)
+    cpu_rope_freqs_f32($&db, &xb, &fb, x.n_rows, n_heads, head_dim, pos_offset, scale)
+    << dst.write_bits(&db) >>>
+}

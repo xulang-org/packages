@@ -1,0 +1,434 @@
+@"github.com/xulang-org/packages/smtp"
+
+#crypto/tls
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+struct SmtpTlsPoolMeta {
+    closed bool
+    max_idle int
+    count int
+    idle_ttl_ns int
+    io_timeout_ns int
+    ping_on_borrow bool
+}
+
+pub struct TlsPool {
+    pub host string
+    pub port int
+    pub addr string
+    pub ehlo_domain string
+    pub username string
+    pub password string
+    pub use_starttls bool
+    pub max_idle int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    meta chan SmtpTlsPoolMeta
+    idle_conns chan TlsClient
+    idle_since chan int
+}
+
+fn new_smtp_tls_pool_base(host string, port int, ehlo_domain string, user string, pass string, use_starttls bool, max_idle int) TlsPool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 4 }
+    if cap_val > 4096 { cap_val = 4096 }
+    $dom := ehlo_domain + ""
+    if dom.len == 0 { dom = "xu.local" }
+    mch := chan SmtpTlsPoolMeta{cap: 1}
+    mch <- SmtpTlsPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        count: 0,
+        idle_ttl_ns: DEFAULT_SMTP_POOL_IDLE_TTL_NS,
+        io_timeout_ns: DEFAULT_SMTP_TIMEOUT_NS,
+        ping_on_borrow: false
+    }
+    cch := chan TlsClient{cap: cap_val}
+    tch := chan int{cap: cap_val}
+    << TlsPool{
+        host: host + "",
+        port: port,
+        addr: host + ":" + str(port),
+        ehlo_domain: dom,
+        username: user + "",
+        password: pass + "",
+        use_starttls: use_starttls,
+        max_idle: cap_val,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: tch
+    }
+}
+
+pub fn new_tls_pool(endpoint string, ehlo_domain string, max_idle int) TlsPool {
+    ep := transport.parse_endpoint(endpoint, 465) >>> (_) {
+        << new_smtp_tls_pool_base("127.0.0.1", 465, ehlo_domain, "", "", false, max_idle)
+    }
+    << new_smtp_tls_pool_base(ep.host, ep.port, ehlo_domain, "", "", false, max_idle)
+}
+
+pub fn new_tls_pool_auth(endpoint string, ehlo_domain string, username string, password string, max_idle int) TlsPool {
+    $p := new_tls_pool(endpoint, ehlo_domain, max_idle)
+    p.username = username + ""
+    p.password = password + ""
+    << p
+}
+
+pub fn new_starttls_pool_auth(endpoint string, ehlo_domain string, username string, password string, max_idle int) TlsPool {
+    ep := transport.parse_endpoint(endpoint, 587) >>> (_) {
+        << new_smtp_tls_pool_base("127.0.0.1", 587, ehlo_domain, username, password, true, max_idle)
+    }
+    << new_smtp_tls_pool_base(ep.host, ep.port, ehlo_domain, username, password, true, max_idle)
+}
+
+pub fn (p $&TlsPool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&TlsPool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &TlsPool) dup() TlsPool {
+    << TlsPool{
+        host: p.host + "",
+        port: p.port,
+        addr: p.addr + "",
+        ehlo_domain: p.ehlo_domain + "",
+        username: p.username + "",
+        password: p.password + "",
+        use_starttls: p.use_starttls,
+        max_idle: p.max_idle,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &TlsPool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $m := <-p.meta
+    m.io_timeout_ns = ns
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) timeout_ns() int {
+    m := <-p.meta
+    t := m.io_timeout_ns
+    p.meta <- m
+    if t <= 0 { << DEFAULT_SMTP_TIMEOUT_NS }
+    << t
+}
+
+pub fn (p &TlsPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns <= 0 { m.idle_ttl_ns = 0 } else { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &TlsPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) ping_on_borrow() bool {
+    m := <-p.meta
+    v := m.ping_on_borrow
+    p.meta <- m
+    << v
+}
+
+fn (p &TlsPool) build_tls_cfg() tls.Config {
+    << transport.build_tls_config_pem(
+        p.host + "", p.tls_server_name + "",
+        p.tls_root_ca_pem + "", p.tls_cert_pem + "", p.tls_key_pem + "",
+        p.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn quiet_close_smtp_tls(c $&TlsClient) {
+    _ := c.close() >>> (_) { << }
+}
+
+fn quiet_quit_smtp_tls(c $&TlsClient) {
+    _ := c.quit()
+}
+
+fn probe_smtp_tls(c $&TlsClient) bool {
+    ok := c.noop() >>> (_) { << false }
+    << ok
+}
+
+pub fn (p &TlsPool) evict_expired() int {
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.idle_ttl_ns <= 0 || m.count == 0 {
+        p.meta <- m
+        << 0
+    }
+    ttl := m.idle_ttl_ns
+    n := m.count
+    kept_c := chan TlsClient{cap: n}
+    kept_s := chan int{cap: n}
+    dead_c := chan TlsClient{cap: n}
+    $kept_n := 0
+    $dead_n := 0
+    for _ in 0:n {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        if cand.conn.closed || cand.conn.eof || now_ns - since >= ttl {
+            dead_c <- cand
+            dead_n = dead_n + 1
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    m.count = kept_n
+    p.meta <- m
+    for _ in 0:dead_n {
+        $item := <-dead_c
+        quiet_close_smtp_tls($&item)
+    }
+    << dead_n
+}
+
+pub fn (p &TlsPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &TlsPool) seed_conn(conn transport.Conn) int {
+    $c := tls_from_conn(conn, p.host + "", p.port)
+    c.set_timeout_ns(p.timeout_ns())
+    if p.is_closed() {
+        quiet_close_smtp_tls($&c)
+        >> errors.new("smtp: TlsPool is closed")
+    }
+    _ := c.handshake(p.ehlo_domain + "", p.username + "", p.password + "") >>> (err) {
+        quiet_close_smtp_tls($&c)
+        >> err
+    }
+    p.put(c)
+    << 0
+}
+
+fn (p &TlsPool) get_ex(reused_out $&bool) TlsClient {
+    *reused_out = false
+    now_ns := time.now()
+    for {
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("smtp: TlsPool is closed")
+        }
+        ttl := m.idle_ttl_ns
+        do_ping := m.ping_on_borrow
+        wait := m.io_timeout_ns
+        if m.count == 0 {
+            p.meta <- m
+            cfg := p.build_tls_cfg() >>>
+            if p.use_starttls {
+                $sc := connect_starttls_timeout(p.addr + "", p.ehlo_domain + "", p.username + "", p.password + "", cfg, wait) >>>
+                if p.is_closed() {
+                    quiet_close_smtp_tls($&sc)
+                    >> errors.new("smtp: TlsPool is closed")
+                }
+                << sc
+            }
+            $c := tls_connect_config_timeout("tls://" + p.addr, p.port, cfg, wait) >>>
+            _ := c.handshake(p.ehlo_domain + "", p.username + "", p.password + "") >>> (err) {
+                quiet_close_smtp_tls($&c)
+                >> err
+            }
+            if p.is_closed() {
+                quiet_close_smtp_tls($&c)
+                >> errors.new("smtp: TlsPool is closed")
+            }
+            << c
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        p.meta <- m
+        if cand.conn.closed || cand.conn.eof {
+            quiet_close_smtp_tls($&cand)
+            ->
+        }
+        if ttl > 0 && now_ns - since >= ttl {
+            quiet_close_smtp_tls($&cand)
+            ->
+        }
+        if wait > 0 { cand.set_timeout_ns(wait) }
+        if do_ping && !probe_smtp_tls($&cand) {
+            quiet_close_smtp_tls($&cand)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
+    >> errors.new("smtp: TlsPool acquire failed")
+}
+
+pub fn (p &TlsPool) get() TlsClient {
+    $reused := false
+    << p.get_ex($&reused) >>>
+}
+
+pub fn (p &TlsPool) put(c TlsClient) {
+    $mc := c
+    if mc.conn.closed || mc.conn.eof {
+        quiet_close_smtp_tls($&mc)
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        quiet_quit_smtp_tls($&mc)
+        <<
+    }
+    p.idle_conns <- mc
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &TlsPool) close() int {
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        << 0
+    }
+    rem := m.count
+    m.count = 0
+    m.closed = true
+    p.meta <- m
+    for _ in 0:rem {
+        $item := <-p.idle_conns
+        _ := <-p.idle_since
+        quiet_quit_smtp_tls($&item)
+    }
+    << rem
+}
+
+pub fn (p &TlsPool) noop() bool {
+    $reused := false
+    $c := p.get_ex($&reused) >>> (_) { << false }
+    ok := probe_smtp_tls($&c)
+    if ok {
+        p.put(c)
+        << true
+    }
+    quiet_close_smtp_tls($&c)
+    if !reused { << false }
+    $c2 := p.get() >>> (_) { << false }
+    if !probe_smtp_tls($&c2) {
+        quiet_close_smtp_tls($&c2)
+        << false
+    }
+    p.put(c2)
+    << true
+}
+
+pub fn (p &TlsPool) ping() bool {
+    << p.noop()
+}
+
+fn (p &TlsPool) recycle_or_close_tls(c TlsClient, err_msg &string) {
+    $mc := c
+    if mc.is_closed() || !is_smtp_reusable_rejection(err_msg) {
+        quiet_close_smtp_tls($&mc)
+        <<
+    }
+    p.put(mc)
+}
+
+pub fn (p &TlsPool) send_mail(msg Message) bool {
+    _ := validate_plain_message(&msg) >>>
+    $reused := false
+    $c := p.get_ex($&reused) >>>
+    m1 := clone_plain_msg(&msg)
+    ok := c.send_mail(m1) >>> (err) {
+        closed_after := c.is_closed()
+        em := err.msg()
+        p.recycle_or_close_tls(c, &em)
+        if reused && closed_after && is_smtp_retriable_pre_data_err(&em) {
+            $c2 := p.get() >>> (_) { >> err }
+            ok2 := c2.send_mail(msg) >>> (err2) {
+                em2 := err2.msg()
+                p.recycle_or_close_tls(c2, &em2)
+                >> err2
+            }
+            p.put(c2)
+            << ok2
+        }
+        >> err
+    }
+    p.put(c)
+    << ok
+}
+
+pub fn (p &TlsPool) send_rich_mail(msg RichMessage) bool {
+    payload := build_mime_payload(&msg) >>>
+    $reused := false
+    $c := p.get_ex($&reused) >>>
+    ok := c.send_rich_payload(&msg, &payload) >>> (err) {
+        closed_after := c.is_closed()
+        em := err.msg()
+        p.recycle_or_close_tls(c, &em)
+        if reused && closed_after && is_smtp_retriable_pre_data_err(&em) {
+            $c2 := p.get() >>> (_) { >> err }
+            ok2 := c2.send_rich_payload(&msg, &payload) >>> (err2) {
+                em2 := err2.msg()
+                p.recycle_or_close_tls(c2, &em2)
+                >> err2
+            }
+            p.put(c2)
+            << ok2
+        }
+        >> err
+    }
+    p.put(c)
+    << ok
+}

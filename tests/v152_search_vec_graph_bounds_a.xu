@@ -1,0 +1,380 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+chroma #"github.com/xulang-org/packages/chroma"
+es #"github.com/xulang-org/packages/elasticsearch"
+meili #"github.com/xulang-org/packages/meilisearch"
+milvus #"github.com/xulang-org/packages/milvus"
+neo4j #"github.com/xulang-org/packages/neo4j"
+qdrant #"github.com/xulang-org/packages/qdrant"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+        }
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v152_a: " + msg) }
+    << 0
+}
+fn read_quiet_fd(fd int, n int) string {
+    s := net.conn_read(fd, n) >>> (_) { << "" }
+    << s
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn read_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        ch := read_quiet_fd(fd, 4096)
+        if ch.len == 0 { <- }
+        buf = buf + ch
+    }
+    << buf
+}
+fn http_json_resp(code_line string, body string) string {
+    << "HTTP/1.1 " + code_line + "\r\nContent-Type: application/json\r\nContent-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+}
+fn http_once_peer(fd int, resp string, drip_ms int, done chan int) {
+    _ := read_http_req_fd(fd)
+    if drip_ms > 0 {
+        for i in 0:resp.len {
+            time.sleep(drip_ms * 1000000)
+            if !write_all_fd(fd, resp[i:i + 1]) { <- }
+        }
+    } else if resp.len > 0 {
+        _ := write_all_fd(fd, resp)
+        _ := read_quiet_fd(fd, 64)
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn http_two_peer(fd int, r1 string, r2 string, done chan int) {
+    _ := read_http_req_fd(fd)
+    if write_all_fd(fd, r1) {
+        req2 := read_http_req_fd(fd)
+        if req2.len > 0 {
+            _ := write_all_fd(fd, r2)
+            _ := read_quiet_fd(fd, 64)
+        }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_http_fd(resp string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu http_once_peer(pr[1], resp, drip_ms, done)
+    << pr[0]
+}
+fn spawn_http_two_fd(r1 string, r2 string, done chan int) int {
+    pr := make_pair() >>>
+    xu http_two_peer(pr[1], r1, r2, done)
+    << pr[0]
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn https_peer_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, resp string, stale bool) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    if stale {
+        $mpc := pc
+        _ := mpc.close()
+        << 1
+    }
+    _ := sc.read(4096) >>>
+    _ := sc.write(&resp) >>>
+    << 1
+}
+fn https_peer_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, resp string, stale bool, done chan int) {
+    rc := https_peer_run(pc, sc_txt, sk_txt, ca_txt, resp, stale) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- rc
+}
+fn expect_es_get_err(p &es.Pool, idx string, id string) string {
+    _ := p.get_doc(idx, id) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_es_bulk_err(p &es.Pool, nd string) string {
+    _ := p.bulk(nd) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_es_health_err(p &es.Pool) string {
+    _ := p.cluster_health() >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_meili_task_err(p &meili.MeiliPool, uid int) string {
+    _ := p.get_task(uid) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_meili_doc_err(p &meili.MeiliPool, idx string, id string) string {
+    _ := p.get_document(idx, id) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_neo_query_err(p &neo4j.Pool, q string) string {
+    _ := p.query(q, "") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_neo_tx_exec_err(tx $&neo4j.Transaction, q string) string {
+    _ := tx.execute(q, "") >>> (err) { << err.msg() }
+    << ""
+}
+fn test_es_meili_neo4j_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d_es1 := chan int{cap: 1}
+    $ep := es.new_pool("http://no-redial.invalid:9200", 4)
+    _ := ep.seed_fd(spawn_http_two_fd(http_json_resp("404 Not Found", "{\"found\":false}"), http_json_resp("200 OK", "{\"_id\":\"7\",\"found\":true}"), d_es1) >>>) >>>
+    _ := ep.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(strings.contains(&expect_es_get_err(&ep, "bad/idx", "1"), "elasticsearch index") && ep.idle_count() == 2, "es pre-borrow validation must not touch sockets") >>>
+    assert_ok(strings.contains(&expect_es_get_err(&ep, "docs", "missing"), "404") && ep.idle_count() == 1, "es 404 after stale failover must preserve reusable socket") >>>
+    doc_ok := ep.get_doc("docs", "7") >>>
+    assert_ok(strings.contains(&doc_ok, "\"_id\":\"7\"") && ep.idle_count() == 1, "es reused socket after 404 failed") >>>
+    ep.close()
+    _ := <-d_es1
+
+    d_es2 := chan int{cap: 1}
+    $ep2 := es.new_pool("http://no-redial.invalid:9200", 4)
+    _ := ep2.seed_fd(closed_local_fd() >>>) >>>
+    _ := ep2.seed_fd(spawn_http_fd("", 0, d_es2) >>>) >>>
+    berr := expect_es_bulk_err(&ep2, "{\"index\":{\"_index\":\"logs\"}}\n{\"msg\":\"once\"}\n")
+    _ := <-d_es2
+    assert_ok(berr.len > 0 && ep2.idle_count() == 1, "es.Pool bulk post-write EOF must never replay onto fallback socket: " + berr) >>>
+    ep2.close()
+
+    d_es3 := chan int{cap: 1}
+    $ep3 := es.new_pool("http://no-redial.invalid:9200", 4)
+    ep3.set_timeout_ns(90000000)
+    _ := ep3.seed_fd(spawn_http_fd(http_json_resp("200 OK", "{\"status\":\"green\"}"), 25, d_es3) >>>) >>>
+    t0 := time.now()
+    ch_err := expect_es_health_err(&ep3)
+    elapsed_es := time.now() - t0
+    _ := <-d_es3
+    assert_ok(ch_err.len > 0 && elapsed_es < 1500000000 && ep3.idle_count() == 0, "es.Pool slow-drip must hit wall-clock deadline and evict: " + ch_err) >>>
+    ep3.close()
+
+    d_m1 := chan int{cap: 1}
+    $mp := meili.new_pool("http://no-redial.invalid:7700", "mk", 4)
+    _ := mp.seed_fd(spawn_http_fd(http_json_resp("200 OK", "{\"uid\":42,\"status\":\"succeeded\",\"type\":\"documentAdditionOrUpdate\",\"indexUid\":\"books\"}"), 0, d_m1) >>>) >>>
+    _ := mp.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(strings.contains(&expect_meili_task_err(&mp, -1), "negative task_uid") && mp.idle_count() == 2, "meili negative task_uid must fail pre-borrow") >>>
+    ti := mp.get_task(42) >>>
+    assert_ok(ti.uid == 42 && ti.status == "succeeded" && mp.idle_count() == 1, "meili.MeiliPool get_task stale failover failed") >>>
+    mp.close()
+    _ := <-d_m1
+
+    d_m2 := chan int{cap: 1}
+    $mp2 := meili.new_pool("http://no-redial.invalid:7700", "", 4)
+    _ := mp2.seed_fd(spawn_http_fd(http_json_resp("200 OK", "not-json!"), 0, d_m2) >>>) >>>
+    merr := expect_meili_doc_err(&mp2, "books", "1")
+    _ := <-d_m2
+    assert_ok(strings.contains(&merr, "invalid get_document JSON") && mp2.idle_count() == 0, "meili corrupt 200 JSON must error and evict: " + merr) >>>
+    mp2.close()
+
+    d_n1 := chan int{cap: 1}
+    $np := neo4j.new_pool("http://no-redial.invalid:7474", "neo4j", "pw", "neo4j", 4)
+    cy_err := "{\"results\":[],\"errors\":[{\"code\":\"Neo.ClientError.Statement.SyntaxError\",\"message\":\"bad syntax\"}]}"
+    cy_ok := "{\"results\":[{\"columns\":[\"n\"],\"data\":[{\"row\":[19]}]}],\"errors\":[]}"
+    _ := np.seed_fd(spawn_http_two_fd(http_json_resp("200 OK", cy_err + ""), http_json_resp("200 OK", cy_ok), d_n1) >>>) >>>
+    _ := np.seed_fd(closed_local_fd() >>>) >>>
+    qerr := expect_neo_query_err(&np, "BAD CYPHER")
+    assert_ok(strings.contains(&qerr, "SyntaxError") && np.idle_count() == 1, "neo4j Cypher error after stale failover must keep socket reusable: " + qerr) >>>
+    qres := np.query("RETURN 19 AS n", "") >>>
+    assert_ok(qres.rows.len == 1 && qres.rows[0][0] == "19" && np.idle_count() == 1, "neo4j reused socket after Cypher error failed") >>>
+    np.close()
+    _ := <-d_n1
+
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp_stale := net.pipe()
+    tp_tx1 := net.pipe()
+    tp_tx2 := net.pipe()
+    td_s := chan int{cap: 1}
+    td_1 := chan int{cap: 1}
+    td_2 := chan int{cap: 1}
+    xu https_peer_srv(tp_stale.c2, sc_txt + "", sk_txt + "", ca_txt + "", "", true, td_s)
+    xu https_peer_srv(tp_tx1.c2, sc_txt + "", sk_txt + "", ca_txt + "", http_json_resp("201 Created", "{\"results\":[],\"errors\":[],\"commit\":\"https://localhost:7473/db/neo4j/tx/88/commit\"}"), false, td_1)
+    xu https_peer_srv(tp_tx2.c2, sc_txt + "", sk_txt + "", ca_txt + "", http_json_resp("200 OK", cy_err + ""), false, td_2)
+    tc_s := transport.from_tls(tls.client_pipe(tp_stale.c1, &ccfg) >>>)
+    tc_1 := transport.from_tls(tls.client_pipe(tp_tx1.c1, &ccfg) >>>)
+    tc_2 := transport.from_tls(tls.client_pipe(tp_tx2.c1, &ccfg) >>>)
+    _ := <-td_s
+    $ntp := neo4j.new_pool("https://localhost:7473", "neo4j", "pw", "neo4j", 4)
+    ntp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ntp.seed_tls_conn(tc_s) >>>
+    _ := ntp.seed_tls_conn(tc_1) >>>
+    _ := ntp.seed_tls_conn(tc_2) >>>
+    $tx := ntp.begin_tx() >>>
+    assert_ok(tx.tx_id == "88" && !tx.is_closed(), "neo4j mTLS begin_tx stale failover failed") >>>
+    tx_err := expect_neo_tx_exec_err($&tx, "CREATE (n)")
+    assert_ok(strings.contains(&tx_err, "SyntaxError") && tx.is_closed(), "neo4j server Cypher error in tx must mark tx closed: " + tx_err) >>>
+    assert_ok(strings.contains(&expect_neo_tx_exec_err($&tx, "RETURN 1"), "already closed") && tx.rollback() >>>, "closed neo4j tx must reject execute and allow idempotent rollback") >>>
+    ntp.close()
+    _ := <-td_1
+    _ := <-td_2
+    << 0
+}
+fn expect_qd_cnt_err(p &qdrant.Pool, col string) string {
+    _ := p.count_points(col, "", true) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_mv_ins_err(p &milvus.MilvusPool) string {
+    _ := p.insert("vec_col", [milvus.VectorEntity{id: 1, vector: ["0.1", "0.2"], text: "a"}]) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_ch_create_err(p &chroma.Pool, name string) string {
+    _ := p.create_collection(name) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_ch_q_err(p &chroma.Pool) string {
+    _ := p.query_filtered("c1", "[[0.1,0.2]]", 1, "", "", "") >>> (err) { << err.msg() }
+    << ""
+}
+fn test_qdrant_milvus_chroma_bounds() int {
+    d_q1 := chan int{cap: 1}
+    $qp := qdrant.new_pool("http://no-redial.invalid:6333", "", 4)
+    _ := qp.seed_fd(spawn_http_fd(http_json_resp("200 OK", "{\"result\":{\"count\":17},\"status\":\"ok\"}"), 0, d_q1) >>>) >>>
+    _ := qp.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(!qp.delete_points("bad/col", "[1]") && !qp.delete_points("col_ok", "not_array") && qp.idle_count() == 2, "qdrant.Pool.delete_points injection guard must reject pre-borrow") >>>
+    cnt := qp.count_points("col_ok", "", true) >>>
+    assert_ok(cnt == 17 && qp.idle_count() == 1, "qdrant.Pool count_points stale failover failed") >>>
+    qp.close()
+    _ := <-d_q1
+
+    d_q2 := chan int{cap: 1}
+    $qp2 := qdrant.new_pool("http://no-redial.invalid:6333", "", 4)
+    _ := qp2.seed_fd(spawn_http_fd(http_json_resp("200 OK", "{\"status\":\"ok\"}"), 0, d_q2) >>>) >>>
+    qerr := expect_qd_cnt_err(&qp2, "col_ok")
+    _ := <-d_q2
+    assert_ok(strings.contains(&qerr, "missing count result") && qp2.idle_count() == 0, "qdrant missing result object must fail cleanly: " + qerr) >>>
+    qp2.close()
+
+    d_mv1 := chan int{cap: 1}
+    $mvp := milvus.new_pool("http://no-redial.invalid:19530", 4)
+    _ := mvp.seed_fd(spawn_http_two_fd(http_json_resp("200 OK", "{\"code\":1800,\"message\":\"insertCount check failed\"}"), http_json_resp("200 OK", "{\"code\":0,\"data\":{\"upsertCount\":1}}"), d_mv1) >>>) >>>
+    _ := mvp.seed_fd(closed_local_fd() >>>) >>>
+    ins_ok := mvp.insert("vec_col", [milvus.VectorEntity{id: 1, vector: ["0.1", "0.2"], text: "a"}]) >>>
+    assert_ok(!ins_ok && mvp.idle_count() == 1, "milvus code!=0 mentioning insertCount must return false and keep socket") >>>
+    up_ok := mvp.upsert("vec_col", [milvus.VectorEntity{id: 1, vector: ["0.1", "0.2"], text: "b"}]) >>>
+    assert_ok(up_ok && mvp.idle_count() == 1, "milvus upsert on reused socket failed") >>>
+    mvp.close()
+    _ := <-d_mv1
+
+    d_mv2 := chan int{cap: 1}
+    $mvp2 := milvus.new_pool("http://no-redial.invalid:19530", 4)
+    _ := mvp2.seed_fd(closed_local_fd() >>>) >>>
+    _ := mvp2.seed_fd(spawn_http_fd("", 0, d_mv2) >>>) >>>
+    mverr := expect_mv_ins_err(&mvp2)
+    _ := <-d_mv2
+    assert_ok(mverr.len > 0 && mvp2.idle_count() == 1, "milvus insert post-write EOF must not replay onto fallback socket: " + mverr) >>>
+    mvp2.close()
+
+    d_ch1 := chan int{cap: 1}
+    $chp := chroma.new_pool("http://no-redial.invalid:8000", 4)
+    _ := chp.seed_fd(spawn_http_two_fd(http_json_resp("200 OK", "{\"id\":\"col-uuid-9\",\"name\":\"emb\"}"), http_json_resp("200 OK", "{\"ids\":[[\"d1\"]],\"distances\":[[0.12]],\"documents\":[[\"hello\"]]}"), d_ch1) >>>) >>>
+    _ := chp.seed_fd(closed_local_fd() >>>) >>>
+    cid := chp.create_collection("emb") >>>
+    assert_ok(cid == "col-uuid-9" && chp.idle_count() == 1, "chroma.Pool create_collection stale failover failed") >>>
+    qr := chp.query_filtered(cid, "[[0.25,0.75]]", 1, "", "", "") >>>
+    assert_ok(qr.ids.len == 1 && qr.ids[0][0] == "d1" && chp.idle_count() == 1, "chroma.Pool query_filtered reuse failed") >>>
+    chp.close()
+    _ := <-d_ch1
+
+    d_ch2 := chan int{cap: 1}
+    d_ch3 := chan int{cap: 1}
+    $chp2 := chroma.new_pool("http://no-redial.invalid:8000", 4)
+    _ := chp2.seed_fd(spawn_http_fd(http_json_resp("200 OK", "{\"name\":\"missing_id\"}"), 0, d_ch2) >>>) >>>
+    assert_ok(strings.contains(&expect_ch_create_err(&chp2, "emb"), "missing collection id") && chp2.idle_count() == 0, "chroma create_collection without id must error and evict") >>>
+    _ := <-d_ch2
+    _ := chp2.seed_fd(spawn_http_fd(http_json_resp("200 OK", "{\"unexpected\":1}"), 0, d_ch3) >>>) >>>
+    assert_ok(strings.contains(&expect_ch_q_err(&chp2), "missing query ids") && chp2.idle_count() == 0, "chroma query_filtered without ids array must error and evict") >>>
+    _ := <-d_ch3
+    chp2.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    _ := test_es_meili_neo4j_bounds(ca, sc, sk, cc, ck) >>>
+    _ := test_qdrant_milvus_chroma_bounds() >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v152_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v152_search_vec_graph_bounds_a")
+    << 0
+}

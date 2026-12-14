@@ -1,0 +1,220 @@
+@"github.com/xulang-org/packages/qdrant"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#net
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_qdrant_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("qdrant: unsupported content encoding: " + raw)
+}
+
+pub fn encode_points_upsert_json(points &[]Point) string {
+    if points.len > MAX_QDRANT_BATCH_POINTS {
+        >> errors.new("qdrant: batch points exceed max limit")
+    }
+    $pts := "["
+    for i in 0:points.len {
+        if i > 0 { pts.push_byte(44) }
+        pt := &points[i]
+        if pt.id < 0 {
+            >> errors.new("qdrant: point id must be non-negative")
+        }
+        vj := format_vector_json_checked(&pt.vector) >>>
+        pts.push_str("{\"id\":" + str(pt.id) + ",\"vector\":" + vj)
+        if pt.payload_json.len > 0 {
+            pj := transport.validate_json_object_or_default(&pt.payload_json, "{}", "payload_json") >>>
+            pts.push_str(",\"payload\":" + pj)
+        }
+        pts.push_str("}")
+    }
+    pts.push_str("]")
+    body := "{\"points\":" + pts + "}"
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("qdrant: request body exceeds max size")
+    }
+    << body
+}
+
+pub fn compress_points_body(body_json &string, encoding string) string {
+    trimmed := strings.trim_space(body_json)
+    if trimmed.len == 0 { >> errors.new("qdrant: empty points body") }
+    valid := transport.validate_json_object_or_default(&trimmed, "{}", "points_body_json") >>>
+    if valid.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("qdrant: request body exceeds max size")
+    }
+    norm := normalize_qdrant_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(&valid) >>> (err) {
+            >> errors.new("qdrant: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(&valid) >>> (err) {
+            >> errors.new("qdrant: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(&valid)
+}
+
+fn (c $&Client) request_on_fd_compressed(fd int, method string, path string, wire_body string, norm_enc string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("qdrant: client is closed") }
+    if wire_body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("qdrant: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.api_key, "api-key") >>>
+    _ := transport.validate_http_header_value(&norm_enc, "Content-Encoding") >>>
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if c.api_key.len > 0 { req = req + "api-key: " + c.api_key + "\r\n" }
+    req = req + "Content-Type: application/json\r\n"
+    req = req + "Content-Encoding: " + norm_enc + "\r\n"
+    req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+    req = req + "Connection: keep-alive\r\n\r\n" + wire_body
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+fn (c $&Client) put_compressed_points_wire(path string, wire_body string, norm_enc string) bool {
+    if c.is_closed() { << false }
+    _ := transport.validate_http_header_value(&c.api_key, "api-key") >>> (_) { << false }
+    _ := transport.validate_http_target(&path) >>> (_) { << false }
+    wait := c.effective_timeout_ns()
+    if c.secure {
+        $req := "PUT " + path + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        if c.api_key.len > 0 { req = req + "api-key: " + c.api_key + "\r\n" }
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Encoding: " + norm_enc + "\r\n"
+        req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>> (_) { << false }
+        req = req + wire_body
+        ck := qd_tls_cache_key(c)
+        $err_msg := ""
+        m := "PUT"
+        $resp := qd_try_tls_once(c, &ck, &req, &m, wait, $&err_msg)
+        if err_msg.len > 0 && transport.sp_is_stale_conn_err(&err_msg) && !c.is_closed() {
+            err_msg = ""
+            resp = qd_try_tls_once(c, &ck, &req, &m, wait, $&err_msg)
+        }
+        if err_msg.len > 0 || resp.status_code != 200 { << false }
+        $keep := true
+        _ := qd_require_json_dict(&resp.body, $&keep, "upsert_points_compressed") >>> (_) { << false }
+        << true
+    }
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial_ns(addr, wait) >>> (_) { << false }
+    qd_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd_compressed(fd, "PUT", path, wire_body, norm_enc, $&reusable) >>> (_) {
+        safe_close(fd)
+        << false
+    }
+    safe_close(fd)
+    if res.status_code != 200 { << false }
+    _ := qd_require_json_dict(&res.body, $&reusable, "upsert_points_compressed") >>> (_) { << false }
+    << true
+}
+
+pub fn (c $&Client) upsert_points_compressed(collection string, points []Point, encoding string) bool {
+    if c.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    norm := normalize_qdrant_encoding(encoding) >>> (_) { << false }
+    if points.len == 0 { << true }
+    body_json := encode_points_upsert_json(&points) >>> (_) { << false }
+    wire_body := compress_points_body(&body_json, norm + "") >>> (_) { << false }
+    << c.put_compressed_points_wire("/collections/" + collection + "/points?wait=true", wire_body, norm)
+}
+
+pub fn (c $&Client) upsert_points_lz4(collection string, points []Point) bool {
+    << c.upsert_points_compressed(collection, points, ENCODING_LZ4)
+}
+
+pub fn (c $&Client) upsert_points_raw_lz4(collection string, points_body_json string) bool {
+    if c.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    wire_body := compress_points_body(&points_body_json, ENCODING_LZ4) >>> (_) { << false }
+    << c.put_compressed_points_wire("/collections/" + collection + "/points?wait=true", wire_body, ENCODING_LZ4)
+}
+
+fn qd_check_dict_ok(body &string, reusable $&bool) bool {
+    _ := qd_require_json_dict(body, reusable, "upsert_points_compressed") >>> (_) { << false }
+    << true
+}
+
+fn qd_try_compressed_fd(c $&Client, fd int, path string, wire_body string, norm_enc string, reusable $&bool, err_out $&string) Response {
+    *err_out = ""
+    << c.request_on_fd_compressed(fd, "PUT", path, wire_body, norm_enc, reusable) >>> (err) {
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+}
+
+pub fn (p &Pool) upsert_points_compressed(collection string, points []Point, encoding string) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    norm := normalize_qdrant_encoding(encoding) >>> (_) { << false }
+    if points.len == 0 { << true }
+    body_json := encode_points_upsert_json(&points) >>> (_) { << false }
+    wire_body := compress_points_body(&body_json, norm + "") >>> (_) { << false }
+    path := "/collections/" + collection + "/points?wait=true"
+    if p.secure {
+        $c := p.get()
+        << c.put_compressed_points_wire(path, wire_body, norm)
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        $c := p.get()
+        $err_msg := ""
+        res := qd_try_compressed_fd($&c, fd, path + "", wire_body + "", norm + "", $&reusable, $&err_msg)
+        if err_msg.len > 0 {
+            p.discard_conn(fd)
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            << false
+        }
+        if res.status_code == 200 {
+            json_ok := qd_check_dict_ok(&res.body, $&reusable)
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << json_ok
+        }
+        if reusable && res.status_code < 500 && res.status_code != 429 {
+            p.put_conn(fd)
+            << false
+        }
+        p.discard_conn(fd)
+        << false
+    }
+    << false
+}
+
+pub fn (p &Pool) upsert_points_lz4(collection string, points []Point) bool {
+    << p.upsert_points_compressed(collection, points, ENCODING_LZ4)
+}

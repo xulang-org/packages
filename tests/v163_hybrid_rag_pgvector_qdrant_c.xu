@@ -1,0 +1,482 @@
+@main
+#compress/lz4
+#context
+#crypto/tls
+#crypto/x509
+#database/sql
+#database/sql/driver
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strconv
+#strings
+postgres #"github.com/xulang-org/packages/postgres"
+qdrant #"github.com/xulang-org/packages/qdrant"
+rag #"github.com/xulang-org/packages/rag"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v163_c: " + msg) }
+    << 0
+}
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn quiet_close_tls(c $&tls.Conn) { c.close() >>> (_) { << } }
+
+struct CertBundle {
+    ca string
+    sc string
+    sk string
+    cc string
+    ck string
+}
+
+fn clone_cb(cb &CertBundle) CertBundle {
+    << CertBundle{ca: cb.ca + "", sc: cb.sc + "", sk: cb.sk + "", cc: cb.cc + "", ck: cb.ck + ""}
+}
+
+fn load_mtls_bundle() CertBundle {
+    raw := os.read("mtls_bundle.json") >>>
+    doc := json.parse_arena(&raw)
+    r := doc.root()
+    << CertBundle{
+        ca: transport.arena_str_or(&doc, r, "ca", ""),
+        sc: transport.arena_str_or(&doc, r, "sc", ""),
+        sk: transport.arena_str_or(&doc, r, "sk", ""),
+        cc: transport.arena_str_or(&doc, r, "cc", ""),
+        ck: transport.arena_str_or(&doc, r, "ck", "")
+    }
+}
+
+struct MockPgState {
+    opens int
+    closed int
+    commits int
+    upserts int
+    queries int
+}
+
+struct MockPgDriver { st chan MockPgState }
+struct MockPgConn { st chan MockPgState }
+struct MockPgTx { st chan MockPgState }
+struct MockPgStmt {
+    st chan MockPgState
+    q string
+}
+
+fn (d MockPgDriver) open(name string) driver.Conn {
+    _ := name
+    $st := <-d.st
+    st.opens += 1
+    d.st <- st
+    << driver.Conn(MockPgConn{st: d.st})
+}
+fn (d MockPgDriver) dup() driver.Driver { << driver.Driver(MockPgDriver{st: d.st}) }
+fn (c MockPgConn) ping() string { << "" }
+fn (c MockPgConn) exec(query string, args []driver.NamedValue) driver.ExecResult {
+    $st := <-c.st
+    if strings.has_prefix(&query, "INSERT INTO ") && args.len == 6 { st.upserts += 1 }
+    c.st <- st
+    << driver.exec_ok(0, 1)
+}
+fn (c MockPgConn) exec_context(ctx &context.Context, query string, args []driver.NamedValue) driver.ExecResult {
+    _ := ctx
+    << c.exec(query, args)
+}
+fn (c MockPgConn) query(query string, args []driver.NamedValue) driver.RowsResult {
+    _ := query
+    _ := args
+    $st := <-c.st
+    st.queries += 1
+    c.st <- st
+    cols := ["id", "doc_id", "text", "source", "metadata", "distance"]
+    cells := [
+        "s:c_consensus", "s:d1", "s:Hybrid consensus chunk across BM25 pgvector Qdrant", "s:pg.md", "s:{\"from\":\"pg\"}", "f:0.08",
+        "s:c_pg_only", "s:d2", "s:Postgres HNSW vector chunk", "s:pg2.md", "s:{}", "f:0.22"
+    ]
+    << driver.rows_ok(cols, cells, 6)
+}
+fn (c MockPgConn) query_context(ctx &context.Context, query string, args []driver.NamedValue) driver.RowsResult {
+    _ := ctx
+    << c.query(query, args)
+}
+fn (c MockPgConn) last_error() string { << "" }
+fn (c MockPgConn) close() string {
+    $st := <-c.st
+    st.closed += 1
+    c.st <- st
+    << ""
+}
+fn (c MockPgConn) dup() driver.Conn { << driver.Conn(MockPgConn{st: c.st}) }
+fn (c MockPgConn) prepare(query string) driver.Stmt { << driver.Stmt(MockPgStmt{st: c.st, q: query}) }
+fn (c MockPgConn) prepare_context(ctx &context.Context, query string) driver.Stmt {
+    _ := ctx
+    << c.prepare(query)
+}
+fn (c MockPgConn) begin() driver.Tx { << driver.Tx(MockPgTx{st: c.st}) }
+fn (c MockPgConn) begin_tx(level int, read_only bool) driver.Tx {
+    _ := level
+    _ := read_only
+    << driver.Tx(MockPgTx{st: c.st})
+}
+fn (c MockPgConn) reset_session(ctx &context.Context) string {
+    _ := ctx
+    << ""
+}
+fn (c MockPgConn) is_valid() bool { << true }
+
+fn (s MockPgStmt) num_input() int { << -1 }
+fn (s MockPgStmt) exec(args []driver.NamedValue) driver.ExecResult {
+    mc := MockPgConn{st: s.st}
+    << mc.exec(s.q + "", args)
+}
+fn (s MockPgStmt) query(args []driver.NamedValue) driver.RowsResult {
+    mc := MockPgConn{st: s.st}
+    << mc.query(s.q + "", args)
+}
+fn (s MockPgStmt) exec_context(ctx &context.Context, args []driver.NamedValue) driver.ExecResult {
+    _ := ctx
+    << s.exec(args)
+}
+fn (s MockPgStmt) query_context(ctx &context.Context, args []driver.NamedValue) driver.RowsResult {
+    _ := ctx
+    << s.query(args)
+}
+fn (s MockPgStmt) last_error() string { << "" }
+fn (s MockPgStmt) close() string { << "" }
+
+fn (t MockPgTx) commit() string {
+    $st := <-t.st
+    st.commits += 1
+    t.st <- st
+    << ""
+}
+fn (t MockPgTx) rollback() string { << "" }
+fn (t MockPgTx) last_error() string { << "" }
+
+fn expect_pg_empty_vec() string {
+    empty := []f32{}
+    _ := postgres.vector_encode_checked(&empty) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_pg_f32_overflow() string {
+    big := [1.0e300, 0.5]
+    _ := postgres.vector_encode_f64_checked(&big) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_pg_hnsw_bad_m() string {
+    _ := postgres.pgvector_create_hnsw_index_sql("idx_bad", "docs", "emb", "cosine", 512, 64) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_pgv_bad_meta(vp &rag.PgVectorPool) string {
+    ch := rag.Chunk{id: "c1", doc_id: "d1", text: "hi", source: "s", metadata_json: "[1,2]", embedding: [f32(1.0), f32(0.0)]}
+    _ := vp.upsert_chunk(&ch) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_pgv_nul_id(vp &rag.PgVectorPool) string {
+    bad_id := "c" + string_from_byte(0) + "1"
+    ch := rag.Chunk{id: bad_id, doc_id: "d1", text: "hi", source: "s", metadata_json: "{}", embedding: [f32(1.0), f32(0.0)]}
+    _ := vp.upsert_chunk(&ch) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_pgv_search_overflow(vp &rag.PgVectorPool) string {
+    big := [1.0e300, 0.0]
+    _ := vp.search(&big, 2, "") >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn pgv_search_worker(vp rag.PgVectorPool, out chan int) {
+    hits := vp.search(&[1.0, 0.0], 2, "d1") >>> (_) {
+        out <- 0
+        <<
+    }
+    if hits.len == 2 && hits[0].chunk.id == "c_consensus" {
+        out <- 1
+    } else {
+        out <- 0
+    }
+}
+
+fn test_pgvector_bounds_hnsw_and_preborrow_pool() int {
+    _ := assert_ok(err_has(expect_pg_empty_vec(), "must not be empty"), "postgres rejects empty vector") >>>
+    _ := assert_ok(err_has(expect_pg_f32_overflow(), "float32-overflowing"), "postgres rejects f64 > float32 max") >>>
+    _ := assert_ok(err_has(expect_pg_hnsw_bad_m(), "m out of range"), "postgres rejects HNSW m > MAX_PGVECTOR_HNSW_M") >>>
+    ddl := postgres.pgvector_create_hnsw_index_sql("docs_vec", "embedding", "idx_docs_hnsw", "cosine", 16, 64) >>>
+    _ := assert_ok(strings.contains(&ddl, "USING hnsw") && strings.contains(&ddl, "WITH (m = 16, ef_construction = 64)"), "pgvector_create_hnsw_index_sql DDL") >>>
+
+    st_ch := chan MockPgState{cap: 1}
+    st_ch <- MockPgState{opens: 0, closed: 0, commits: 0, upserts: 0, queries: 0}
+    db := sql.open(driver.Driver(MockPgDriver{st: st_ch}), "mock")
+    $vpool := rag.new_pgvector_pool(db, "docs_vec", 2, "cosine") >>>
+
+    _ := assert_ok(err_has(expect_pgv_bad_meta(&vpool), "metadata_json"), "PgVectorPool rejects non-object metadata_json") >>>
+    _ := assert_ok(err_has(expect_pgv_nul_id(&vpool), "invalid pgvector chunk"), "PgVectorPool rejects NUL byte in chunk id") >>>
+    _ := assert_ok(err_has(expect_pgv_search_overflow(&vpool), "float32-overflowing"), "PgVectorPool rejects 1e300 search vector") >>>
+    st_pre := <-st_ch
+    st_ch <- st_pre
+    _ := assert_ok(st_pre.opens == 0, "PgVectorPool rejects malformed inputs BEFORE borrowing/opening any SQL connection") >>>
+
+    batch := [
+        rag.Chunk{id: "c_consensus", doc_id: "d1", text: "Hybrid consensus chunk", source: "pg.md", metadata_json: "{\"from\":\"pg\"}", embedding: [f32(1.0), f32(0.0)]},
+        rag.Chunk{id: "c_pg_only", doc_id: "d2", text: "Postgres HNSW chunk", source: "pg2.md", metadata_json: "{}", embedding: [f32(0.7), f32(0.7)]}
+    ]
+    aff := vpool.upsert_batch(&batch) >>>
+    _ := assert_ok(aff == 2, "PgVectorPool transactional upsert_batch") >>>
+
+    wout := chan int{cap: 6}
+    for _ in 0:6 {
+        xu pgv_search_worker(vpool.dup(), wout)
+    }
+    for _ in 0:6 {
+        _ := assert_ok((<-wout) == 1, "6 concurrent PgVectorPool.dup().search workers") >>>
+    }
+    _ := vpool.close() >>>
+    << 0
+}
+
+fn expect_qdrant_bad_col() string {
+    _ := rag.open_qdrant_store_pool("http://localhost:6333", "", "../evil", 2, 2) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_qdrant_neg_id() string {
+    pts := [qdrant.Point{id: -5, vector: ["1.0", "0.0"], payload_json: "{}"}]
+    _ := qdrant.encode_points_upsert_json(&pts) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_qdrant_f32_overflow() string {
+    pts := [qdrant.Point{id: 1, vector: ["1e300", "0.0"], payload_json: "{}"}]
+    _ := qdrant.encode_points_upsert_json(&pts) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn read_http_req_fd(fd int, hdrs_out $&string) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := read_q_fd(fd, 4096)
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    hend := strings.index_of(&buf, "\r\n\r\n")
+    *hdrs_out = buf[0:hend]
+    clen := strconv.atoi(&transport.header_value(hdrs_out, "content-length")) >>> (_) { << "" }
+    $body := buf[(hend + 4):buf.len]
+    while body.len < clen {
+        c := read_q_fd(fd, 4096)
+        if c.len == 0 { << "" }
+        body = body + c
+    }
+    << body
+}
+
+fn qdrant_plain_lz4_peer(fd int, done chan int) {
+    $hdrs := ""
+    body := read_http_req_fd(fd, $&hdrs)
+    if hdrs.len == 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    ce := transport.header_value(&hdrs, "content-encoding")
+    dec := transport.lz4_decompress_limit(&body, 65536) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    if ce != "lz4" || !strings.contains(&dec, "c_consensus") {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    ok_b := "{\"result\":{\"status\":\"completed\"},\"status\":\"ok\"}"
+    _ := write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(ok_b.len) + "\r\nConnection: keep-alive\r\n\r\n" + ok_b)
+
+    $hdrs2 := ""
+    body2 := read_http_req_fd(fd, $&hdrs2)
+    if hdrs2.len == 0 || body2.len == 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    s_json := "{\"result\":[{\"id\":10,\"score\":0.91,\"payload\":{\"chunk_id\":\"c_consensus\",\"doc_id\":\"d1\",\"text\":\"Hybrid consensus chunk across BM25 pgvector Qdrant\",\"source\":\"qd.md\",\"metadata\":{\"shard\":1}}},{\"id\":11,\"score\":0.77,\"payload\":{\"chunk_id\":\"c_qd_2\",\"doc_id\":\"d3\",\"text\":\"Qdrant secondary hit\",\"source\":\"qd2.md\",\"metadata\":{}}}],\"status\":\"ok\"}"
+    comp := lz4.compress(&s_json)
+    _ := write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp.len) + "\r\nConnection: close\r\n\r\n" + comp)
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn qdrant_mtls_search_peer(pc net.PipeConn, cb CertBundle, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cb.sc
+    scfg.key_pem = cb.sk
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &cb.ca) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sconn.read(4096) >>> (_) {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        if c.len == 0 {
+            quiet_close_tls($&sconn)
+            done <- 0
+            <<
+        }
+        buf = buf + c
+    }
+    s_json := "{\"result\":[{\"id\":20,\"score\":0.94,\"payload\":{\"chunk_id\":\"c_mtls\",\"doc_id\":\"dm\",\"text\":\"mTLS Qdrant hit\",\"source\":\"mtls.md\",\"metadata\":{}}}],\"status\":\"ok\"}"
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(s_json.len) + "\r\nConnection: keep-alive\r\n\r\n" + s_json
+    _ := sconn.write(&resp) >>> (_) {
+        quiet_close_tls($&sconn)
+        done <- 0
+        <<
+    }
+    quiet_close_tls($&sconn)
+    done <- 1
+}
+
+fn expect_rrf_too_many_sources() string {
+    $srcs := [][]rag.SearchHit{}
+    for _ in 0:(rag.MAX_RRF_SOURCES + 1) {
+        srcs.push([]rag.SearchHit{})
+    }
+    _ := rag.fuse_search_hits_rrf(&srcs, 3, 60) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_weighted_bad_weight() string {
+    srcs := [[]rag.SearchHit{}]
+    ws := [-0.5]
+    _ := rag.fuse_weighted_hits(&srcs, &ws, 3) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn test_qdrant_lz4_mtls_and_three_backend_fusion(cb &CertBundle) int {
+    _ := assert_ok(err_has(expect_qdrant_bad_col(), "collection"), "QdrantVectorStore rejects traversal collection") >>>
+    _ := assert_ok(err_has(expect_qdrant_neg_id(), "non-negative"), "qdrant rejects negative point id") >>>
+    _ := assert_ok(err_has(expect_qdrant_f32_overflow(), "overflows float32"), "qdrant rejects 1e300 vector float") >>>
+
+    // Live socketpair with stale-fd failover (LIFO: seed live first, then closed stale fd on top!)
+    pr := make_pair() >>>
+    qdone := chan int{cap: 1}
+    xu qdrant_plain_lz4_peer(pr[1], qdone)
+    $qstore := rag.open_qdrant_store_pool("http://no-redial.invalid:6333", "qk", "hybrid_col", 2, 4) >>>
+    _ := qstore.seed_fd(pr[0]) >>>
+    _ := qstore.seed_fd(closed_local_fd() >>>) >>>
+    qchunks := [
+        rag.Chunk{id: "c_consensus", doc_id: "d1", text: "Hybrid consensus chunk across BM25 pgvector Qdrant", source: "qd.md", metadata_json: "{\"shard\":1}", embedding: [f32(1.0), f32(0.0)]},
+        rag.Chunk{id: "c_qd_2", doc_id: "d3", text: "Qdrant secondary hit", source: "qd2.md", metadata_json: "{}", embedding: [f32(0.6), f32(0.8)]}
+    ]
+    up_ok := qstore.upsert_batch_lz4(10, &qchunks) >>>
+    qd_hits := qstore.search(&[1.0, 0.0], 2) >>>
+    _ := qstore.close()
+    _ := assert_ok(up_ok && qd_hits.len == 2 && qd_hits[0].chunk.id == "c_consensus" && (<-qdone) == 1, "QdrantVectorStore stale-FD failover + upsert_batch_lz4 + LZ4 search") >>>
+
+    // mTLS QdrantVectorStore search
+    $mqs := rag.open_qdrant_store_pool("https://localhost:19633", "qk", "mtls_col", 2, 2) >>>
+    mqs.set_tls_pem(cb.ca + "", cb.cc + "", cb.ck + "", false)
+    $tcfg := tls.new_config("localhost")
+    tcfg.cert_pem = cb.cc + ""
+    tcfg.key_pem = cb.ck + ""
+    _ := x509.append_certificates($&tcfg.root_cas, &cb.ca) >>>
+    pp := net.pipe()
+    mdone := chan int{cap: 1}
+    xu qdrant_mtls_search_peer(pp.c2, clone_cb(cb), mdone)
+    cconn := tls.client_pipe(pp.c1, &tcfg) >>>
+    _ := mqs.seed_tls_conn(transport.from_tls(cconn)) >>>
+    mhits := mqs.search(&[1.0, 0.0], 1) >>>
+    _ := mqs.close()
+    _ := assert_ok(mhits.len == 1 && mhits[0].chunk.id == "c_mtls" && (<-mdone) == 1, "QdrantVectorStore search over mTLS 1.3") >>>
+
+    // 3-Backend Hybrid Retrieval Fusion (MemoryStore BM25 + PgVectorPool + QdrantVectorStore)
+    $mem := rag.new_store(2)
+    _ := mem.add_chunk("c_bm25_top", "dbm", "BM25 keyword exact match hybrid consensus", "", "{}", &[0.3, 0.9]) >>>
+    _ := mem.add_chunk("c_consensus", "", "Hybrid consensus chunk across BM25 pgvector Qdrant", "", "{}", &[1.0, 0.0]) >>>
+    bm25_hits := mem.search_bm25("hybrid consensus keyword", 2)
+
+    st_ch := chan MockPgState{cap: 1}
+    st_ch <- MockPgState{opens: 0, closed: 0, commits: 0, upserts: 0, queries: 0}
+    pg_db := sql.open(driver.Driver(MockPgDriver{st: st_ch}), "mock")
+    $pg_pool := rag.new_pgvector_pool(pg_db, "docs_vec", 2, "cosine") >>>
+    pg_hits := pg_pool.search(&[1.0, 0.0], 2, "") >>>
+    _ := pg_pool.close() >>>
+
+    all_sources := [bm25_hits, pg_hits, qd_hits]
+    rrf_top := rag.fuse_search_hits_rrf(&all_sources, 3, 60) >>>
+    _ := assert_ok(rrf_top.len == 3 && rrf_top[0].chunk.id == "c_consensus" && rrf_top[0].chunk.doc_id == "d1" && strings.contains(&rrf_top[0].chunk.metadata_json, "\"from\":\"pg\""), "3-backend RRF consensus ranking + metadata enrichment") >>>
+
+    norm_sources := [
+        rag.min_max_normalize_hits(&all_sources[0]) >>>,
+        rag.min_max_normalize_hits(&all_sources[1]) >>>,
+        rag.min_max_normalize_hits(&all_sources[2]) >>>
+    ]
+    weights := [0.25, 0.40, 0.35]
+    w_top := rag.fuse_weighted_hits(&norm_sources, &weights, 3) >>>
+    _ := assert_ok(w_top.len == 3 && w_top[0].chunk.id == "c_consensus" && w_top[0].score > 0.74, "3-backend min-max normalized weighted fusion") >>>
+    _ := assert_ok(err_has(expect_rrf_too_many_sources(), "MAX_RRF_SOURCES") && err_has(expect_weighted_bad_weight(), "invalid weight"), "fusion bounds guard") >>>
+    << 0
+}
+
+fn run_all() int {
+    cb := load_mtls_bundle() >>>
+    _ := test_pgvector_bounds_hnsw_and_preborrow_pool() >>>
+    _ := test_qdrant_lz4_mtls_and_three_backend_fusion(&cb) >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v163_c: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v163_hybrid_rag_pgvector_qdrant_c")
+    << 0
+}

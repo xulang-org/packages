@@ -1,16 +1,16 @@
 @"github.com/xulang-org/packages/anthropic"
 
-#encoding/json
-#errors
-#net/http
-#strconv
 #strings
-#time
-#crypto/tls
 transport #github.com/xulang-org/packages/transport
-
 pub const DEFAULT_TIMEOUT_NS = 60000000000
 pub const DEFAULT_VERSION = "2023-06-01"
+pub const MAX_CONTENT_BLOCKS = 1024
+pub const MAX_REQUEST_BODY_BYTES = 16777216
+pub const MAX_MULTIMODAL_PART_BYTES = 25165824
+pub const MAX_STREAM_ACCUM_BYTES = 33554432
+pub const MAX_STREAM_TOOL_ARGS_BYTES = 4194304
+pub const MAX_STREAM_TOOL_CALLS = 1024
+pub const MAX_STREAM_EVENTS = 65536
 
 pub struct Client {
     pub base_url string
@@ -19,6 +19,13 @@ pub struct Client {
     pub timeout_ns int
     pub max_retries int
     pub extra_headers []string
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    local chan AnthropicLocalHook
+    pool transport.PoolCache
 }
 
 pub struct ContentBlock {
@@ -120,7 +127,14 @@ pub fn new_client_with_base(base_url string, api_key string) Client {
         api_version: DEFAULT_VERSION,
         timeout_ns: DEFAULT_TIMEOUT_NS,
         max_retries: 0,
-        extra_headers: []string{}
+        extra_headers: []string{},
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        local: new_empty_anth_local(),
+        pool: transport.new_pool_cache(8)
     }
 }
 
@@ -136,6 +150,17 @@ pub fn (c $&Client) add_header(name string, value string) {
     c.extra_headers.push(name + ": " + value)
 }
 
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
 pub fn (c &Client) clone_client() Client {
     $hdrs := []string{}
     for i in 0:c.extra_headers.len {
@@ -147,8 +172,23 @@ pub fn (c &Client) clone_client() Client {
         api_version: c.api_version + "",
         timeout_ns: c.timeout_ns,
         max_retries: c.max_retries,
-        extra_headers: ~hdrs
+        extra_headers: ~hdrs,
+        tls_server_name: c.tls_server_name + "",
+        tls_root_ca_pem: c.tls_root_ca_pem + "",
+        tls_cert_pem: c.tls_cert_pem + "",
+        tls_key_pem: c.tls_key_pem + "",
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        local: c.local,
+        pool: c.pool.dup()
     }
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.pool.close()
 }
 
 pub fn text_block(text string) ContentBlock {
@@ -183,6 +223,13 @@ pub fn image_url_block(url string) ContentBlock {
     << ContentBlock{
         kind: "image_url", text: url, thinking: "", signature: "", id: "", name: "", input_json: "",
         media_type: "", data: "", cache_control: ""
+    }
+}
+
+pub fn document_base64_block(media_type string, b64_data string) ContentBlock {
+    << ContentBlock{
+        kind: "document_base64", text: "", thinking: "", signature: "", id: "", name: "", input_json: "",
+        media_type: media_type, data: b64_data, cache_control: ""
     }
 }
 
@@ -251,11 +298,22 @@ fn default_port_for(raw &string) int {
     << 80
 }
 
-fn build_http_req(ep &transport.Endpoint, c &Client, body &string) string {
+fn validate_anthropic_headers(c &Client) int {
+    _ := transport.validate_http_header_value(&c.api_key, "x-api-key") >>>
+    _ := transport.validate_http_header_value(&c.api_version, "anthropic-version") >>>
+    _ := transport.validate_header_lines(&c.extra_headers) >>>
+    << 0
+}
+
+fn build_http_req_mode(ep &transport.Endpoint, c &Client, body &string, keep_alive bool) string {
+    _ := validate_anthropic_headers(c) >>>
     full_path := join_path(ep.path, "/v1/messages")
     $raw := "POST " + full_path + " HTTP/1.1\r\n"
     raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
     raw = raw + "Accept: application/json, text/event-stream\r\n"
+    if keep_alive && !transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
     raw = raw + "Content-Type: application/json\r\n"
     if c.api_key.len > 0 {
         raw = raw + "x-api-key: " + c.api_key + "\r\n"
@@ -267,549 +325,19 @@ fn build_http_req(ep &transport.Endpoint, c &Client, body &string) string {
     for hi in 0:c.extra_headers.len {
         raw = raw + c.extra_headers[hi] + "\r\n"
     }
-    raw = raw + "Content-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + *body
-    << raw
-}
-
-fn append_cache_control(s $&string, cc &string) {
-    if cc.len > 0 {
-        *s = *s + ",\"cache_control\":{\"type\":" + json.quote(cc) + "}"
-    }
-}
-
-fn encode_messages_body(req &MessagesRequest, stream bool) string {
-    $mt := req.max_tokens
-    if mt <= 0 { mt = 1024 }
-    $s := "{\"model\":" + json.quote(&req.model) + ",\"max_tokens\":" + str(mt)
-    if req.system.len > 0 {
-        if req.cache_system {
-            s = s + ",\"system\":[{\"type\":\"text\",\"text\":" + json.quote(&req.system) +
-                ",\"cache_control\":{\"type\":\"ephemeral\"}}]"
+    raw = raw + "Content-Length: " + str(body.len) + "\r\n"
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        if keep_alive {
+            raw = raw + "Connection: keep-alive\r\n\r\n"
         } else {
-            s = s + ",\"system\":" + json.quote(&req.system)
+            raw = raw + "Connection: close\r\n\r\n"
         }
+    } else {
+        raw = raw + "\r\n"
     }
-    s = s + ",\"messages\":["
-    for i in 0:req.messages.len {
-        if i > 0 { s = s + "," }
-        m := &req.messages[i]
-        s = s + "{\"role\":" + json.quote(&m.role)
-        if m.blocks.len > 0 {
-            s = s + ",\"content\":["
-            for bi in 0:m.blocks.len {
-                if bi > 0 { s = s + "," }
-                b := &m.blocks[bi]
-                if b.kind == "tool_result" {
-                    $ie := "false"
-                    if b.input_json == "true" { ie = "true" }
-                    s = s + "{\"type\":\"tool_result\",\"tool_use_id\":" + json.quote(&b.id) +
-                        ",\"content\":" + json.quote(&b.text) + ",\"is_error\":" + ie
-                    append_cache_control($&s, &b.cache_control)
-                    s = s + "}"
-                } else if b.kind == "tool_use" {
-                    $inp := b.input_json + ""
-                    if inp.len == 0 { inp = "{}" }
-                    s = s + "{\"type\":\"tool_use\",\"id\":" + json.quote(&b.id) +
-                        ",\"name\":" + json.quote(&b.name) + ",\"input\":" + inp + "}"
-                } else if b.kind == "thinking" {
-                    s = s + "{\"type\":\"thinking\",\"thinking\":" + json.quote(&b.thinking)
-                    if b.signature.len > 0 {
-                        s = s + ",\"signature\":" + json.quote(&b.signature)
-                    }
-                    s = s + "}"
-                } else if b.kind == "redacted_thinking" {
-                    s = s + "{\"type\":\"redacted_thinking\",\"data\":" + json.quote(&b.data) + "}"
-                } else if b.kind == "image_base64" {
-                    s = s + "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":" +
-                        json.quote(&b.media_type) + ",\"data\":" + json.quote(&b.data) + "}"
-                    append_cache_control($&s, &b.cache_control)
-                    s = s + "}"
-                } else if b.kind == "image_url" {
-                    s = s + "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":" +
-                        json.quote(&b.text) + "}"
-                    append_cache_control($&s, &b.cache_control)
-                    s = s + "}"
-                } else {
-                    s = s + "{\"type\":\"text\",\"text\":" + json.quote(&b.text)
-                    append_cache_control($&s, &b.cache_control)
-                    s = s + "}"
-                }
-            }
-            s = s + "]"
-        } else {
-            s = s + ",\"content\":" + json.quote(&m.content)
-        }
-        s = s + "}"
-    }
-    s = s + "]"
-    if req.tools.len > 0 {
-        s = s + ",\"tools\":["
-        for i in 0:req.tools.len {
-            if i > 0 { s = s + "," }
-            t := &req.tools[i]
-            $sch := t.input_schema_json + ""
-            if sch.len == 0 { sch = "{\"type\":\"object\"}" }
-            s = s + "{\"name\":" + json.quote(&t.name) + ",\"description\":" + json.quote(&t.description) +
-                ",\"input_schema\":" + sch + "}"
-        }
-        s = s + "]"
-    }
-    if req.tool_choice_json.len > 0 {
-        s = s + ",\"tool_choice\":" + req.tool_choice_json
-    }
-    if req.has_temperature {
-        tf := strconv.format_float(req.temperature, 102, 4) >>> (_) { << "0.0" }
-        s = s + ",\"temperature\":" + tf
-    }
-    if req.has_top_p {
-        pf := strconv.format_float(req.top_p, 102, 4) >>> (_) { << "1.0" }
-        s = s + ",\"top_p\":" + pf
-    }
-    if req.stop_sequences.len > 0 {
-        s = s + ",\"stop_sequences\":["
-        for i in 0:req.stop_sequences.len {
-            if i > 0 { s = s + "," }
-            s = s + json.quote(&req.stop_sequences[i])
-        }
-        s = s + "]"
-    }
-    if req.thinking_budget_tokens > 0 {
-        s = s + ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":" + str(req.thinking_budget_tokens) + "}"
-    }
-    if stream {
-        s = s + ",\"stream\":true"
-    }
-    if req.extra_body_json.len > 2 && req.extra_body_json[0] == 123 && req.extra_body_json[req.extra_body_json.len - 1] == 125 {
-        inner := req.extra_body_json[1:(req.extra_body_json.len - 1)]
-        if inner.len > 0 { s = s + "," + inner }
-    }
-    << s + "}"
+    << raw + *body
 }
 
-fn is_retriable_status(sc int) bool {
-    << sc == 429 || sc == 529 || sc >= 500
-}
-
-fn json_str_or(doc &json.Doc, obj int, key string, def string) string {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_string(n) {
-        << doc.as_string(n) >>> (_) { << def }
-    }
-    << def
-}
-
-fn json_int_or(doc &json.Doc, obj int, key string, def int) int {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_number(n) {
-        << doc.as_int(n) >>> (_) { << def }
-    }
-    << def
-}
-
-fn json_encode_or(doc &json.Doc, node int, def string) string {
-    << doc.encode(node) >>> (_) { << def }
-}
-
-fn doc_get_or(doc &json.Doc, obj int, key string) int {
-    << doc.get(obj, key) >>> (_) { << -1 }
-}
-
-fn extract_error_msg(status int, body &string) string {
-    $msg := "anthropic: HTTP " + str(status)
-    doc := json.parse(body)
-    if doc.ok() && doc.is_dict(doc.root()) {
-        root := doc.root()
-        if doc.has(root, "error") {
-            en := doc.get(root, "error") >>> (_) { << msg }
-            emsg := json_str_or(&doc, en, "message", "")
-            if emsg.len > 0 { msg = emsg + " (HTTP " + str(status) + ")" }
-        }
-    }
-    << msg
-}
-
-fn parse_usage(doc &json.Doc, obj int) Usage {
-    $u := Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0}
-    if !doc.is_dict(obj) || !doc.has(obj, "usage") { << u }
-    un := doc.get(obj, "usage") >>> (_) { << u }
-    if doc.is_dict(un) {
-        u.input_tokens = json_int_or(doc, un, "input_tokens", 0)
-        u.output_tokens = json_int_or(doc, un, "output_tokens", 0)
-        u.cache_creation_input_tokens = json_int_or(doc, un, "cache_creation_input_tokens", 0)
-        u.cache_read_input_tokens = json_int_or(doc, un, "cache_read_input_tokens", 0)
-    }
-    << u
-}
-
-fn try_request_raw(ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
-    *err_out = ""
-    ep_copy := transport.Endpoint{
-        scheme: ep.scheme + "",
-        host: ep.host + "",
-        port: ep.port,
-        path: ep.path + "",
-        secure: ep.secure
-    }
-    cfg := tls.new_config(ep_copy.host + "")
-    resp := transport.request_raw_timeout(ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
-        *err_out = err.msg()
-        << http.new_response()
-    }
-    << resp
-}
-
-fn request_retry(c &Client, body &string) http.Response {
-    bu := c.base_url + ""
-    def_port := default_port_for(&bu)
-    ep := transport.parse_endpoint(bu + "", def_port) >>>
-    raw_req := build_http_req(&ep, c, body)
-    $max_r := c.max_retries
-    if max_r < 0 { max_r = 0 }
-    $attempt := 0
-    for {
-        $err_msg := ""
-        resp := try_request_raw(&ep, &raw_req, c.timeout_ns, $&err_msg)
-        if err_msg.len > 0 {
-            if attempt < max_r {
-                empty_h := ""
-                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
-                attempt += 1
-                ->
-            }
-            >> errors.new(err_msg)
-        }
-        if is_retriable_status(resp.status_code) && attempt < max_r {
-            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
-            attempt += 1
-            ->
-        }
-        << resp
-    }
-    << http.new_response()
-}
-
-pub fn (c &Client) messages(req &MessagesRequest) MessagesResponse {
-    body := encode_messages_body(req, false)
-    resp := request_retry(c, &body) >>>
-    if resp.status_code < 200 || resp.status_code >= 300 {
-        >> errors.code(resp.status_code, extract_error_msg(resp.status_code, &resp.body))
-    }
-    doc := json.parse(&resp.body)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        >> errors.new("anthropic: invalid JSON response")
-    }
-    root := doc.root()
-    $out := MessagesResponse{
-        id: json_str_or(&doc, root, "id", ""),
-        model: json_str_or(&doc, root, "model", req.model),
-        role: json_str_or(&doc, root, "role", "assistant"),
-        stop_reason: json_str_or(&doc, root, "stop_reason", ""),
-        content: "",
-        thinking: "",
-        thinking_signature: "",
-        tool_uses: []ToolUse{},
-        blocks: []ContentBlock{},
-        usage: parse_usage(&doc, root)
-    }
-    if doc.has(root, "content") {
-        arr := doc.get(root, "content") >>>
-        if doc.is_list(arr) {
-            cnt := doc.count(arr)
-            for i in 0:cnt {
-                item := doc.at(arr, i) >>>
-                btype := json_str_or(&doc, item, "type", "")
-                if btype == "text" {
-                    txt := json_str_or(&doc, item, "text", "")
-                    out.content = out.content + txt
-                    out.blocks.push(ContentBlock{kind: "text", text: txt, thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
-                } else if btype == "thinking" {
-                    th := json_str_or(&doc, item, "thinking", "")
-                    sig := json_str_or(&doc, item, "signature", "")
-                    out.thinking = out.thinking + th
-                    if sig.len > 0 { out.thinking_signature = sig }
-                    out.blocks.push(ContentBlock{kind: "thinking", text: "", thinking: th, signature: sig, id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
-                } else if btype == "redacted_thinking" {
-                    rdata := json_str_or(&doc, item, "data", "")
-                    out.blocks.push(ContentBlock{kind: "redacted_thinking", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: rdata, cache_control: ""})
-                } else if btype == "tool_use" {
-                    tid := json_str_or(&doc, item, "id", "")
-                    tname := json_str_or(&doc, item, "name", "")
-                    $tin := "{}"
-                    if doc.has(item, "input") {
-                        innode := doc.get(item, "input") >>>
-                        tin = json_encode_or(&doc, innode, "{}")
-                    }
-                    out.tool_uses.push(ToolUse{id: tid + "", name: tname + "", input_json: tin + ""})
-                    out.blocks.push(ContentBlock{kind: "tool_use", text: "", thinking: "", signature: "", id: tid, name: tname, input_json: tin, media_type: "", data: "", cache_control: ""})
-                }
-            }
-        }
-    }
-    << out
-}
-
-fn open_stream_retry(c &Client, req &MessagesRequest) transport.HttpStream {
-    bu := c.base_url + ""
-    def_port := default_port_for(&bu)
-    ep := transport.parse_endpoint(bu + "", def_port) >>>
-    body := encode_messages_body(req, true)
-    raw_req := build_http_req(&ep, c, &body)
-    $max_r := c.max_retries
-    if max_r < 0 { max_r = 0 }
-    $attempt := 0
-    for {
-        ep_copy := transport.Endpoint{
-            scheme: ep.scheme + "",
-            host: ep.host + "",
-            port: ep.port,
-            path: ep.path + "",
-            secure: ep.secure
-        }
-        cfg := tls.new_config(ep_copy.host + "")
-        $dial_err := ""
-        $hs := transport.open_http_stream(ep_copy, cfg, raw_req + "", c.timeout_ns) >>> (err) {
-            dial_err = err.msg()
-            << transport.HttpStream{
-                conn: transport.closed_conn(), status_code: 0, status: "", headers: "",
-                chunked: false, content_length: -1, body_read: 0, chunk_rem: 0,
-                chunk_need_crlf: false, eof: true, line_buf: "", closed: true, timeout_ns: c.timeout_ns
-            }
-        }
-        if dial_err.len > 0 {
-            if attempt < max_r {
-                empty_h := ""
-                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
-                attempt += 1
-                ->
-            }
-            >> errors.new(dial_err)
-        }
-        if hs.status_code >= 200 && hs.status_code < 300 {
-            << hs
-        }
-        err_body := hs.read_all_body_quiet()
-        _ := hs.close()
-        err_msg := extract_error_msg(hs.status_code, &err_body)
-        if is_retriable_status(hs.status_code) && attempt < max_r {
-            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
-            attempt += 1
-            ->
-        }
-        if hs.status_code != 0 {
-            >> errors.code(hs.status_code, err_msg)
-        }
-        >> errors.new(err_msg)
-    }
-    >> errors.new("anthropic: stream failed")
-}
-
-fn copy_stream_event(ev &StreamEvent) StreamEvent {
-    << StreamEvent{
-        event_type: ev.event_type + "",
-        text_delta: ev.text_delta + "",
-        thinking_delta: ev.thinking_delta + "",
-        signature_delta: ev.signature_delta + "",
-        stop_reason: ev.stop_reason + "",
-        tool_use: ToolUse{id: ev.tool_use.id + "", name: ev.tool_use.name + "", input_json: ev.tool_use.input_json + ""},
-        has_tool_use: ev.has_tool_use,
-        usage: ev.usage,
-        done: ev.done,
-        err: ev.err + ""
-    }
-}
-
-fn emit_event(ev StreamEvent, use_cb bool, on_event fn(StreamEvent) bool,
-              has_ch bool, ch chan StreamEvent, stopped $&bool) {
-    if has_ch {
-        ch <- copy_stream_event(&ev)
-    }
-    if use_cb {
-        if !on_event(copy_stream_event(&ev)) {
-            *stopped = true
-        }
-    }
-}
-
-fn copy_blocks(src &[]ContentBlock) []ContentBlock {
-    $out := []ContentBlock{}
-    for i in 0:src.len {
-        b := &src[i]
-        out.push(ContentBlock{
-            kind: b.kind + "",
-            text: b.text + "",
-            thinking: b.thinking + "",
-            signature: b.signature + "",
-            id: b.id + "",
-            name: b.name + "",
-            input_json: b.input_json + "",
-            media_type: b.media_type + "",
-            data: b.data + "",
-            cache_control: b.cache_control + ""
-        })
-    }
-    << out
-}
-
-fn messages_stream_impl(c &Client, req &MessagesRequest, use_cb bool, on_event fn(StreamEvent) bool,
-                        has_ch bool, ch chan StreamEvent) MessagesResponse {
-    $hs := open_stream_retry(c, req) >>>
-    $out := MessagesResponse{
-        id: "",
-        model: req.model,
-        role: "assistant",
-        stop_reason: "",
-        content: "",
-        thinking: "",
-        thinking_signature: "",
-        tool_uses: []ToolUse{},
-        blocks: []ContentBlock{},
-        usage: Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0}
-    }
-    $open_blocks := []ContentBlock{}
-    $stopped := false
-    while !stopped {
-        sl := hs.next_line() >>> (err) {
-            _ := hs.close()
-            >> err
-        }
-        if !sl.ok { <- }
-        $line := strings.trim_space(&sl.line)
-        if line.len == 0 || !strings.has_prefix(&line, "data:") { -> }
-        $payload := line[5:line.len]
-        payload = strings.trim_space(&payload)
-        if payload.len == 0 { -> }
-        doc := json.parse(&payload)
-        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-        root := doc.root()
-        ev_t := json_str_or(&doc, root, "type", "")
-        if ev_t == "error" {
-            $emsg := "anthropic: stream error"
-            if doc.has(root, "error") {
-                en := doc_get_or(&doc, root, "error")
-                if en >= 0 && doc.is_dict(en) {
-                    m := json_str_or(&doc, en, "message", "")
-                    if m.len > 0 { emsg = m }
-                }
-            }
-            _ := hs.close()
-            >> errors.new(emsg)
-        } else if ev_t == "message_start" {
-            if doc.has(root, "message") {
-                mnode := doc.get(root, "message") >>> (_) { -> }
-                out.id = json_str_or(&doc, mnode, "id", out.id)
-                out.model = json_str_or(&doc, mnode, "model", out.model)
-                mu := parse_usage(&doc, mnode)
-                out.usage.input_tokens = mu.input_tokens
-                out.usage.cache_creation_input_tokens = mu.cache_creation_input_tokens
-                out.usage.cache_read_input_tokens = mu.cache_read_input_tokens
-            }
-        } else if ev_t == "content_block_start" {
-            idx := json_int_or(&doc, root, "index", 0)
-            while open_blocks.len <= idx {
-                open_blocks.push(ContentBlock{kind: "", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
-            }
-            if doc.has(root, "content_block") {
-                cb := doc.get(root, "content_block") >>> (_) { -> }
-                open_blocks[idx].kind = json_str_or(&doc, cb, "type", "text")
-                open_blocks[idx].text = json_str_or(&doc, cb, "text", "")
-                open_blocks[idx].thinking = json_str_or(&doc, cb, "thinking", "")
-                open_blocks[idx].signature = json_str_or(&doc, cb, "signature", "")
-                open_blocks[idx].data = json_str_or(&doc, cb, "data", "")
-                open_blocks[idx].id = json_str_or(&doc, cb, "id", "")
-                open_blocks[idx].name = json_str_or(&doc, cb, "name", "")
-                open_blocks[idx].input_json = ""
-            }
-        } else if ev_t == "content_block_delta" {
-            idx := json_int_or(&doc, root, "index", 0)
-            while open_blocks.len <= idx {
-                open_blocks.push(ContentBlock{kind: "text", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
-            }
-            if doc.has(root, "delta") {
-                dn := doc.get(root, "delta") >>> (_) { -> }
-                dt := json_str_or(&doc, dn, "type", "")
-                if dt == "text_delta" {
-                    td := json_str_or(&doc, dn, "text", "")
-                    out.content = out.content + td
-                    open_blocks[idx].text = open_blocks[idx].text + td
-                    emit_event(StreamEvent{
-                        event_type: "text_delta", text_delta: td, thinking_delta: "", signature_delta: "",
-                        stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-                        has_tool_use: false, usage: out.usage, done: false, err: ""
-                    }, use_cb, on_event, has_ch, ch, $&stopped)
-                } else if dt == "thinking_delta" {
-                    thd := json_str_or(&doc, dn, "thinking", "")
-                    out.thinking = out.thinking + thd
-                    open_blocks[idx].thinking = open_blocks[idx].thinking + thd
-                    emit_event(StreamEvent{
-                        event_type: "thinking_delta", text_delta: "", thinking_delta: thd, signature_delta: "",
-                        stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-                        has_tool_use: false, usage: out.usage, done: false, err: ""
-                    }, use_cb, on_event, has_ch, ch, $&stopped)
-                } else if dt == "signature_delta" {
-                    sd := json_str_or(&doc, dn, "signature", "")
-                    out.thinking_signature = out.thinking_signature + sd
-                    open_blocks[idx].signature = open_blocks[idx].signature + sd
-                    emit_event(StreamEvent{
-                        event_type: "signature_delta", text_delta: "", thinking_delta: "", signature_delta: sd,
-                        stop_reason: "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-                        has_tool_use: false, usage: out.usage, done: false, err: ""
-                    }, use_cb, on_event, has_ch, ch, $&stopped)
-                } else if dt == "input_json_delta" {
-                    pj := json_str_or(&doc, dn, "partial_json", "")
-                    open_blocks[idx].input_json = open_blocks[idx].input_json + pj
-                }
-            }
-        } else if ev_t == "content_block_stop" {
-            idx := json_int_or(&doc, root, "index", 0)
-            if idx >= 0 && idx < open_blocks.len && open_blocks[idx].kind == "tool_use" {
-                $fin_in := open_blocks[idx].input_json + ""
-                if fin_in.len == 0 { fin_in = "{}" }
-                open_blocks[idx].input_json = fin_in + ""
-                tu := ToolUse{
-                    id: open_blocks[idx].id + "",
-                    name: open_blocks[idx].name + "",
-                    input_json: fin_in + ""
-                }
-                out.tool_uses.push(ToolUse{id: tu.id + "", name: tu.name + "", input_json: tu.input_json + ""})
-                emit_event(StreamEvent{
-                    event_type: "tool_use", text_delta: "", thinking_delta: "", signature_delta: "",
-                    stop_reason: "", tool_use: tu, has_tool_use: true,
-                    usage: out.usage, done: false, err: ""
-                }, use_cb, on_event, has_ch, ch, $&stopped)
-            }
-        } else if ev_t == "message_delta" {
-            if doc.has(root, "delta") {
-                dn := doc.get(root, "delta") >>> (_) { -> }
-                out.stop_reason = json_str_or(&doc, dn, "stop_reason", out.stop_reason)
-            }
-            du := parse_usage(&doc, root)
-            if du.output_tokens > 0 { out.usage.output_tokens = du.output_tokens }
-        } else if ev_t == "message_stop" {
-            stopped = true
-            <-
-        }
-    }
-    _ := hs.close()
-    out.blocks = copy_blocks(&open_blocks)
-    emit_event(StreamEvent{
-        event_type: "message_stop", text_delta: "", thinking_delta: "", signature_delta: "",
-        stop_reason: out.stop_reason + "", tool_use: ToolUse{id: "", name: "", input_json: ""},
-        has_tool_use: false, usage: out.usage, done: true, err: ""
-    }, use_cb, on_event, has_ch, ch, $&stopped)
-    << out
-}
-
-pub fn (c &Client) messages_stream(req &MessagesRequest, on_event fn(StreamEvent) bool) MessagesResponse {
-    dummy_ch := chan StreamEvent{cap: 1}
-    << messages_stream_impl(c, req, true, on_event, false, dummy_ch) >>>
-}
-
-fn ignore_ev(ev StreamEvent) bool {
-    << true
-}
-
-pub fn (c &Client) messages_stream_chan(req &MessagesRequest, ch chan StreamEvent) MessagesResponse {
-    << messages_stream_impl(c, req, false, ignore_ev, true, ch) >>>
+fn build_http_req(ep &transport.Endpoint, c &Client, body &string) string {
+    << build_http_req_mode(ep, c, body, false) >>>
 }

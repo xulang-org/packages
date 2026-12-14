@@ -28,18 +28,36 @@ pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) Tls
     << TlsClient{conn: tc, host: host, port: port}
 }
 
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port}
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
 pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("nats: TLS client is closed") }
     $tc := $&c.conn
     << tc.write_all(data) >>>
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("nats: TLS client is closed") }
     $tc := $&c.conn
     << tc.read(max) >>>
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("nats: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("nats: TLS client is closed") }
+    if need < 0 || need > MAX_NATS_PAYLOAD_BYTES { >> errors.new("nats: invalid TLS read length") }
     $out := ""
     while out.len < need {
         part := c.read(need - out.len) >>>
@@ -79,138 +97,349 @@ pub struct TlsNatsClient {
     pub server_info string
 }
 
-fn (c $&TlsNatsClient) fill() int {
+pub fn (c &TlsNatsClient) is_closed() bool {
+    << c.tls.conn.closed
+}
+
+fn (c $&TlsNatsClient) abort_conn() {
     $t := $&c.tls
-    chunk := t.read(4096) >>> (err) { >> errors.new("nats tls read error: " + err.msg()) }
-    if chunk.len == 0 { >> errors.new("nats: TLS connection closed") }
+    _ := t.close() >>> (_) { << }
+    c.buf = ""
+}
+
+fn (c $&TlsNatsClient) write_raw(data string) int {
+    if c.tls.conn.closed { >> errors.new("nats: TLS client is closed") }
+    $t := $&c.tls
+    _ := t.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << 0
+}
+
+fn (c $&TlsNatsClient) fill() int {
+    if c.tls.conn.closed { >> errors.new("nats: TLS client is closed") }
+    $t := $&c.tls
+    chunk := t.read(4096) >>> (err) {
+        c.abort_conn()
+        >> errors.new("nats tls read error: " + err.msg())
+    }
+    if chunk.len == 0 {
+        c.abort_conn()
+        >> errors.new("nats: TLS connection closed")
+    }
+    if c.buf.len + chunk.len > MAX_NATS_BUF_BYTES {
+        c.abort_conn()
+        >> errors.new("nats tls: buffer size limit exceeded")
+    }
     c.buf = c.buf + chunk
     << chunk.len
 }
 
 pub fn (c $&TlsNatsClient) read_line() string {
+    if c.tls.conn.closed && c.buf.len == 0 { >> errors.new("nats: TLS client is closed") }
+    $scan_off := 0
     while true {
-        idx := find_crlf(&c.buf)
+        idx := find_crlf_from(&c.buf, scan_off)
         if idx >= 0 {
+            if idx > MAX_NATS_LINE_BYTES {
+                c.abort_conn()
+                >> errors.new("nats tls: protocol line exceeds limit")
+            }
             line := c.buf[0:idx]
             if idx + 2 < c.buf.len { c.buf = c.buf[(idx + 2):c.buf.len] } else { c.buf = "" }
             << line
         }
+        if c.buf.len > MAX_NATS_LINE_BYTES {
+            c.abort_conn()
+            >> errors.new("nats tls: protocol line exceeds limit")
+        }
+        scan_off = c.buf.len
         c.fill() >>>
     }
     << ""
 }
 
 pub fn (c $&TlsNatsClient) read_bytes(n int) string {
-    if n <= 0 { << "" }
+    if n < 0 || n > MAX_NATS_PAYLOAD_BYTES + 2 {
+        c.abort_conn()
+        >> errors.new("nats tls: read byte length out of bounds")
+    }
+    if n == 0 { << "" }
     while c.buf.len < n { c.fill() >>> }
     res := c.buf[0:n]
     if n < c.buf.len { c.buf = c.buf[n:c.buf.len] } else { c.buf = "" }
     << res
 }
 
+pub fn tls_nats_from_client(tc TlsClient, opts ConnectOptions) TlsNatsClient {
+    $nc := TlsNatsClient{tls: tc, buf: "", next_sid: 0, server_info: ""}
+    info_line := nc.read_line() >>> (err) {
+        nc.abort_conn()
+        >> err
+    }
+    if !strings.has_prefix(&info_line, "INFO ") && info_line != "INFO" {
+        nc.abort_conn()
+        >> errors.new("nats tls: invalid server INFO greeting")
+    }
+    nc.server_info = info_line
+    nc.write_raw(build_nats_connect_cmd(&opts)) >>>
+    nc.write_raw("PING\r\n") >>>
+    for _step in 0:16 {
+        pong := nc.read_line() >>>
+        if pong == "PONG" { << nc }
+        if pong == "+OK" || strings.has_prefix(&pong, "INFO ") { -> }
+        if pong == "PING" {
+            nc.write_raw("PONG\r\n") >>>
+            ->
+        }
+        nc.abort_conn()
+        >> errors.new("nats tls: unexpected handshake response: " + pong)
+    }
+    nc.abort_conn()
+    >> errors.new("nats tls: handshake PONG timeout")
+}
+
+pub fn tls_nats_from_conn(conn transport.Conn, host string, port int, opts ConnectOptions) TlsNatsClient {
+    tc := tls_from_conn(conn, host, port)
+    << tls_nats_from_client(tc, opts) >>>
+}
+
 pub fn tls_connect_nats(endpoint string, opts ConnectOptions, cfg tls.Config) TlsNatsClient {
     tc := tls_connect_config(endpoint, 4222, cfg) >>>
-    $nc := TlsNatsClient{tls: tc, buf: "", next_sid: 0, server_info: ""}
-    info_line := nc.read_line() >>>
-    nc.server_info = info_line
-    $t := $&nc.tls
-    t.write_all(build_nats_connect_cmd(&opts)) >>>
-    t.write_all("PING\r\n") >>>
-    pong := nc.read_line() >>>
-    if pong != "PONG" { >> errors.new("nats tls: unexpected handshake response: " + pong) }
-    << nc
+    << tls_nats_from_client(tc, opts) >>>
 }
 
 pub fn (c $&TlsNatsClient) ping() bool {
-    $t := $&c.tls
-    t.write_all("PING\r\n") >>> (err) { << false }
-    line := c.read_line() >>> (err) { << false }
-    << line == "PONG"
+    if c.tls.conn.closed { << false }
+    c.write_raw("PING\r\n") >>> (_) { << false }
+    for _step in 0:MAX_NATS_CTRL_LINES {
+        line := c.read_line() >>> (_) { << false }
+        if line == "PONG" { << true }
+        if line == "PING" {
+            c.write_raw("PONG\r\n") >>> (_) { << false }
+            ->
+        }
+        if line == "+OK" || strings.has_prefix(&line, "INFO ") { -> }
+        c.abort_conn()
+        << false
+    }
+    c.abort_conn()
+    << false
 }
 
 pub fn (c $&TlsNatsClient) publish(subject string, data string) int {
-    $t := $&c.tls
+    _ := validate_nats_token(&subject, "subject") >>>
+    if data.len > MAX_NATS_PAYLOAD_BYTES { >> errors.new("nats tls: payload exceeds maximum size") }
     wire := "PUB " + subject + " " + str(data.len) + "\r\n" + data + "\r\n"
-    t.write_all(wire) >>>
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&TlsNatsClient) publish_request(subject string, reply_to string, data string) int {
+    _ := validate_nats_token(&subject, "subject") >>>
+    _ := validate_nats_token(&reply_to, "reply_to") >>>
+    if data.len > MAX_NATS_PAYLOAD_BYTES { >> errors.new("nats tls: payload exceeds maximum size") }
+    wire := "PUB " + subject + " " + reply_to + " " + str(data.len) + "\r\n" + data + "\r\n"
+    c.write_raw(wire) >>>
     << 0
 }
 
 pub fn (c $&TlsNatsClient) publish_headers(subject string, reply_to string, headers map[string]string, data string) int {
-    $t := $&c.tls
+    _ := validate_nats_token(&subject, "subject") >>>
+    if reply_to.len > 0 { _ := validate_nats_token(&reply_to, "reply_to") >>> }
+    _ := validate_nats_headers(&headers) >>>
     hdr_blob := format_nats_headers_blob(&headers)
     total_len := hdr_blob.len + data.len
+    if total_len > MAX_NATS_PAYLOAD_BYTES { >> errors.new("nats tls: header message payload exceeds maximum size") }
     $wire := "HPUB " + subject + " "
     if reply_to.len > 0 { wire = wire + reply_to + " " }
     wire = wire + str(hdr_blob.len) + " " + str(total_len) + "\r\n" + hdr_blob + data + "\r\n"
-    t.write_all(wire) >>>
+    c.write_raw(wire) >>>
     << 0
 }
 
 pub fn (c $&TlsNatsClient) subscribe(subject string) Subscription {
-    $t := $&c.tls
+    _ := validate_nats_token(&subject, "subject") >>>
     c.next_sid = c.next_sid + 1
     sid := str(c.next_sid)
-    t.write_all("SUB " + subject + " " + sid + "\r\n") >>>
+    c.write_raw("SUB " + subject + " " + sid + "\r\n") >>>
     << new_sub(sid, subject, "")
 }
 
+pub fn (c $&TlsNatsClient) unsubscribe(sub Subscription) int {
+    _ := validate_nats_token(&sub.sid, "sid") >>>
+    c.write_raw("UNSUB " + sub.sid + "\r\n") >>>
+    << 0
+}
+
+pub fn (c $&TlsNatsClient) unsubscribe_after(sub Subscription, max_msgs int) int {
+    _ := validate_nats_token(&sub.sid, "sid") >>>
+    if max_msgs <= 0 { >> errors.new("nats tls: invalid unsubscribe max_msgs") }
+    c.write_raw("UNSUB " + sub.sid + " " + str(max_msgs) + "\r\n") >>>
+    << 0
+}
+
 pub fn (c $&TlsNatsClient) next_header_msg() HeaderMessage {
-    $t := $&c.tls
+    $ctrl_skipped := 0
     while true {
         line := c.read_line() >>>
         if line == "PING" {
-            t.write_all("PONG\r\n") >>>
+            ctrl_skipped += 1
+            if ctrl_skipped > MAX_NATS_CTRL_LINES {
+                c.abort_conn()
+                >> errors.new("nats tls: too many interleaved control lines")
+            }
+            c.write_raw("PONG\r\n") >>>
             ->
         }
-        if line == "+OK" || line == "PONG" { -> }
-        tokens := split_space_tokens(&line)
-        if tokens.len >= 4 && tokens[0] == "MSG" {
-            subj := tokens[1]
-            sid := tokens[2]
-            $reply_to := ""
-            $bcnt := 0
-            if tokens.len >= 5 {
-                reply_to = tokens[3]
-                bcnt = parse_int_or(tokens[4], 0)
-            } else {
-                bcnt = parse_int_or(tokens[3], 0)
+        if line == "+OK" || line == "PONG" || strings.has_prefix(&line, "INFO ") {
+            ctrl_skipped += 1
+            if ctrl_skipped > MAX_NATS_CTRL_LINES {
+                c.abort_conn()
+                >> errors.new("nats tls: too many interleaved control lines")
             }
-            body := c.read_bytes(bcnt) >>>
-            _ := c.read_bytes(2) >>>
-            << HeaderMessage{subject: subj, sid: sid, reply_to: reply_to, headers: map[string]string{}, status_code: "", status_desc: "", data: body}
-        }
-        if tokens.len >= 5 && tokens[0] == "HMSG" {
-            subj := tokens[1]
-            sid := tokens[2]
-            $reply_to := ""
-            $hlen := 0
-            $tlen := 0
-            if tokens.len >= 6 {
-                reply_to = tokens[3]
-                hlen = parse_int_or(tokens[4], 0)
-                tlen = parse_int_or(tokens[5], 0)
-            } else {
-                hlen = parse_int_or(tokens[3], 0)
-                tlen = parse_int_or(tokens[4], 0)
-            }
-            raw := c.read_bytes(tlen) >>>
-            _ := c.read_bytes(2) >>>
-            $hl := hlen
-            if hl > raw.len { hl = raw.len }
-            hdr_part := raw[0:hl] + ""
-            $payload := ""
-            if hl < raw.len { payload = raw[hl:raw.len] + "" }
-            parsed := parse_nats_headers_blob(&hdr_part)
-            << HeaderMessage{subject: subj, sid: sid, reply_to: reply_to, headers: clone_nats_headers(&parsed.headers), status_code: parsed.status_code + "", status_desc: parsed.status_desc + "", data: payload}
+            ->
         }
         if line.len >= 4 && line[0:4] == "-ERR" {
             >> errors.new("nats tls error: " + line)
         }
+        tokens := split_space_tokens(&line)
+        if tokens.len > 0 && tokens[0] == "MSG" {
+            if tokens.len != 4 && tokens.len != 5 {
+                c.abort_conn()
+                >> errors.new("nats tls: malformed MSG frame header")
+            }
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $len_tok := tokens[3]
+            if tokens.len == 5 {
+                reply_to = tokens[3]
+                len_tok = tokens[4]
+            }
+            bcnt := parse_nats_nonneg_len(len_tok, MAX_NATS_PAYLOAD_BYTES, "MSG length") >>> (err) {
+                c.abort_conn()
+                >> err
+            }
+            body := c.read_bytes(bcnt) >>>
+            tail := c.read_bytes(2) >>>
+            if tail != "\r\n" {
+                c.abort_conn()
+                >> errors.new("nats tls: missing CRLF after MSG payload")
+            }
+            << HeaderMessage{subject: subj, sid: sid, reply_to: reply_to, headers: map[string]string{}, status_code: "", status_desc: "", data: body}
+        }
+        if tokens.len > 0 && tokens[0] == "HMSG" {
+            if tokens.len != 5 && tokens.len != 6 {
+                c.abort_conn()
+                >> errors.new("nats tls: malformed HMSG frame header")
+            }
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $hlen_tok := tokens[3]
+            $tlen_tok := tokens[4]
+            if tokens.len == 6 {
+                reply_to = tokens[3]
+                hlen_tok = tokens[4]
+                tlen_tok = tokens[5]
+            }
+            hlen := parse_nats_nonneg_len(hlen_tok, MAX_NATS_PAYLOAD_BYTES, "HMSG header length") >>> (err) {
+                c.abort_conn()
+                >> err
+            }
+            tlen := parse_nats_nonneg_len(tlen_tok, MAX_NATS_PAYLOAD_BYTES, "HMSG total length") >>> (err) {
+                c.abort_conn()
+                >> err
+            }
+            if hlen < 10 || hlen > tlen {
+                c.abort_conn()
+                >> errors.new("nats tls: invalid HMSG header/total byte bounds")
+            }
+            raw := c.read_bytes(tlen) >>>
+            tail := c.read_bytes(2) >>>
+            if tail != "\r\n" {
+                c.abort_conn()
+                >> errors.new("nats tls: missing CRLF after HMSG payload")
+            }
+            hdr_part := raw[0:hlen] + ""
+            if !strings.has_prefix(&hdr_part, "NATS/1.0") {
+                c.abort_conn()
+                >> errors.new("nats tls: malformed NATS/1.0 header block")
+            }
+            $payload := ""
+            if hlen < raw.len { payload = raw[hlen:raw.len] + "" }
+            parsed := parse_nats_headers_blob(&hdr_part)
+            << HeaderMessage{subject: subj, sid: sid, reply_to: reply_to, headers: clone_nats_headers(&parsed.headers), status_code: parsed.status_code + "", status_desc: parsed.status_desc + "", data: payload}
+        }
+        c.abort_conn()
+        >> errors.new("nats tls: unexpected protocol line: " + line)
     }
     << HeaderMessage{subject: "", sid: "", reply_to: "", headers: map[string]string{}, status_code: "", status_desc: "", data: ""}
 }
 
+pub fn (c $&TlsNatsClient) next_msg() Message {
+    hm := c.next_header_msg() >>>
+    << new_msg(hm.subject, hm.sid, hm.reply_to, hm.data)
+}
+
+pub fn (c $&TlsNatsClient) request(subject string, data string) Message {
+    _ := validate_nats_token(&subject, "subject") >>>
+    if data.len > MAX_NATS_PAYLOAD_BYTES { >> errors.new("nats tls: payload exceeds maximum size") }
+    c.next_sid = c.next_sid + 1
+    inbox := "_INBOX.TLS." + str(c.next_sid)
+    sub := c.subscribe(inbox + "") >>>
+    c.unsubscribe_after(sub, 1) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    c.publish_request(subject, inbox + "", data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    for _step in 0:1024 {
+        msg := c.next_msg() >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if msg.subject == inbox {
+            << new_msg(msg.subject + "", msg.sid + "", msg.reply_to + "", msg.data + "")
+        }
+    }
+    c.abort_conn()
+    >> errors.new("nats tls: too many non-matching messages awaiting request reply")
+}
+
+pub fn (c $&TlsNatsClient) request_headers(subject string, headers map[string]string, data string) HeaderMessage {
+    _ := validate_nats_token(&subject, "subject") >>>
+    _ := validate_nats_headers(&headers) >>>
+    c.next_sid = c.next_sid + 1
+    inbox := "_INBOX.TLS." + str(c.next_sid)
+    sub := c.subscribe(inbox + "") >>>
+    c.unsubscribe_after(sub, 1) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    c.publish_headers(subject, inbox + "", headers, data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    for _step in 0:1024 {
+        hm := c.next_header_msg() >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if hm.subject == inbox {
+            << hm
+        }
+    }
+    c.abort_conn()
+    >> errors.new("nats tls: too many non-matching messages awaiting request reply")
+}
+
 pub fn (c $&TlsNatsClient) close() int {
+    c.buf = ""
     $t := $&c.tls
     << t.close() >>>
 }

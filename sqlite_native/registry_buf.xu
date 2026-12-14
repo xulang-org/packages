@@ -1,0 +1,423 @@
+@"github.com/xulang-org/packages/sqlite_native"
+
+#ffi
+
+fn objects_head() c_ptr {
+    unsafe {
+        p := state()
+        if ffi.is_null(p) { << ffi.null() }
+        << ffi.read_ptr(p, S_OBJECTS)
+    }
+}
+
+fn set_objects_head(h c_ptr) {
+    unsafe {
+        p := state()
+        if ffi.is_null(p) { << }
+        ffi.write_ptr(p, S_OBJECTS, h)
+    }
+}
+
+fn find(id int, kind int) c_ptr {
+    unsafe {
+        if id <= 0 { << ffi.null() }
+        $o := objects_head()
+        while !ffi.is_null(o) {
+            if ffi.read_i64(o, O_ID) == id && ffi.read_i64(o, O_KIND) == kind && ffi.read_i64(o, O_CLOSING) == 0 {
+                << o
+            }
+            o = ffi.read_ptr(o, O_NEXT)
+        }
+        << ffi.null()
+    }
+}
+
+fn make(kind int, ptr c_ptr) c_ptr {
+    unsafe {
+        p := state()
+        if ffi.is_null(p) { << ffi.null() }
+        $seq := ffi.read_i64(p, S_SEQUENCE)
+        if seq < 0 { << ffi.null() }
+        o := ffi.calloc(O_SIZE)
+        if ffi.is_null(o) { << ffi.null() }
+        seq = seq + 1
+        ffi.write_i64(p, S_SEQUENCE, seq)
+        ffi.write_i64(o, O_ID, seq)
+        ffi.write_i64(o, O_KIND, kind)
+        ffi.write_ptr(o, O_PTR, ptr)
+        ffi.write_i64(o, O_REFS, 0)
+        ffi.write_i64(o, O_CLOSING, 0)
+        ffi.write_ptr(o, O_NEXT, objects_head())
+        set_objects_head(o)
+        << o
+    }
+}
+
+fn remove_object(target c_ptr) {
+    unsafe {
+        $prev := ffi.null()
+        $o := objects_head()
+        while !ffi.is_null(o) {
+            if o == target { <- }
+            prev = o
+            o = ffi.read_ptr(o, O_NEXT)
+        }
+        if ffi.is_null(o) { << }
+        next := ffi.read_ptr(o, O_NEXT)
+        if ffi.is_null(prev) {
+            set_objects_head(next)
+        } else {
+            ffi.write_ptr(prev, O_NEXT, next)
+        }
+        ffi.free(o)
+    }
+}
+
+fn dispose_raw_ptr(kind int, ptr c_ptr) {
+    unsafe {
+        if ffi.is_null(ptr) { << }
+        if kind == KIND_BUFFER {
+            ffi.free(ptr)
+        } else if kind == KIND_STATEMENT {
+            _ := sq_finalize(sym(SYM_FINALIZE), ptr)
+        } else if kind == KIND_DATABASE {
+            _ := sq_close_v2(sym(SYM_CLOSE_V2), ptr)
+        }
+    }
+}
+
+fn pin_object(o c_ptr) {
+    unsafe {
+        if !ffi.is_null(o) {
+            ffi.write_i64(o, O_REFS, ffi.read_i64(o, O_REFS) + 1)
+        }
+    }
+}
+
+// Caller holds lock_registry(). Decrements O_REFS; if retired and refs == 0,
+// removes record and returns underlying C ptr + kind to dispose outside lock.
+fn unpin_take_retired(o c_ptr, out_kind $&int) c_ptr {
+    *out_kind = 0
+    unsafe {
+        if ffi.is_null(o) { << ffi.null() }
+        refs := ffi.read_i64(o, O_REFS) - 1
+        ffi.write_i64(o, O_REFS, refs)
+        if refs <= 0 && ffi.read_i64(o, O_CLOSING) != 0 {
+            *out_kind = ffi.read_i64(o, O_KIND)
+            ptr := ffi.read_ptr(o, O_PTR)
+            ffi.write_ptr(o, O_PTR, ffi.null())
+            remove_object(o)
+            << ptr
+        }
+        << ffi.null()
+    }
+}
+
+fn unpin_and_unlock(o c_ptr) {
+    $k := 0
+    ptr := unpin_take_retired(o, $&k)
+    unlock_registry()
+    dispose_raw_ptr(k, ptr)
+}
+
+fn unpin2_and_unlock(o1 c_ptr, o2 c_ptr) {
+    $k1 := 0
+    $k2 := 0
+    p1 := unpin_take_retired(o1, $&k1)
+    p2 := unpin_take_retired(o2, $&k2)
+    unlock_registry()
+    dispose_raw_ptr(k1, p1)
+    dispose_raw_ptr(k2, p2)
+}
+
+fn count_live_kind(filter_kind int) int {
+    if !is_loaded() { << 0 }
+    unsafe {
+        lock_registry()
+        $cnt := 0
+        $o := objects_head()
+        while !ffi.is_null(o) {
+            if ffi.read_i64(o, O_CLOSING) == 0 {
+                if filter_kind == 0 || ffi.read_i64(o, O_KIND) == filter_kind {
+                    cnt += 1
+                }
+            }
+            o = ffi.read_ptr(o, O_NEXT)
+        }
+        unlock_registry()
+        << cnt
+    }
+}
+
+pub fn live_handles() int { << count_live_kind(0) }
+pub fn live_buffers() int { << count_live_kind(KIND_BUFFER) }
+pub fn live_databases() int { << count_live_kind(KIND_DATABASE) }
+pub fn live_statements() int { << count_live_kind(KIND_STATEMENT) }
+
+fn has_live_kind(id int, kind int) bool {
+    if id <= 0 || !is_loaded() { << false }
+    unsafe {
+        lock_registry()
+        ok := !ffi.is_null(find(id, kind))
+        unlock_registry()
+        << ok
+    }
+}
+
+pub fn is_valid_buffer(id int) bool { << has_live_kind(id, KIND_BUFFER) }
+pub fn is_valid_db(id int) bool { << has_live_kind(id, KIND_DATABASE) }
+pub fn is_valid_stmt(id int) bool { << has_live_kind(id, KIND_STATEMENT) }
+
+fn copy_buffer(data c_ptr, length int) int {
+    unsafe {
+        if length < 0 || length > MAX_BUFFER { << 0 }
+        if ffi.is_null(data) && length != 0 { << 0 }
+        bytes := ffi.calloc(length + 1)
+        if ffi.is_null(bytes) { << 0 }
+        if length > 0 { ffi.memcpy(bytes, data, length) }
+        lock_registry()
+        o := make(KIND_BUFFER, bytes)
+        if ffi.is_null(o) {
+            unlock_registry()
+            ffi.free(bytes)
+            << 0
+        }
+        ffi.write_i64(o, O_LENGTH, length)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_from_string(s &string) int {
+    if !load_lib() { << 0 }
+    unsafe {
+        if s.len < 0 || s.len > MAX_BUFFER { << 0 }
+        bytes := ffi.calloc(s.len + 1)
+        if ffi.is_null(bytes) { << 0 }
+        if s.len > 0 { ffi.memcpy(bytes, ffi.str_ptr(s), s.len) }
+        lock_registry()
+        o := make(KIND_BUFFER, bytes)
+        if ffi.is_null(o) {
+            unlock_registry()
+            ffi.free(bytes)
+            << 0
+        }
+        ffi.write_i64(o, O_LENGTH, s.len)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_from_bytes(b &[]u8) int {
+    if !load_lib() { << 0 }
+    unsafe {
+        if b.len < 0 || b.len > MAX_BUFFER { << 0 }
+        bytes := ffi.calloc(b.len + 1)
+        if ffi.is_null(bytes) { << 0 }
+        if b.len > 0 { ffi.copy_in(bytes, b) }
+        lock_registry()
+        o := make(KIND_BUFFER, bytes)
+        if ffi.is_null(o) {
+            unlock_registry()
+            ffi.free(bytes)
+            << 0
+        }
+        ffi.write_i64(o, O_LENGTH, b.len)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_take_string(id int) string {
+    if id <= 0 || !load_lib() { << "" }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << ""
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
+        length := ffi.read_i64(o, O_LENGTH)
+        out := ffi.string_n(ptr, length)
+        ffi.write_i64(o, O_CLOSING, 1)
+        $free_now := ffi.null()
+        if ffi.read_i64(o, O_REFS) <= 0 {
+            free_now = ptr
+            ffi.write_ptr(o, O_PTR, ffi.null())
+            remove_object(o)
+        }
+        unlock_registry()
+        if !ffi.is_null(free_now) { ffi.free(free_now) }
+        << out
+    }
+}
+
+pub fn buffer_take_bytes(id int) []u8 {
+    if id <= 0 || !load_lib() { << []u8{} }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << []u8{}
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
+        length := ffi.read_i64(o, O_LENGTH)
+        out := ffi.bytes(ptr, length)
+        ffi.write_i64(o, O_CLOSING, 1)
+        $free_now := ffi.null()
+        if ffi.read_i64(o, O_REFS) <= 0 {
+            free_now = ptr
+            ffi.write_ptr(o, O_PTR, ffi.null())
+            remove_object(o)
+        }
+        unlock_registry()
+        if !ffi.is_null(free_now) { ffi.free(free_now) }
+        << out
+    }
+}
+
+fn cstring_ok(o c_ptr) bool {
+    unsafe {
+        if ffi.is_null(o) { << false }
+        length := ffi.read_i64(o, O_LENGTH)
+        ptr := ffi.read_ptr(o, O_PTR)
+        for i in 0:length {
+            if ffi.read_u8(ptr, i) == u8(0) { << false }
+        }
+        << true
+    }
+}
+
+fn record(stmt c_ptr, rc int) int {
+    unsafe {
+        if !ffi.is_null(stmt) && ffi.read_i64(stmt, O_CLOSING) == 0 {
+            ffi.write_i64(stmt, O_STATUS, rc)
+            owner := find(ffi.read_i64(stmt, O_OWNER), KIND_DATABASE)
+            if !ffi.is_null(owner) { ffi.write_i64(owner, O_STATUS, rc) }
+        }
+        << rc
+    }
+}
+
+fn column_ok(stmt c_ptr, column int, need_row int) bool {
+    unsafe {
+        if ffi.is_null(stmt) { << false }
+        if need_row != 0 && ffi.read_i64(stmt, O_ROW) == 0 { << false }
+        if column < 0 { << false }
+        n := int(sq_column_count(sym(SYM_COLUMN_COUNT), ffi.read_ptr(stmt, O_PTR)))
+        << column < n
+    }
+}
+
+fn transient() c_ptr {
+    // SQLITE_TRANSIENT == (void(*)(void*))-1
+    << c_ptr(-1)
+}
+
+pub fn buffer_new(length int) int {
+    if !load_lib() { << 0 }
+    unsafe {
+        if length < 0 || length > MAX_BUFFER { << 0 }
+        bytes := ffi.calloc(length + 1)
+        if ffi.is_null(bytes) { << 0 }
+        lock_registry()
+        o := make(KIND_BUFFER, bytes)
+        if ffi.is_null(o) {
+            unlock_registry()
+            ffi.free(bytes)
+            << 0
+        }
+        ffi.write_i64(o, O_LENGTH, length)
+        id := ffi.read_i64(o, O_ID)
+        unlock_registry()
+        << id
+    }
+}
+
+pub fn buffer_put(id int, offset int, word int, count int) int {
+    if !load_lib() { << SQLITE_MISUSE }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        $length := 0
+        if !ffi.is_null(o) { length = ffi.read_i64(o, O_LENGTH) }
+        if ffi.is_null(o) || offset < 0 || count < 0 || count > 8 || offset > length || count > length - offset {
+            unlock_registry()
+            << SQLITE_MISUSE
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
+        bits := word
+        for i in 0:count {
+            ffi.write_u8(ptr, offset + i, u8((bits >> (8 * i)) & 255))
+        }
+        unlock_registry()
+        << SQLITE_OK
+    }
+}
+
+pub fn buffer_get(id int, offset int) int {
+    if !load_lib() { << 0 }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) || offset < 0 {
+            unlock_registry()
+            << 0
+        }
+        length := ffi.read_i64(o, O_LENGTH)
+        if offset >= length {
+            unlock_registry()
+            << 0
+        }
+        ptr := ffi.read_ptr(o, O_PTR)
+        $bits := 0
+        $count := length - offset
+        if count > 8 { count = 8 }
+        for i in 0:count {
+            bits = bits | (int(ffi.read_u8(ptr, offset + i)) << (8 * i))
+        }
+        unlock_registry()
+        << bits
+    }
+}
+
+pub fn buffer_len(id int) int {
+    if !load_lib() { << -1 }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) {
+            unlock_registry()
+            << -1
+        }
+        n := ffi.read_i64(o, O_LENGTH)
+        unlock_registry()
+        << n
+    }
+}
+
+pub fn buffer_free(id int) {
+    if id <= 0 || !load_lib() { << }
+    unsafe {
+        lock_registry()
+        o := find(id, KIND_BUFFER)
+        if ffi.is_null(o) {
+            unlock_registry()
+            <<
+        }
+        ffi.write_i64(o, O_CLOSING, 1)
+        $free_now := ffi.null()
+        if ffi.read_i64(o, O_REFS) <= 0 {
+            free_now = ffi.read_ptr(o, O_PTR)
+            ffi.write_ptr(o, O_PTR, ffi.null())
+            remove_object(o)
+        }
+        unlock_registry()
+        if !ffi.is_null(free_now) { ffi.free(free_now) }
+    }
+}

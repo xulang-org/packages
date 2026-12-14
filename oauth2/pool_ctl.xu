@@ -1,0 +1,264 @@
+@"github.com/xulang-org/packages/oauth2"
+
+#errors
+#net/http
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub const MAX_OAUTH_BODY_BYTES = 4194304
+pub const MAX_DEVICE_POLL_ATTEMPTS = 1024
+pub const MAX_DEVICE_POLL_INTERVAL_MS = 60000
+
+fn (c &Config) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c &Config) is_closed() bool {
+    << c.pool.is_closed()
+}
+
+fn (c &Config) primary_endpoint_url() string {
+    if c.token_url.len > 0 { << c.token_url + "" }
+    if c.device_auth_url.len > 0 { << c.device_auth_url + "" }
+    if c.introspect_url.len > 0 { << c.introspect_url + "" }
+    if c.revoke_url.len > 0 { << c.revoke_url + "" }
+    << c.auth_url + ""
+}
+
+pub fn (c $&Config) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Config) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Config) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c &Config) clone_config() Config {
+    << copy_config(c)
+}
+
+pub fn (c &Config) set_idle_ttl_ns(ttl_ns int) {
+    c.pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Config) idle_ttl_ns() int {
+    << c.pool.idle_ttl_ns()
+}
+
+pub fn (c &Config) evict_expired() int {
+    << c.pool.evict_expired()
+}
+
+pub fn (c &Config) set_ping_on_borrow(enable bool) {
+    c.pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Config) ping_on_borrow() bool {
+    << c.pool.ping_on_borrow()
+}
+
+pub fn (c &Config) seed_conn_for_url(target_url string, conn transport.Conn) int {
+    if c.is_closed() {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("oauth2: config is closed")
+    }
+    if target_url.len == 0 {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("oauth2: missing endpoint URL")
+    }
+    def_port := oa_default_port(&target_url)
+    ep := transport.parse_endpoint(target_url + "", def_port) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    ck := c.build_cache_key(&ep)
+    tcfg := c.build_tls_cfg(&ep.host) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    << c.pool.seed_conn(&ck, ep, tcfg, c.effective_timeout_ns(), conn) >>>
+}
+
+pub fn (c &Config) seed_conn(conn transport.Conn) int {
+    << c.seed_conn_for_url(c.primary_endpoint_url(), conn) >>>
+}
+
+pub fn (c &Config) probe_http() bool {
+    if c.is_closed() { << false }
+    u := c.primary_endpoint_url()
+    if u.len == 0 { << false }
+    def_port := oa_default_port(&u)
+    ep := transport.parse_endpoint(u + "", def_port) >>> (_) { << false }
+    ck := c.build_cache_key(&ep)
+    tcfg := c.build_tls_cfg(&ep.host) >>> (_) { << false }
+    << c.pool.probe_http(&ck, ep, tcfg, c.effective_timeout_ns())
+}
+
+pub fn (c &Config) ping() bool {
+    << c.probe_http()
+}
+
+fn oa_try_pooled_limit(cfg &Config, ck &string, ep &transport.Endpoint, raw &string, method &string, wait int, max_bytes int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    tcfg := cfg.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << cfg.pool.request_with_limit(ck, ep_copy, tcfg, *raw + "", *method + "", wait, max_bytes) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn oa_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn oa_request_pooled_retry_ex(cfg &Config, ck &string, ep &transport.Endpoint, raw &string, method string, max_bytes int, allow_multi_retry bool) http.Response {
+    wait := cfg.effective_timeout_ns()
+    $max_r := cfg.max_retries
+    if max_r < 0 || !allow_multi_retry { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := oa_try_pooled_limit(cfg, ck, ep, raw, &method, wait, max_bytes, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp
+        }
+        if attempt < max_r && oa_should_retry_resp(&err_msg, resp.status_code) {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 {
+            >> errors.new(err_msg)
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+pub fn (ts &TokenSource) idle_connections() int {
+    st := <-ts.state
+    p := st.cfg.pool.dup()
+    ts.state <- st
+    << p.idle_count()
+}
+
+pub fn (ts &TokenSource) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $st := <-ts.state
+    cfg := $&st.cfg
+    cfg.set_timeout_ns(ns)
+    ts.state <- st
+}
+
+pub fn (ts &TokenSource) timeout_ns() int {
+    st := <-ts.state
+    t := st.cfg.effective_timeout_ns()
+    ts.state <- st
+    << t
+}
+
+pub fn (ts &TokenSource) set_max_retries(n int) {
+    $st := <-ts.state
+    cfg := $&st.cfg
+    cfg.set_max_retries(n)
+    ts.state <- st
+}
+
+pub fn (ts &TokenSource) max_retries() int {
+    st := <-ts.state
+    r := st.cfg.max_retries
+    ts.state <- st
+    << r
+}
+
+pub fn (ts &TokenSource) set_tls_server_name(name string) {
+    $st := <-ts.state
+    cfg := $&st.cfg
+    cfg.set_tls_server_name(name)
+    ts.state <- st
+}
+
+pub fn (ts &TokenSource) set_idle_ttl_ns(ttl_ns int) {
+    st := <-ts.state
+    p := st.cfg.pool.dup()
+    ts.state <- st
+    p.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (ts &TokenSource) idle_ttl_ns() int {
+    st := <-ts.state
+    p := st.cfg.pool.dup()
+    ts.state <- st
+    << p.idle_ttl_ns()
+}
+
+pub fn (ts &TokenSource) evict_expired() int {
+    st := <-ts.state
+    p := st.cfg.pool.dup()
+    ts.state <- st
+    << p.evict_expired()
+}
+
+pub fn (ts &TokenSource) set_ping_on_borrow(enable bool) {
+    st := <-ts.state
+    p := st.cfg.pool.dup()
+    ts.state <- st
+    p.set_ping_on_borrow(enable)
+}
+
+pub fn (ts &TokenSource) ping_on_borrow() bool {
+    st := <-ts.state
+    p := st.cfg.pool.dup()
+    ts.state <- st
+    << p.ping_on_borrow()
+}
+
+pub fn (ts &TokenSource) seed_conn(conn transport.Conn) int {
+    st := <-ts.state
+    closed := st.closed || st.cfg.is_closed()
+    cfg := copy_config(&st.cfg)
+    ts.state <- st
+    if closed {
+        $cc := conn
+        _ := cc.close()
+        >> errors.new("oauth2: TokenSource is closed")
+    }
+    << cfg.seed_conn(conn) >>>
+}
+
+pub fn (ts &TokenSource) probe_http() bool {
+    st := <-ts.state
+    closed := st.closed || st.cfg.is_closed()
+    cfg := copy_config(&st.cfg)
+    ts.state <- st
+    if closed { << false }
+    << cfg.probe_http()
+}
+
+pub fn (ts &TokenSource) ping() bool {
+    << ts.probe_http()
+}

@@ -2,47 +2,117 @@
 
 #crypto/tls
 #errors
+#strings
+#time
 transport #github.com/xulang-org/packages/transport
+
+pub const OPCODE_OPTIONS = 5
+pub const OPCODE_SUPPORTED = 6
 
 pub struct TlsClient {
     pub conn transport.Conn
     pub host string
     pub port int
+    pub io_timeout_ns int
 }
 
-pub fn tls_connect(endpoint string, default_port int) TlsClient {
-    raw := endpoint + ""
-    ep := transport.parse_endpoint(raw + "", default_port) >>>
-    cfg := tls.new_config(ep.host + "")
-    << tls_connect_config(raw + "", default_port, cfg) >>>
-}
-
-pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+pub fn tls_connect_config_timeout(endpoint string, default_port int, cfg tls.Config, timeout_ns int) TlsClient {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
     $ep := transport.parse_endpoint(endpoint, default_port) >>>
     ep.scheme = "tls"
     ep.secure = true
     host := ep.host + ""
     port := ep.port
-    tc := transport.dial(ep, cfg, transport.DEFAULT_TIMEOUT_NS) >>>
-    << TlsClient{conn: tc, host: host, port: port}
+    tc := transport.dial(ep, cfg, wait) >>>
+    << TlsClient{conn: tc, host: host, port: port, io_timeout_ns: wait}
+}
+
+pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+    << tls_connect_config_timeout(endpoint, default_port, cfg, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_timeout(endpoint string, default_port int, timeout_ns int) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := tls.new_config(ep.host + "")
+    << tls_connect_config_timeout(raw + "", default_port, cfg, timeout_ns) >>>
+}
+
+pub fn tls_connect(endpoint string, default_port int) TlsClient {
+    << tls_connect_timeout(endpoint, default_port, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port, io_timeout_ns: DEFAULT_CQL_TIMEOUT_NS}
+}
+
+pub fn (c $&TlsClient) set_timeout_ns(timeout_ns int) {
+    if timeout_ns > 0 { c.io_timeout_ns = timeout_ns }
+}
+
+pub fn (c &TlsClient) timeout_ns() int {
+    if c.io_timeout_ns > 0 { << c.io_timeout_ns }
+    << DEFAULT_CQL_TIMEOUT_NS
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
+    $tc := $&c.conn
+    if !tc.closed {
+        _ := tc.close() >>> (_) { << }
+    }
+}
+
+fn (c $&TlsClient) apply_deadline_ns(deadline_ns int) {
+    if c.conn.closed { << }
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    _ := tls_c.set_deadline(deadline_ns) >>> (_) { << }
 }
 
 pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("cassandra: TLS client is closed") }
     $tc := $&c.conn
-    << tc.write_all(data) >>>
+    << tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> errors.new("cassandra: TLS write failed: " + err.msg())
+    }
 }
 
 pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("cassandra: TLS client is closed") }
     $tc := $&c.conn
-    << tc.read(max) >>>
+    << tc.read(max) >>> (err) {
+        c.abort_conn()
+        >> errors.new("cassandra: TLS read failed: " + err.msg())
+    }
 }
 
 pub fn (c $&TlsClient) read_exact(need int) string {
-    if need < 0 || need > transport.MAX_MESSAGE_BYTES { >> errors.new("cassandra: invalid TLS read length") }
+    if c.conn.closed { >> errors.new("cassandra: TLS client is closed") }
+    if need < 0 || need > MAX_CQL_FRAME_BYTES {
+        c.abort_conn()
+        >> errors.new("cassandra: invalid TLS read length")
+    }
+    if need == 0 { << "" }
     $out := ""
     while out.len < need {
         part := c.read(need - out.len) >>>
-        if part.len == 0 { >> errors.new("cassandra: TLS connection closed") }
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("cassandra: TLS connection closed")
+        }
         out = out + part
     }
     << out
@@ -50,6 +120,7 @@ pub fn (c $&TlsClient) read_exact(need int) string {
 
 pub fn (c $&TlsClient) close() int {
     $tc := $&c.conn
+    if tc.closed { << 0 }
     << tc.close() >>>
 }
 
@@ -69,4 +140,175 @@ pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
     $tc := $&c.conn
     $tls_c := $&tc.tls_conn
     << tls_c.set_write_deadline(t_ns) >>>
+}
+
+fn (c $&TlsClient) read_frame_stream(expected_stream int) Frame {
+    hdr := c.read_exact(9) >>>
+    body_len := validate_cql_resp_header(&hdr, expected_stream) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    ver := hdr[0] & 255
+    flags := hdr[1] & 255
+    stream := decode_i16_at(&hdr, 2)
+    opcode := hdr[4] & 255
+    $body := ""
+    if body_len > 0 { body = c.read_exact(body_len) >>> }
+    << Frame{version: ver, flags: flags, stream: stream, opcode: opcode, body: body}
+}
+
+fn (c $&TlsClient) roundtrip_frame(pkt string) Frame {
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    c.apply_deadline_ns(time.now() + c.timeout_ns())
+    _ := c.write_all(pkt) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    resp := c.read_frame_stream(1) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    << resp
+}
+
+pub fn (c $&TlsClient) read_frame() Frame {
+    c.apply_deadline_ns(time.now() + c.timeout_ns())
+    f := c.read_frame_stream(-1) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    << f
+}
+
+pub fn (c $&TlsClient) startup_session(keyspace string, username string, password string) int {
+    resp := c.roundtrip_frame(build_startup_frame()) >>>
+    if resp.opcode == OPCODE_ERROR {
+        c.abort_conn()
+        >> errors.new("cassandra tls startup error: " + decode_cql_error(&resp.body))
+    }
+    if resp.opcode == OPCODE_AUTHENTICATE {
+        if username.len == 0 {
+            c.abort_conn()
+            >> errors.new("cassandra tls: authentication required")
+        }
+        auth_resp := c.roundtrip_frame(build_auth_response_plain(username, password, 1)) >>>
+        if auth_resp.opcode == OPCODE_ERROR {
+            c.abort_conn()
+            >> errors.new("cassandra tls auth error: " + decode_cql_error(&auth_resp.body))
+        }
+        if auth_resp.opcode != OPCODE_AUTH_SUCCESS {
+            c.abort_conn()
+            >> errors.new("cassandra tls: unexpected auth response opcode " + str(auth_resp.opcode))
+        }
+    } else if resp.opcode != OPCODE_READY {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected startup opcode " + str(resp.opcode))
+    }
+    if keyspace.len > 0 {
+        q_resp := c.roundtrip_frame(build_query_frame("USE " + keyspace + ";", 1)) >>>
+        if q_resp.opcode == OPCODE_ERROR {
+            c.abort_conn()
+            >> errors.new("cassandra tls USE keyspace failed: " + decode_cql_error(&q_resp.body))
+        }
+        if q_resp.opcode != OPCODE_RESULT {
+            c.abort_conn()
+            >> errors.new("cassandra tls: unexpected USE keyspace opcode " + str(q_resp.opcode))
+        }
+    }
+    << 0
+}
+
+pub fn (c $&TlsClient) ping() bool {
+    if c.conn.closed { << false }
+    resp := c.roundtrip_frame(build_frame(OPCODE_OPTIONS, 1, "")) >>> (_) { << false }
+    if resp.opcode == OPCODE_SUPPORTED || resp.opcode == OPCODE_READY { << true }
+    c.abort_conn()
+    << false
+}
+
+pub fn (c $&TlsClient) query_opts(cql string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    resp := c.roundtrip_frame(build_query_frame_opts(cql, 1, consistency, values, page_size, paging_state)) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected query opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) query(cql string) RowsResult {
+    empty_vals := []QueryValue{}
+    << c.query_opts(cql, CONSISTENCY_ONE, &empty_vals, 0, "") >>>
+}
+
+pub fn (c $&TlsClient) query_paged(cql string, consistency int, page_size int, paging_state string) RowsResult {
+    empty_vals := []QueryValue{}
+    << c.query_opts(cql, consistency, &empty_vals, page_size, paging_state) >>>
+}
+
+pub fn (c $&TlsClient) prepare(cql string) PreparedQuery {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    resp := c.roundtrip_frame(build_prepare_frame(cql, 1)) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected prepare opcode " + str(resp.opcode))
+    }
+    << decode_prepared_result(&resp.body) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) execute_prepared(stmt_id string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    if stmt_id.len == 0 || stmt_id.len > MAX_CQL_SHORT_BYTES {
+        >> errors.new("cassandra: invalid prepared statement id length")
+    }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    resp := c.roundtrip_frame(build_execute_frame(stmt_id, 1, consistency, values, page_size, paging_state)) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected execute opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+}
+
+pub fn (c $&TlsClient) batch(batch_type int, queries &[]BatchQuery, consistency int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    resp := c.roundtrip_frame(build_batch_frame(batch_type, queries, consistency, 1)) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected batch opcode " + str(resp.opcode))
+    }
+    << "VOID"
+}
+
+pub fn (c $&TlsClient) execute(cql string) string {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    resp := c.roundtrip_frame(build_query_frame(cql, 1)) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT || resp.body.len < 4 {
+        c.abort_conn()
+        >> errors.new("cassandra tls: unexpected execute opcode " + str(resp.opcode))
+    }
+    kind := decode_i32_at(&resp.body, 0)
+    if kind == RESULT_KIND_VOID { << "VOID" }
+    if kind == RESULT_KIND_SCHEMA_CHANGE { << "SCHEMA_CHANGE" }
+    if kind == RESULT_KIND_SET_KEYSPACE { << "SET_KEYSPACE" }
+    if kind == RESULT_KIND_ROWS { << "ROWS" }
+    << "OK"
 }

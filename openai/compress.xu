@@ -1,0 +1,209 @@
+@"github.com/xulang-org/packages/openai"
+
+#encoding/json
+#errors
+#net/http
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+pub fn compress_request_payload(plain_json &string, encoding string) string {
+    << transport.compress_http_body_limit(plain_json, encoding, MAX_REQUEST_BODY_BYTES) >>>
+}
+
+fn build_openai_comp_headers(base &[]string, enc &string) []string {
+    _ := transport.validate_header_lines(base) >>>
+    if transport.has_header_line(base, "host") ||
+       transport.has_header_line(base, "content-length") ||
+       transport.has_header_line(base, "transfer-encoding") ||
+       transport.has_header_line(base, "content-encoding") {
+        >> errors.new("openai: extra_headers cannot override framing headers")
+    }
+    $out := []string{}
+    for i in 0:base.len {
+        out.push(base[i] + "")
+    }
+    if enc.len > 0 {
+        out.push("Content-Encoding: " + (*enc))
+    }
+    << out
+}
+
+fn request_compressed_retry(c &Client, method string, suffix string, plain_body &string, encoding string) http.Response {
+    if c.is_closed() {
+        >> errors.new("openai: client is closed")
+    }
+    enc := transport.normalize_http_encoding(&encoding) >>>
+    if c.is_local() {
+        << local_request_raw(c, &method, &suffix, plain_body, transport.MAX_MESSAGE_BYTES) >>>
+    }
+    wire := compress_request_payload(plain_body, enc + "") >>>
+    $send_enc := enc + ""
+    if wire.len == 0 { send_enc = "" }
+    hdrs := build_openai_comp_headers(&c.extra_headers, &send_enc) >>>
+    bu := c.base_url + ""
+    ak := c.api_key + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_http_request_ct_mode(method + "", &ep, suffix, &ak, &hdrs, "application/json", &wire, true) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := try_request_pooled(c, &cache_key, &ep, &raw_req, &method, c.effective_timeout_ns(), transport.MAX_MESSAGE_BYTES, $&err_msg)
+        if err_msg.len > 0 {
+            if attempt < max_r && transport.is_retriable_http_client_err(&err_msg) {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        sc := resp.status_code
+        if (sc == 429 || sc >= 500) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+fn build_openai_comp_stream_headers(base &[]string, enc &string) []string {
+    if transport.has_header_line(base, "accept-encoding") {
+        >> errors.new("openai: stream extra_headers cannot override Accept-Encoding")
+    }
+    $out := build_openai_comp_headers(base, enc) >>>
+    out.push("Accept-Encoding: identity")
+    << out
+}
+
+fn open_http_stream_compressed_retry(c &Client, suffix string, plain_body &string, encoding string) transport.HttpStream {
+    if c.is_closed() {
+        >> errors.new("openai: client is closed")
+    }
+    enc := transport.normalize_http_encoding(&encoding) >>>
+    if c.is_local() {
+        << local_open_stream(c, suffix, plain_body) >>>
+    }
+    wire := compress_request_payload(plain_body, enc + "") >>>
+    $send_enc := enc + ""
+    if wire.len == 0 { send_enc = "" }
+    hdrs := build_openai_comp_stream_headers(&c.extra_headers, &send_enc) >>>
+    bu := c.base_url + ""
+    ak := c.api_key + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_http_request_stream("POST", &ep, suffix, &ak, &hdrs, &wire) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        wait_ns := c.effective_timeout_ns()
+        $dial_err := ""
+        $hs := try_pool_open_stream(c, &cache_key, &ep, &raw_req, wait_ns, $&dial_err)
+        if dial_err.len > 0 {
+            if attempt < max_r && transport.is_retriable_http_client_err(&dial_err) {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        err_body := hs.read_all_body_quiet()
+        _ := hs.close()
+        err_msg := extract_http_error_msg(hs.status_code, &err_body)
+        if (hs.status_code == 429 || hs.status_code >= 500) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
+            attempt += 1
+            ->
+        }
+        if hs.status_code != 0 {
+            >> errors.code(hs.status_code, err_msg)
+        }
+        >> errors.new(err_msg)
+    }
+    >> errors.new("openai: compressed stream failed")
+}
+
+pub fn (c &Client) chat_compressed(req &ChatRequest, encoding string) ChatResponse {
+    body := encode_chat_body(req, false) >>>
+    _ := transport.normalize_http_encoding(&encoding) >>>
+    if c.local_mode() == 2 {
+        << local_typed_chat(c, req) >>>
+    }
+    resp := request_compressed_retry(c, "POST", "/v1/chat/completions", &body, encoding) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $out := ChatResponse{
+        id: json_str_or(&doc, root, "id", ""),
+        model: json_str_or(&doc, root, "model", req.model),
+        content: "",
+        reasoning_content: "",
+        finish_reason: "",
+        tool_calls: []ToolCall{},
+        usage: parse_usage(&doc, root)
+    }
+    choices := doc_get_or(&doc, root, "choices")
+    if choices >= 0 && doc.is_list(choices) && doc.count(choices) > 0 {
+        ch0 := doc.at(choices, 0)
+        out.finish_reason = json_str_or(&doc, ch0, "finish_reason", "")
+        msg_obj := doc_get_or(&doc, ch0, "message")
+        if msg_obj >= 0 {
+            out.content = json_str_or(&doc, msg_obj, "content", "")
+            out.reasoning_content = parse_reasoning(&doc, msg_obj)
+            out.tool_calls = parse_tool_calls(&doc, msg_obj)
+        }
+    }
+    << out
+}
+
+pub fn (c &Client) chat_lz4(req &ChatRequest) ChatResponse {
+    << c.chat_compressed(req, ENCODING_LZ4) >>>
+}
+
+pub fn (c &Client) chat_stream_compressed(req &ChatRequest, encoding string, on_delta fn(StreamDelta) bool) ChatResponse {
+    body := encode_chat_body(req, true) >>>
+    _ := transport.normalize_http_encoding(&encoding) >>>
+    if c.local_mode() == 2 {
+        dummy_ch := chan StreamDelta{cap: 1}
+        << local_typed_chat_stream(c, req, true, on_delta, false, dummy_ch) >>>
+    }
+    $hs := open_http_stream_compressed_retry(c, "/v1/chat/completions", &body, encoding) >>>
+    dummy_ch := chan StreamDelta{cap: 1}
+    << consume_chat_sse_stream($&hs, req.model + "", true, on_delta, false, dummy_ch) >>>
+}
+
+pub fn (c &Client) chat_stream_lz4(req &ChatRequest, on_delta fn(StreamDelta) bool) ChatResponse {
+    << c.chat_stream_compressed(req, ENCODING_LZ4, on_delta) >>>
+}
+
+pub fn (c &Client) chat_stream_chan_compressed(req &ChatRequest, encoding string, delta_ch chan StreamDelta) ChatResponse {
+    body := encode_chat_body(req, true) >>>
+    _ := transport.normalize_http_encoding(&encoding) >>>
+    if c.local_mode() == 2 {
+        << local_typed_chat_stream(c, req, false, ignore_delta, true, delta_ch) >>>
+    }
+    $hs := open_http_stream_compressed_retry(c, "/v1/chat/completions", &body, encoding) >>>
+    << consume_chat_sse_stream($&hs, req.model + "", false, ignore_delta, true, delta_ch) >>>
+}
+
+pub fn (c &Client) chat_stream_chan_lz4(req &ChatRequest, delta_ch chan StreamDelta) ChatResponse {
+    << c.chat_stream_chan_compressed(req, ENCODING_LZ4, delta_ch) >>>
+}

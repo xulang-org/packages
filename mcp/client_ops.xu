@@ -1,0 +1,339 @@
+@"github.com/xulang-org/packages/mcp"
+
+#encoding/json
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+fn normalize_mcp_args_json(raw &string) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { << "{}" }
+    doc := json.parse_arena(&trimmed)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("mcp: arguments_json must be a JSON object")
+    }
+    << trimmed
+}
+
+fn parse_rpc_response_json_id(payload &string, expected_id int) RpcResult {
+    doc := json.parse_arena(payload)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("mcp: invalid JSON-RPC response")
+    }
+    root := doc.root()
+    if expected_id > 0 {
+        idp := extract_id_json(&doc, root)
+        if idp.has_id && idp.id_json != "null" && idp.id_json != str(expected_id) {
+            >> errors.new("mcp: JSON-RPC response id mismatch: expected " + str(expected_id) + ", got " + idp.id_json)
+        }
+    }
+    if doc_has(&doc, root, "error") {
+        en := doc_get_or(&doc, root, "error")
+        emsg := json_str_or(&doc, en, "message", "RPC error")
+        >> errors.new("mcp: " + emsg)
+    }
+    if !doc_has(&doc, root, "result") {
+        >> errors.new("mcp: missing result")
+    }
+    res_node := doc_get_or(&doc, root, "result")
+    << RpcResult{doc: doc, node: res_node}
+}
+
+fn parse_rpc_response_json(payload &string) RpcResult {
+    << parse_rpc_response_json_id(payload, 0) >>>
+}
+
+fn parse_tool_annotations(doc &json.ArenaDoc, item int) ToolAnnotations {
+    $ann := empty_tool_annotations()
+    if !doc_has(doc, item, "annotations") { << ann }
+    an := doc_get_or(doc, item, "annotations")
+    if an < 0 || !doc.is_dict(an) { << ann }
+    ann.has_annotations = true
+    ann.title = json_str_or(doc, an, "title", "")
+    ann.read_only_hint = transport.arena_bool_or(doc, an, "readOnlyHint", false)
+    ann.destructive_hint = transport.arena_bool_or(doc, an, "destructiveHint", false)
+    ann.idempotent_hint = transport.arena_bool_or(doc, an, "idempotentHint", false)
+    ann.open_world_hint = transport.arena_bool_or(doc, an, "openWorldHint", false)
+    << ann
+}
+
+fn parse_tools_result(doc &json.ArenaDoc, res int) []ToolInfo {
+    $out := []ToolInfo{}
+    arr := doc_get_or(doc, res, "tools")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            $schema := "{}"
+            sn := doc_get_or(doc, item, "inputSchema")
+            if sn >= 0 {
+                schema = doc_encode_or(doc, sn, "{}")
+            }
+            out.push(ToolInfo{
+                name: json_str_or(doc, item, "name", ""),
+                description: json_str_or(doc, item, "description", ""),
+                input_schema_json: schema,
+                annotations: parse_tool_annotations(doc, item)
+            })
+        }
+    }
+    << out
+}
+
+fn parse_resource_templates_result(doc &json.ArenaDoc, res int) []ResourceTemplateInfo {
+    $out := []ResourceTemplateInfo{}
+    arr := doc_get_or(doc, res, "resourceTemplates")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            out.push(ResourceTemplateInfo{
+                uri_template: json_str_or(doc, item, "uriTemplate", ""),
+                name: json_str_or(doc, item, "name", ""),
+                description: json_str_or(doc, item, "description", ""),
+                mime_type: json_str_or(doc, item, "mimeType", "text/plain")
+            })
+        }
+    }
+    << out
+}
+
+fn doc_str_or(doc &json.ArenaDoc, node int, def string) string {
+    << doc.as_string(node) >>> (_) { << def }
+}
+
+fn parse_completion_result(doc &json.ArenaDoc, res int) []string {
+    $out := []string{}
+    cn := doc_get_or(doc, res, "completion")
+    if cn < 0 || !doc.is_dict(cn) { << out }
+    arr := doc_get_or(doc, cn, "values")
+    if arr < 0 || !doc.is_list(arr) { << out }
+    cnt := doc.count(arr)
+    for i in 0:cnt {
+        vn := doc.at(arr, i)
+        if vn >= 0 && doc.is_string(vn) {
+            out.push(doc_str_or(doc, vn, ""))
+        }
+    }
+    << out
+}
+
+fn encode_complete_params(ref_type &string, ref_id &string, arg_name &string, arg_value &string) string {
+    $ref_obj := "{\"type\":" + json.quote(ref_type)
+    if *ref_type == "ref/prompt" {
+        ref_obj = ref_obj + ",\"name\":" + json.quote(ref_id) + "}"
+    } else if *ref_type == "ref/resource" {
+        ref_obj = ref_obj + ",\"uri\":" + json.quote(ref_id) + "}"
+    } else {
+        ref_obj = ref_obj + ",\"name\":" + json.quote(ref_id) + ",\"uri\":" + json.quote(ref_id) + "}"
+    }
+    << "{\"ref\":" + ref_obj + ",\"argument\":{\"name\":" + json.quote(arg_name) + ",\"value\":" + json.quote(arg_value) + "}}"
+}
+
+fn doc_encode_node_or(doc &json.ArenaDoc, node int) string {
+    if node < 0 { << "" }
+    << doc_encode_or(doc, node, "")
+}
+
+fn parse_tool_call_result(doc &json.ArenaDoc, res int) ToolResult {
+    $items := []ContentItem{}
+    arr := doc_get_or(doc, res, "content")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            items.push(ContentItem{
+                kind: json_str_or(doc, item, "type", "text"),
+                text: json_str_or(doc, item, "text", ""),
+                mime_type: json_str_or(doc, item, "mimeType", ""),
+                data: json_str_or(doc, item, "data", "")
+            })
+        }
+    }
+    $sc_json := ""
+    if doc_has(doc, res, "structuredContent") {
+        scn := doc_get_or(doc, res, "structuredContent")
+        sc_json = doc_encode_node_or(doc, scn)
+    }
+    is_err := transport.arena_bool_or(doc, res, "isError", false)
+    << ToolResult{content: ~items, is_error: is_err, structured_content_json: sc_json}
+}
+
+fn parse_resources_result(doc &json.ArenaDoc, res int) []ResourceInfo {
+    $out := []ResourceInfo{}
+    arr := doc_get_or(doc, res, "resources")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            out.push(ResourceInfo{
+                uri: json_str_or(doc, item, "uri", ""),
+                name: json_str_or(doc, item, "name", ""),
+                description: json_str_or(doc, item, "description", ""),
+                mime_type: json_str_or(doc, item, "mimeType", "text/plain")
+            })
+        }
+    }
+    << out
+}
+
+fn parse_resource_read_result(doc &json.ArenaDoc, res int) string {
+    arr := doc_get_or(doc, res, "contents")
+    if arr >= 0 && doc.is_list(arr) && doc.count(arr) > 0 {
+        c0 := doc.at(arr, 0)
+        << json_str_or(doc, c0, "text", "")
+    }
+    << ""
+}
+
+fn parse_prompts_result(doc &json.ArenaDoc, res int) []PromptInfo {
+    $out := []PromptInfo{}
+    arr := doc_get_or(doc, res, "prompts")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            $args := "[]"
+            an := doc_get_or(doc, item, "arguments")
+            if an >= 0 {
+                args = doc_encode_or(doc, an, "[]")
+            }
+            out.push(PromptInfo{
+                name: json_str_or(doc, item, "name", ""),
+                description: json_str_or(doc, item, "description", ""),
+                arguments_json: args
+            })
+        }
+    }
+    << out
+}
+
+fn parse_prompt_get_result(doc &json.ArenaDoc, res int) string {
+    arr := doc_get_or(doc, res, "messages")
+    if arr >= 0 && doc.is_list(arr) && doc.count(arr) > 0 {
+        m0 := doc.at(arr, 0)
+        cn := doc_get_or(doc, m0, "content")
+        if cn >= 0 {
+            << json_str_or(doc, cn, "text", "")
+        }
+    }
+    << ""
+}
+
+fn init_params_json() string {
+    << "{\"protocolVersion\":" + json.quote(&PROTOCOL_VERSION) +
+       ",\"capabilities\":{},\"clientInfo\":{\"name\":\"xu-mcp\",\"version\":\"1.31.0\"}}"
+}
+
+pub fn (c $&Client) initialize() int {
+    rr := c.rpc_call("initialize", init_params_json(), false) >>>
+    doc := &rr.doc
+    res := rr.node
+    if doc_has(doc, res, "serverInfo") {
+        si := doc_get_or(doc, res, "serverInfo")
+        c.server_name = json_str_or(doc, si, "name", "")
+        c.server_version = json_str_or(doc, si, "version", "")
+    }
+    _ := c.rpc_call("notifications/initialized", "", true) >>>
+    << 0
+}
+
+pub fn (c $&Client) close_session() int {
+    if c.is_closed() {
+        >> errors.new("mcp: client is closed")
+    }
+    if c.is_local() {
+        c.session_id = ""
+        << 0
+    }
+    _ := transport.validate_http_header_value(&c.session_id, "Mcp-Session-Id") >>>
+    _ := transport.validate_header_lines(&c.extra_headers) >>>
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    $path := ep.path + ""
+    if path.len == 0 { path = "/" }
+    $raw := "DELETE " + path + " HTTP/1.1\r\nHost: " + ep.host + ":" + str(ep.port) + "\r\n"
+    if c.session_id.len > 0 {
+        raw = raw + "Mcp-Session-Id: " + c.session_id + "\r\n"
+    }
+    for hi in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[hi] + "\r\n"
+    }
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        raw = raw + "Connection: keep-alive\r\n\r\n"
+    } else {
+        raw = raw + "\r\n"
+    }
+    ck := c.build_cache_key(&ep)
+    resp := mcp_request_retry(c, &ck, &ep, &raw, "DELETE") >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.code(resp.status_code, "mcp: DELETE HTTP " + str(resp.status_code))
+    }
+    c.session_id = ""
+    << 0
+}
+
+pub fn (c $&Client) ping() bool {
+    if c.is_closed() { << false }
+    _ := c.rpc_call("ping", "", false) >>> (_) { << false }
+    << true
+}
+
+pub fn (c $&Client) list_tools() []ToolInfo {
+    rr := c.rpc_call("tools/list", "{}", false) >>>
+    << parse_tools_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) call_tool(name string, arguments_json string) ToolResult {
+    if name.len == 0 { >> errors.new("mcp: empty tool name") }
+    args := normalize_mcp_args_json(&arguments_json) >>>
+    params := "{\"name\":" + json.quote(&name) + ",\"arguments\":" + args + "}"
+    rr := c.rpc_call("tools/call", params, false) >>>
+    << parse_tool_call_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) list_resources() []ResourceInfo {
+    rr := c.rpc_call("resources/list", "{}", false) >>>
+    << parse_resources_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) list_resource_templates() []ResourceTemplateInfo {
+    rr := c.rpc_call("resources/templates/list", "{}", false) >>>
+    << parse_resource_templates_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) complete(ref_type string, ref_id string, argument_name string, argument_value string) []string {
+    params := encode_complete_params(&ref_type, &ref_id, &argument_name, &argument_value)
+    rr := c.rpc_call("completion/complete", params, false) >>>
+    << parse_completion_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) read_resource(uri string) string {
+    if uri.len == 0 { >> errors.new("mcp: empty resource uri") }
+    params := "{\"uri\":" + json.quote(&uri) + "}"
+    rr := c.rpc_call("resources/read", params, false) >>>
+    << parse_resource_read_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) list_prompts() []PromptInfo {
+    rr := c.rpc_call("prompts/list", "{}", false) >>>
+    << parse_prompts_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) get_prompt(name string, arguments_json string) string {
+    if name.len == 0 { >> errors.new("mcp: empty prompt name") }
+    args := normalize_mcp_args_json(&arguments_json) >>>
+    params := "{\"name\":" + json.quote(&name) + ",\"arguments\":" + args + "}"
+    rr := c.rpc_call("prompts/get", params, false) >>>
+    << parse_prompt_get_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) set_logging_level(level string) int {
+    if !is_valid_log_level(&level) {
+        >> errors.new("mcp: invalid log level: " + level)
+    }
+    params := "{\"level\":" + json.quote(&level) + "}"
+    _ := c.rpc_call("logging/setLevel", params, false) >>>
+    << 0
+}

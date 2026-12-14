@@ -1,0 +1,183 @@
+@"github.com/xulang-org/packages/gateway"
+
+#strconv
+redis #"github.com/xulang-org/packages/redis"
+
+fn gw_parse_int_or(s &string, def int) int {
+    if s.len == 0 { << def }
+    << strconv.atoi(s) >>> (_) { << def }
+}
+
+fn gw_val_to_string(v &redis.Value, found $&bool) string {
+    << v.as_string() >>> (_) {
+        *found = false
+        << ""
+    }
+}
+
+fn gw_val_to_int(v &redis.Value) int {
+    << v.as_int() >>> (_) { << 0 }
+}
+
+fn gw_redis_try_once(g &Gateway, args &[]string, ok_out $&bool) redis.Value {
+    *ok_out = false
+    $c := g.redis_pool.get() >>> (_) { << redis.nil_value() }
+    $cmd := []string{}
+    cmd.reserve(args.len)
+    for i in 0:args.len { cmd.push(args[i] + "") }
+    v := c.do(cmd) >>> (_) {
+        _ := c.close()
+        << redis.nil_value()
+    }
+    g.redis_pool.put(c)
+    *ok_out = true
+    << v
+}
+
+fn gw_redis_exec(g &Gateway, args []string, ok_out $&bool) redis.Value {
+    *ok_out = false
+    if !g.redis_enabled { << redis.nil_value() }
+    v1 := gw_redis_try_once(g, &args, ok_out)
+    if *ok_out { << v1 }
+    << gw_redis_try_once(g, &args, ok_out)
+}
+
+fn gw_redis_get_str(g &Gateway, key string, found $&bool) string {
+    *found = false
+    if !g.redis_enabled { << "" }
+    $ok := false
+    v := gw_redis_exec(g, ["GET", key], $&ok)
+    if !ok || v.is_nil() { << "" }
+    *found = true
+    << gw_val_to_string(&v, found)
+}
+
+fn gw_redis_incr(g &Gateway, key string, ttl_sec int) int {
+    if !g.redis_enabled { << 0 }
+    k_exp := "" + key
+    $ok := false
+    v := gw_redis_exec(g, ["INCR", key], $&ok)
+    if !ok { << 0 }
+    if ttl_sec > 0 {
+        $ok_exp := false
+        _ := gw_redis_exec(g, ["EXPIRE", k_exp, str(ttl_sec)], $&ok_exp)
+    }
+    << gw_val_to_int(&v)
+}
+
+fn gw_redis_decr(g &Gateway, key string) {
+    if !g.redis_enabled { << }
+    $ok := false
+    _ := gw_redis_exec(g, ["DECR", key], $&ok)
+}
+
+fn gw_redis_set_ex(g &Gateway, key string, ttl_sec int, val string) {
+    if !g.redis_enabled { << }
+    $t := ttl_sec
+    if t <= 0 { t = 1 }
+    $ok := false
+    _ := gw_redis_exec(g, ["SETEX", key, str(t), val], $&ok)
+}
+
+fn gw_redis_del2(g &Gateway, k1 string, k2 string) {
+    if !g.redis_enabled { << }
+    $ok := false
+    _ := gw_redis_exec(g, ["DEL", k1, k2], $&ok)
+}
+
+fn gw_redis_hincrby(g &Gateway, key string, field string, delta int) {
+    if !g.redis_enabled || delta == 0 { << }
+    $ok := false
+    _ := gw_redis_exec(g, ["HINCRBY", key, field, str(delta)], $&ok)
+}
+
+fn gw_redis_hgetall_str(g &Gateway, key string) []string {
+    if !g.redis_enabled { << []string{} }
+    $ok := false
+    v := gw_redis_exec(g, ["HGETALL", key], $&ok)
+    if !ok { << []string{} }
+    << v.as_strings() >>> (_) { << []string{} }
+}
+
+fn gw_redis_lpush_trim_ex(g &Gateway, key string, val string, max_keep int, ttl_sec int) {
+    if !g.redis_enabled { << }
+    k_trim := "" + key
+    k_exp := "" + key
+    $ok := false
+    _ := gw_redis_exec(g, ["LPUSH", key, val], $&ok)
+    if !ok { << }
+    if max_keep > 0 {
+        $ok_t := false
+        _ := gw_redis_exec(g, ["LTRIM", k_trim, "0", str(max_keep - 1)], $&ok_t)
+    }
+    if ttl_sec > 0 {
+        $ok_e := false
+        _ := gw_redis_exec(g, ["EXPIRE", k_exp, str(ttl_sec)], $&ok_e)
+    }
+}
+
+fn gw_redis_lrange(g &Gateway, key string, stop_idx int) []string {
+    if !g.redis_enabled { << []string{} }
+    $ok := false
+    v := gw_redis_exec(g, ["LRANGE", key, "0", str(stop_idx)], $&ok)
+    if !ok { << []string{} }
+    << v.as_strings() >>> (_) { << []string{} }
+}
+
+fn gw_redis_cb_open(g &Gateway, rt_name &string, now_ms int) bool {
+    if !g.redis_enabled { << false }
+    $ok := false
+    s := gw_redis_get_str(g, g.redis_prefix + "cb:" + (*rt_name) + ":open_until", $&ok)
+    if !ok { << false }
+    until := gw_parse_int_or(&s, 0)
+    << until > now_ms
+}
+
+fn gw_redis_cb_success(g &Gateway, rt_name &string) {
+    gw_redis_del2(g, g.redis_prefix + "cb:" + (*rt_name) + ":fails", g.redis_prefix + "cb:" + (*rt_name) + ":open_until")
+}
+
+fn gw_redis_cb_failure(g &Gateway, rt_name &string, fail_threshold int, cooldown_ms int, now_ms int) {
+    if !g.redis_enabled { << }
+    $cd := cooldown_ms
+    if cd <= 0 { cd = 30000 }
+    ttl_s := (cd + 999) / 1000
+    fkey := g.redis_prefix + "cb:" + (*rt_name) + ":fails"
+    fails := gw_redis_incr(g, fkey, ttl_s + 5)
+    if fail_threshold > 0 && fails >= fail_threshold {
+        okey := g.redis_prefix + "cb:" + (*rt_name) + ":open_until"
+        gw_redis_set_ex(g, okey, ttl_s, str(now_ms + cd))
+    }
+}
+
+fn gw_is_circuit_open(g &Gateway, rt &ProviderRoute, now_ms int) bool {
+    if rt.circuit_open_until_ms > now_ms { << true }
+    if g.redis_enabled && gw_redis_cb_open(g, &rt.name, now_ms) { << true }
+    << false
+}
+
+fn gw_record_stats_req(g $&Gateway, is_hit bool, is_fallback bool, is_fail bool, pt int, ct int, cost_usd f64) {
+    if !g.redis_enabled { << }
+    hkey := g.redis_prefix + "stats"
+    if !is_hit && !is_fallback && !is_fail && pt == 0 && ct == 0 && cost_usd == 0.0 {
+        gw_redis_hincrby(g, hkey, "total_requests", 1)
+        <<
+    }
+    if is_hit {
+        gw_redis_hincrby(g, hkey, "total_requests", 1)
+        gw_redis_hincrby(g, hkey, "cache_hits", 1)
+        <<
+    }
+    if is_fallback {
+        gw_redis_hincrby(g, hkey, "fallbacks", 1)
+        <<
+    }
+    if is_fail {
+        gw_redis_hincrby(g, hkey, "failed_requests", 1)
+        <<
+    }
+    if pt > 0 { gw_redis_hincrby(g, hkey, "total_prompt_tokens", pt) }
+    if ct > 0 { gw_redis_hincrby(g, hkey, "total_completion_tokens", ct) }
+    micro := int(cost_usd * 1000000.0 + 0.5)
+    if micro > 0 { gw_redis_hincrby(g, hkey, "estimated_cost_micro_usd", micro) }
+}

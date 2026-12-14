@@ -1,158 +1,310 @@
 @"github.com/xulang-org/packages/cassandra"
 
-#net
 #errors
-#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+const CASS_DEFAULT_IDLE_TTL_NS = 60000000000
+
+struct CassPlainPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    io_timeout_ns int
+    ping_on_borrow bool
+    count int
+}
 
 pub struct Pool {
     pub client Client
     pub idle chan int
     pub max_idle int
+    meta chan CassPlainPoolMeta
+    idle_fds chan int
+    idle_since chan int
 }
 
-pub fn new_pool(endpoint string, keyspace string, max_idle int) Pool {
-    cli := new_client(endpoint, keyspace)
-    $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
+fn clone_cass_client(c &Client) Client {
+    << Client{
+        host: c.host + "",
+        port: c.port,
+        keyspace: c.keyspace + "",
+        username: c.username + "",
+        password: c.password + ""
     }
+}
+
+fn new_cass_plain_pool_base(cli Client, max_idle int) Pool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     ch := chan int{cap: cap_val}
+    mch := chan CassPlainPoolMeta{cap: 1}
+    mch <- CassPlainPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: CASS_DEFAULT_IDLE_TTL_NS,
+        io_timeout_ns: DEFAULT_CQL_TIMEOUT_NS,
+        ping_on_borrow: false,
+        count: 0
+    }
+    fch := chan int{cap: cap_val}
+    sch := chan int{cap: cap_val}
     << Pool{
         client: cli,
         idle: ch,
-        max_idle: cap_val
+        max_idle: cap_val,
+        meta: mch,
+        idle_fds: fch,
+        idle_since: sch
     }
+}
+
+pub fn new_pool(endpoint string, keyspace string, max_idle int) Pool {
+    << new_cass_plain_pool_base(new_client(endpoint, keyspace), max_idle)
 }
 
 pub fn open_pool(endpoint string, keyspace string, max_idle int) Pool {
     << new_pool(endpoint, keyspace, max_idle)
 }
 
-pub fn new_pool_auth(endpoint string, keyspace string, username string, password string, max_idle int) Pool {
-    cli := new_client_auth(endpoint, keyspace, username, password)
-    $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
-    ch := chan int{cap: cap_val}
+pub fn new_pool_auth(endpoint string, keyspace string, username string, secret string, max_idle int) Pool {
+    << new_cass_plain_pool_base(new_client_auth(endpoint, keyspace, username, secret), max_idle)
+}
+
+pub fn open_pool_auth(endpoint string, keyspace string, username string, secret string, max_idle int) Pool {
+    << new_pool_auth(endpoint, keyspace, username, secret, max_idle)
+}
+
+pub fn (p &Pool) dup() Pool {
     << Pool{
-        client: cli,
-        idle: ch,
-        max_idle: cap_val
+        client: clone_cass_client(&p.client),
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_fds: p.idle_fds,
+        idle_since: p.idle_since
     }
 }
 
-pub fn open_pool_auth(endpoint string, keyspace string, username string, password string, max_idle int) Pool {
-    << new_pool_auth(endpoint, keyspace, username, password, max_idle)
+pub fn (p &Pool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
 }
 
-pub fn (p &Pool) get_conn() int {
+pub fn (p &Pool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &Pool) set_timeout_ns(timeout_ns int) {
+    $m := <-p.meta
+    if timeout_ns > 0 { m.io_timeout_ns = timeout_ns }
+    p.meta <- m
+}
+
+pub fn (p &Pool) timeout_ns() int {
+    m := <-p.meta
+    wait := m.io_timeout_ns
+    p.meta <- m
+    if wait > 0 { << wait }
+    << DEFAULT_CQL_TIMEOUT_NS
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &Pool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    $kept_f := []int{}
+    $kept_s := []int{}
+    for _ in 0:total {
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        if fd < 0 || (now_ns - since) > m.idle_ttl_ns {
+            to_close.push(fd)
+        } else {
+            kept_f.push(fd)
+            kept_s.push(since)
+        }
+    }
+    m.count = kept_f.len
+    for i in 0:kept_f.len {
+        p.idle_fds <- kept_f[i]
+        p.idle_since <- kept_s[i]
+    }
+    p.meta <- m
+    for i in 0:to_close.len { safe_close(to_close[i]) }
+    << to_close.len
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("cassandra: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("cassandra: Pool is closed")
+    }
+    transport.enable_fd_nosigpipe(fd)
+    cli := clone_cass_client(&p.client)
+    _ := cli.init_session_fd_timeout(fd, p.timeout_ns()) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    p.put_conn(fd)
+    << 0
+}
+
+fn (p &Pool) checkout_fd_tracked(reused_out $&bool) int {
+    *reused_out = false
+    $dial_wait := DEFAULT_CQL_TIMEOUT_NS
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("cassandra: Pool is closed")
+        }
+        if m.io_timeout_ns > 0 { dial_wait = m.io_timeout_ns }
+        if m.count == 0 {
+            p.meta <- m
+            <-
+        }
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if fd < 0 || expired {
+            safe_close(fd)
+            ->
+        }
+        transport.enable_fd_nosigpipe(fd)
+        if need_probe && !clone_cass_client(&p.client).options_on_fd_timeout(fd, dial_wait) {
+            safe_close(fd)
+            ->
+        }
+        *reused_out = true
+        << fd
+    }
     select {
         fd := <-p.idle {
             if fd >= 0 {
+                if p.is_closed() {
+                    safe_close(fd)
+                    >> errors.new("cassandra: Pool is closed")
+                }
+                transport.enable_fd_nosigpipe(fd)
+                *reused_out = true
                 << fd
             }
         }
-        else {
-            fd := p.client.connect() >>> (err) {
-                << -1
-            }
-            << fd
-        }
+        else {}
     }
-    << -1
+    if p.is_closed() { >> errors.new("cassandra: Pool is closed") }
+    fresh := clone_cass_client(&p.client).connect_timeout(dial_wait) >>>
+    if p.is_closed() {
+        safe_close(fresh)
+        >> errors.new("cassandra: Pool is closed")
+    }
+    << fresh
+}
+
+fn (p &Pool) checkout_fd() int {
+    $reused := false
+    << p.checkout_fd_tracked($&reused) >>>
+}
+
+pub fn (p &Pool) get_conn() int {
+    fd := p.checkout_fd() >>> (_) { << -1 }
+    << fd
 }
 
 pub fn (p &Pool) put_conn(fd int) {
-    if fd < 0 {
+    if fd < 0 { << }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        safe_close(fd)
         <<
     }
-    select {
-        p.idle <- fd {
-            <<
-        }
-        else {
-            safe_close(fd)
-        }
+    p.idle_fds <- fd
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+fn (p &Pool) recycle_or_close_fd(fd int, err_msg &string) {
+    if is_cql_server_err(err_msg) {
+        p.put_conn(fd)
+    } else {
+        safe_close(fd)
     }
 }
 
-pub fn (p &Pool) execute(cql string) string {
-    fd := p.get_conn()
-    if fd < 0 {
-        >> errors.new("cassandra pool: failed to get connection")
-    }
-    res := p.client.execute_on_fd(fd, cql) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
+fn (p &Pool) can_redial_readonly(reused bool, err_msg &string) bool {
+    << reused && is_cql_retriable_stale_read_err(err_msg) && !p.is_closed()
 }
 
-pub fn (p &Pool) query(cql string) RowsResult {
-    fd := p.get_conn()
-    if fd < 0 {
-        >> errors.new("cassandra pool: failed to get connection")
-    }
-    res := p.client.query_on_fd(fd, cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "") >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) query_paged(cql string, consistency int, page_size int, paging_state string) RowsResult {
-    fd := p.get_conn()
-    if fd < 0 {
-        >> errors.new("cassandra pool: failed to get connection")
-    }
-    res := p.client.query_on_fd(fd, cql, consistency, &[]QueryValue{}, page_size, paging_state) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) batch(batch_type int, queries &[]BatchQuery, consistency int) string {
-    fd := p.get_conn()
-    if fd < 0 {
-        >> errors.new("cassandra pool: failed to get connection")
-    }
-    res := p.client.batch_on_fd(fd, batch_type, queries, consistency) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
-}
-
-pub fn (p &Pool) prepare_and_execute(cql string, consistency int, values &[]QueryValue) RowsResult {
-    fd := p.get_conn()
-    if fd < 0 {
-        >> errors.new("cassandra pool: failed to get connection")
-    }
-    prep := p.client.prepare_on_fd(fd, cql) >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    res := p.client.execute_prepared_on_fd(fd, prep.id, consistency, values, 0, "") >>> (err) {
-        safe_close(fd)
-        >> err
-    }
-    p.put_conn(fd)
-    << res
+fn (p &Pool) can_redial_prewrite(reused bool, err_msg &string) bool {
+    << reused && is_cql_retriable_prewrite_err(err_msg) && !p.is_closed()
 }
 
 pub fn (p &Pool) close() {
+    $to_close := []int{}
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        for _ in 0:rem {
+            fd := <-p.idle_fds
+            _ := <-p.idle_since
+            to_close.push(fd)
+        }
+    }
+    p.meta <- m
+    for i in 0:to_close.len { safe_close(to_close[i]) }
     $done := false
     while !done {
         select {
-            fd := <-p.idle {
-                safe_close(fd)
-            }
+            fd := <-p.idle { safe_close(fd) }
             else {
                 done = true
                 <-

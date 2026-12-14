@@ -1,0 +1,418 @@
+@"github.com/xulang-org/packages/agent"
+
+#errors
+#time
+#encoding/json
+gemini #github.com/xulang-org/packages/gemini
+mcp #github.com/xulang-org/packages/mcp
+guardrails #github.com/xulang-org/packages/guardrails
+
+fn new_noop_gem_http_mcp() mcp.Client {
+    u := "http://" + "localhost:0"
+    c := mcp.new_http_client(u)
+    _ := c.close()
+    << c
+}
+
+fn empty_gem_resp() gemini.GenerateResponse {
+    << gemini.GenerateResponse{
+        text: "", thoughts: "", function_calls: []gemini.FunctionCall{}, finish_reason: "",
+        usage: gemini.Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0, cached_content_tokens: 0}
+    }
+}
+
+struct GemStreamOutcome {
+    ok bool
+    err_msg string
+    resp gemini.GenerateResponse
+}
+
+fn gem_stream_worker(c gemini.Client, req gemini.GenerateRequest,
+                     ech chan gemini.StreamChunk, rch chan GemStreamOutcome) {
+    resp := c.generate_stream_chan(&req, ech) >>> (err) {
+        ech <- gemini.StreamChunk{
+            text_delta: "", thought_delta: "", function_calls: []gemini.FunctionCall{},
+            finish_reason: "",
+            usage: gemini.Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0, cached_content_tokens: 0},
+            done: true
+        }
+        rch <- GemStreamOutcome{ok: false, err_msg: err.msg(), resp: empty_gem_resp()}
+        <<
+    }
+    rch <- GemStreamOutcome{ok: true, err_msg: "", resp: ~resp}
+}
+
+fn run_gem_loop_history_impl(a &GeminiAgent, history $&[]gemini.Content,
+                             use_http_mcp bool, http_mc $&mcp.Client,
+                             use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                             use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() { >> errors.new("agent: GeminiAgent is closed") }
+    $limit := a.max_turns
+    if limit <= 0 { >> errors.new("agent: max_turns must be positive") }
+    if limit > MAX_AGENT_TURNS { >> errors.new("agent: max_turns exceeds limit") }
+    for hi in 0:history.len {
+        for pi in 0:history[hi].parts.len {
+            if history[hi].parts[pi].text.len > MAX_AGENT_INPUT_BYTES {
+                >> errors.new("agent: message content exceeds max size")
+            }
+        }
+    }
+    $extra_tools := []mcp.ToolInfo{}
+    if use_http_mcp {
+        extra_tools = http_mc.list_tools() >>>
+    } else if use_stdio_mcp {
+        extra_tools = stdio_mc.list_tools() >>>
+    }
+    $steps := []Step{}
+    $turn_box := [0]
+    $pt := 0
+    $ct := 0
+    $tt := 0
+    $last_content := ""
+    $all_thoughts := ""
+    $last_finish := ""
+    trace_id := "tr_" + str(time.now_time().unix_nano())
+    $last_user_prompt := ""
+    if a.has_guardrails || a.skills.len > 0 {
+        $ui := -1
+        for hi in 0:history.len {
+            if history[hi].role == "user" && history[hi].parts.len > 0 && history[hi].parts[0].kind == "text" {
+                ui = hi
+            }
+        }
+        if ui >= 0 {
+            last_user_prompt = history[ui].parts[0].text + ""
+            if a.has_guardrails {
+                g_in := guardrails.check_input(&a.guard_policy, &history[ui].parts[0].text)
+                if !g_in.allowed {
+                    >> errors.new("agent guard" + "rails input blocked: " + g_in.reason)
+                }
+                history[ui].parts[0].text = g_in.sanitized_text + ""
+                last_user_prompt = history[ui].parts[0].text + ""
+            }
+        }
+    }
+
+    while turn_box[0] < limit {
+        turns := bump_turn($&turn_box)
+        $req_contents := copy_gem_contents(history)
+        if a.context_max_tokens > 0 {
+            req_contents = compact_gemini_contents_with(&req_contents, a.context_max_tokens, 4, a.token_counter)
+        }
+        $sys_txt := a.system_prompt + ""
+        if a.skills.len > 0 {
+            $sk_txt := ""
+            if a.progressive_skills {
+                sk_txt = format_skills_catalog(&a.skills)
+            } else {
+                sk_txt = format_skills_prompt(&a.skills, &last_user_prompt)
+            }
+            if sk_txt.len > 0 {
+                if sys_txt.len > 0 { sys_txt = sys_txt + "\n\n" + sk_txt }
+                else { sys_txt = sk_txt }
+            }
+        }
+        $req := gemini.generate_request(a.model + "", ~req_contents)
+        req.system_instruction = sys_txt
+        req.tools = build_gem_tools_ex(&a.local_tools, &extra_tools, a.progressive_skills && a.skills.len > 0)
+        if a.has_temperature {
+            req.temperature = a.temperature
+            req.has_temperature = true
+        }
+        if a.max_tokens > 0 {
+            req.max_output_tokens = a.max_tokens
+        }
+        if a.thinking_budget >= 0 {
+            req.thinking_budget = a.thinking_budget
+        }
+        $resp := empty_gem_resp()
+        turn_t0 := time.now()
+        if use_stream {
+            ech := chan gemini.StreamChunk{cap: 64}
+            rch := chan GemStreamOutcome{cap: 1}
+            c_copy := a.client.clone_client()
+            xu gem_stream_worker(~c_copy, ~req, ech, rch)
+            for {
+                ev := <-ech
+                if ev.thought_delta.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "reasoning_delta", turn: turns, text_delta: "",
+                        reasoning_delta: ev.thought_delta + "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if ev.text_delta.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "text_delta", turn: turns, text_delta: ev.text_delta + "",
+                        reasoning_delta: "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if ev.done { <- }
+            }
+            outc := <-rch
+            if !outc.ok { >> errors.new(outc.err_msg) }
+            resp = ~outc.resp
+        } else {
+            resp = a.client.generate(&req) >>>
+        }
+        turn_ms := time.since(turn_t0) / 1000000
+        pt += resp.usage.prompt_token_count
+        ct += resp.usage.candidates_token_count
+        $tt_turn := resp.usage.total_token_count
+        if tt_turn <= 0 {
+            tt_turn = resp.usage.prompt_token_count + resp.usage.candidates_token_count
+        }
+        tt += tt_turn
+        if a.has_trace_hook {
+            th := a.trace_hook
+            th(TraceSpan{
+                trace_id: trace_id + "", kind: "llm_turn", name: a.model + "",
+                turn: turns, duration_ms: turn_ms, tokens: tt_turn,
+                is_error: false, detail: resp.finish_reason + ""
+            })
+        }
+        if a.max_total_tokens > 0 && ((pt + ct) > a.max_total_tokens || tt > a.max_total_tokens) {
+            >> errors.new("agent: token budget exceeded")
+        }
+        if resp.thoughts.len > 0 {
+            if all_thoughts.len > 0 { all_thoughts.push_byte(10) }
+            all_thoughts.push_str(resp.thoughts)
+        }
+        last_content = resp.text + ""
+        last_finish = resp.finish_reason + ""
+        if resp.function_calls.len == 0 {
+            if a.has_guardrails {
+                g_out := guardrails.check_output(&a.guard_policy, &last_content)
+                if !g_out.allowed {
+                    >> errors.new("agent guard" + "rails output blocked: " + g_out.reason)
+                }
+                last_content = g_out.sanitized_text + ""
+            }
+            history.push(gemini.model_text(last_content + ""))
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_finish + ""
+                })
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "done", turn: turns, text_delta: last_content + "", reasoning_delta: all_thoughts + "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_finish + ""
+                })
+            }
+            << RunResult{
+                content: last_content, reasoning_content: all_thoughts, steps: ~steps, turns: turns,
+                prompt_tokens: pt, completion_tokens: ct, total_tokens: tt, finish_reason: last_finish
+            }
+        }
+        $m_parts := []gemini.Part{}
+        $specs := []ToolExecSpec{}
+        for ti in 0:resp.function_calls.len {
+            fc := &resp.function_calls[ti]
+            m_parts.push(gemini.function_call_part(fc.name + "", fc.args_json + ""))
+            specs.push(ToolExecSpec{name: fc.name + "", arguments: fc.args_json + ""})
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_start", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: fc.name + "", arguments_json: fc.args_json + "",
+                    tool_output: "", is_error: false, finish_reason: ""
+                })
+            }
+        }
+        history.push(gemini.content("model", ~m_parts))
+        tool_t0 := time.now()
+        results := execute_agent_tools(&a.local_tools, &specs, a.parallel_tools, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, a.tool_hook, a.has_approval_hook, a.approval_hook, &a.skills, a.progressive_skills)
+        tool_ms := time.since(tool_t0) / 1000000
+        $r_parts := []gemini.Part{}
+        for ti in 0:resp.function_calls.len {
+            fc := &resp.function_calls[ti]
+            res := &results[ti]
+            $tout := res.output + ""
+            $terr := res.is_error
+            if a.has_guardrails {
+                g_tool := guardrails.check_tool_output(&a.guard_policy, &fc.name, &tout)
+                if !g_tool.allowed {
+                    tout = "blocked by guard" + "rails: " + g_tool.reason
+                    terr = true
+                } else {
+                    tout = g_tool.sanitized_text + ""
+                }
+            }
+            if a.max_tool_output_chars > 0 && tout.len > a.max_tool_output_chars {
+                tout = utf8_truncate_prefix(&tout, a.max_tool_output_chars) + "\n...[truncated]"
+            }
+            if a.has_trace_hook {
+                th := a.trace_hook
+                th(TraceSpan{
+                    trace_id: trace_id + "", kind: "tool_call", name: fc.name + "",
+                    turn: turns, duration_ms: tool_ms, tokens: 0,
+                    is_error: terr, detail: utf8_truncate_prefix(&tout, 64)
+                })
+            }
+            steps.push(Step{
+                turn: turns, tool_name: fc.name + "", arguments_json: fc.args_json + "",
+                output: tout + "", is_error: terr
+            })
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: fc.name + "", arguments_json: fc.args_json + "",
+                    tool_output: tout + "", is_error: terr, finish_reason: ""
+                })
+            }
+            res_json := "{\"result\":" + json.quote(&tout) + "}"
+            r_parts.push(gemini.function_response_part(fc.name + "", res_json))
+        }
+        history.push(gemini.content("user", ~r_parts))
+        if use_stream {
+            emit_agent_ev(on_event, AgentEvent{
+                kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                finish_reason: last_finish + ""
+            })
+        }
+    }
+    final_turns := turn_box[0]
+    if use_stream {
+        emit_agent_ev(on_event, AgentEvent{
+            kind: "done", turn: final_turns, text_delta: last_content + "", reasoning_delta: all_thoughts + "",
+            tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+            finish_reason: last_finish + ""
+        })
+    }
+    << RunResult{
+        content: last_content, reasoning_content: all_thoughts, steps: ~steps, turns: final_turns,
+        prompt_tokens: pt, completion_tokens: ct, total_tokens: tt, finish_reason: last_finish
+    }
+}
+
+fn run_gem_loop_impl(a &GeminiAgent, user_prompt string, use_http_mcp bool, http_mc $&mcp.Client,
+                     use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                     use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() { >> errors.new("agent: GeminiAgent is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $history := [gemini.user_text(user_prompt)]
+    << run_gem_loop_history_impl(a, $&history, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_stream, on_event) >>>
+}
+
+pub fn (a &GeminiAgent) run(user_prompt string) RunResult {
+    $dummy_http := new_noop_gem_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_gem_loop_impl(a, user_prompt, false, $&dummy_http, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &GeminiAgent) run_with_mcp(user_prompt string, mc $&mcp.Client) RunResult {
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_gem_loop_impl(a, user_prompt, true, mc, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &GeminiAgent) run_with_stdio_mcp(user_prompt string, mc $&mcp.StdioClient) RunResult {
+    $dummy_http := new_noop_gem_http_mcp()
+    << run_gem_loop_impl(a, user_prompt, false, $&dummy_http, true, mc, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &GeminiAgent) run_stream(user_prompt string, on_event fn(AgentEvent) bool) RunResult {
+    $dummy_http := new_noop_gem_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_gem_loop_impl(a, user_prompt, false, $&dummy_http, false, $&dummy_stdio, true, on_event) >>>
+}
+
+pub fn (a &GeminiAgent) run_stream_with_mcp(user_prompt string, mc $&mcp.Client, on_event fn(AgentEvent) bool) RunResult {
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_gem_loop_impl(a, user_prompt, true, mc, false, $&dummy_stdio, true, on_event) >>>
+}
+
+pub fn (a &GeminiAgent) run_stream_with_stdio_mcp(user_prompt string, mc $&mcp.StdioClient, on_event fn(AgentEvent) bool) RunResult {
+    $dummy_http := new_noop_gem_http_mcp()
+    << run_gem_loop_impl(a, user_prompt, false, $&dummy_http, true, mc, true, on_event) >>>
+}
+
+pub struct GeminiSession {
+    pub agent GeminiAgent
+    messages []gemini.Content
+    pub closed bool
+}
+
+pub fn new_gemini_session(agent GeminiAgent) GeminiSession {
+    << GeminiSession{agent: agent, messages: []gemini.Content{}, closed: false}
+}
+
+pub fn (s &GeminiSession) is_closed() bool {
+    << s.closed || s.agent.is_closed()
+}
+
+pub fn (s $&GeminiSession) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    s.messages = []gemini.Content{}
+    << s.agent.close()
+}
+
+pub fn (s $&GeminiSession) clear() {
+    if s.closed { << }
+    s.messages = []gemini.Content{}
+}
+
+pub fn (s &GeminiSession) history() []gemini.Content {
+    if s.closed { << []gemini.Content{} }
+    << copy_gem_contents(&s.messages)
+}
+
+pub fn (s $&GeminiSession) send(user_prompt string) RunResult {
+    if s.is_closed() { >> errors.new("agent: GeminiSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := new_noop_gem_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $working := copy_gem_contents(&s.messages)
+    working.push(gemini.user_text(user_prompt))
+    res := run_gem_loop_history_impl(&s.agent, $&working, false, $&dummy_http, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&GeminiSession) send_with_mcp(user_prompt string, mc $&mcp.Client) RunResult {
+    if s.is_closed() { >> errors.new("agent: GeminiSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_stdio := mcp.closed_stdio_client()
+    $working := copy_gem_contents(&s.messages)
+    working.push(gemini.user_text(user_prompt))
+    res := run_gem_loop_history_impl(&s.agent, $&working, true, mc, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&GeminiSession) send_with_stdio_mcp(user_prompt string, mc $&mcp.StdioClient) RunResult {
+    if s.is_closed() { >> errors.new("agent: GeminiSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := new_noop_gem_http_mcp()
+    $working := copy_gem_contents(&s.messages)
+    working.push(gemini.user_text(user_prompt))
+    res := run_gem_loop_history_impl(&s.agent, $&working, false, $&dummy_http, true, mc, false, ignore_agent_ev) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&GeminiSession) send_stream(user_prompt string, on_event fn(AgentEvent) bool) RunResult {
+    if s.is_closed() { >> errors.new("agent: GeminiSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := new_noop_gem_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $working := copy_gem_contents(&s.messages)
+    working.push(gemini.user_text(user_prompt))
+    res := run_gem_loop_history_impl(&s.agent, $&working, false, $&dummy_http, false, $&dummy_stdio, true, on_event) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&GeminiSession) send_stream_with_mcp(user_prompt string, mc $&mcp.Client, on_event fn(AgentEvent) bool) RunResult {
+    if s.is_closed() { >> errors.new("agent: GeminiSession is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_stdio := mcp.closed_stdio_client()
+    $working := copy_gem_contents(&s.messages)
+    working.push(gemini.user_text(user_prompt))
+    res := run_gem_loop_history_impl(&s.agent, $&working, true, mc, false, $&dummy_stdio, true, on_event) >>>
+    s.messages = ~working
+    << res
+}

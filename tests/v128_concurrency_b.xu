@@ -1,0 +1,490 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+cassandra #"github.com/xulang-org/packages/cassandra"
+dns #"github.com/xulang-org/packages/dns"
+eval #"github.com/xulang-org/packages/eval"
+grpc #"github.com/xulang-org/packages/grpc"
+kafka #"github.com/xulang-org/packages/kafka"
+memcached #"github.com/xulang-org/packages/memcached"
+mongodb #"github.com/xulang-org/packages/mongodb"
+mqtt #"github.com/xulang-org/packages/mqtt"
+mysql #"github.com/xulang-org/packages/mysql"
+nats #"github.com/xulang-org/packages/nats"
+postgres #"github.com/xulang-org/packages/postgres"
+prometheus #"github.com/xulang-org/packages/prometheus"
+prompt #"github.com/xulang-org/packages/prompt"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+rag #"github.com/xulang-org/packages/rag"
+redis #"github.com/xulang-org/packages/redis"
+smtp #"github.com/xulang-org/packages/smtp"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+
+fn quiet_remove(path string) {
+    os.remove(path) >>> (_) { << }
+}
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+struct OsFdPair {
+    r os.File
+    wfd int
+}
+
+fn make_os_fd_pair() OsFdPair {
+    $pp := os.pipe() >>>
+    w := $&pp.w
+    wfd := w.release_descriptor() >>>
+    r := $&pp.r
+    rf := r.take() >>>
+    << OsFdPair{r: rf, wfd: wfd}
+}
+
+fn assert_zero_bytes_eof(r $&os.File, label string) int {
+    chunk := r.read(128) >>> (_) {
+        >> errors.new(label + ": pipe read failed")
+    }
+    if chunk.len != 0 {
+        >> errors.new(label + ": unexpected bytes written before close")
+    }
+    << 0
+}
+
+// Handshakes mTLS on server pipe and immediately finishes (does NOT reply to any protocol handshake!).
+// If a closed TlsPool's seed_conn failed to check is_closed() upfront, it would block waiting for protocol handshake!
+fn tls_handshake_only_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, hs_done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    _ := tls.server_pipe(pc, &scfg) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    hs_done <- 1
+}
+
+fn make_tls_pipe_raw(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string, hs_done chan int) tls.Conn {
+    pp := net.pipe()
+    xu tls_handshake_only_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", hs_done)
+    << tls.client_pipe(pp.c1, ccfg) >>>
+}
+
+fn make_tls_pipe_tconn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string, hs_done chan int) transport.Conn {
+    cc := make_tls_pipe_raw(ccfg, sc_txt, sk_txt, ca_txt, hs_done) >>>
+    << transport.Conn{fd: -1, tls_conn: cc, secure: true, closed: false, eof: false, buf: ""}
+}
+
+fn expect_grpc_seed_fd_err(p &grpc.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_grpc_seed_tls_err(p &grpc.Pool, tc tls.Conn) bool {
+    _ := p.seed_tls_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_zk_seed_fd_err(p &zookeeper.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_zk_seed_tls_err(p &zookeeper.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_pg_seed_fd_err(p &postgres.WirePool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_my_seed_fd_err(p &mysql.WirePool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_ws_seed_tls_err(p &websocket.WsPool, tc transport.Conn) bool {
+    _ := p.seed_raw_secure_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_redis_tls_seed_err(p &redis.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_kafka_seed_err(p &kafka.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_kafka_tls_seed_err(p &kafka.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_nats_seed_err(p &nats.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_nats_tls_seed_err(p &nats.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_mongo_seed_err(p &mongodb.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_mongo_tls_seed_err(p &mongodb.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_cass_seed_err(p &cassandra.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_cass_tls_seed_err(p &cassandra.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_mc_seed_err(p &memcached.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_mc_tls_seed_err(p &memcached.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_rmq_seed_err(p &rabbitmq.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_rmq_tls_seed_err(p &rabbitmq.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_mqtt_seed_err(p &mqtt.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_mqtt_tls_seed_err(p &mqtt.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_smtp_seed_err(p &smtp.SmtpPool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_smtp_tls_seed_err(p &smtp.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+fn expect_dns_seed_err(p &dns.DnsPool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn expect_dns_tls_seed_err(p &dns.TlsPool, tc transport.Conn) bool {
+    _ := p.seed_conn(tc) >>> (_) { << true }
+    << false
+}
+
+// 1. grpc.Pool, zookeeper.Pool, postgres.WirePool, mysql.WirePool, websocket.WsPool post-close guards
+fn verify_grpc_zk_sql_ws_post_close_guards(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) int {
+    // grpc.Pool (legacy get_conn/put_conn + PlainPool + TlsPool)
+    $gp := grpc.new_pool("grpc://localhost:50051", 4)
+    if gp.is_closed() { >> errors.new("grpc.Pool initially closed") }
+    gp.close()
+    if !gp.is_closed() || !gp.plain_pool.is_closed() || !gp.tls_pool.is_closed() || gp.get_conn() != -1 {
+        >> errors.new("grpc.Pool post-close state or get_conn guard failed")
+    }
+    $gp_p1 := make_os_fd_pair() >>>
+    gp.put_conn(gp_p1.wfd)
+    _ := assert_zero_bytes_eof($&gp_p1.r, "grpc.Pool.put_conn") >>>
+
+    $gp_p2 := make_os_fd_pair() >>>
+    if !expect_grpc_seed_fd_err(&gp, gp_p2.wfd) { >> errors.new("grpc.Pool post-close seed_fd did not fail") }
+    _ := assert_zero_bytes_eof($&gp_p2.r, "grpc.Pool.seed_fd") >>>
+
+    g_hs := chan int{cap: 1}
+    cc_g := make_tls_pipe_raw(ccfg, sc_txt, sk_txt, ca_txt, g_hs) >>>
+    if !expect_grpc_seed_tls_err(&gp, cc_g) || (<-g_hs) != 1 {
+        >> errors.new("grpc.Pool post-close seed_tls_conn did not fast-reject before HTTP/2 preface")
+    }
+
+    // zookeeper.Pool & zookeeper.TlsPool
+    $zp := zookeeper.new_pool("localhost:2181", 4)
+    if zp.is_closed() { >> errors.new("zookeeper.Pool initially closed") }
+    zp.close()
+    if !zp.is_closed() || zp.get_conn() != -1 {
+        >> errors.new("zookeeper.Pool post-close state or get_conn guard failed")
+    }
+    $zp_p1 := make_os_fd_pair() >>>
+    zp.put_conn(zp_p1.wfd)
+    _ := assert_zero_bytes_eof($&zp_p1.r, "zookeeper.Pool.put_conn") >>>
+
+    $zp_p2 := make_os_fd_pair() >>>
+    if !expect_zk_seed_fd_err(&zp, zp_p2.wfd) { >> errors.new("zookeeper.Pool post-close seed_fd did not fail") }
+    _ := assert_zero_bytes_eof($&zp_p2.r, "zookeeper.Pool.seed_fd") >>>
+
+    $ztp := zookeeper.new_tls_pool("localhost:2281", 4)
+    if ztp.is_closed() { >> errors.new("zookeeper.TlsPool initially closed") }
+    _ := ztp.close()
+    z_hs := chan int{cap: 1}
+    tc_z := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, z_hs) >>>
+    if !ztp.is_closed() || !expect_zk_seed_tls_err(&ztp, tc_z) || (<-z_hs) != 1 {
+        >> errors.new("zookeeper.TlsPool post-close seed_conn did not fast-reject before Jute handshake")
+    }
+
+    // postgres.WirePool & mysql.WirePool post-close seed_fd fast-reject (0 handshake bytes written!)
+    $pgp := postgres.new_wire_pool("host=localhost port=5432 dbname=app", 2)
+    pgp.close()
+    $pg_p := make_os_fd_pair() >>>
+    if !expect_pg_seed_fd_err(&pgp, pg_p.wfd) { >> errors.new("postgres.WirePool post-close seed_fd did not fail") }
+    _ := assert_zero_bytes_eof($&pg_p.r, "postgres.WirePool.seed_fd") >>>
+
+    $myp := mysql.new_wire_pool("localhost:3306/app", 2)
+    myp.close()
+    $my_p := make_os_fd_pair() >>>
+    if !expect_my_seed_fd_err(&myp, my_p.wfd) { >> errors.new("mysql.WirePool post-close seed_fd did not fail") }
+    _ := assert_zero_bytes_eof($&my_p.r, "mysql.WirePool.seed_fd") >>>
+
+    // websocket.WsPool wss:// post-close seed_raw_secure_conn + redis.TlsPool post-close seed_conn
+    $wsp := websocket.open_pool("wss://localhost:8443/ws", 2)
+    wsp.close()
+    ws_hs := chan int{cap: 1}
+    tc_ws := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, ws_hs) >>>
+    if !wsp.is_closed() || !expect_ws_seed_tls_err(&wsp, tc_ws) || (<-ws_hs) != 1 {
+        >> errors.new("websocket.WsPool post-close seed_raw_secure_conn failed")
+    }
+
+    $rtp0 := redis.new_tls_pool_auth("localhost:6380", "secret", 2)
+    _ := rtp0.close()
+    r0_hs := chan int{cap: 1}
+    tc_r0 := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, r0_hs) >>>
+    if !rtp0.is_closed() || !expect_redis_tls_seed_err(&rtp0, tc_r0) || (<-r0_hs) != 1 {
+        >> errors.new("redis.TlsPool post-close seed_conn did not fast-reject before AUTH")
+    }
+    << 0
+}
+
+// 2. Remaining 9 binary middleware plaintext Pool + TlsPool is_closed() & post-close seed fast-reject
+fn verify_all_middleware_pools_post_close_seed_reject(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) int {
+    $kp := kafka.new_pool_sasl_plain("localhost:9092", "xu", "u", "p", 2)
+    $ktp := kafka.new_tls_pool_sasl_plain("localhost:9093", "xu", "u", "p", 2)
+    if kp.is_closed() || ktp.is_closed() { >> errors.new("kafka pools initially closed") }
+    kp.close()
+    _ := ktp.close()
+    $up_k := make_os_fd_pair() >>>
+    k_hs := chan int{cap: 1}
+    tc_k := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, k_hs) >>>
+    if !kp.is_closed() || !ktp.is_closed() || !expect_kafka_seed_err(&kp, up_k.wfd) || !expect_kafka_tls_seed_err(&ktp, tc_k) || (<-k_hs) != 1 {
+        >> errors.new("kafka pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_k.r, "kafka.Pool.seed_fd") >>>
+
+    $np := nats.new_pool("nats://localhost:4222", 2)
+    $ntp := nats.new_tls_pool("localhost:4222", 2)
+    if np.is_closed() || ntp.is_closed() { >> errors.new("nats pools initially closed") }
+    np.close()
+    _ := ntp.close()
+    $up_n := make_os_fd_pair() >>>
+    n_hs := chan int{cap: 1}
+    tc_n := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, n_hs) >>>
+    if !np.is_closed() || !ntp.is_closed() || !expect_nats_seed_err(&np, up_n.wfd) || !expect_nats_tls_seed_err(&ntp, tc_n) || (<-n_hs) != 1 {
+        >> errors.new("nats pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_n.r, "nats.Pool.seed_fd") >>>
+
+    $mp := mongodb.new_pool("localhost:27017", 2)
+    $mtp := mongodb.new_tls_pool("localhost:27017", 2)
+    if mp.is_closed() || mtp.is_closed() { >> errors.new("mongodb pools initially closed") }
+    mp.close()
+    _ := mtp.close()
+    $up_m := make_os_fd_pair() >>>
+    m_hs := chan int{cap: 1}
+    tc_m := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, m_hs) >>>
+    if !mp.is_closed() || !mtp.is_closed() || !expect_mongo_seed_err(&mp, up_m.wfd) || !expect_mongo_tls_seed_err(&mtp, tc_m) || (<-m_hs) != 1 {
+        >> errors.new("mongodb pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_m.r, "mongodb.Pool.seed_fd") >>>
+
+    $cp := cassandra.new_pool("localhost:9042", "ks", 2)
+    $ctp := cassandra.new_tls_pool("localhost:9042", "ks", 2)
+    if cp.is_closed() || ctp.is_closed() { >> errors.new("cassandra pools initially closed") }
+    cp.close()
+    _ := ctp.close()
+    $up_c := make_os_fd_pair() >>>
+    c_hs := chan int{cap: 1}
+    tc_c := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, c_hs) >>>
+    if !cp.is_closed() || !ctp.is_closed() || !expect_cass_seed_err(&cp, up_c.wfd) || !expect_cass_tls_seed_err(&ctp, tc_c) || (<-c_hs) != 1 {
+        >> errors.new("cassandra pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_c.r, "cassandra.Pool.seed_fd") >>>
+
+    $mcp := memcached.new_pool("localhost:11211", 2)
+    $mctp := memcached.new_tls_pool("localhost:11211", 2)
+    if mcp.is_closed() || mctp.is_closed() { >> errors.new("memcached pools initially closed") }
+    mcp.close()
+    _ := mctp.close()
+    $up_mc := make_os_fd_pair() >>>
+    mc_hs := chan int{cap: 1}
+    tc_mc := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, mc_hs) >>>
+    if !mcp.is_closed() || !mctp.is_closed() || !expect_mc_seed_err(&mcp, up_mc.wfd) || !expect_mc_tls_seed_err(&mctp, tc_mc) || (<-mc_hs) != 1 {
+        >> errors.new("memcached pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_mc.r, "memcached.Pool.seed_fd") >>>
+
+    $rp := rabbitmq.new_pool("localhost", 5672, "g", "g", "/", 2)
+    $rtp := rabbitmq.new_tls_pool("localhost:5671", 2)
+    if rp.is_closed() || rtp.is_closed() { >> errors.new("rabbitmq pools initially closed") }
+    rp.close()
+    _ := rtp.close()
+    $up_r := make_os_fd_pair() >>>
+    r_hs := chan int{cap: 1}
+    tc_r := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, r_hs) >>>
+    if !rp.is_closed() || !rtp.is_closed() || !expect_rmq_seed_err(&rp, up_r.wfd) || !expect_rmq_tls_seed_err(&rtp, tc_r) || (<-r_hs) != 1 {
+        >> errors.new("rabbitmq pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_r.r, "rabbitmq.Pool.seed_fd") >>>
+
+    $mqp := mqtt.new_pool("localhost:1883", "cid", 2)
+    $mqtp := mqtt.new_tls_pool("localhost:8883", "cid", 2)
+    if mqp.is_closed() || mqtp.is_closed() { >> errors.new("mqtt pools initially closed") }
+    mqp.close()
+    _ := mqtp.close()
+    $up_mq := make_os_fd_pair() >>>
+    mq_hs := chan int{cap: 1}
+    tc_mq := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, mq_hs) >>>
+    if !mqp.is_closed() || !mqtp.is_closed() || !expect_mqtt_seed_err(&mqp, up_mq.wfd) || !expect_mqtt_tls_seed_err(&mqtp, tc_mq) || (<-mq_hs) != 1 {
+        >> errors.new("mqtt pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_mq.r, "mqtt.Pool.seed_fd") >>>
+
+    $sp_pool := smtp.new_pool("localhost:25", 2)
+    $stp := smtp.new_tls_pool("localhost:465", "xu.local", 2)
+    if sp_pool.is_closed() || stp.is_closed() { >> errors.new("smtp pools initially closed") }
+    sp_pool.close()
+    _ := stp.close()
+    $up_s := make_os_fd_pair() >>>
+    s_hs := chan int{cap: 1}
+    tc_s := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, s_hs) >>>
+    if !sp_pool.is_closed() || !stp.is_closed() || !expect_smtp_seed_err(&sp_pool, up_s.wfd) || !expect_smtp_tls_seed_err(&stp, tc_s) || (<-s_hs) != 1 {
+        >> errors.new("smtp pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_s.r, "smtp.SmtpPool.seed_fd") >>>
+
+    $dp := dns.new_pool("localhost:53", 2)
+    $dtp := dns.new_tls_pool("localhost:853", 2)
+    if dp.is_closed() || dtp.is_closed() { >> errors.new("dns pools initially closed") }
+    dp.close()
+    _ := dtp.close()
+    $up_d := make_os_fd_pair() >>>
+    d_hs := chan int{cap: 1}
+    tc_d := make_tls_pipe_tconn(ccfg, sc_txt, sk_txt, ca_txt, d_hs) >>>
+    if !dp.is_closed() || !dtp.is_closed() || !expect_dns_seed_err(&dp, up_d.wfd) || !expect_dns_tls_seed_err(&dtp, tc_d) || (<-d_hs) != 1 {
+        >> errors.new("dns pool close/seed check failed")
+    }
+    _ := assert_zero_bytes_eof($&up_d.r, "dns.DnsPool.seed_fd") >>>
+    << 0
+}
+
+// 3. Functional smoke across newly split <500-line modules (rag, eval, prompt, prometheus, smtp)
+fn verify_split_sub500_modules_integration() int {
+    $st := rag.new_store(3)
+    v1 := [1.0, 0.0, 0.0]
+    _ := st.add_chunk("c1", "d1", "Xu lock-free pool design", "doc.md", "{\"tag\":\"pool\"}", &v1) >>>
+    store_path := "v128_rag_store.json"
+    _ := st.save_json(store_path + "") >>>
+    st2 := rag.load_json(store_path + "") >>>
+    quiet_remove(store_path)
+    hits := st2.search(&v1, 1, "") >>>
+    ctx_txt := rag.format_context(&hits)
+    if hits.len != 1 || !strings.contains(&ctx_txt, "lock-free pool") {
+        >> errors.new("rag split store_io roundtrip failed")
+    }
+
+    q := "How do Xu pools handle socket close syscalls?"
+    ans := "Xu pools run socket close syscalls outside the meta channel critical section."
+    ctxs := ["Xu pools execute socket and TLS close syscalls outside the meta channel critical section."]
+    gt := "Socket close syscalls execute outside the meta critical section."
+    rep := eval.evaluate_rag_triad(&q, &ans, &ctxs, &gt)
+    if rep.overall <= 0.5 || eval.pass_at_k(5, 5, 1) < 0.99 {
+        >> errors.new("eval split ragas evaluation failed")
+    }
+
+    ex1 := prompt.FewShotExample{input: "hi", output: "{\"ok\":true}", embedding: [f32(1.0), f32(0.0)]}
+    ex2 := prompt.FewShotExample{input: "bye", output: "{\"ok\":false}", embedding: [f32(0.0), f32(1.0)]}
+    exs := [ex1, ex2]
+    qemb := [f32(0.95), f32(0.05)]
+    picked := prompt.select_few_shot(&exs, &qemb, 1)
+    md_raw := "Result:\n```json\n{\"winner\":\"xu\"}\n```"
+    jblk := prompt.extract_json_block(&md_raw) >>>
+    cblk := prompt.extract_code_block(&md_raw, "json") >>>
+    if picked.len != 1 || picked[0].input != "hi" || jblk != "{\"winner\":\"xu\"}" || cblk != jblk {
+        >> errors.new("prompt split few_shot_extract failed")
+    }
+
+    $hist := prometheus.new_histogram("xu_pool_latency", "Pool borrow latency", [0.01, 0.1, 1.0])
+    $hdup := hist.dup()
+    hdup.observe(0.05)
+    hout := hist.format()
+    $sum := prometheus.new_summary("xu_pool_hold", "Pool hold time", [0.5, 0.99])
+    sum.observe(0.25)
+    sout := sum.format()
+    if !strings.contains(&hout, "xu_pool_latency_count 1") || !strings.contains(&sout, "xu_pool_hold_count 1") {
+        >> errors.new("prometheus split histogram_summary failed")
+    }
+
+    $hdrs := map[string]string{}
+    hdrs["X-Xu-Wave"] = "v1.28.0"
+    att := smtp.Attachment{filename: "note.txt", content_type: "text/plain", data: "sub-500"}
+    rmsg := smtp.RichMessage{
+        from: "bot@xu.local",
+        to: ["dev@xu.local"],
+        cc: []string{},
+        bcc: []string{},
+        reply_to: "",
+        subject: "v1.28.0 audit",
+        text_body: ".leading-dot line",
+        html_body: "<p>ok</p>",
+        headers: hdrs,
+        attachments: [att]
+    }
+    mime := smtp.build_mime_payload(&rmsg) >>>
+    if !strings.contains(&mime, "multipart/mixed") || !strings.contains(&mime, "..leading-dot line") {
+        >> errors.new("smtp split mime_builder failed")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    _ := verify_grpc_zk_sql_ws_post_close_guards(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>
+    _ := verify_all_middleware_pools_post_close_seed_reject(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>
+    _ := verify_split_sub500_modules_integration() >>>
+    println("V128_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

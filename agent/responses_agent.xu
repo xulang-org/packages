@@ -1,0 +1,470 @@
+@"github.com/xulang-org/packages/agent"
+
+#errors
+#time
+openai #github.com/xulang-org/packages/openai
+mcp #github.com/xulang-org/packages/mcp
+guardrails #github.com/xulang-org/packages/guardrails
+
+// ---------- ResponsesAgent & ResponsesSession ----------
+
+pub struct ResponsesAgent {
+    pub client openai.Client
+    pub model string
+    pub instructions string
+    pub max_turns int
+    pub temperature f64
+    pub has_temperature bool
+    pub max_output_tokens int
+    pub max_total_tokens int
+    pub tool_choice string
+    pub parallel_tools bool
+    pub context_max_tokens int
+    pub max_tool_output_chars int
+    pub progressive_skills bool
+    local_tools []LocalTool
+    skills []Skill
+    tool_hook fn(&string, &string) string
+    guard_policy guardrails.Policy
+    has_guardrails bool
+    trace_hook fn(TraceSpan)
+    has_trace_hook bool
+    approval_hook fn(&string, &string) bool
+    has_approval_hook bool
+    token_counter fn(&string) int
+    closed_ch chan bool
+}
+
+pub fn new_responses_agent(client openai.Client, model string) ResponsesAgent {
+    << ResponsesAgent{
+        client: ~client,
+        model: model,
+        instructions: "",
+        max_turns: 8,
+        temperature: 0.0,
+        has_temperature: false,
+        max_output_tokens: 0,
+        max_total_tokens: 0,
+        tool_choice: "",
+        parallel_tools: false,
+        context_max_tokens: 0,
+        max_tool_output_chars: 0,
+        progressive_skills: false,
+        local_tools: []LocalTool{},
+        skills: []Skill{},
+        tool_hook: default_tool_hook,
+        guard_policy: guardrails.default_policy(),
+        has_guardrails: false,
+        trace_hook: default_trace_hook,
+        has_trace_hook: false,
+        approval_hook: default_approval_hook,
+        has_approval_hook: false,
+        token_counter: estimate_tokens,
+        closed_ch: new_agent_closed_ch()
+    }
+}
+
+pub fn (a $&ResponsesAgent) set_token_counter(counter fn(&string) int) {
+    a.token_counter = counter
+}
+
+pub fn (a $&ResponsesAgent) set_instructions(s string) { a.instructions = s + "" }
+pub fn (a $&ResponsesAgent) set_max_turns(n int) { if n > 0 { a.max_turns = n } }
+pub fn (a $&ResponsesAgent) set_temperature(t f64) {
+    a.temperature = t
+    a.has_temperature = true
+}
+pub fn (a $&ResponsesAgent) set_max_output_tokens(n int) { if n > 0 { a.max_output_tokens = n } }
+pub fn (a $&ResponsesAgent) set_max_total_tokens(n int) { if n >= 0 { a.max_total_tokens = n } }
+pub fn (a $&ResponsesAgent) set_tool_choice(c string) { a.tool_choice = c + "" }
+pub fn (a $&ResponsesAgent) set_parallel_tools(enabled bool) { a.parallel_tools = enabled }
+pub fn (a $&ResponsesAgent) set_tool_hook(hook fn(&string, &string) string) { a.tool_hook = hook }
+pub fn (a $&ResponsesAgent) add_skill(skill Skill) { a.skills.push(~skill) }
+pub fn (a $&ResponsesAgent) load_skills_dir(dir_path string) int {
+    found := discover_skills_dir(dir_path) >>>
+    for i in 0:found.len {
+        s := &found[i]
+        a.skills.push(Skill{name: s.name + "", description: s.description + "", body: s.body + "", path: s.path + ""})
+    }
+    << found.len
+}
+pub fn (a $&ResponsesAgent) set_progressive_skills(enabled bool) { a.progressive_skills = enabled }
+pub fn (a $&ResponsesAgent) set_context_budget(max_tokens int, max_tool_output_chars int) {
+    a.context_max_tokens = max_tokens
+    a.max_tool_output_chars = max_tool_output_chars
+}
+pub fn (a $&ResponsesAgent) set_guardrails_policy(policy guardrails.Policy) {
+    a.guard_policy = ~policy
+    a.has_guardrails = true
+}
+pub fn (a $&ResponsesAgent) set_trace_hook(hook fn(TraceSpan)) {
+    a.trace_hook = hook
+    a.has_trace_hook = true
+}
+pub fn (a $&ResponsesAgent) set_approval_hook(hook fn(&string, &string) bool) {
+    a.approval_hook = hook
+    a.has_approval_hook = true
+}
+
+pub fn (a $&ResponsesAgent) add_tool(name string, description string, parameters_json string,
+                                      handler fn(&string) string) {
+    params := sanitize_tool_schema_json(&parameters_json)
+    a.local_tools.push(LocalTool{
+        name: name, description: description, parameters_json: params, handler: handler
+    })
+}
+
+fn empty_resp_api_out() openai.ResponsesResponse {
+    << openai.ResponsesResponse{
+        id: "", model: "", status: "", output_text: "",
+        tool_calls: []openai.ResponsesToolCall{},
+        usage: openai.Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+struct RespStreamOutcome {
+    ok bool
+    err_msg string
+    resp openai.ResponsesResponse
+}
+
+fn resp_stream_worker(c openai.Client, req openai.ResponsesRequest,
+                      ech chan openai.ResponsesStreamEvent, rch chan RespStreamOutcome) {
+    resp := c.responses_stream_chan(&req, ech) >>> (err) {
+        ech <- openai.ResponsesStreamEvent{
+            event_type: "done", text_delta: "", response_id: "", status: "",
+            tool_calls: []openai.ResponsesToolCall{}, has_usage: false,
+            usage: openai.Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}, done: true
+        }
+        rch <- RespStreamOutcome{ok: false, err_msg: err.msg(), resp: empty_resp_api_out()}
+        <<
+    }
+    rch <- RespStreamOutcome{ok: true, err_msg: "", resp: ~resp}
+}
+
+fn run_resp_loop_impl(a &ResponsesAgent, prev_id_ref $&string, user_prompt string,
+                      use_http_mcp bool, http_mc $&mcp.Client,
+                      use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                      use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() { >> errors.new("agent: ResponsesAgent is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $limit := a.max_turns
+    if limit <= 0 { >> errors.new("agent: max_turns must be positive") }
+    if limit > MAX_AGENT_TURNS { >> errors.new("agent: max_turns exceeds limit") }
+    $extra_tools := []mcp.ToolInfo{}
+    if use_http_mcp {
+        extra_tools = http_mc.list_tools() >>>
+    } else if use_stdio_mcp {
+        extra_tools = stdio_mc.list_tools() >>>
+    }
+    $steps := []Step{}
+    $turn_box := [0]
+    $pt := 0
+    $ct := 0
+    $tt := 0
+    $last_content := ""
+    $last_status := ""
+    trace_id := "tr_" + str(time.now_time().unix_nano())
+
+    $cur_input := user_prompt + ""
+    if a.has_guardrails {
+        g_in := guardrails.check_input(&a.guard_policy, &cur_input)
+        if !g_in.allowed {
+            >> errors.new("agent guardrails input blocked: " + g_in.reason)
+        }
+        cur_input = g_in.sanitized_text + ""
+    }
+    $cur_input_json := ""
+    while turn_box[0] < limit {
+        turns := bump_turn($&turn_box)
+        $instr := a.instructions + ""
+        if a.skills.len > 0 {
+            $sk_txt := ""
+            if a.progressive_skills {
+                sk_txt = format_skills_catalog(&a.skills)
+            } else {
+                sk_txt = format_skills_prompt(&a.skills, &user_prompt)
+            }
+            if sk_txt.len > 0 {
+                if instr.len > 0 { instr = instr + "\n\n" + sk_txt }
+                else { instr = sk_txt }
+            }
+        }
+        if a.context_max_tokens > 0 && cur_input.len > 0 {
+            cur_input = truncate_str_to_token_budget(&cur_input, a.context_max_tokens, a.token_counter)
+        }
+        $req := openai.new_responses_request(a.model + "", cur_input)
+        req.input_json = cur_input_json + ""
+        req.instructions = instr
+        req.previous_response_id = (*prev_id_ref) + ""
+        req.tools = build_tool_defs_ex(&a.local_tools, &extra_tools, a.progressive_skills && a.skills.len > 0)
+        if a.has_temperature {
+            req.temperature = a.temperature
+            req.has_temperature = true
+        }
+        if a.max_output_tokens > 0 {
+            req.max_output_tokens = a.max_output_tokens
+        }
+        if a.tool_choice.len > 0 {
+            req.tool_choice = a.tool_choice + ""
+        }
+        $resp := empty_resp_api_out()
+        turn_t0 := time.now()
+        if use_stream {
+            ech := chan openai.ResponsesStreamEvent{cap: 64}
+            rch := chan RespStreamOutcome{cap: 1}
+            c_copy := a.client.clone_client()
+            xu resp_stream_worker(~c_copy, ~req, ech, rch)
+            for {
+                ev := <-ech
+                if ev.text_delta.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "text_delta", turn: turns, text_delta: ev.text_delta + "",
+                        reasoning_delta: "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if ev.done { <- }
+            }
+            outc := <-rch
+            if !outc.ok { >> errors.new(outc.err_msg) }
+            resp = ~outc.resp
+        } else {
+            resp = a.client.responses(&req) >>>
+        }
+        turn_ms := time.since(turn_t0) / 1000000
+        if resp.id.len > 0 { *prev_id_ref = resp.id + "" }
+        pt += resp.usage.prompt_tokens
+        ct += resp.usage.completion_tokens
+        tt += resp.usage.total_tokens
+        if a.has_trace_hook {
+            th := a.trace_hook
+            th(TraceSpan{
+                trace_id: trace_id + "", kind: "llm_turn", name: a.model + "",
+                turn: turns, duration_ms: turn_ms, tokens: resp.usage.total_tokens,
+                is_error: false, detail: resp.status + ""
+            })
+        }
+        if a.max_total_tokens > 0 && ((pt + ct) > a.max_total_tokens || tt > a.max_total_tokens) {
+            >> errors.new("agent: token budget exceeded")
+        }
+        last_content = resp.output_text + ""
+        last_status = resp.status + ""
+        if resp.tool_calls.len == 0 {
+            if a.has_guardrails {
+                g_out := guardrails.check_output(&a.guard_policy, &last_content)
+                if !g_out.allowed {
+                    >> errors.new("agent guardrails output blocked: " + g_out.reason)
+                }
+                last_content = g_out.sanitized_text + ""
+            }
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_status + ""
+                })
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "done", turn: turns, text_delta: last_content + "", reasoning_delta: "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_status + ""
+                })
+            }
+            << RunResult{
+                content: last_content, reasoning_content: "", steps: ~steps, turns: turns,
+                prompt_tokens: pt, completion_tokens: ct, total_tokens: tt, finish_reason: last_status
+            }
+        }
+        $specs := []ToolExecSpec{}
+        for ti in 0:resp.tool_calls.len {
+            tc := &resp.tool_calls[ti]
+            specs.push(ToolExecSpec{name: tc.name + "", arguments: tc.arguments + ""})
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_start", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: tc.name + "", arguments_json: tc.arguments + "",
+                    tool_output: "", is_error: false, finish_reason: ""
+                })
+            }
+        }
+        tool_t0 := time.now()
+        results := execute_agent_tools(&a.local_tools, &specs, a.parallel_tools, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, a.tool_hook, a.has_approval_hook, a.approval_hook, &a.skills, a.progressive_skills)
+        tool_ms := time.since(tool_t0) / 1000000
+        $out_items := []string{}
+        for ti in 0:resp.tool_calls.len {
+            tc := &resp.tool_calls[ti]
+            res := &results[ti]
+            $tout := res.output + ""
+            $terr := res.is_error
+            if a.has_guardrails {
+                g_tool := guardrails.check_tool_output(&a.guard_policy, &tc.name, &tout)
+                if !g_tool.allowed {
+                    tout = "blocked by guardrails: " + g_tool.reason
+                    terr = true
+                } else {
+                    tout = g_tool.sanitized_text + ""
+                }
+            }
+            if a.max_tool_output_chars > 0 && tout.len > a.max_tool_output_chars {
+                tout = utf8_truncate_prefix(&tout, a.max_tool_output_chars) + "\n...[truncated]"
+            }
+            if a.context_max_tokens > 0 && tout.len > a.context_max_tokens * 4 {
+                max_ch := a.context_max_tokens * 4
+                if tout.len > max_ch { tout = utf8_truncate_prefix(&tout, max_ch) + "\n...[truncated]" }
+            }
+            if a.has_trace_hook {
+                th := a.trace_hook
+                th(TraceSpan{
+                    trace_id: trace_id + "", kind: "tool_call", name: tc.name + "",
+                    turn: turns, duration_ms: tool_ms, tokens: 0,
+                    is_error: terr, detail: utf8_truncate_prefix(&tout, 64)
+                })
+            }
+            steps.push(Step{
+                turn: turns, tool_name: tc.name + "", arguments_json: tc.arguments + "",
+                output: tout + "", is_error: terr
+            })
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: tc.name + "", arguments_json: tc.arguments + "",
+                    tool_output: tout + "", is_error: terr, finish_reason: ""
+                })
+            }
+            $cid := tc.call_id + ""
+            if cid.len == 0 { cid = tc.id + "" }
+            out_items.push(openai.responses_function_call_output_item(cid, tout + ""))
+        }
+        cur_input = ""
+        cur_input_json = openai.responses_input_array(&out_items)
+        if use_stream {
+            emit_agent_ev(on_event, AgentEvent{
+                kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                finish_reason: last_status + ""
+            })
+        }
+    }
+    final_turns := turn_box[0]
+    if use_stream {
+        emit_agent_ev(on_event, AgentEvent{
+            kind: "done", turn: final_turns, text_delta: last_content + "", reasoning_delta: "",
+            tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+            finish_reason: last_status + ""
+        })
+    }
+    << RunResult{
+        content: last_content, reasoning_content: "", steps: ~steps, turns: final_turns,
+        prompt_tokens: pt, completion_tokens: ct, total_tokens: tt, finish_reason: last_status
+    }
+}
+
+pub fn (a &ResponsesAgent) run(user_prompt string) RunResult {
+    $pid := ""
+    $dummy_http := new_closed_dummy_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_resp_loop_impl(a, $&pid, user_prompt, false, $&dummy_http, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &ResponsesAgent) run_with_mcp(user_prompt string, mc $&mcp.Client) RunResult {
+    $pid := ""
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_resp_loop_impl(a, $&pid, user_prompt, true, mc, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &ResponsesAgent) run_with_stdio_mcp(user_prompt string, mc $&mcp.StdioClient) RunResult {
+    $pid := ""
+    $dummy_http := new_closed_dummy_http_mcp()
+    << run_resp_loop_impl(a, $&pid, user_prompt, false, $&dummy_http, true, mc, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &ResponsesAgent) run_stream(user_prompt string, on_event fn(AgentEvent) bool) RunResult {
+    $pid := ""
+    $dummy_http := new_closed_dummy_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_resp_loop_impl(a, $&pid, user_prompt, false, $&dummy_http, false, $&dummy_stdio, true, on_event) >>>
+}
+
+pub fn (a &ResponsesAgent) run_stream_with_mcp(user_prompt string, mc $&mcp.Client, on_event fn(AgentEvent) bool) RunResult {
+    $pid := ""
+    $dummy_stdio := mcp.closed_stdio_client()
+    << run_resp_loop_impl(a, $&pid, user_prompt, true, mc, false, $&dummy_stdio, true, on_event) >>>
+}
+
+pub struct ResponsesSession {
+    pub agent ResponsesAgent
+    pub prev_response_id string
+    pub closed bool
+}
+
+pub fn new_responses_session(agent ResponsesAgent) ResponsesSession {
+    << ResponsesSession{agent: agent, prev_response_id: "", closed: false}
+}
+
+pub fn (s &ResponsesSession) is_closed() bool {
+    << s.closed || s.agent.is_closed()
+}
+
+pub fn (s $&ResponsesSession) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    s.prev_response_id = ""
+    << s.agent.close()
+}
+
+pub fn (s $&ResponsesSession) clear() {
+    if s.closed { << }
+    s.prev_response_id = ""
+}
+
+pub fn (s &ResponsesSession) last_response_id() string {
+    if s.closed { << "" }
+    << s.prev_response_id + ""
+}
+
+pub fn (s $&ResponsesSession) send(user_prompt string) RunResult {
+    if s.is_closed() { >> errors.new("agent: ResponsesSession is closed") }
+    $dummy_http := new_closed_dummy_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $pid := s.prev_response_id + ""
+    res := run_resp_loop_impl(&s.agent, $&pid, user_prompt, false, $&dummy_http, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+    s.prev_response_id = pid
+    << res
+}
+
+pub fn (s $&ResponsesSession) send_with_mcp(user_prompt string, mc $&mcp.Client) RunResult {
+    if s.is_closed() { >> errors.new("agent: ResponsesSession is closed") }
+    $dummy_stdio := mcp.closed_stdio_client()
+    $pid := s.prev_response_id + ""
+    res := run_resp_loop_impl(&s.agent, $&pid, user_prompt, true, mc, false, $&dummy_stdio, false, ignore_agent_ev) >>>
+    s.prev_response_id = pid
+    << res
+}
+
+pub fn (s $&ResponsesSession) send_with_stdio_mcp(user_prompt string, mc $&mcp.StdioClient) RunResult {
+    if s.is_closed() { >> errors.new("agent: ResponsesSession is closed") }
+    $dummy_http := new_closed_dummy_http_mcp()
+    $pid := s.prev_response_id + ""
+    res := run_resp_loop_impl(&s.agent, $&pid, user_prompt, false, $&dummy_http, true, mc, false, ignore_agent_ev) >>>
+    s.prev_response_id = pid
+    << res
+}
+
+pub fn (s $&ResponsesSession) send_stream(user_prompt string, on_event fn(AgentEvent) bool) RunResult {
+    if s.is_closed() { >> errors.new("agent: ResponsesSession is closed") }
+    $dummy_http := new_closed_dummy_http_mcp()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $pid := s.prev_response_id + ""
+    res := run_resp_loop_impl(&s.agent, $&pid, user_prompt, false, $&dummy_http, false, $&dummy_stdio, true, on_event) >>>
+    s.prev_response_id = pid
+    << res
+}
+
+pub fn (s $&ResponsesSession) send_stream_with_mcp(user_prompt string, mc $&mcp.Client, on_event fn(AgentEvent) bool) RunResult {
+    if s.is_closed() { >> errors.new("agent: ResponsesSession is closed") }
+    $dummy_stdio := mcp.closed_stdio_client()
+    $pid := s.prev_response_id + ""
+    res := run_resp_loop_impl(&s.agent, $&pid, user_prompt, true, mc, false, $&dummy_stdio, true, on_event) >>>
+    s.prev_response_id = pid
+    << res
+}

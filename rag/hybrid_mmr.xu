@@ -1,0 +1,392 @@
+@"github.com/xulang-org/packages/rag"
+
+#encoding/json
+#errors
+#tensor
+#math
+
+pub fn (s &MemoryStore) search_hybrid_by_filters(query string, query_emb &[]f64, top_k int,
+                                                 rrf_k int, filters &[]MetaFilter) []SearchHit {
+    $hits := []SearchHit{}
+    if s.closed { << hits }
+    n_docs := s.chunks.len
+    if top_k <= 0 || n_docs == 0 { << hits }
+    $rk := rrf_k
+    if rk <= 0 { rk = 60 }
+    $fused := []f32{}
+    for _ in 0:n_docs { fused.push(f32(0.0)) }
+
+    if s.dim > 0 && s.dim <= MAX_RAG_DIM && query_emb.len == s.dim && rag_is_finite_f64_vec(query_emb) {
+        $matched := []int{}
+        $corpus := []f32{}
+        for i in 0:n_docs {
+            c := &s.chunks[i]
+            if !chunk_matches_filters(c, filters) { -> }
+            if !store_append_vec_at(s, i, $&corpus) { -> }
+            matched.push(i)
+        }
+        if matched.len > 0 {
+            $q_f32 := []f32{}
+            q_f32.reserve(s.dim)
+            $q_ok := true
+            for j in 0:s.dim {
+                fv := f32(query_emb[j])
+                x := f64(fv)
+                if !(x == x && x - x == 0.0) { q_ok = false }
+                q_f32.push(fv)
+            }
+            if q_ok {
+                $d_idx := []int{}
+                $d_sc := []f32{}
+                for _ in 0:matched.len {
+                    d_idx.push(0)
+                    d_sc.push(f32(0))
+                }
+                picked := tensor.topk_cosine_f32(&q_f32, &corpus, matched.len, s.dim, matched.len, $&d_idx, $&d_sc)
+                for rank in 0:picked {
+                    mi := d_idx[rank]
+                    if mi >= 0 && mi < matched.len {
+                        orig := matched[mi]
+                        fused[orig] += f32(1.0 / f64(rk + rank + 1))
+                    }
+                }
+            }
+        }
+    }
+
+    $b_idx := []int{}
+    $b_sc := []f64{}
+    bm25_scored_indices_ex(s, &query, &"", filters, $&b_idx, $&b_sc)
+    for rank in 0:b_idx.len {
+        orig := b_idx[rank]
+        fused[orig] += f32(1.0 / f64(rk + rank + 1))
+    }
+
+    $raw_idx := []int{}
+    $raw_sc := []f32{}
+    for i in 0:n_docs {
+        if f64(fused[i]) > 0.0 {
+            raw_idx.push(i)
+            raw_sc.push(fused[i])
+        }
+    }
+    if raw_idx.len == 0 { << hits }
+    $lim := top_k
+    if lim > raw_idx.len { lim = raw_idx.len }
+    $t_idx := []int{}
+    $t_val := []f32{}
+    for _ in 0:lim {
+        t_idx.push(0)
+        t_val.push(f32(0))
+    }
+    picked := tensor.topk_f32(&raw_sc, raw_sc.len, lim, $&t_idx, $&t_val)
+    for r in 0:picked {
+        ri := t_idx[r]
+        orig := raw_idx[ri]
+        hits.push(SearchHit{chunk: copy_store_chunk(s, orig), score: f64(t_val[r])})
+    }
+    << hits
+}
+
+pub fn (s &MemoryStore) search_hybrid(query string, query_emb &[]f64, top_k int, rrf_k int) []SearchHit {
+    << s.search_hybrid_filtered(query, query_emb, top_k, rrf_k, "")
+}
+
+pub fn (s &MemoryStore) retrieve_hybrid(query string, query_emb &[]f64, top_k int, rrf_k int) string {
+    hits := s.search_hybrid(query, query_emb, top_k, rrf_k)
+    << format_context(&hits)
+}
+
+fn cosine_f32_pair(a &[]f32, b &[]f32) f64 {
+    $n := a.len
+    if b.len < n { n = b.len }
+    if n <= 0 { << 0.0 }
+    $dot := 0.0
+    $na := 0.0
+    $nb := 0.0
+    for i in 0:n {
+        av := f64(a[i])
+        bv := f64(b[i])
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+    }
+    denom := math.sqrt(na) * math.sqrt(nb)
+    if !rag_is_finite_f64(denom) || denom <= 0.0 { << 0.0 }
+    << dot / denom
+}
+
+pub fn (s &MemoryStore) search_mmr(query_emb &[]f64, top_k int, lambda f64, filter_doc_id string) []SearchHit {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    $hits := []SearchHit{}
+    if s.dim <= 0 || s.dim > MAX_RAG_DIM || top_k <= 0 || s.chunks.len == 0 { << hits }
+    if query_emb.len != s.dim {
+        >> errors.new("rag: query embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(query_emb) {
+        >> errors.new("rag: non-finite query embedding")
+    }
+    $lam := lambda
+    if !rag_is_finite_f64(lam) { lam = 0.5 }
+    if lam < 0.0 { lam = 0.0 }
+    if lam > 1.0 { lam = 1.0 }
+    $q_f32 := []f32{}
+    q_f32.reserve(s.dim)
+    for j in 0:s.dim {
+        fv := f32(query_emb[j])
+        x := f64(fv)
+        if !(x == x && x - x == 0.0) { >> errors.new("rag: query embedding overflows float32") }
+        q_f32.push(fv)
+    }
+
+    $cand_idx := []int{}
+    $cand_vecs := []Chunk{}
+    $rel := []f32{}
+    $used := []bool{}
+    for i in 0:s.chunks.len {
+        c := &s.chunks[i]
+        if filter_doc_id.len > 0 && c.doc_id != filter_doc_id { -> }
+        if !store_has_vec_at(s, i) { -> }
+        v_i := store_vec_at(s, i)
+        rel.push(f32(cosine_f32_pair(&v_i, &q_f32)))
+        cand_idx.push(i)
+        cand_vecs.push(Chunk{id: "", doc_id: "", text: "", source: "", metadata_json: "", embedding: v_i})
+        used.push(false)
+    }
+    if cand_idx.len == 0 { << hits }
+    $k := top_k
+    if k > cand_idx.len { k = cand_idx.len }
+    $picked_m := []int{}
+    for _ in 0:k {
+        $best_m := -1
+        $best_score := -1000000000.0
+        for m in 0:cand_idx.len {
+            if used[m] { -> }
+            r_score := f64(rel[m])
+            $mmr := r_score
+            if picked_m.len > 0 {
+                $max_sim := -1000000000.0
+                c_emb := &cand_vecs[m].embedding
+                for si in 0:picked_m.len {
+                    sel_m := picked_m[si]
+                    sim := cosine_f32_pair(c_emb, &cand_vecs[sel_m].embedding)
+                    if sim > max_sim { max_sim = sim }
+                }
+                mmr = lam * r_score - (1.0 - lam) * max_sim
+            }
+            if best_m < 0 || mmr > best_score {
+                best_m = m
+                best_score = mmr
+            }
+        }
+        if best_m < 0 { <- }
+        used[best_m] = true
+        picked_m.push(best_m)
+        orig := cand_idx[best_m]
+        hits.push(SearchHit{chunk: copy_store_chunk(s, orig), score: best_score})
+    }
+    << hits
+}
+
+pub fn (s $&MemoryStore) delete_doc(doc_id string) int {
+    if s.closed { << 0 }
+    was_compacted := s.is_compacted()
+    $kept := []Chunk{}
+    $kept_flat := []f32{}
+    $removed := 0
+    for i in 0:s.chunks.len {
+        if s.chunks[i].doc_id == doc_id {
+            removed += 1
+        } else {
+            if was_compacted {
+                c := &s.chunks[i]
+                kept.push(Chunk{
+                    id: c.id + "",
+                    doc_id: c.doc_id + "",
+                    text: c.text + "",
+                    source: c.source + "",
+                    metadata_json: c.metadata_json + "",
+                    embedding: []f32{}
+                })
+            } else {
+                kept.push(copy_store_chunk(s, i))
+            }
+            _ := store_append_vec_at(s, i, $&kept_flat)
+        }
+    }
+    if removed > 0 {
+        s.chunks = ~kept
+        s.flat_vecs = ~kept_flat
+        s.bm25_dirty = true
+        s.rebuild_indices()
+    }
+    << removed
+}
+
+fn chunk_matches_meta(c &Chunk, filter_doc_id &string, meta_key &string, meta_val &string) bool {
+    if filter_doc_id.len > 0 && c.doc_id != *filter_doc_id { << false }
+    if meta_key.len == 0 { << true }
+    doc := json.parse_arena(&c.metadata_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    root := doc.root()
+    if !doc.has(root, meta_key) { << false }
+    vn := doc.get(root, meta_key)
+    if vn < 0 { << false }
+    if doc.is_string(vn) {
+        sv := doc.as_string(vn) >>> (_) { << false }
+        << sv == *meta_val
+    }
+    enc := json_encode_or(&doc, vn, "")
+    << enc.len > 0 && enc == *meta_val
+}
+
+pub fn (s &MemoryStore) search_by_meta(query_emb &[]f64, top_k int, filter_doc_id string,
+                                       meta_key string, meta_val string) []SearchHit {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    $hits := []SearchHit{}
+    if s.dim <= 0 || s.dim > MAX_RAG_DIM || top_k <= 0 || s.chunks.len == 0 { << hits }
+    if query_emb.len != s.dim {
+        >> errors.new("rag: query embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(query_emb) {
+        >> errors.new("rag: non-finite query embedding")
+    }
+    $matched := []int{}
+    $corpus := []f32{}
+    for i in 0:s.chunks.len {
+        c := &s.chunks[i]
+        if !chunk_matches_meta(c, &filter_doc_id, &meta_key, &meta_val) { -> }
+        if !store_append_vec_at(s, i, $&corpus) { -> }
+        matched.push(i)
+    }
+    if matched.len == 0 { << hits }
+    $q_f32 := []f32{}
+    q_f32.reserve(s.dim)
+    for j in 0:s.dim {
+        fv := f32(query_emb[j])
+        x := f64(fv)
+        if !(x == x && x - x == 0.0) { >> errors.new("rag: query embedding overflows float32") }
+        q_f32.push(fv)
+    }
+    $k := top_k
+    if k > matched.len { k = matched.len }
+    $out_idx := []int{}
+    $out_scores := []f32{}
+    for _ in 0:k {
+        out_idx.push(0)
+        out_scores.push(f32(0))
+    }
+    picked := tensor.topk_cosine_f32(&q_f32, &corpus, matched.len, s.dim, k, $&out_idx, $&out_scores)
+    for r in 0:picked {
+        m_i := out_idx[r]
+        if m_i >= 0 && m_i < matched.len {
+            orig := matched[m_i]
+            hits.push(SearchHit{chunk: copy_store_chunk(s, orig), score: f64(out_scores[r])})
+        }
+    }
+    << hits
+}
+
+pub fn (s &MemoryStore) search_hybrid_by_meta(query string, query_emb &[]f64, top_k int, rrf_k int,
+                                              filter_doc_id string, meta_key string, meta_val string) []SearchHit {
+    $hits := []SearchHit{}
+    if s.closed { << hits }
+    n_docs := s.chunks.len
+    if top_k <= 0 || n_docs == 0 { << hits }
+    $rk := rrf_k
+    if rk <= 0 { rk = 60 }
+    $fused := []f32{}
+    for _ in 0:n_docs { fused.push(f32(0.0)) }
+
+    if s.dim > 0 && s.dim <= MAX_RAG_DIM && query_emb.len == s.dim && rag_is_finite_f64_vec(query_emb) {
+        $matched := []int{}
+        $corpus := []f32{}
+        for i in 0:n_docs {
+            if !chunk_matches_meta(&s.chunks[i], &filter_doc_id, &meta_key, &meta_val) { -> }
+            if !store_append_vec_at(s, i, $&corpus) { -> }
+            matched.push(i)
+        }
+        if matched.len > 0 {
+            $q_f32 := []f32{}
+            q_f32.reserve(s.dim)
+            $q_ok := true
+            for j in 0:s.dim {
+                fv := f32(query_emb[j])
+                x := f64(fv)
+                if !(x == x && x - x == 0.0) { q_ok = false }
+                q_f32.push(fv)
+            }
+            if q_ok {
+                $d_idx := []int{}
+                $d_sc := []f32{}
+                for _ in 0:matched.len {
+                    d_idx.push(0)
+                    d_sc.push(f32(0))
+                }
+                picked := tensor.topk_cosine_f32(&q_f32, &corpus, matched.len, s.dim, matched.len, $&d_idx, $&d_sc)
+                for rank in 0:picked {
+                    mi := d_idx[rank]
+                    if mi >= 0 && mi < matched.len {
+                        orig := matched[mi]
+                        fused[orig] += f32(1.0 / f64(rk + rank + 1))
+                    }
+                }
+            }
+        }
+    }
+
+    $b_idx := []int{}
+    $b_sc := []f64{}
+    bm25_scored_indices_filtered(s, &query, &filter_doc_id, $&b_idx, $&b_sc)
+    $b_rank := 0
+    for bi in 0:b_idx.len {
+        orig := b_idx[bi]
+        if !chunk_matches_meta(&s.chunks[orig], &filter_doc_id, &meta_key, &meta_val) { -> }
+        fused[orig] += f32(1.0 / f64(rk + b_rank + 1))
+        b_rank += 1
+    }
+
+    $raw_idx := []int{}
+    $raw_sc := []f32{}
+    for i in 0:n_docs {
+        if f64(fused[i]) > 0.0 {
+            raw_idx.push(i)
+            raw_sc.push(fused[i])
+        }
+    }
+    if raw_idx.len == 0 { << hits }
+    $lim := top_k
+    if lim > raw_idx.len { lim = raw_idx.len }
+    $t_idx := []int{}
+    $t_val := []f32{}
+    for _ in 0:lim {
+        t_idx.push(0)
+        t_val.push(f32(0))
+    }
+    picked := tensor.topk_f32(&raw_sc, raw_sc.len, lim, $&t_idx, $&t_val)
+    for r in 0:picked {
+        ri := t_idx[r]
+        orig := raw_idx[ri]
+        hits.push(SearchHit{chunk: copy_store_chunk(s, orig), score: f64(t_val[r])})
+    }
+    << hits
+}
+
+pub fn (s $&MemoryStore) compact_vectors() int {
+    if s.closed || s.dim <= 0 || s.dim > MAX_RAG_DIM || s.chunks.len == 0 { << 0 }
+    if s.flat_vecs.len != s.chunks.len * s.dim {
+        s.rebuild_indices()
+    }
+    $freed := 0
+    for i in 0:s.chunks.len {
+        if s.chunks[i].embedding.len > 0 {
+            freed += s.chunks[i].embedding.len
+            s.chunks[i].embedding = []f32{}
+        }
+    }
+    << freed
+}

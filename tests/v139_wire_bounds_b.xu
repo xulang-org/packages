@@ -1,0 +1,389 @@
+@main
+#crypto/tls
+#crypto/x509
+#errors
+#net
+#os
+#strings
+#time
+memcached #"github.com/xulang-org/packages/memcached"
+nats #"github.com/xulang-org/packages/nats"
+transport #"github.com/xulang-org/packages/transport"
+
+fn read_exact_srv(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn read_crlf_fd(fd int, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn write_all_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn accept_fd_or_neg1(ln $&net.Listener) int {
+    c := ln.accept() >>> (_) { << -1 }
+    << c.descriptor() >>> (_) { << -1 }
+}
+
+fn dial_unix_fd(sock &string) int {
+    c := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", (*sock) + "") >>>) >>>
+    << c.descriptor() >>>
+}
+
+fn expect_nats_init_err(fd int) string {
+    opts := nats.ConnectOptions{name: "xu", token: "", user: "", pass: "", headers: true, no_echo: false}
+    _ := nats.init_client_fd(fd, "unix", opts) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_nats_pub_err(c $&nats.Client, subj string, data string) string {
+    _ := c.publish(subj, data) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_nats_hpub_err(c $&nats.Client, subj string, hdrs map[string]string, data string) string {
+    _ := c.publish_headers(subj, "", hdrs, data) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_nats_next_err(c $&nats.Client) string {
+    _ := c.next_header_msg() >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_nats_tlspool_req_err(p &nats.TlsPool, subj string, data string) string {
+    _ := p.request(subj, data) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn nats_plain_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: greeting without INFO prefix
+    fd1 := accept_fd_or_neg1($&l)
+    _ := write_all_srv(fd1, "HELLO {\"server_id\":\"bad\"}\r\n")
+    time.sleep(3000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Conn 2: CRLF-less line flood (> 65536 bytes)
+    fd2 := accept_fd_or_neg1($&l)
+    $blk := ""
+    for _ in 0:1024 { blk = blk + "N" }
+    for _ in 0:70 {
+        if !write_all_srv(fd2, blk) { <- }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+
+    // Conn 3: valid handshake, then MSG missing trailing \r\n
+    fd3 := accept_fd_or_neg1($&l)
+    _ := write_all_srv(fd3, "INFO {\"server_id\":\"xu\",\"headers\":true}\r\n")
+    $b3 := ""
+    _ := read_crlf_fd(fd3, $&b3)
+    if read_crlf_fd(fd3, $&b3) == "PING" {
+        _ := write_all_srv(fd3, "PONG\r\nMSG events 1 3\r\nabcXX")
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd3) >>> (_) { << }
+
+    // Conn 4: valid handshake, then HMSG missing NATS/1.0 header prefix
+    fd4 := accept_fd_or_neg1($&l)
+    _ := write_all_srv(fd4, "INFO {\"server_id\":\"xu\",\"headers\":true}\r\n")
+    $b4 := ""
+    _ := read_crlf_fd(fd4, $&b4)
+    if read_crlf_fd(fd4, $&b4) == "PING" {
+        bad_hdr := "BAD/1.0\r\n\r\n"
+        msg := "HMSG events 1 " + str(bad_hdr.len) + " " + str(bad_hdr.len + 2) + "\r\n" + bad_hdr + "hi\r\n"
+        _ := write_all_srv(fd4, "PONG\r\n" + msg)
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd4) >>> (_) { << }
+    done <- 1
+}
+
+fn read_crlf_tls(sconn $&tls.Conn, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := sconn.read(4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn nats_tls_pool_srv(pc net.PipeConn, cert_pem string, key_pem string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cert_pem
+    scfg.key_pem = key_pem
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    info := "INFO {\"server_id\":\"xu\",\"headers\":true}\r\n"
+    _ := sconn.write(&info) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    _ := read_crlf_tls($&sconn, $&buf)
+    if read_crlf_tls($&sconn, $&buf) != "PING" {
+        done <- 0
+        <<
+    }
+    pong := "PONG\r\n"
+    _ := sconn.write(&pong) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 1) Request 1: server sends -ERR 'Permissions Violation', client fails cleanly while TlsPool preserves conn!
+    _ := read_crlf_tls($&sconn, $&buf) // SUB _INBOX...
+    _ := read_crlf_tls($&sconn, $&buf) // UNSUB ...
+    _ := read_crlf_tls($&sconn, $&buf) // PUB ...
+    _ := read_crlf_tls($&sconn, $&buf) // payload
+    serr := "-ERR 'Permissions Violation'\r\n"
+    _ := sconn.write(&serr) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 2) Publish on SAME pooled TLS session, then Request 2 triggers unknown framing garbage -> evicted!
+    pub_ln := read_crlf_tls($&sconn, $&buf)
+    if pub_ln != "PUB ok.subj 2" {
+        done <- 0
+        <<
+    }
+    _ := read_crlf_tls($&sconn, $&buf)
+    _ := read_crlf_tls($&sconn, $&buf) // SUB
+    _ := read_crlf_tls($&sconn, $&buf) // UNSUB
+    _ := read_crlf_tls($&sconn, $&buf) // PUB
+    _ := read_crlf_tls($&sconn, $&buf) // payload
+    garbage := "GARBAGE_FRAME\r\n"
+    _ := sconn.write(&garbage) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_nats_bounds(cert_pem string, key_pem string, ca_pem string) int {
+    sock := "./v139_nats.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu nats_plain_mock_srv(ln, done)
+
+    e_greet := expect_nats_init_err(dial_unix_fd(&sock) >>>)
+    if !strings.contains(&e_greet, "expected INFO greeting") {
+        >> errors.new("nats INFO greeting prefix check failed: " + e_greet)
+    }
+
+    e_flood := expect_nats_init_err(dial_unix_fd(&sock) >>>)
+    if !strings.contains(&e_flood, "line length limit exceeded") {
+        >> errors.new("nats CRLF-less flood check failed: " + e_flood)
+    }
+
+    opts := nats.ConnectOptions{name: "xu", token: "", user: "", pass: "", headers: true, no_echo: false}
+    $nc3 := nats.init_client_fd(dial_unix_fd(&sock) >>>, "unix", opts) >>>
+    if !strings.contains(&expect_nats_pub_err($&nc3, "bad subj", "x"), "invalid whitespace or control") {
+        >> errors.new("nats subject space injection check failed")
+    }
+    $bad_h := map[string]string{}
+    bad_h["X-Key"] = "val\r\nInjected: 1"
+    if !strings.contains(&expect_nats_hpub_err($&nc3, "ev", bad_h, "x"), "invalid CR/LF/NUL") {
+        >> errors.new("nats header CRLF injection check failed")
+    }
+    e_crlf := expect_nats_next_err($&nc3)
+    if !strings.contains(&e_crlf, "missing trailing CRLF") || !nc3.is_closed() {
+        >> errors.new("nats MSG trailing CRLF check failed: " + e_crlf)
+    }
+
+    opts2 := nats.ConnectOptions{name: "xu", token: "", user: "", pass: "", headers: true, no_echo: false}
+    $nc4 := nats.init_client_fd(dial_unix_fd(&sock) >>>, "unix", opts2) >>>
+    e_hmsg := expect_nats_next_err($&nc4)
+    if !strings.contains(&e_hmsg, "missing NATS/1.0 prefix") || !nc4.is_closed() {
+        >> errors.new("nats HMSG header prefix check failed: " + e_hmsg)
+    }
+    if (<-done) != 1 { >> errors.new("nats plain mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+
+    $ccfg := tls.new_config("localhost")
+    _ := x509.append_certificates($&ccfg.root_cas, &ca_pem) >>>
+    $tp := nats.new_tls_pool("tls://localhost:4222", 4)
+    pp := net.pipe()
+    td := chan int{cap: 1}
+    xu nats_tls_pool_srv(pp.c2, cert_pem + "", key_pem + "", td)
+    _ := tp.seed_conn(transport.Conn{fd: -1, tls_conn: tls.client_pipe(pp.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}) >>>
+    te1 := expect_nats_tlspool_req_err(&tp, "restricted.op", "hi")
+    if !strings.contains(&te1, "-ERR") || tp.idle_count() != 1 {
+        >> errors.new("nats -ERR should preserve synchronized TlsPool session: " + te1)
+    }
+    _ := tp.publish("ok.subj", "go") >>>
+    te2 := expect_nats_tlspool_req_err(&tp, "broken.op", "hi")
+    if !strings.contains(&te2, "unexpected protocol line") || tp.idle_count() != 0 || (<-td) != 1 {
+        >> errors.new("nats unknown protocol line did not evict TlsPool session: " + te2)
+    }
+    _ := tp.close()
+    << 0
+}
+
+fn expect_mc_set_err(c $&memcached.Client, k string, v string) string {
+    _ := c.set(k, v, 0, 60) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_mc_incr_err(c $&memcached.Client, k string, d int) string {
+    _ := c.incr(k, d) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_mc_pool_get_err(p &memcached.Pool, k string) string {
+    _ := p.get_val(k) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn mc_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: exact 16 MiB (16777216 bytes) VALUE succeeds cleanly, then 16 MiB + 1 (16777217) is rejected!
+    fd1 := accept_fd_or_neg1($&l)
+    $b1 := ""
+    if read_crlf_fd(fd1, $&b1) == "get big16m" {
+        $chunk1m := "0123456789abcdef"
+        for _ in 0:16 { chunk1m = chunk1m + chunk1m }
+        _ := write_all_srv(fd1, "VALUE big16m 0 16777216\r\n")
+        for _ in 0:16 {
+            if !write_all_srv(fd1, chunk1m) { <- }
+        }
+        _ := write_all_srv(fd1, "\r\nEND\r\n")
+        if read_crlf_fd(fd1, $&b1) == "get over16m" {
+            _ := write_all_srv(fd1, "VALUE over16m 0 16777217\r\n")
+        }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Conn 2: unknown malformed line in read_items_loop -> evicts from Pool
+    fd2 := accept_fd_or_neg1($&l)
+    $b2 := ""
+    if read_crlf_fd(fd2, $&b2) == "get badline" {
+        _ := write_all_srv(fd2, "CORRUPT A B C\r\n")
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+
+    // Conn 3: cache miss (END) preserves conn in Pool, then hit succeeds on SAME socket, then SERVER_ERROR evicts!
+    fd3 := accept_fd_or_neg1($&l)
+    $b3 := ""
+    if read_crlf_fd(fd3, $&b3) == "get miss_key" {
+        _ := write_all_srv(fd3, "END\r\n")
+        if read_crlf_fd(fd3, $&b3) == "get hit_key" {
+            _ := write_all_srv(fd3, "VALUE hit_key 0 6\r\nv139ok\r\nEND\r\n")
+            if read_crlf_fd(fd3, $&b3) == "get err_key" {
+                _ := write_all_srv(fd3, "SERVER_ERROR out of memory\r\n")
+            }
+        }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd3) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_memcached_bounds() int {
+    $closed_c := memcached.Client{fd: -1, buf: "", addr: "unix"}
+    if !strings.contains(&expect_mc_set_err($&closed_c, "bad key", "v"), "invalid character") {
+        >> errors.new("memcached invalid key check failed")
+    }
+    if !strings.contains(&expect_mc_incr_err($&closed_c, "cnt", -1), "negative incr delta") {
+        >> errors.new("memcached negative incr delta check failed")
+    }
+
+    sock := "./v139_mc.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu mc_mock_srv(ln, done)
+
+    $mp := memcached.open_pool("127.0.0.1:1", 4)
+    _ := mp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    v16 := mp.get_val("big16m") >>>
+    if v16.len != 16777216 || mp.idle_count() != 1 {
+        >> errors.new("memcached exact 16MiB value round-trip failed: len=" + str(v16.len))
+    }
+    e_over := expect_mc_pool_get_err(&mp, "over16m")
+    if !strings.contains(&e_over, "exceeds limit") || mp.idle_count() != 0 {
+        >> errors.new("memcached 16MiB+1 value did not evict conn: " + e_over)
+    }
+
+    _ := mp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e_bad := expect_mc_pool_get_err(&mp, "badline")
+    if !strings.contains(&e_bad, "unexpected response") || mp.idle_count() != 0 {
+        >> errors.new("memcached unknown response line did not evict conn: " + e_bad)
+    }
+
+    _ := mp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e_miss := expect_mc_pool_get_err(&mp, "miss_key")
+    if !strings.contains(&e_miss, "key not found") || mp.idle_count() != 1 {
+        >> errors.new("memcached cache miss should preserve healthy pooled conn: " + e_miss)
+    }
+    if mp.get_val("hit_key") >>> != "v139ok" || mp.idle_count() != 1 {
+        >> errors.new("memcached reuse after cache miss failed")
+    }
+    e_srv := expect_mc_pool_get_err(&mp, "err_key")
+    if !strings.contains(&e_srv, "SERVER_ERROR") || mp.idle_count() != 0 {
+        >> errors.new("memcached SERVER_ERROR did not evict conn: " + e_srv)
+    }
+    mp.close()
+    if (<-done) != 1 { >> errors.new("memcached mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    cert_pem := os.read("v139_srv_cert.pem") >>>
+    key_pem := os.read("v139_srv_key.pem") >>>
+    ca_pem := os.read("v139_ca_cert.pem") >>>
+    _ := verify_nats_bounds(cert_pem, key_pem, ca_pem) >>>
+    _ := verify_memcached_bounds() >>>
+    println("V139_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -1,0 +1,263 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#math
+
+struct FftPlan {
+    n int
+    bitrev []int
+    tw_r []f64
+    tw_i []f64
+}
+
+fn make_fft_plan(n int) FftPlan {
+    if !is_pow2_fft(n) {
+        << FftPlan{n: 0, bitrev: []int{}, tw_r: []f64{}, tw_i: []f64{}}
+    }
+    $bits := 0
+    $tmp := n
+    while tmp > 1 {
+        bits += 1
+        tmp = tmp >> 1
+    }
+    $br := []int{}
+    br.reserve(n)
+    for i in 0:n {
+        $x := i
+        $r := 0
+        for _ in 0:bits {
+            r = (r << 1) | (x & 1)
+            x = x >> 1
+        }
+        br.push(r)
+    }
+    $tr := []f64{}
+    $ti := []f64{}
+    tr.resize_zero(n)
+    ti.resize_zero(n)
+    two_pi := 2.0 * 3.14159265358979323846
+    $len := 2
+    while len <= n {
+        half := len >> 1
+        for k in 0:half {
+            ang := (0.0 - two_pi * f64(k)) / f64(len)
+            tr[half + k] = math.cos(ang)
+            ti[half + k] = math.sin(ang)
+        }
+        len = len << 1
+    }
+    << FftPlan{n: n, bitrev: br, tw_r: tr, tw_i: ti}
+}
+
+fn fft_with_plan(re $&[]f64, im $&[]f64, plan &FftPlan, invert bool) {
+    n := plan.n
+    if n <= 1 || re.len != n || im.len != n { << }
+    for i in 1:n {
+        j := plan.bitrev[i]
+        if i < j {
+            tr := re[i]
+            re[i] = re[j]
+            re[j] = tr
+            ti := im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    $len := 2
+    while len <= n {
+        half := len >> 1
+        $i := 0
+        while i < n {
+            for k in 0:half {
+                wr := plan.tw_r[half + k]
+                $wi := plan.tw_i[half + k]
+                if invert { wi = 0.0 - wi }
+                idx1 := i + k
+                idx2 := idx1 + half
+                ur := re[idx1]
+                ui := im[idx1]
+                r2 := re[idx2]
+                i2 := im[idx2]
+                vr := r2 * wr - i2 * wi
+                vi := r2 * wi + i2 * wr
+                re[idx1] = ur + vr
+                im[idx1] = ui + vi
+                re[idx2] = ur - vr
+                im[idx2] = ui - vi
+            }
+            i += len
+        }
+        len = len << 1
+    }
+    if invert {
+        inv_n := 1.0 / f64(n)
+        for i in 0:n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+pub fn hann_window(n int) []f64 {
+    if n <= 0 || n > 65536 { << []f64{} }
+    if n == 1 { << [1.0] }
+    $w := []f64{}
+    w.reserve(n)
+    two_pi := 2.0 * 3.14159265358979323846
+    denom := f64(n)
+    for i in 0:n {
+        w.push(0.5 - 0.5 * math.cos((two_pi * f64(i)) / denom))
+    }
+    << w
+}
+
+pub fn istft_vocos_f32(spec_re &[]f64, spec_im &[]f64, n_fft int, hop int, n_frames int) []f32 {
+    if !is_pow2_fft(n_fft) || hop <= 0 || hop > n_fft || n_frames <= 0 || n_frames > MAX_AUDIO_SAMPLES / hop {
+        << []f32{}
+    }
+    n_bins := n_fft / 2 + 1
+    if spec_re.len != n_frames * n_bins || spec_im.len != n_frames * n_bins {
+        << []f32{}
+    }
+    padded_len := (n_frames - 1) * hop + n_fft
+    if padded_len <= 0 || padded_len > MAX_AUDIO_SAMPLES + n_fft {
+        << []f32{}
+    }
+    $acc := []f64{}
+    $wsum := []f64{}
+    acc.resize_zero(padded_len)
+    wsum.resize_zero(padded_len)
+    win := hann_window(n_fft)
+    plan := make_fft_plan(n_fft)
+    $re := []f64{}
+    $im := []f64{}
+    re.resize_zero(n_fft)
+    im.resize_zero(n_fft)
+
+    for fr in 0:n_frames {
+        base := fr * n_bins
+        for b in 0:n_bins {
+            $rv := spec_re[base + b]
+            $iv := spec_im[base + b]
+            if !is_finite_f64(rv) { rv = 0.0 }
+            if !is_finite_f64(iv) { iv = 0.0 }
+            re[b] = rv
+            im[b] = iv
+        }
+        for b in 1:(n_fft / 2) {
+            re[n_fft - b] = re[b]
+            im[n_fft - b] = 0.0 - im[b]
+        }
+        fft_with_plan($&re, $&im, &plan, true)
+        start := fr * hop
+        for j in 0:n_fft {
+            wv := win[j]
+            acc[start + j] = acc[start + j] + re[j] * wv
+            wsum[start + j] = wsum[start + j] + wv * wv
+        }
+    }
+
+    pad := n_fft / 2
+    $s0 := pad
+    $s1 := padded_len - pad
+    if s1 <= s0 {
+        s0 = 0
+        s1 = padded_len
+    }
+    $out := []f32{}
+    out.resize_zero(s1 - s0)
+    for i in s0:s1 {
+        $v := 0.0
+        if wsum[i] > 1.0e-8 { v = acc[i] / wsum[i] }
+        if !is_finite_f64(v) { v = 0.0 }
+        out[i - s0] = f32(v)
+    }
+    << out
+}
+
+fn reflect_idx(idx int, len int) int {
+    if len <= 1 { << 0 }
+    $i := idx
+    while i < 0 || i >= len {
+        if i < 0 { i = -i }
+        if i >= len { i = 2 * len - 2 - i }
+    }
+    << i
+}
+
+pub fn log_mel_f32(pcm &[]f32, sr int, n_fft int, hop int, n_mels int, out_frames $&int) []f32 {
+    if pcm.len <= 0 || pcm.len > MAX_AUDIO_SAMPLES || !is_pow2_fft(n_fft) || hop <= 0 || hop > n_fft ||
+       n_mels <= 0 || n_mels > 512 || sr <= 0 || sr > 384000 {
+        *out_frames = 0
+        << []f32{}
+    }
+    pad := n_fft / 2
+    plen := pcm.len + 2 * pad
+    $sig := []f64{}
+    sig.reserve(plen)
+    for i in 0:plen {
+        $sv := f64(pcm[reflect_idx(i - pad, pcm.len)])
+        if !is_finite_f64(sv) { sv = 0.0 }
+        sig.push(sv)
+    }
+    n_frames := (plen - n_fft) / hop + 1
+    if n_frames <= 0 {
+        *out_frames = 0
+        << []f32{}
+    }
+    *out_frames = n_frames
+    n_bins := n_fft / 2 + 1
+    win := hann_window(n_fft)
+    plan := make_fft_plan(n_fft)
+    $re := []f64{}
+    $im := []f64{}
+    re.resize_zero(n_fft)
+    im.resize_zero(n_fft)
+
+    fmax := f64(sr) * 0.5
+    mel_min := 0.0
+    mel_max := 2595.0 * (math.log(1.0 + fmax / 700.0) / math.log(10.0))
+    $bpts := []f64{}
+    bpts.reserve(n_mels + 2)
+    for i in 0:(n_mels + 2) {
+        m := mel_min + (mel_max - mel_min) * (f64(i) / f64(n_mels + 1))
+        hz := 700.0 * (math.pow_f64(10.0, m / 2595.0) - 1.0)
+        bpts.push((f64(n_fft + 1) * hz) / f64(sr))
+    }
+
+    $out := []f32{}
+    out.resize_zero(n_mels * n_frames)
+    for fr in 0:n_frames {
+        start := fr * hop
+        for j in 0:n_fft {
+            re[j] = sig[start + j] * win[j]
+            im[j] = 0.0
+        }
+        fft_with_plan($&re, $&im, &plan, false)
+        for m in 0:n_mels {
+            left := bpts[m]
+            ctr := bpts[m + 1]
+            right := bpts[m + 2]
+            $ks := int(math.floor(left))
+            $ke := int(math.ceil(right))
+            if ks < 0 { ks = 0 }
+            if ke >= n_bins { ke = n_bins - 1 }
+            $en := 0.0
+            for k in ks:(ke + 1) {
+                kf := f64(k)
+                $w := 0.0
+                if kf >= left && kf <= ctr && ctr > left {
+                    w = (kf - left) / (ctr - left)
+                } else if kf > ctr && kf <= right && right > ctr {
+                    w = (right - kf) / (right - ctr)
+                }
+                if w > 0.0 {
+                    mag := math.sqrt(re[k] * re[k] + im[k] * im[k])
+                    en += w * mag
+                }
+            }
+            if en < 0.00001 { en = 0.00001 }
+            out[m * n_frames + fr] = f32(math.log(en))
+        }
+    }
+    << out
+}

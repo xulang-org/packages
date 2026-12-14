@@ -2,12 +2,23 @@
 
 #errors
 #strings
+#time
 
 pub struct Item {
     pub key string
     pub value string
     pub flags int
     pub cas int
+}
+
+pub fn is_mc_reusable_err(msg &string) bool {
+    << strings.has_prefix(msg, "memcached: key not found") ||
+       strings.has_prefix(msg, "CLIENT_ERROR ")
+}
+
+fn eff_mc_wait(timeout_ns int) int {
+    if timeout_ns > 0 { << timeout_ns }
+    << DEFAULT_MC_TIMEOUT_NS
 }
 
 fn split_space_tokens(s &string) []string {
@@ -42,6 +53,24 @@ fn parse_int_or(s string, def int) int {
     << n
 }
 
+fn parse_mc_value_len(raw string) int {
+    if raw.len == 0 || raw.len > 10 {
+        >> errors.new("memcached: invalid value byte length")
+    }
+    $val := 0
+    for i in 0:raw.len {
+        b := raw[i] & 255
+        if b < 48 || b > 57 {
+            >> errors.new("memcached: invalid value byte length")
+        }
+        val = val * 10 + (b - 48)
+        if val > MAX_MC_VALUE_BYTES {
+            >> errors.new("memcached: value byte length exceeds limit")
+        }
+    }
+    << val
+}
+
 fn validate_key(key &string) bool {
     if key.len == 0 || key.len > 250 {
         >> errors.new("memcached: invalid key length (must be 1-250 bytes)")
@@ -55,6 +84,25 @@ fn validate_key(key &string) bool {
         i = i + 1
     }
     << true
+}
+
+fn validate_val_size(val &string) int {
+    if val.len > MAX_MC_VALUE_BYTES {
+        >> errors.new("memcached: value exceeds maximum size")
+    }
+    << 0
+}
+
+fn validate_store_args(key &string, val &string, flags int, exptime int) int {
+    validate_key(key) >>>
+    _ := validate_val_size(val) >>>
+    if flags < 0 { >> errors.new("memcached: negative flags") }
+    if exptime < 0 { >> errors.new("memcached: negative exptime") }
+    << 0
+}
+
+fn is_mc_storage_reply(line &string) bool {
+    << *line == "STORED" || *line == "NOT_STORED" || *line == "EXISTS" || *line == "NOT_FOUND"
 }
 
 fn check_error_line(line &string) bool {
@@ -72,77 +120,112 @@ fn check_error_line(line &string) bool {
     << true
 }
 
-// ---- Storage Commands ----
-
-fn (c $&Client) store(cmd string, key string, val string, flags int, exptime int) bool {
-    validate_key(&key) >>>
+fn (c $&Client) store_timeout(cmd string, key string, val string, flags int, exptime int, timeout_ns int) bool {
+    _ := validate_store_args(&key, &val, flags, exptime) >>>
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
     wire := cmd + " " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + "\r\n" + val + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
     check_error_line(&line) >>>
+    if !is_mc_storage_reply(&line) {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected storage response")
+    }
     << line == "STORED"
+}
+
+pub fn (c $&Client) set_timeout(key string, val string, flags int, exptime int, timeout_ns int) bool {
+    << c.store_timeout("set", key, val, flags, exptime, timeout_ns) >>>
 }
 
 pub fn (c $&Client) set(key string, val string, flags int, exptime int) bool {
-    << c.store("set", key, val, flags, exptime) >>>
+    << c.store_timeout("set", key, val, flags, exptime, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) add(key string, val string, flags int, exptime int) bool {
-    << c.store("add", key, val, flags, exptime) >>>
+    << c.store_timeout("add", key, val, flags, exptime, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) replace(key string, val string, flags int, exptime int) bool {
-    << c.store("replace", key, val, flags, exptime) >>>
+    << c.store_timeout("replace", key, val, flags, exptime, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) append(key string, val string) bool {
-    validate_key(&key) >>>
-    wire := "append " + key + " 0 0 " + str(val.len) + "\r\n" + val + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
-    check_error_line(&line) >>>
-    << line == "STORED"
+    << c.store_timeout("append", key, val, 0, 0, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) prepend(key string, val string) bool {
-    validate_key(&key) >>>
-    wire := "prepend " + key + " 0 0 " + str(val.len) + "\r\n" + val + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
-    check_error_line(&line) >>>
-    << line == "STORED"
+    << c.store_timeout("prepend", key, val, 0, 0, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
-// ---- Retrieval Commands ----
-
-fn (c $&Client) read_items_loop() []Item {
+fn (c $&Client) read_items_loop_deadline(timeout_ns int, deadline_ns int) []Item {
     $items := []Item{}
+    $total_bytes := 0
     while true {
-        line := c.read_line() >>>
+        line := c.read_line_deadline(timeout_ns, deadline_ns) >>>
         check_error_line(&line) >>>
         if line == "END" { <- }
-        tokens := split_space_tokens(&line)
-        if tokens.len >= 4 && tokens[0] == "VALUE" {
-            bytes_count := parse_int_or(tokens[3], 0)
-            if bytes_count < 0 || bytes_count > 16777216 {
-                >> errors.new("memcached: invalid value byte length")
-            }
-            data := c.read_bytes(bytes_count) >>>
-            tail := c.read_bytes(2) >>>
-            if tail != "\r\n" { >> errors.new("memcached: bad value CRLF") }
-            flags := parse_int_or(tokens[2], 0)
-            $cas_tok := 0
-            if tokens.len >= 5 { cas_tok = parse_int_or(tokens[4], 0) }
-            items.push(Item{key: tokens[1] + "", value: data, flags: flags, cas: cas_tok})
+        if items.len >= MAX_MC_ITEMS_COUNT {
+            c.abort_conn()
+            >> errors.new("memcached: item count exceeds limit")
         }
+        tokens := split_space_tokens(&line)
+        if tokens.len != 4 && tokens.len != 5 {
+            c.abort_conn()
+            >> errors.new("memcached: malformed VALUE response line")
+        }
+        if tokens[0] != "VALUE" {
+            c.abort_conn()
+            >> errors.new("memcached: unexpected response line in retrieval")
+        }
+        bytes_count := parse_mc_value_len(tokens[3]) >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if total_bytes + bytes_count > MAX_MC_TOTAL_VALUE_BYTES {
+            c.abort_conn()
+            >> errors.new("memcached: total value bytes exceed limit")
+        }
+        data := c.read_bytes_deadline(bytes_count, timeout_ns, deadline_ns) >>>
+        tail := c.read_bytes_deadline(2, timeout_ns, deadline_ns) >>>
+        if tail != "\r\n" {
+            c.abort_conn()
+            >> errors.new("memcached: bad value CRLF")
+        }
+        total_bytes = total_bytes + bytes_count
+        flags := parse_int_or(tokens[2], 0)
+        $cas_tok := 0
+        if tokens.len >= 5 { cas_tok = parse_int_or(tokens[4], 0) }
+        items.push(Item{key: tokens[1] + "", value: data, flags: flags, cas: cas_tok})
     }
     << items
 }
 
-pub fn (c $&Client) get_item(key string) Item {
+pub fn (c $&Client) get_item_timeout(key string, timeout_ns int) Item {
     validate_key(&key) >>>
-    c.write_raw("get " + key + "\r\n") >>>
-    items := c.read_items_loop() >>>
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
+    wire := "get " + key + "\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    items := c.read_items_loop_deadline(wait, deadline_ns) >>>
+    for i in 0:items.len {
+        if items[i].key == key { << items[i] }
+    }
+    >> errors.new("memcached: key not found: " + key)
+}
+
+pub fn (c $&Client) get_item(key string) Item {
+    << c.get_item_timeout(key, DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) gets_timeout(key string, timeout_ns int) Item {
+    validate_key(&key) >>>
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
+    wire := "gets " + key + "\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    items := c.read_items_loop_deadline(wait, deadline_ns) >>>
     for i in 0:items.len {
         if items[i].key == key { << items[i] }
     }
@@ -150,35 +233,42 @@ pub fn (c $&Client) get_item(key string) Item {
 }
 
 pub fn (c $&Client) gets(key string) Item {
-    validate_key(&key) >>>
-    c.write_raw("gets " + key + "\r\n") >>>
-    items := c.read_items_loop() >>>
-    for i in 0:items.len {
-        if items[i].key == key { << items[i] }
-    }
-    >> errors.new("memcached: key not found: " + key)
+    << c.gets_timeout(key, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) gets_multi(keys []string) []Item {
     if keys.len == 0 { << []Item{} }
+    if keys.len > MAX_MC_ITEMS_COUNT { >> errors.new("memcached: multi-get key count exceeds limit") }
     $cmd := "gets"
     for k in 0:keys.len {
         validate_key(&keys[k]) >>>
         cmd = cmd + " " + keys[k]
     }
-    c.write_raw(cmd + "\r\n") >>>
-    << c.read_items_loop() >>>
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
+    wire := cmd + "\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    << c.read_items_loop_deadline(wait, deadline_ns) >>>
 }
 
 pub fn (c $&Client) get_multi_items(keys []string) []Item {
     if keys.len == 0 { << []Item{} }
+    if keys.len > MAX_MC_ITEMS_COUNT { >> errors.new("memcached: multi-get key count exceeds limit") }
     $cmd := "get"
     for k in 0:keys.len {
         validate_key(&keys[k]) >>>
         cmd = cmd + " " + keys[k]
     }
-    c.write_raw(cmd + "\r\n") >>>
-    << c.read_items_loop() >>>
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
+    wire := cmd + "\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    << c.read_items_loop_deadline(wait, deadline_ns) >>>
+}
+
+pub fn (c $&Client) get_timeout(key string, timeout_ns int) string {
+    item := c.get_item_timeout(key, timeout_ns) >>>
+    << item.value
 }
 
 pub fn (c $&Client) get(key string) string {
@@ -193,19 +283,34 @@ pub fn (c $&Client) get_multi(keys []string) []string {
     << results
 }
 
-pub fn (c $&Client) cas(key string, val string, flags int, exptime int, cas_token int) string {
-    validate_key(&key) >>>
+pub fn (c $&Client) cas_timeout(key string, val string, flags int, exptime int, cas_token int, timeout_ns int) string {
+    _ := validate_store_args(&key, &val, flags, exptime) >>>
+    if cas_token < 0 { >> errors.new("memcached: negative cas token") }
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
     wire := "cas " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + " " + str(cas_token) + "\r\n" + val + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
     check_error_line(&line) >>>
+    if !is_mc_storage_reply(&line) {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected cas response")
+    }
     << line
+}
+
+pub fn (c $&Client) cas(key string, val string, flags int, exptime int, cas_token int) string {
+    << c.cas_timeout(key, val, flags, exptime, cas_token, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) gat(exptime int, key string) Item {
     validate_key(&key) >>>
-    c.write_raw("gat " + str(exptime) + " " + key + "\r\n") >>>
-    items := c.read_items_loop() >>>
+    if exptime < 0 { >> errors.new("memcached: negative exptime") }
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
+    wire := "gat " + str(exptime) + " " + key + "\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    items := c.read_items_loop_deadline(wait, deadline_ns) >>>
     for i in 0:items.len {
         if items[i].key == key { << items[i] }
     }
@@ -214,8 +319,12 @@ pub fn (c $&Client) gat(exptime int, key string) Item {
 
 pub fn (c $&Client) gats(exptime int, key string) Item {
     validate_key(&key) >>>
-    c.write_raw("gats " + str(exptime) + " " + key + "\r\n") >>>
-    items := c.read_items_loop() >>>
+    if exptime < 0 { >> errors.new("memcached: negative exptime") }
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
+    wire := "gats " + str(exptime) + " " + key + "\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    items := c.read_items_loop_deadline(wait, deadline_ns) >>>
     for i in 0:items.len {
         if items[i].key == key { << items[i] }
     }
@@ -223,7 +332,7 @@ pub fn (c $&Client) gats(exptime int, key string) Item {
 }
 
 pub fn (c $&Client) set_noreply(key string, val string, flags int, exptime int) int {
-    validate_key(&key) >>>
+    _ := validate_store_args(&key, &val, flags, exptime) >>>
     wire := "set " + key + " " + str(flags) + " " + str(exptime) + " " + str(val.len) + " noreply\r\n" + val + "\r\n"
     c.write_raw(wire) >>>
     << 0
@@ -235,75 +344,133 @@ pub fn (c $&Client) delete_noreply(key string) int {
     << 0
 }
 
-// ---- Deletion & Arithmetic ----
-
-pub fn (c $&Client) delete(key string) bool {
+pub fn (c $&Client) delete_timeout(key string, timeout_ns int) bool {
     validate_key(&key) >>>
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
     wire := "delete " + key + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
     check_error_line(&line) >>>
+    if line != "DELETED" && line != "NOT_FOUND" {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected delete response")
+    }
     << line == "DELETED"
 }
 
-pub fn (c $&Client) incr(key string, delta int) int {
+pub fn (c $&Client) delete(key string) bool {
+    << c.delete_timeout(key, DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) incr_timeout(key string, delta int, timeout_ns int) int {
     validate_key(&key) >>>
+    if delta < 0 { >> errors.new("memcached: negative incr delta") }
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
     wire := "incr " + key + " " + str(delta) + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
     check_error_line(&line) >>>
     if line == "NOT_FOUND" {
         >> errors.new("memcached: key not found for incr: " + key)
     }
-    << parse_int(line) >>>
+    << parse_int(line) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
 }
 
-pub fn (c $&Client) decr(key string, delta int) int {
+pub fn (c $&Client) incr(key string, delta int) int {
+    << c.incr_timeout(key, delta, DEFAULT_MC_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) decr_timeout(key string, delta int, timeout_ns int) int {
     validate_key(&key) >>>
+    if delta < 0 { >> errors.new("memcached: negative decr delta") }
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
     wire := "decr " + key + " " + str(delta) + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
     check_error_line(&line) >>>
     if line == "NOT_FOUND" {
         >> errors.new("memcached: key not found for decr: " + key)
     }
-    << parse_int(line) >>>
+    << parse_int(line) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+}
+
+pub fn (c $&Client) decr(key string, delta int) int {
+    << c.decr_timeout(key, delta, DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) touch(key string, exptime int) bool {
     validate_key(&key) >>>
+    if exptime < 0 { >> errors.new("memcached: negative exptime") }
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
     wire := "touch " + key + " " + str(exptime) + "\r\n"
-    c.write_raw(wire) >>>
-    line := c.read_line() >>>
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
     check_error_line(&line) >>>
+    if line != "TOUCHED" && line != "NOT_FOUND" {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected touch response")
+    }
     << line == "TOUCHED"
 }
 
-// ---- Admin & Stats ----
+pub fn (c $&Client) version_timeout(timeout_ns int) string {
+    wait := eff_mc_wait(timeout_ns)
+    deadline_ns := time.now() + wait
+    wire := "version\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
+    check_error_line(&line) >>>
+    prefix := "VERSION "
+    if line.len <= prefix.len || line[0:prefix.len] != prefix {
+        c.abort_conn()
+        >> errors.new("memcached: malformed version response")
+    }
+    << line[prefix.len:line.len]
+}
 
 pub fn (c $&Client) version() string {
-    c.write_raw("version\r\n") >>>
-    line := c.read_line() >>>
-    prefix := "VERSION "
-    if line.len >= prefix.len && line[0:prefix.len] == prefix {
-        << line[prefix.len:line.len]
-    }
-    << line
+    << c.version_timeout(DEFAULT_MC_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) flush_all() bool {
-    c.write_raw("flush_all\r\n") >>>
-    line := c.read_line() >>>
-    << line == "OK"
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
+    wire := "flush_all\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
+    line := c.read_line_deadline(wait, deadline_ns) >>>
+    check_error_line(&line) >>>
+    if line != "OK" {
+        c.abort_conn()
+        >> errors.new("memcached: unexpected flush_all response")
+    }
+    << true
 }
 
 pub fn (c $&Client) stats() []string {
-    c.write_raw("stats\r\n") >>>
+    wait := DEFAULT_MC_TIMEOUT_NS
+    deadline_ns := time.now() + wait
+    wire := "stats\r\n"
+    c.write_raw_deadline(&wire, wait, deadline_ns) >>>
     $lines := []string{}
     while true {
-        line := c.read_line() >>>
+        line := c.read_line_deadline(wait, deadline_ns) >>>
+        check_error_line(&line) >>>
         if line == "END" {
             <-
+        }
+        if lines.len >= MAX_MC_STATS_LINES {
+            c.abort_conn()
+            >> errors.new("memcached: stats response exceeds line limit")
         }
         lines.push(line)
     }

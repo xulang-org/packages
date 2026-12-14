@@ -1,8 +1,11 @@
 @"github.com/xulang-org/packages/mongodb"
 
-#net
 #errors
+#net
+#os
 #strings
+#time
+transport #github.com/xulang-org/packages/transport
 
 pub struct Client {
     pub fd int
@@ -30,118 +33,131 @@ fn safe_close(fd int) {
     }
 }
 
-pub fn (c $&Client) write_exact(data string) int {
-    $off := 0
-    while off < data.len {
-        part := data[off:data.len]
-        n := net.conn_write(c.fd, &part) >>> (err) {
-            >> errors.new("mongodb: write failed: " + err.msg())
-        }
-        if n <= 0 {
-            >> errors.new("mongodb: socket closed")
-        }
-        off = off + n
+pub fn client_from_fd(fd int, addr string) Client {
+    if fd >= 0 { transport.enable_fd_nosigpipe(fd) }
+    << Client{fd: fd, addr: addr, next_req_id: 1}
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.fd < 0
+}
+
+fn (c $&Client) write_exact_deadline(data &string, timeout_ns int, deadline_ns int) int {
+    if c.fd < 0 { >> errors.new("mongodb: client closed") }
+    _ := transport.write_fd_deadline(c.fd, data, timeout_ns, deadline_ns, "mongodb") >>> (err) {
+        c.close()
+        >> err
     }
     << 0
 }
 
-pub fn (c $&Client) read_exact(n int) string {
-    $res := ""
-    while res.len < n {
-        chunk := net.conn_read(c.fd, n - res.len) >>> (err) {
-            >> errors.new("mongodb: read failed: " + err.msg())
-        }
-        if chunk.len == 0 {
-            >> errors.new("mongodb: socket closed")
-        }
-        res = res + chunk
-    }
-    << res
+pub fn (c $&Client) write_exact(data string) int {
+    << c.write_exact_deadline(&data, DEFAULT_MONGO_TIMEOUT_NS, time.now() + DEFAULT_MONGO_TIMEOUT_NS) >>>
 }
 
-pub fn (c $&Client) run_command(db_name string, cmd_elements string) string {
-    $elems := cmd_elements
-    elems = elems + bson_string("$$db", db_name)
+fn (c $&Client) read_exact_deadline(n int, timeout_ns int, deadline_ns int) string {
+    if c.fd < 0 { >> errors.new("mongodb: client closed") }
+    if n < 0 || n > MAX_BSON_BYTES {
+        c.close()
+        >> errors.new("mongodb: invalid read length")
+    }
+    if n == 0 { << "" }
+    chunk := transport.read_fd_exact_deadline(c.fd, n, MAX_BSON_BYTES, timeout_ns, deadline_ns, "mongodb") >>> (err) {
+        c.close()
+        >> err
+    }
+    << chunk
+}
+
+pub fn (c $&Client) read_exact(n int) string {
+    << c.read_exact_deadline(n, DEFAULT_MONGO_TIMEOUT_NS, time.now() + DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) run_command_timeout(db_name string, cmd_elements string, timeout_ns int) string {
+    empty_col := ""
+    _ := validate_mongo_ns(&db_name, &empty_col, true) >>>
+    if c.fd < 0 { >> errors.new("mongodb: client closed") }
+    if c.next_req_id <= 0 { c.next_req_id = 1 }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_MONGO_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+
+    elems := cmd_elements + bson_string("$db", db_name)
     doc := build_doc(elems)
+    if doc.len > MAX_BSON_BYTES - 21 {
+        >> errors.new("mongodb: command exceeds maximum wire size")
+    }
 
     req_id := c.next_req_id
     c.next_req_id = c.next_req_id + 1
 
     wire_pkt := encode_op_msg(req_id, doc)
-    c.write_exact(wire_pkt) >>>
+    c.write_exact_deadline(&wire_pkt, wait, deadline_ns) >>>
 
-    // Read response header (16 bytes)
-    hdr := c.read_exact(16) >>>
-    msg_len := decode_i32(&hdr, 0)
-    if msg_len < 26 || msg_len > 16777216 {
+    hdr := c.read_exact_deadline(16, wait, deadline_ns) >>>
+    msg_len := decode_i32_signed(&hdr, 0)
+    if msg_len < 25 || msg_len > MAX_BSON_BYTES {
+        c.close()
         >> errors.new("mongodb: invalid message length in response header")
     }
-    if decode_i32(&hdr, 8) != req_id {
+    if decode_i32_signed(&hdr, 8) != req_id {
+        c.close()
         >> errors.new("mongodb: responseTo does not match request")
     }
-    opcode := decode_i32(&hdr, 12)
-    if opcode != 2013 {
+    opcode := decode_i32_signed(&hdr, 12)
+    if opcode != OP_MSG && opcode != OP_COMPRESSED {
+        c.close()
         >> errors.new("mongodb: unexpected opcode in response: " + str(opcode))
     }
 
-    // Read rest of message
-    rest := c.read_exact(msg_len - 16) >>>
+    rest := c.read_exact_deadline(msg_len - 16, wait, deadline_ns) >>>
     full_resp := hdr + rest
 
-    res_doc := decode_op_msg_doc(full_resp) >>>
-    if !is_bson_ok(res_doc + "") {
-        errmsg := find_bson_string(res_doc + "", "errmsg")
-        if errmsg.len > 0 {
-            >> errors.new("mongodb: command error: " + errmsg)
-        }
-        >> errors.new("mongodb: command returned not ok")
+    res_doc := decode_wire_msg_doc(full_resp) >>> (err) {
+        c.close()
+        >> err
     }
-    errors_field := bson_field(&res_doc, "writeErrors")
-    if errors_field.typ >= 0 && errors_field.typ != 4 { >> errors.new("mongodb: malformed writeErrors") }
-    write_errors := find_bson_document(res_doc + "", "writeErrors")
-    if write_errors.len > 5 {
-        first := find_bson_document(write_errors, "0")
-        errmsg := find_bson_string(first, "errmsg")
-        >> errors.new("mongodb: write error: " + errmsg)
-    }
-    concern_field := bson_field(&res_doc, "writeConcernError")
-    if concern_field.typ >= 0 && concern_field.typ != 3 { >> errors.new("mongodb: malformed writeConcernError") }
-    concern := find_bson_document(res_doc + "", "writeConcernError")
-    if concern.len > 0 {
-        errmsg := find_bson_string(concern, "errmsg")
-        >> errors.new("mongodb: write concern error: " + errmsg)
-    }
-    << res_doc
+    << validate_command_doc(&res_doc) >>>
 }
 
-pub fn connect(addr string) Client {
-    fd := net.dial(strings.clone(&addr)) >>> (err) {
+pub fn (c $&Client) run_command(db_name string, cmd_elements string) string {
+    << c.run_command_timeout(db_name, cmd_elements, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn connect_timeout(addr string, timeout_ns int) Client {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_MONGO_TIMEOUT_NS }
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
         >> errors.new("mongodb: dial failed: " + err.msg())
     }
-    $c := Client{
-        fd: fd,
-        addr: addr,
-        next_req_id: 1
-    }
-    // Handshake: hello
-    if !c.hello() {
-        safe_close(fd)
+    transport.enable_fd_nosigpipe(fd)
+    _ := os.set_sock_timeout(fd, wait) >>> (_) { << Client{fd: fd, addr: addr, next_req_id: 1} }
+    $c := Client{fd: fd, addr: addr, next_req_id: 1}
+    if !c.hello_timeout(wait) {
+        c.close()
         >> errors.new("mongodb: hello handshake failed")
     }
     << c
 }
 
-pub fn (c $&Client) hello() bool {
-    elems := bson_int32("hello", 1)
-    doc := c.run_command("admin", elems) >>> (err) {
+pub fn connect(addr string) Client {
+    << connect_timeout(addr, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) hello_timeout(timeout_ns int) bool {
+    doc := c.run_command_timeout("admin", bson_int32("hello", 1), timeout_ns) >>> (_) {
         << false
     }
     << is_bson_ok(doc)
 }
 
+pub fn (c $&Client) hello() bool {
+    << c.hello_timeout(DEFAULT_MONGO_TIMEOUT_NS)
+}
+
 fn ensure_doc(raw string) string {
     if raw.len == 0 { << build_doc("") }
-    if raw.len >= 5 && decode_i32(&raw, 0) == raw.len {
+    if raw.len >= 5 && decode_i32_signed(&raw, 0) == raw.len && (raw[raw.len - 1] & 255) == 0 {
         << raw
     }
     << build_doc(raw)
@@ -159,36 +175,50 @@ fn parse_cursor_result(res_doc string, batch_field string) FindResult {
     << FindResult{docs: docs, cursor_id: cid, ns: ns}
 }
 
-pub fn (c $&Client) insert_one(db_name string, col_name string, doc_bytes string) int {
+pub fn (c $&Client) insert_one_timeout(db_name string, col_name string, doc_bytes string, timeout_ns int) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     target_doc := ensure_doc(doc_bytes)
-    $elems := bson_string("insert", col_name)
-    arr_elem := bson_doc("0", target_doc)
-    arr := build_doc(arr_elem)
-    elems = elems + bson_array("documents", arr)
-    c.run_command(db_name, elems) >>>
+    if !valid_bson(&target_doc) { >> errors.new("mongodb: malformed BSON document") }
+    elems := bson_string("insert", col_name) + bson_array("documents", build_doc(bson_doc("0", target_doc)))
+    c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << 0
 }
 
-pub fn (c $&Client) insert_many(db_name string, col_name string, docs []string) int {
+pub fn (c $&Client) insert_one(db_name string, col_name string, doc_bytes string) int {
+    << c.insert_one_timeout(db_name, col_name, doc_bytes, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) insert_many_timeout(db_name string, col_name string, docs []string, timeout_ns int) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     if docs.len == 0 { << 0 }
     arr := bson_array_from_docs(&docs)
     elems := bson_string("insert", col_name) + bson_array("documents", arr)
-    res_doc := c.run_command(db_name, elems) >>>
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     n := find_bson_int32(res_doc, "n")
     if n <= 0 { << docs.len }
     << n
 }
 
-pub fn (c $&Client) find(db_name string, col_name string, filter_doc string, limit int, skip int, batch_size int) FindResult {
-    $elems := bson_string("find", col_name)
-    if filter_doc.len > 0 {
-        elems = elems + bson_doc("filter", ensure_doc(filter_doc))
+pub fn (c $&Client) insert_many(db_name string, col_name string, docs []string) int {
+    << c.insert_many_timeout(db_name, col_name, docs, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) find_timeout(db_name string, col_name string, filter_doc string, limit int, skip int, batch_size int, timeout_ns int) FindResult {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    if limit < 0 || skip < 0 || batch_size < 0 {
+        >> errors.new("mongodb: negative limit, skip, or batch_size")
     }
+    $elems := bson_string("find", col_name)
+    if filter_doc.len > 0 { elems = elems + bson_doc("filter", ensure_doc(filter_doc)) }
     if limit > 0 { elems = elems + bson_int32("limit", limit) }
     if skip > 0 { elems = elems + bson_int32("skip", skip) }
     if batch_size > 0 { elems = elems + bson_int32("batchSize", batch_size) }
-    res_doc := c.run_command(db_name, elems) >>>
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << parse_cursor_result(res_doc, "firstBatch")
+}
+
+pub fn (c $&Client) find(db_name string, col_name string, filter_doc string, limit int, skip int, batch_size int) FindResult {
+    << c.find_timeout(db_name, col_name, filter_doc, limit, skip, batch_size, DEFAULT_MONGO_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) find_one(db_name string, col_name string, filter_doc string) string {
@@ -197,43 +227,142 @@ pub fn (c $&Client) find_one(db_name string, col_name string, filter_doc string)
     << r.docs[0] + ""
 }
 
-pub fn (c $&Client) get_more(db_name string, col_name string, cursor_id int, batch_size int) FindResult {
+pub fn (c $&Client) get_more_timeout(db_name string, col_name string, cursor_id int, batch_size int, timeout_ns int) FindResult {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     $elems := bson_int64("getMore", cursor_id) + bson_string("collection", col_name)
     if batch_size > 0 { elems = elems + bson_int32("batchSize", batch_size) }
-    res_doc := c.run_command(db_name, elems) >>>
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << parse_cursor_result(res_doc, "nextBatch")
 }
 
+pub fn (c $&Client) get_more(db_name string, col_name string, cursor_id int, batch_size int) FindResult {
+    << c.get_more_timeout(db_name, col_name, cursor_id, batch_size, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) find_stream_tracked_timeout(db_name string, col_name string, filter_doc string, batch_size int, max_total_bytes int, timeout_ns int, emitted_out $&int, on_doc fn(string) bool) int {
+    *emitted_out = 0
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    if max_total_bytes < 0 { >> errors.new("mongodb: negative stream memory budget") }
+    $eff_max := max_total_bytes
+    if eff_max == 0 || eff_max > MAX_MONGO_CURSOR_STREAM_BYTES {
+        eff_max = MAX_MONGO_CURSOR_STREAM_BYTES
+    }
+    $bs := batch_size
+    if bs <= 0 { bs = 128 }
+    first := c.find_timeout(db_name + "", col_name + "", filter_doc, 0, 0, bs, timeout_ns) >>>
+    $cid := first.cursor_id
+    $total_bytes := 0
+    $emitted := 0
+    for i in 0:first.docs.len {
+        d := first.docs[i] + ""
+        total_bytes += d.len
+        if total_bytes > eff_max {
+            if cid != 0 && !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, timeout_ns) }
+            >> errors.new("mongodb: cursor stream exceeds memory budget")
+        }
+        emitted += 1
+        *emitted_out = emitted
+        if !on_doc(d) {
+            if cid != 0 && !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, timeout_ns) }
+            << emitted
+        }
+    }
+    $steps := 0
+    while cid != 0 && steps < MAX_MONGO_CURSOR_STEPS {
+        more := c.get_more_timeout(db_name + "", col_name + "", cid, bs, timeout_ns) >>>
+        cid = more.cursor_id
+        for i in 0:more.docs.len {
+            d := more.docs[i] + ""
+            total_bytes += d.len
+            if total_bytes > eff_max {
+                if cid != 0 && !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, timeout_ns) }
+                >> errors.new("mongodb: cursor stream exceeds memory budget")
+            }
+            emitted += 1
+            *emitted_out = emitted
+            if !on_doc(d) {
+                if cid != 0 && !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, timeout_ns) }
+                << emitted
+            }
+        }
+        steps += 1
+    }
+    if cid != 0 {
+        if !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, timeout_ns) }
+        >> errors.new("mongodb: cursor stream step limit exceeded")
+    }
+    << emitted
+}
+
+pub fn (c $&Client) find_stream_timeout(db_name string, col_name string, filter_doc string, batch_size int, max_total_bytes int, timeout_ns int, on_doc fn(string) bool) int {
+    $emitted_n := 0
+    << c.find_stream_tracked_timeout(db_name, col_name, filter_doc, batch_size, max_total_bytes, timeout_ns, $&emitted_n, on_doc) >>>
+}
+
+pub fn (c $&Client) find_stream(db_name string, col_name string, filter_doc string, batch_size int, max_total_bytes int, on_doc fn(string) bool) int {
+    << c.find_stream_timeout(db_name, col_name, filter_doc, batch_size, max_total_bytes, DEFAULT_MONGO_TIMEOUT_NS, on_doc) >>>
+}
+
 pub fn (c $&Client) find_all(db_name string, col_name string, filter_doc string, batch_size int) []string {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    $bs := batch_size
+    if bs <= 0 { bs = 128 }
+    first := c.find(db_name + "", col_name + "", filter_doc, 0, 0, bs) >>>
     $out := []string{}
-    first := c.find(db_name + "", col_name + "", filter_doc, 0, 0, batch_size) >>>
-    for i in 0:first.docs.len { out.push(first.docs[i] + "") }
+    $total_bytes := 0
+    for i in 0:first.docs.len {
+        d := first.docs[i] + ""
+        total_bytes += d.len
+        if total_bytes > MAX_MONGO_CURSOR_STREAM_BYTES {
+            if first.cursor_id != 0 && !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", first.cursor_id, DEFAULT_MONGO_TIMEOUT_NS) }
+            >> errors.new("mongodb: cursor stream exceeds memory budget")
+        }
+        out.push(d)
+    }
     $cid := first.cursor_id
     $steps := 0
-    while cid != 0 && steps < 10000 {
-        more := c.get_more(db_name + "", col_name + "", cid, batch_size) >>>
-        for i in 0:more.docs.len { out.push(more.docs[i] + "") }
+    while cid != 0 && steps < MAX_MONGO_CURSOR_STEPS {
+        more := c.get_more(db_name + "", col_name + "", cid, bs) >>>
         cid = more.cursor_id
+        for i in 0:more.docs.len {
+            d := more.docs[i] + ""
+            total_bytes += d.len
+            if total_bytes > MAX_MONGO_CURSOR_STREAM_BYTES {
+                if cid != 0 && !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, DEFAULT_MONGO_TIMEOUT_NS) }
+                >> errors.new("mongodb: cursor stream exceeds memory budget")
+            }
+            out.push(d)
+        }
         steps += 1
+    }
+    if cid != 0 {
+        if !c.is_closed() { c.quiet_kill_cursors_timeout(db_name + "", col_name + "", cid, DEFAULT_MONGO_TIMEOUT_NS) }
+        >> errors.new("mongodb: cursor stream step limit exceeded")
     }
     << out
 }
 
-pub fn (c $&Client) kill_cursors(db_name string, col_name string, cursor_id int) int {
+pub fn (c $&Client) kill_cursors_timeout(db_name string, col_name string, cursor_id int, timeout_ns int) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     id_arr := build_doc(bson_int64("0", cursor_id))
     elems := bson_string("killCursors", col_name) + bson_array("cursors", id_arr)
-    c.run_command(db_name, elems) >>>
+    c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << 0
 }
 
-fn (c $&Client) update_internal(db_name string, col_name string, filter_doc string, update_doc string, multi bool, upsert bool) UpdateResult {
+pub fn (c $&Client) kill_cursors(db_name string, col_name string, cursor_id int) int {
+    << c.kill_cursors_timeout(db_name, col_name, cursor_id, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) update_internal_timeout(db_name string, col_name string, filter_doc string, update_doc string, multi bool, upsert bool, timeout_ns int) UpdateResult {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     q_doc := ensure_doc(filter_doc)
     u_doc := ensure_doc(update_doc)
     $spec := bson_doc("q", q_doc) + bson_doc("u", u_doc) + bson_bool("multi", multi)
     if upsert { spec = spec + bson_bool("upsert", true) }
     updates_arr := build_doc(bson_doc("0", build_doc(spec)))
     elems := bson_string("update", col_name) + bson_array("updates", updates_arr)
-    res_doc := c.run_command(db_name, elems) >>>
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     matched := find_bson_int32(res_doc + "", "n")
     modified := find_bson_int32(res_doc + "", "nModified")
     up_arr := find_bson_document(res_doc + "", "upserted")
@@ -243,66 +372,83 @@ fn (c $&Client) update_internal(db_name string, col_name string, filter_doc stri
 }
 
 pub fn (c $&Client) update_one(db_name string, col_name string, filter_doc string, update_doc string, upsert bool) UpdateResult {
-    << c.update_internal(db_name, col_name, filter_doc, update_doc, false, upsert) >>>
+    << c.update_internal_timeout(db_name, col_name, filter_doc, update_doc, false, upsert, DEFAULT_MONGO_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) update_many(db_name string, col_name string, filter_doc string, update_doc string, upsert bool) UpdateResult {
-    << c.update_internal(db_name, col_name, filter_doc, update_doc, true, upsert) >>>
+    << c.update_internal_timeout(db_name, col_name, filter_doc, update_doc, true, upsert, DEFAULT_MONGO_TIMEOUT_NS) >>>
 }
 
-fn (c $&Client) delete_internal(db_name string, col_name string, filter_doc string, limit int) int {
+fn (c $&Client) delete_internal_timeout(db_name string, col_name string, filter_doc string, limit int, timeout_ns int) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     q_doc := ensure_doc(filter_doc)
     spec := build_doc(bson_doc("q", q_doc) + bson_int32("limit", limit))
     del_arr := build_doc(bson_doc("0", spec))
     elems := bson_string("delete", col_name) + bson_array("deletes", del_arr)
-    res_doc := c.run_command(db_name, elems) >>>
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << find_bson_int32(res_doc, "n")
 }
 
 pub fn (c $&Client) delete_one(db_name string, col_name string, filter_doc string) int {
-    << c.delete_internal(db_name, col_name, filter_doc, 1) >>>
+    << c.delete_internal_timeout(db_name, col_name, filter_doc, 1, DEFAULT_MONGO_TIMEOUT_NS) >>>
 }
 
 pub fn (c $&Client) delete_many(db_name string, col_name string, filter_doc string) int {
-    << c.delete_internal(db_name, col_name, filter_doc, 0) >>>
+    << c.delete_internal_timeout(db_name, col_name, filter_doc, 0, DEFAULT_MONGO_TIMEOUT_NS) >>>
 }
 
-pub fn (c $&Client) count_documents(db_name string, col_name string, filter_doc string) int {
+pub fn (c $&Client) count_documents_timeout(db_name string, col_name string, filter_doc string, timeout_ns int) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
     $elems := bson_string("count", col_name)
-    if filter_doc.len > 0 {
-        elems = elems + bson_doc("query", ensure_doc(filter_doc))
-    }
-    res_doc := c.run_command(db_name, elems) >>>
+    if filter_doc.len > 0 { elems = elems + bson_doc("query", ensure_doc(filter_doc)) }
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << find_bson_int32(res_doc, "n")
 }
 
-pub fn (c $&Client) aggregate(db_name string, col_name string, pipeline []string, batch_size int) FindResult {
+pub fn (c $&Client) count_documents(db_name string, col_name string, filter_doc string) int {
+    << c.count_documents_timeout(db_name, col_name, filter_doc, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) aggregate_timeout(db_name string, col_name string, pipeline []string, batch_size int, timeout_ns int) FindResult {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    if batch_size < 0 { >> errors.new("mongodb: negative batch_size") }
     p_arr := bson_array_from_docs(&pipeline)
     $cursor_elems := ""
     if batch_size > 0 { cursor_elems = bson_int32("batchSize", batch_size) }
-    elems := bson_string("aggregate", col_name) +
-        bson_array("pipeline", p_arr) +
-        bson_doc("cursor", build_doc(cursor_elems))
-    res_doc := c.run_command(db_name, elems) >>>
+    elems := bson_string("aggregate", col_name) + bson_array("pipeline", p_arr) + bson_doc("cursor", build_doc(cursor_elems))
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     << parse_cursor_result(res_doc, "firstBatch")
 }
 
-pub fn (c $&Client) find_first_string(db_name string, col_name string, target_field string) string {
-    $elems := bson_string("find", col_name)
-    elems = elems + bson_int32("limit", 1)
-    res_doc := c.run_command(db_name, elems) >>>
+pub fn (c $&Client) aggregate(db_name string, col_name string, pipeline []string, batch_size int) FindResult {
+    << c.aggregate_timeout(db_name, col_name, pipeline, batch_size, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) find_first_string_timeout(db_name string, col_name string, target_field string, timeout_ns int) string {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    elems := bson_string("find", col_name) + bson_int32("limit", 1)
+    res_doc := c.run_command_timeout(db_name, elems, timeout_ns) >>>
     cursor := find_bson_document(res_doc, "cursor")
     batch := find_bson_document(cursor, "firstBatch")
     first := find_bson_document(batch, "0")
     << find_bson_string(first, target_field)
 }
 
-pub fn (c $&Client) drop_collection(db_name string, col_name string) bool {
+pub fn (c $&Client) find_first_string(db_name string, col_name string, target_field string) string {
+    << c.find_first_string_timeout(db_name, col_name, target_field, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) drop_collection_timeout(db_name string, col_name string, timeout_ns int) bool {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>> (_) { << false }
     elems := bson_string("drop", col_name)
-    c.run_command(db_name, elems) >>> (err) {
+    c.run_command_timeout(db_name, elems, timeout_ns) >>> (err) {
         << false
     }
     << true
+}
+
+pub fn (c $&Client) drop_collection(db_name string, col_name string) bool {
+    << c.drop_collection_timeout(db_name, col_name, DEFAULT_MONGO_TIMEOUT_NS)
 }
 
 pub fn (c $&Client) close() {
@@ -310,4 +456,8 @@ pub fn (c $&Client) close() {
         safe_close(c.fd)
         c.fd = -1
     }
+}
+
+fn (c $&Client) quiet_kill_cursors_timeout(db_name string, col_name string, cid int, timeout_ns int) {
+    _ := c.kill_cursors_timeout(db_name, col_name, cid, timeout_ns) >>> (_) { << }
 }

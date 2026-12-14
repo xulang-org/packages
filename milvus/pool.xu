@@ -1,309 +1,232 @@
 @"github.com/xulang-org/packages/milvus"
 
-#net
 #net/pool
 #errors
-#strings
+#time
+transport #github.com/xulang-org/packages/transport
 
 pub struct MilvusPool {
     pub client MilvusClient
     pub state chan pool.State
     pub max_idle int
+    plain_meta chan transport.HttpPlainMeta
 }
 
 pub fn open_pool(endpoint string, max_idle int) MilvusPool {
-    c := new_client(endpoint)
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    $c := new_client(endpoint)
+    c.tls_pool = transport.new_pool_cache(cap_val)
     state := pool.new_state()
+    pm := transport.new_http_plain_meta()
     << MilvusPool{
         client: c,
         state: state,
-        max_idle: cap_val
+        max_idle: cap_val,
+        plain_meta: pm
     }
+}
+
+pub fn new_pool(endpoint string, max_idle int) MilvusPool {
+    << open_pool(endpoint, max_idle)
 }
 
 pub fn open_pool_auth(endpoint string, token string, max_idle int) MilvusPool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     $c := new_client(endpoint)
     c.token = token + ""
-    $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    c.tls_pool = transport.new_pool_cache(cap_val)
     state := pool.new_state()
+    pm := transport.new_http_plain_meta()
     << MilvusPool{
         client: c,
         state: state,
-        max_idle: cap_val
+        max_idle: cap_val,
+        plain_meta: pm
     }
+}
+
+pub fn new_pool_auth(endpoint string, token string, max_idle int) MilvusPool {
+    << open_pool_auth(endpoint, token, max_idle)
+}
+
+pub fn (p $&MilvusPool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&MilvusPool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.client.tls_root_ca_pem = root_ca_pem + ""
+    p.client.tls_cert_pem = cert_pem + ""
+    p.client.tls_key_pem = key_pem + ""
+    p.client.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &MilvusPool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &MilvusPool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &MilvusPool) tls_idle_count() int {
+    << p.client.idle_connections()
+}
+
+pub fn (p &MilvusPool) idle_count() int {
+    if p.client.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &MilvusPool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.client.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &MilvusPool) idle_ttl_ns() int {
+    if p.client.secure { << p.client.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &MilvusPool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.client.tls_pool.evict_expired()
+}
+
+pub fn (p &MilvusPool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.client.secure, "milvus", fd) >>>
+}
+
+pub fn (p &MilvusPool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.client.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("milvus: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("milvus: pool is closed")
+    }
+    ep := transport.Endpoint{scheme: "https", host: p.client.host + "", port: p.client.port, path: "", secure: true}
+    cfg := p.client.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := p.client.tls_cache_key()
+    << p.client.tls_pool.seed_conn(&ck, ep, cfg, p.timeout_ns(), mc) >>>
+}
+
+pub fn (p &MilvusPool) get() MilvusClient {
+    << client_copy(p)
 }
 
 fn client_copy(p &MilvusPool) MilvusClient {
-    << MilvusClient{host: strings.clone(&p.client.host), port: p.client.port, secure: p.client.secure, token: strings.clone(&p.client.token)}
+    $c := p.client.clone_client()
+    c.timeout_ns = transport.sp_timeout_ns(p.plain_meta)
+    c.max_retries = transport.sp_max_retries(p.plain_meta)
+    << c
 }
 
-// Copies configuration while sharing the connection and close lifecycle.
+fn secure_client(p &MilvusPool) MilvusClient {
+    if p.is_closed() { >> errors.new("milvus: pool is closed") }
+    << client_copy(p)
+}
+
 pub fn (p &MilvusPool) dup() MilvusPool {
-    c := MilvusClient{
-        host: strings.clone(&p.client.host),
-        port: p.client.port,
-        secure: p.client.secure,
-        token: strings.clone(&p.client.token)
-    }
-    << MilvusPool{client: c, state: p.state, max_idle: p.max_idle}
-}
-
-fn sp_close_fd(fd int) {
-    if fd >= 0 { net.conn_close(fd) >>> (_) { << } }
-}
-
-fn sp_idle_has(idle &[]int, fd int) bool {
-    for i in 0:idle.len {
-        if idle[i] == fd { << true }
-    }
-    << false
-}
-
-fn sp_take(state chan pool.State) int {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        << -2
-    }
-    if st.idle.len == 0 {
-        state <- st
-        << -1
-    }
-    fd := st.idle[st.idle.len - 1]
-    $kept := []int{}
-    for i in 0:(st.idle.len - 1) {
-        kept.push(st.idle[i])
-    }
-    st.idle = kept
-    st.borrowed[fd] = true
-    state <- st
-    << fd
-}
-
-fn sp_adopt(state chan pool.State, fd int) bool {
-    if fd < 0 { << false }
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        sp_close_fd(fd)
-        << false
-    }
-    st.borrowed[fd] = true
-    state <- st
-    << true
-}
-
-fn sp_release(state chan pool.State, max_idle int, fd int, reusable bool) {
-    if fd < 0 { << }
-    $st := <-state
-    found := st.borrowed.get_or(fd, false)
-    $to_close := -1
-    if found {
-        b := $&st.borrowed
-        b.delete(fd)
-        if st.closed == 0 && reusable && st.idle.len < max_idle {
-            st.idle.push(fd)
-        } else {
-            to_close = fd
-        }
-    } else if !sp_idle_has(&st.idle, fd) {
-        to_close = fd
-    }
-    state <- st
-    if to_close >= 0 {
-        sp_close_fd(to_close)
-    }
-}
-
-fn sp_close(state chan pool.State) {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        <<
-    }
-    st.closed = 1
-    $idle_to_close := []int{}
-    for i in 0:st.idle.len {
-        idle_to_close.push(st.idle[i])
-    }
-    st.idle = []int{}
-    state <- st
-    for i in 0:idle_to_close.len {
-        sp_close_fd(idle_to_close[i])
+    << MilvusPool{
+        client: client_copy(p),
+        state: p.state,
+        max_idle: p.max_idle,
+        plain_meta: p.plain_meta
     }
 }
 
 pub fn (p &MilvusPool) get_conn() int {
-    if p.client.secure { << -1 }
-    cached := sp_take(p.state)
-    if cached == -2 { << -1 }
-    if cached >= 0 { << cached }
-    fd := p.client.connect() >>> (err) { << -1 }
-    if !sp_adopt(p.state, fd) { << -1 }
-    << fd
+    $reused := false
+    << p.get_conn_ex($&reused)
 }
 
 pub fn (p &MilvusPool) put_conn(fd int) {
     if p.client.secure { << }
-    sp_release(p.state, p.max_idle, fd, true)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
 }
 
 pub fn (p &MilvusPool) discard_conn(fd int) {
     if p.client.secure { << }
-    sp_release(p.state, p.max_idle, fd, false)
-}
-
-pub fn (p &MilvusPool) create_collection(cfg CollectionConfig) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.create_collection(cfg) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.create_collection_at(fd, cfg, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &MilvusPool) drop_collection(name string) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.drop_collection(name) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.drop_collection_at(fd, name, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &MilvusPool) insert(collection string, entities []VectorEntity) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.insert(collection, entities) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.insert_at(fd, collection, entities, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
 }
 
 pub fn (p &MilvusPool) search(collection string, query_vec []string, limit int) SearchResult {
+    if collection.len == 0 || limit <= 0 {
+        >> errors.new("milvus: invalid collection, search limit, or offset")
+    }
+    _ := validate_milvus_vec_json(&query_vec) >>>
     if p.client.secure {
-        c := client_copy(p)
+        c := secure_client(p) >>>
         << c.search(collection, query_vec, limit) >>>
     }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.search_at(fd, collection, query_vec, limit, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
+        $qcopy := []string{}
+        for i in 0:query_vec.len { qcopy.push(query_vec[i] + "") }
+        $reusable := false
+        $err_msg := ""
+        res := milvus_try_search_fd(p, fd, &collection, qcopy, limit, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
     }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &MilvusPool) upsert(collection string, entities []VectorEntity) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.upsert(collection, entities) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.upsert_at(fd, collection, entities, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &MilvusPool) search_filtered(collection string, query_vec []string, filter string, limit int, offset int, output_fields []string) SearchResult {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.search_filtered(collection, query_vec, filter, limit, offset, output_fields) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.search_filtered_at(fd, collection, query_vec, filter, limit, offset, output_fields, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &MilvusPool) delete_by_filter(collection string, filter string) bool {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.delete_by_filter(collection, filter) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.delete_by_filter_at(fd, collection, filter, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &MilvusPool) query(collection string, filter string, output_fields []string, limit int, offset int) string {
-    if p.client.secure {
-        c := client_copy(p)
-        << c.query(collection, filter, output_fields, limit, offset) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.query_at(fd, collection, filter, output_fields, limit, offset, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << SearchResult{hits: []SearchHit{}}
 }
 
 pub fn (p &MilvusPool) list_collections() []string {
     if p.client.secure {
-        c := client_copy(p)
+        c := secure_client(p) >>>
         << c.list_collections() >>>
     }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
-    $reusable := false
-    result := p.client.list_collections_at(fd, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("milvus: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := milvus_try_list_fd(p, fd, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
     }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
+    << []string{}
 }
 
 pub fn (p &MilvusPool) close() {
-    sp_close(p.state)
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.client.close()
 }

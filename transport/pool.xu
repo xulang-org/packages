@@ -1,0 +1,459 @@
+@"github.com/xulang-org/packages/transport"
+
+#context
+#crypto/tls
+#crypto/x509
+#errors
+#net
+npool #net/pool
+#net/http
+#strings
+#time
+
+// Concurrency-safe HTTP/1.1 Keep-Alive connection pool supporting both
+// plaintext TCP sockets and TLS 1.2/1.3 sessions (tls.Conn), including custom
+// Root CAs, mutual TLS (mTLS) client certificates, idle TTL eviction, and
+// optional non-mutating HTTP/1.1 HEAD borrow liveness probing.
+
+pub const DEFAULT_IDLE_TTL_NS = 60000000000
+pub const MAX_POOL_IDLE_CONNS = 4096
+pub const MAX_POOL_OPEN_CONNS = 16384
+
+pub fn clamp_pool_max_idle(max_idle int, default_idle int) int {
+    $def := default_idle
+    if def <= 0 { def = 8 }
+    << npool.clamp_max_idle(max_idle, def)
+}
+
+pub fn clamp_pool_max_open(max_open int) int {
+    if max_open <= 0 { << 0 }
+    if max_open > MAX_POOL_OPEN_CONNS { << MAX_POOL_OPEN_CONNS }
+    << max_open
+}
+
+struct PoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    ping_on_borrow bool
+    count int
+}
+
+pub struct ConnPool {
+    pub ep Endpoint
+    pub tls_cfg tls.Config
+    pub timeout_ns int
+    meta chan PoolMeta
+    idle_conns chan Conn
+    idle_since chan int
+}
+
+fn clone_pool_tls_cfg(cfg &tls.Config, fallback_host &string) tls.Config {
+    $sni := cfg.server_name + ""
+    if sni.len == 0 { sni = (*fallback_host) + "" }
+    $out := tls.new_config(sni)
+    out.set_next_protos(["http/1.1"])
+    out.insecure_skip_verify = cfg.insecure_skip_verify
+    out.root_cas = cfg.root_cas.clone()
+    out.cert_pem = cfg.cert_pem + ""
+    out.key_pem = cfg.key_pem + ""
+    out.min_version = cfg.min_version
+    out.max_version = cfg.max_version
+    << out
+}
+
+pub fn empty_conn_pool() ConnPool {
+    mch := chan PoolMeta{cap: 1}
+    mch <- PoolMeta{closed: true, max_idle: 1, idle_ttl_ns: DEFAULT_IDLE_TTL_NS, ping_on_borrow: false, count: 0}
+    ep := Endpoint{scheme: "http", host: "127.0.0.1", port: 80, path: "", secure: false}
+    << ConnPool{ep: ep, tls_cfg: tls.new_config(""), timeout_ns: DEFAULT_TIMEOUT_NS, meta: mch, idle_conns: chan Conn{cap: 1}, idle_since: chan int{cap: 1}}
+}
+
+pub fn new_conn_pool(ep Endpoint, cfg tls.Config, max_idle int, timeout_ns int) ConnPool {
+    mi := clamp_pool_max_idle(max_idle, 8)
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    tc := clone_pool_tls_cfg(&cfg, &ep.host)
+    mch := chan PoolMeta{cap: 1}
+    mch <- PoolMeta{closed: false, max_idle: mi, idle_ttl_ns: DEFAULT_IDLE_TTL_NS, ping_on_borrow: false, count: 0}
+    << ConnPool{ep: ep, tls_cfg: tc, timeout_ns: wait, meta: mch, idle_conns: chan Conn{cap: mi}, idle_since: chan int{cap: mi}}
+}
+
+pub fn new_conn_pool_pem(ep Endpoint, server_name string, root_ca_pem string,
+                         cert_pem string, key_pem string, insecure_skip_verify bool,
+                         max_idle int, timeout_ns int) ConnPool {
+    $sni := server_name + ""
+    if sni.len == 0 { sni = ep.host + "" }
+    $cfg := tls.new_config(sni)
+    cfg.set_next_protos(["http/1.1"])
+    cfg.insecure_skip_verify = insecure_skip_verify
+    cfg.cert_pem = cert_pem + ""
+    cfg.key_pem = key_pem + ""
+    if root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &root_ca_pem) >>> (err) {
+            >> errors.new("transport: invalid root_ca_pem: " + err.msg())
+        }
+    }
+    << new_conn_pool(ep, cfg, max_idle, timeout_ns)
+}
+
+pub fn new_url_pool(raw_url string, fallback_port int, max_idle int) ConnPool {
+    ep := parse_endpoint(raw_url, fallback_port) >>>
+    $cfg := tls.new_config(ep.host + "")
+    cfg.set_next_protos(["http/1.1"])
+    << new_conn_pool(ep, cfg, max_idle, DEFAULT_TIMEOUT_NS)
+}
+
+pub fn (p &ConnPool) dup() ConnPool {
+    ep_copy := Endpoint{scheme: p.ep.scheme + "", host: p.ep.host + "", port: p.ep.port, path: p.ep.path + "", secure: p.ep.secure}
+    cfg_copy := clone_pool_tls_cfg(&p.tls_cfg, &p.ep.host)
+    << ConnPool{ep: ep_copy, tls_cfg: cfg_copy, timeout_ns: p.timeout_ns, meta: p.meta, idle_conns: p.idle_conns, idle_since: p.idle_since}
+}
+
+pub fn (p $&ConnPool) set_timeout_ns(timeout_ns int) {
+    if timeout_ns > 0 { p.timeout_ns = timeout_ns }
+}
+
+pub fn (p &ConnPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &ConnPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &ConnPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &ConnPool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &ConnPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &ConnPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+fn close_conn_quiet(c $&Conn) {
+    if c.closed { << }
+    c.closed = true
+    c.eof = true
+    c.buf = ""
+    if c.secure {
+        tc := $&c.tls_conn
+        tc.close() >>> (_) { << }
+        <<
+    }
+    if c.fd >= 0 {
+        fd := c.fd
+        c.fd = -1
+        net.conn_close(fd) >>> (_) { << }
+    }
+}
+
+pub fn (p &ConnPool) seed_conn(conn Conn) int {
+    $mc := conn
+    if mc.closed || mc.eof || mc.buf.len > 0 {
+        close_conn_quiet($&mc)
+        >> errors.new("transport: invalid seed connection")
+    }
+    if p.is_closed() {
+        close_conn_quiet($&mc)
+        >> errors.new("transport: connection pool is closed")
+    }
+    if !mc.secure && mc.fd >= 0 { enable_inbound_nosigpipe(mc.fd) }
+    p.release(mc, true)
+    << 0
+}
+
+pub fn (p &ConnPool) evict_expired() int {
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    kept_ch := chan Conn{cap: total}
+    kept_since := chan int{cap: total}
+    dead_ch := chan Conn{cap: total}
+    $kept_n := 0
+    $dead_n := 0
+    for _ in 0:total {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        expired := (now_ns - since) > m.idle_ttl_ns
+        if cand.closed || cand.eof || cand.buf.len > 0 || expired {
+            dead_ch <- cand
+            dead_n = dead_n + 1
+            ->
+        }
+        kept_ch <- cand
+        kept_since <- since
+        kept_n = kept_n + 1
+    }
+    m.count = kept_n
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_ch)
+        p.idle_since <- (<-kept_since)
+    }
+    p.meta <- m
+    for _ in 0:dead_n {
+        $dc := <-dead_ch
+        close_conn_quiet($&dc)
+    }
+    << dead_n
+}
+
+fn dial_pool_endpoint(ep &Endpoint, cfg &tls.Config, timeout_ns int) Conn {
+    _ := validate_http_host(&ep.host) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    port_text := str(ep.port)
+    addr := net.join_host_port(&ep.host, &port_text)
+    if ep.secure {
+        $cctx := context.with_timeout(wait)
+        tconn := tls.dial_context(&cctx.ctx, "tcp", addr, cfg) >>> (err) {
+            cctx.cancel()
+            >> err
+        }
+        cctx.cancel()
+        << Conn{fd: -1, tls_conn: tconn, secure: true, closed: false, eof: false, buf: ""}
+    }
+    fd := net.dial_ns(addr, wait) >>>
+    enable_inbound_nosigpipe(fd)
+    << Conn{fd: fd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}
+}
+
+// acquire_ex returns a pooled idle connection (setting *reused_out = true) or
+// dials a fresh TCP/TLS session (*reused_out = false) with zero syscalls inside p.meta.
+pub fn (p &ConnPool) acquire_ex(reused_out $&bool) Conn {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("transport: connection pool is closed")
+        }
+        if m.count == 0 {
+            p.meta <- m
+            $fresh := dial_pool_endpoint(&p.ep, &p.tls_cfg, p.timeout_ns) >>>
+            if p.is_closed() {
+                close_conn_quiet($&fresh)
+                >> errors.new("transport: connection pool is closed")
+            }
+            set_conn_timeouts($&fresh, p.timeout_ns)
+            << fresh
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if cand.closed || cand.eof || cand.buf.len > 0 || expired {
+            close_conn_quiet($&cand)
+            ->
+        }
+        if need_probe && !probe_http_conn($&cand, &p.ep, p.timeout_ns) {
+            close_conn_quiet($&cand)
+            ->
+        }
+        set_conn_timeouts($&cand, p.timeout_ns)
+        *reused_out = true
+        << cand
+    }
+    >> errors.new("transport: connection pool acquire failed")
+}
+
+pub fn (p &ConnPool) acquire() Conn {
+    $reused := false
+    << p.acquire_ex($&reused) >>>
+}
+
+pub fn (p &ConnPool) release(conn Conn, reusable bool) {
+    $c := conn
+    if !reusable || c.closed || c.eof || c.buf.len > 0 {
+        close_conn_quiet($&c)
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        close_conn_quiet($&c)
+        <<
+    }
+    p.idle_conns <- c
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &ConnPool) probe_http() bool {
+    _ := p.evict_expired()
+    already := p.ping_on_borrow()
+    $reused := false
+    $conn := p.acquire_ex($&reused) >>> (_) { << false }
+    if reused && already {
+        p.release(conn, true)
+        << true
+    }
+    if probe_http_conn($&conn, &p.ep, p.timeout_ns) {
+        p.release(conn, true)
+        << true
+    }
+    close_conn_quiet($&conn)
+    if !reused || p.is_closed() { << false }
+    $fresh := dial_pool_endpoint(&p.ep, &p.tls_cfg, p.timeout_ns) >>> (_) { << false }
+    if probe_http_conn($&fresh, &p.ep, p.timeout_ns) {
+        p.release(fresh, true)
+        << true
+    }
+    close_conn_quiet($&fresh)
+    << false
+}
+
+pub fn (p &ConnPool) ping() bool {
+    _ := p.evict_expired()
+    $reused := false
+    $conn := p.acquire_ex($&reused) >>> (_) { << false }
+    if conn.closed || conn.eof {
+        close_conn_quiet($&conn)
+        << false
+    }
+    p.release(conn, true)
+    << true
+}
+
+pub fn (p &ConnPool) close() int {
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        << 0
+    }
+    m.closed = true
+    rem := m.count
+    m.count = 0
+    if rem <= 0 {
+        p.meta <- m
+        << 0
+    }
+    dead_ch := chan Conn{cap: rem}
+    for _ in 0:rem {
+        c := <-p.idle_conns
+        _ := <-p.idle_since
+        dead_ch <- c
+    }
+    p.meta <- m
+    for _ in 0:rem {
+        $dc := <-dead_ch
+        close_conn_quiet($&dc)
+    }
+    << 0
+}
+
+fn try_send_and_read(c $&Conn, req &string, method &string, max_bytes int, timeout_ns int, err_out $&string) http.Response {
+    *err_out = ""
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    set_conn_timeouts(c, wait)
+    if !c.secure && c.fd >= 0 {
+        _ := write_fd_deadline(c.fd, req, wait, deadline_ns, "transport") >>> (err) {
+            *err_out = err.msg()
+            << http.new_response()
+        }
+        resp := read_response_limit_deadline(c, *method + "", max_bytes, wait, deadline_ns) >>> (err) {
+            *err_out = err.msg()
+            << http.new_response()
+        }
+        << resp
+    }
+    c.write_all(*req + "") >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    resp := read_response_limit(c, *method + "", max_bytes) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << resp
+}
+
+// request_with_limit executes an HTTP/1.1 request over the Keep-Alive pool.
+// Validates the outbound HTTP request head before borrowing any idle socket so
+// malformed requests fail fast without tearing down pooled connections.
+pub fn (p &ConnPool) request_with_limit(request string, method string, max_bytes int) http.Response {
+    _ := validate_outbound_http_request_head(&request) >>>
+    $reused := false
+    $conn := p.acquire_ex($&reused) >>>
+    $err_msg := ""
+    $resp := try_send_and_read($&conn, &request, &method, max_bytes, p.timeout_ns, $&err_msg)
+    if err_msg.len == 0 {
+        keep := response_allows_keepalive(&resp, &conn)
+        p.release(conn, keep)
+        << resp
+    }
+    p.release(conn, false)
+    if !reused || !is_retriable_stale_http_err(&err_msg) { >> errors.new(err_msg) }
+    if p.is_closed() { >> errors.new("transport: connection pool is closed") }
+    $fresh := p.acquire() >>>
+    set_conn_timeouts($&fresh, p.timeout_ns)
+    resp = try_send_and_read($&fresh, &request, &method, max_bytes, p.timeout_ns, $&err_msg)
+    if err_msg.len > 0 {
+        p.release(fresh, false)
+        >> errors.new(err_msg)
+    }
+    keep2 := response_allows_keepalive(&resp, &fresh)
+    p.release(fresh, keep2)
+    << resp
+}
+
+pub fn (p &ConnPool) request(request string, method string) http.Response {
+    << p.request_with_limit(request, method, MAX_MESSAGE_BYTES) >>>
+}
+
+fn try_open_stream_on_conn(conn Conn, request string, timeout_ns int, err_out $&string) HttpStream {
+    *err_out = ""
+    hs := open_http_stream_on_conn(conn, request, timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << closed_http_stream(timeout_ns)
+    }
+    << hs
+}
+
+pub fn (p &ConnPool) open_http_stream(request string) HttpStream {
+    _ := validate_outbound_http_request_head(&request) >>>
+    $reused := false
+    conn := p.acquire_ex($&reused) >>>
+    $err_msg := ""
+    hs := try_open_stream_on_conn(conn, request + "", p.timeout_ns, $&err_msg)
+    if err_msg.len == 0 { << hs }
+    if !reused || !is_retriable_stale_http_err(&err_msg) { >> errors.new(err_msg) }
+    if p.is_closed() { >> errors.new("transport: connection pool is closed") }
+    fresh := p.acquire() >>>
+    << open_http_stream_on_conn(fresh, request, p.timeout_ns) >>>
+}

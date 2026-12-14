@@ -1,0 +1,309 @@
+@"github.com/xulang-org/packages/agent"
+
+#database/sql/driver
+#encoding/json
+#errors
+#os
+#time
+otel #github.com/xulang-org/packages/otel
+sqlite #github.com/xulang-org/packages/sqlite
+transport #github.com/xulang-org/packages/transport
+
+pub fn checkpoint_from_result(res &GraphRunResult) GraphCheckpoint {
+    << GraphCheckpoint{
+        next_node: res.next_node + "",
+        state: res.final_state + "",
+        last_node: res.last_node + "",
+        steps: copy_graph_steps(&res.steps)
+    }
+}
+
+fn graph_checkpoint_to_json(ckpt &GraphCheckpoint) string {
+    if ckpt.steps.len > MAX_GRAPH_STEPS {
+        >> errors.new("agent: graph checkpoint step count exceeds limit")
+    }
+    $out := "{\"version\":1,\"next_node\":" + json.quote(&ckpt.next_node) +
+            ",\"state\":" + json.quote(&ckpt.state) +
+            ",\"last_node\":" + json.quote(&ckpt.last_node) +
+            ",\"steps\":["
+    for i in 0:ckpt.steps.len {
+        if i > 0 { out.push_byte(44) }
+        st := &ckpt.steps[i]
+        out.push_str("{\"step\":" + str(st.step) +
+              ",\"node\":" + json.quote(&st.node) +
+              ",\"input\":" + json.quote(&st.input) +
+              ",\"output\":" + json.quote(&st.output) + "}")
+        if out.len > MAX_CHECKPOINT_BYTES {
+            >> errors.new("agent: graph checkpoint exceeds max size")
+        }
+    }
+    out.push_str("]}")
+    << out
+}
+
+fn parse_graph_checkpoint_str(raw &string) GraphCheckpoint {
+    if raw.len > MAX_CHECKPOINT_BYTES {
+        >> errors.new("agent: StateGraph checkpoint exceeds max size")
+    }
+    doc := json.parse_arena(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("agent: invalid StateGraph checkpoint JSON")
+    }
+    root := doc.root()
+    $steps := []GraphStep{}
+    k_steps := "steps"
+    if doc.has(root, &k_steps) {
+        arr := doc.get(root, &k_steps)
+        if !doc.is_list(arr) {
+            >> errors.new("agent: StateGraph checkpoint steps is not a list")
+        }
+        cnt := doc.count(arr)
+        if cnt > MAX_GRAPH_STEPS {
+            >> errors.new("agent: StateGraph checkpoint step count exceeds limit")
+        }
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            if doc.is_dict(item) {
+                steps.push(GraphStep{
+                    step: ck_int_or(&doc, item, "step", i + 1),
+                    node: ck_str_or(&doc, item, "node", ""),
+                    input: ck_str_or(&doc, item, "input", ""),
+                    output: ck_str_or(&doc, item, "output", "")
+                })
+            }
+        }
+    }
+    << GraphCheckpoint{
+        next_node: ck_str_or(&doc, root, "next_node", ""),
+        state: ck_str_or(&doc, root, "state", ""),
+        last_node: ck_str_or(&doc, root, "last_node", ""),
+        steps: ~steps
+    }
+}
+
+pub fn save_graph_checkpoint(ckpt &GraphCheckpoint, path string) int {
+    out := graph_checkpoint_to_json(ckpt) >>>
+    _ := transport.atomic_write_file(path + "", &out, MAX_CHECKPOINT_BYTES) >>>
+    << ckpt.steps.len
+}
+
+fn ck_int_or(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
+}
+
+pub fn load_graph_checkpoint(path string) GraphCheckpoint {
+    raw := os.read(path + "") >>>
+    << parse_graph_checkpoint_str(&raw) >>>
+}
+
+fn try_load_graph_ckpt_cand(cand string, ok_out $&bool) GraphCheckpoint {
+    *ok_out = false
+    ck := load_graph_checkpoint(cand + "") >>> (_) {
+        << GraphCheckpoint{next_node: "", state: "", last_node: "", steps: []GraphStep{}}
+    }
+    *ok_out = true
+    << ck
+}
+
+pub fn load_graph_checkpoint_recoverable(path string) GraphCheckpoint {
+    _ := transport.validate_persist_path(&path) >>>
+    $ok := false
+    primary := try_load_graph_ckpt_cand(path + "", $&ok)
+    if ok {
+        transport.cleanup_stale_persist_tmp(path + "")
+        << primary
+    }
+    tmp_c := try_load_graph_ckpt_cand(path + ".tmp", $&ok)
+    if ok {
+        _ := save_graph_checkpoint(&tmp_c, path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << tmp_c
+    }
+    bak_c := try_load_graph_ckpt_cand(path + ".bak", $&ok)
+    if ok {
+        _ := save_graph_checkpoint(&bak_c, path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << bak_c
+    }
+    >> errors.new("agent: unable to recover corrupted or missing StateGraph checkpoint: " + path)
+}
+
+pub fn save_graph_checkpoint_sqlite(ckpt &GraphCheckpoint, path string, thread_id string) int {
+    $tid := thread_id + ""
+    if tid.len == 0 { tid = "default" }
+    out := graph_checkpoint_to_json(ckpt) >>>
+    conn := ag_open_sqlite_wal(&path)
+    r1 := conn.exec("CREATE TABLE IF NOT EXISTS agent_graph_checkpoints (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL)", []driver.NamedValue{})
+    if r1.err.len > 0 {
+        _ := conn.close()
+        >> errors.new("agent: graph sqlite init failed: " + r1.err)
+    }
+    tx := conn.begin()
+    args := [driver.NamedValue{name: "", ordinal: 1, value: tid}, driver.NamedValue{name: "", ordinal: 2, value: out}, driver.NamedValue{name: "", ordinal: 3, value: time.now()}]
+    ri := conn.exec("INSERT OR REPLACE INTO agent_graph_checkpoints (thread_id, payload_json, updated_at) VALUES (?, ?, ?)", args)
+    if ri.err.len > 0 {
+        _ := tx.rollback()
+        _ := conn.close()
+        >> errors.new("agent: graph sqlite save failed: " + ri.err)
+    }
+    ce := tx.commit()
+    _ := conn.close()
+    if ce.len > 0 { >> errors.new("agent: graph sqlite commit failed: " + ce) }
+    << ckpt.steps.len
+}
+
+pub fn load_graph_checkpoint_sqlite(path string, thread_id string) GraphCheckpoint {
+    $tid := thread_id + ""
+    if tid.len == 0 { tid = "default" }
+    conn := ag_open_sqlite_wal(&path)
+    _ := sqlite.quick_check_conn(conn.dup()) >>> (err) {
+        _ := conn.close()
+        >> err
+    }
+    rows := conn.query("SELECT payload_json FROM agent_graph_checkpoints WHERE thread_id = ?", [driver.NamedValue{name: "", ordinal: 1, value: tid + ""}])
+    _ := conn.close()
+    if rows.err.len > 0 { >> errors.new("agent: graph sqlite load failed: " + rows.err) }
+    if rows.cells.len == 0 { >> errors.new("agent: graph checkpoint not found in sqlite: " + tid) }
+    raw := ag_strip_cell(&rows.cells[0])
+    << parse_graph_checkpoint_str(&raw) >>>
+}
+
+pub fn (g &StateGraph) resume(ckpt &GraphCheckpoint, override_state string, max_steps int) GraphRunResult {
+    $st := ckpt.state + ""
+    if override_state.len > 0 { st = override_state + "" }
+    << run_graph_from(g, ckpt.next_node + "", st, &ckpt.steps, ckpt.last_node + "", max_steps, true) >>>
+}
+
+fn otlp_hex_id(src &string, width int) string {
+    hex := "0123456789abcdef"
+    $out := ""
+    slen := src.len
+    for i in 0:width {
+        $v := (i * 13 + 7) & 15
+        if slen > 0 {
+            ch := (*src)[i % slen] & 255
+            v = (ch + i * 31) & 15
+        }
+        out.push_str(hex[v:(v + 1)])
+    }
+    << out
+}
+
+pub fn format_trace_otlp_json(service_name string, spans &[]TraceSpan) string {
+    $svc := service_name + ""
+    if svc.len == 0 { svc = "xulang-agent" }
+    $arr := "["
+    $base_ns := 1700000000000000000
+    for i in 0:spans.len {
+        if i > 0 { arr.push_byte(44) }
+        sp := &spans[i]
+        tid := otlp_hex_id(&sp.trace_id, 32)
+        seed := sp.trace_id + ":" + str(i) + ":" + sp.name
+        sid := otlp_hex_id(&seed, 16)
+        start_ns := base_ns
+        $dur_ms := sp.duration_ms
+        if dur_ms < 0 { dur_ms = 0 }
+        end_ns := start_ns + dur_ms * 1000000
+        base_ns = end_ns
+        $sc := 1
+        if sp.is_error { sc = 2 }
+        start_s := str(start_ns)
+        end_s := str(end_ns)
+        turn_s := str(sp.turn)
+        tok_s := str(sp.tokens)
+        arr.push_str("{\"traceId\":" + json.quote(&tid) +
+              ",\"spanId\":" + json.quote(&sid) +
+              ",\"name\":" + json.quote(&sp.name) +
+              ",\"kind\":1" +
+              ",\"startTimeUnixNano\":" + json.quote(&start_s) +
+              ",\"endTimeUnixNano\":" + json.quote(&end_s) +
+              ",\"attributes\":[" +
+              "{\"key\":\"agent.kind\",\"value\":{\"stringValue\":" + json.quote(&sp.kind) + "}}," +
+              "{\"key\":\"agent.turn\",\"value\":{\"intValue\":" + json.quote(&turn_s) + "}}," +
+              "{\"key\":\"agent.tokens\",\"value\":{\"intValue\":" + json.quote(&tok_s) + "}}," +
+              "{\"key\":\"agent.detail\",\"value\":{\"stringValue\":" + json.quote(&sp.detail) + "}}" +
+              "],\"status\":{\"code\":" + str(sc) + "}}")
+    }
+    arr.push_str("]")
+    << "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":" +
+       json.quote(&svc) + "}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"xulang.packages.agent\",\"version\":\"1.42.0\"},\"spans\":" +
+       arr + "}]}]}"
+}
+
+fn prom_escape_label(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        ch := (*s)[i] & 255
+        if ch == 92 { out.push_str("\\\\") }
+        else if ch == 34 { out.push_str("\\\"") }
+        else if ch == 10 { out.push_str("\\n") }
+        else if ch == 13 { out.push_str("\\r") }
+        else { out.push_byte(ch) }
+    }
+    << out
+}
+
+pub fn format_trace_prometheus(service_name string, spans &[]TraceSpan) string {
+    $svc := service_name + ""
+    if svc.len == 0 { svc = "xulang-agent" }
+    esvc := prom_escape_label(&svc)
+    $kinds := []string{}
+    $statuses := []string{}
+    $counts := []int{}
+    $toks := []int{}
+    $durs := []int{}
+    for i in 0:spans.len {
+        sp := &spans[i]
+        $st := "ok"
+        if sp.is_error { st = "error" }
+        $found := -1
+        for bi in 0:kinds.len {
+            if kinds[bi] == sp.kind && statuses[bi] == st {
+                found = bi
+                <-
+            }
+        }
+        if found < 0 {
+            kinds.push(sp.kind + "")
+            statuses.push(st)
+            counts.push(1)
+            toks.push(sp.tokens)
+            durs.push(sp.duration_ms)
+        } else {
+            counts[found] = counts[found] + 1
+            toks[found] = toks[found] + sp.tokens
+            durs[found] = durs[found] + sp.duration_ms
+        }
+    }
+    $out := "# HELP agent_spans_total Total traced agent spans.\n# TYPE agent_spans_total counter\n"
+    for bi in 0:kinds.len {
+        ek := prom_escape_label(&kinds[bi])
+        out.push_str("agent_spans_total{service=\"" + esvc + "\",kind=\"" + ek + "\",status=\"" + statuses[bi] + "\"} " + str(counts[bi]) + "\n")
+    }
+    out.push_str("# HELP agent_tokens_total Total tokens recorded across traced spans.\n# TYPE agent_tokens_total counter\n")
+    for bi in 0:kinds.len {
+        ek := prom_escape_label(&kinds[bi])
+        out.push_str("agent_tokens_total{service=\"" + esvc + "\",kind=\"" + ek + "\"} " + str(toks[bi]) + "\n")
+    }
+    out.push_str("# HELP agent_duration_ms_total Total elapsed milliseconds across traced spans.\n# TYPE agent_duration_ms_total counter\n")
+    for bi in 0:kinds.len {
+        ek := prom_escape_label(&kinds[bi])
+        out.push_str("agent_duration_ms_total{service=\"" + esvc + "\",kind=\"" + ek + "\"} " + str(durs[bi]) + "\n")
+    }
+    << out
+}
+
+pub fn export_traces_with_exporter(exp &otel.OtlpExporter, service_name string, spans &[]TraceSpan) int {
+    payload := format_trace_otlp_json(service_name, spans)
+    << exp.export_raw_traces_json(payload) >>>
+}
+
+pub fn export_traces_otlp_http(endpoint string, service_name string, spans &[]TraceSpan) int {
+    exp := otel.new_exporter(endpoint + "")
+    code := export_traces_with_exporter(&exp, service_name, spans) >>> (err) {
+        _ := exp.close()
+        >> err
+    }
+    _ := exp.close()
+    << code
+}

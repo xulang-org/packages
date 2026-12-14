@@ -1,0 +1,443 @@
+@main
+
+#errors
+#math
+#strings
+ch #"github.com/xulang-org/packages/clickhouse"
+chroma #"github.com/xulang-org/packages/chroma"
+consul #"github.com/xulang-org/packages/consul"
+es #"github.com/xulang-org/packages/elasticsearch"
+etcd #"github.com/xulang-org/packages/etcd"
+influx #"github.com/xulang-org/packages/influxdb"
+meili #"github.com/xulang-org/packages/meilisearch"
+milvus #"github.com/xulang-org/packages/milvus"
+nacos #"github.com/xulang-org/packages/nacos"
+neo #"github.com/xulang-org/packages/neo4j"
+prom #"github.com/xulang-org/packages/prometheus"
+qd #"github.com/xulang-org/packages/qdrant"
+s3 #"github.com/xulang-org/packages/s3"
+
+fn mk_trav_seg() string {
+    $s := "a"
+    s.push_byte(47)
+    s.push_byte(46)
+    s.push_byte(46)
+    s.push_byte(47)
+    s.push_str("b")
+    << s
+}
+
+fn mk_pct_slash() string {
+    $s := "seg"
+    s.push_byte(37)
+    s.push_str("2f")
+    s.push_str("tail")
+    << s
+}
+
+fn mk_query_inj() string {
+    $s := "1m"
+    s.push_byte(38)
+    s.push_str("routing=x")
+    << s
+}
+
+fn expect_s3_put_err(c $&s3.Client, bucket string, key string) bool {
+    _ := c.put_object(bucket, key, "hello", "text/plain") >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_part_err(c $&s3.Client, uid string, part_n int) bool {
+    _ := c.upload_part("valid-bucket", "docs/a.txt", uid, part_n, "chunk") >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_presign_err(c &s3.Client, bucket string, key string) bool {
+    << c.presign_get_url(bucket, key, 60).len == 0
+}
+
+fn expect_etcd_err_code(c $&etcd.Client, mode int) bool {
+    if mode == 1 {
+        _ := c.put("", "v") >>> (_) { << true }
+        << false
+    }
+    if mode == 2 {
+        _ := c.txn_raw("[1,2]") >>> (_) { << true }
+        << false
+    }
+    if mode == 3 {
+        _ := c.lease_grant(0) >>> (_) { << true }
+        << false
+    }
+    if mode == 4 {
+        _ := c.get("k") >>> (_) { << true }
+        << false
+    }
+    << false
+}
+
+fn test_group_a_s3_etcd_consul_nacos() int {
+    trav := mk_trav_seg()
+    pslash := mk_pct_slash()
+
+    // 1. s3 bounds + post-close latch
+    $sc := s3.new_client("http://example.invalid:9000", "ak", "sk", "us-east-1")
+    if !expect_s3_put_err($&sc, "Bad_Bucket!", "a.txt") ||
+       !expect_s3_put_err($&sc, "valid-bucket", trav + "") ||
+       !expect_s3_put_err($&sc, "valid-bucket", pslash + "") ||
+       !expect_s3_part_err($&sc, "u1", 0) ||
+       !expect_s3_part_err($&sc, "u1", 10001) ||
+       !expect_s3_presign_err(&sc, "valid-bucket", trav + "") {
+        eprintln("s3 bucket/key/multipart bounds failed")
+        << 10
+    }
+    $sc_clone := sc.clone_client()
+    _ := sc.close()
+    if !sc.is_closed() || !sc_clone.is_closed() || sc.probe_http() || !expect_s3_put_err($&sc_clone, "valid-bucket", "ok.txt") {
+        eprintln("s3 post-close anti-redial failed")
+        << 11
+    }
+
+    // 2. etcd bounds + post-close latch
+    $ec := etcd.new_client("http://example.invalid:2379")
+    if !expect_etcd_err_code($&ec, 1) || !expect_etcd_err_code($&ec, 2) || !expect_etcd_err_code($&ec, 3) {
+        eprintln("etcd key/txn/lease validation failed")
+        << 12
+    }
+    $ec_clone := ec.clone_client()
+    _ := ec.close()
+    if !ec.is_closed() || !ec_clone.is_closed() || ec.probe_http() || !expect_etcd_err_code($&ec_clone, 4) {
+        eprintln("etcd post-close anti-redial failed")
+        << 13
+    }
+
+    // 3. consul KV & service bounds + post-close latch
+    $cc := consul.new_client("http://example.invalid:8500", "")
+    if cc.put_kv(trav + "", "v") || cc.put_kv(pslash + "", "v") || cc.register_service(pslash + "", "svc", "127.0.0.1", 80) || cc.register_service("id1", "svc", "127.0.0.1", 70000) {
+        eprintln("consul KV/service bounds did not reject bad input")
+        << 14
+    }
+    $cc_clone := cc.clone_client()
+    _ := cc.close()
+    if !cc.is_closed() || !cc_clone.is_closed() || cc.probe_http() || cc_clone.ping() {
+        eprintln("consul post-close anti-redial failed")
+        << 15
+    }
+
+    // 4. nacos config & beat weight bounds + post-close latch
+    nc := nacos.new_client("http://example.invalid:8848", "public")
+    if nc.clone_client().publish_config("", "DEFAULT_GROUP", "x") ||
+       nc.clone_client().send_beat("svc", "127.0.0.1", 8080, "DEFAULT_GROUP", "NaN") ||
+       nc.clone_client().send_beat("svc", "127.0.0.1", 8080, "DEFAULT_GROUP", "1.0,\"ephemeral\":false") ||
+       nc.clone_client().send_beat("svc", "127.0.0.1", 0, "DEFAULT_GROUP", "1.0") {
+        eprintln("nacos ident/weight/port bounds failed")
+        << 16
+    }
+    nc_clone := nc.clone_client()
+    _ := nc.close()
+    if !nc.is_closed() || !nc_clone.is_closed() || nc.probe_http() || nc_clone.ping() {
+        eprintln("nacos post-close anti-redial failed")
+        << 17
+    }
+    << 0
+}
+
+fn expect_ch_err(c $&ch.Client, mode int) bool {
+    if mode == 1 {
+        _ := c.insert("users; DROP TABLE x", "(1)") >>> (_) { << true }
+        << false
+    }
+    if mode == 2 {
+        _ := c.insert_json_each_row("events", ["[1,2,3]"]) >>> (_) { << true }
+        << false
+    }
+    if mode == 3 {
+        _ := c.insert_tsv("db.tbl", [["1", "2"]]) >>> (_) { << true }
+        << false
+    }
+    << false
+}
+
+fn expect_influx_prec_err(ic $&influx.Client, pt influx.Point) bool {
+    _ := ic.write_points_precision([pt], "hours") >>> (_) { << true }
+    << false
+}
+
+fn expect_influx_ping_err(ic $&influx.Client) bool {
+    _ := ic.ping() >>> (_) { << true }
+    << false
+}
+
+fn test_group_c_clickhouse_influxdb_prometheus() int {
+    // 1. clickhouse SQL table ident & JSON row validation + post-close latch
+    $ck := ch.new_client("http://example.invalid:8123", "default", "", "default")
+    if !expect_ch_err($&ck, 1) || !expect_ch_err($&ck, 2) {
+        eprintln("clickhouse SQL table / JSON row validation failed")
+        << 20
+    }
+    $ck_clone := ck.clone_client()
+    _ := ck.close()
+    if !ck.is_closed() || !ck_clone.is_closed() || ck.probe_http() || !expect_ch_err($&ck_clone, 3) {
+        eprintln("clickhouse post-close anti-redial failed")
+        << 21
+    }
+
+    // 2. influxdb finite float & precision validation + post-close latch
+    $pt_nan := influx.new_point("cpu")
+    pt_nan.add_field_f64("load", math.nan())
+    pt_nan.add_field_f64("inf_v", math.inf(1))
+    pt_nan.add_field_float("bad_s", "NaN")
+    if pt_nan.to_line().len != 0 {
+        eprintln("influxdb emitted line with only non-finite fields: " + pt_nan.to_line())
+        << 22
+    }
+    $pt_ok := influx.new_point("cpu")
+    pt_ok.add_tag("host", "edge-1")
+    pt_ok.add_field_f64("load", 0.75)
+    ok_line := pt_ok.to_line()
+    if !strings.contains(&ok_line, "load=0.75") {
+        eprintln("influxdb valid finite point failed")
+        << 23
+    }
+    $ic := influx.new_client("http://example.invalid:8086", "tok", "org1", "bkt1")
+    if !expect_influx_prec_err($&ic, pt_ok) {
+        eprintln("influxdb invalid precision accepted")
+        << 24
+    }
+    $ic_clone := ic.clone_client()
+    _ := ic.close()
+    if !ic.is_closed() || !ic_clone.is_closed() || ic.probe_http() || !expect_influx_ping_err($&ic_clone) {
+        eprintln("influxdb post-close anti-redial failed")
+        << 25
+    }
+
+    // 3. prometheus Pusher path-segment defense + post-close latch
+    pslash := mk_pct_slash()
+    bad_p := prom.new_pusher("http://example.invalid:9091", pslash)
+    if bad_p.push("up 1\n") {
+        eprintln("prometheus Pusher traversal job accepted")
+        << 26
+    }
+    _ := bad_p.close()
+    $pr := prom.new_pusher("http://example.invalid:9091", "edge_job")
+    pr_clone := pr.clone_pusher()
+    _ := pr.close()
+    if !pr.is_closed() || !pr_clone.is_closed() || pr.probe_http() || pr_clone.push("up 1\n") {
+        eprintln("prometheus Pusher post-close anti-redial failed")
+        << 27
+    }
+    << 0
+}
+
+fn expect_milvus_create_err(c milvus.MilvusClient, cfg milvus.CollectionConfig) bool {
+    _ := c.create_collection(cfg) >>> (_) { << true }
+    << false
+}
+
+fn expect_milvus_insert_err(c milvus.MilvusClient, col string, ents []milvus.VectorEntity) bool {
+    _ := c.insert(col, ents) >>> (_) { << true }
+    << false
+}
+
+fn expect_milvus_hybrid_err(c milvus.MilvusClient, col string, body string) bool {
+    _ := c.hybrid_search(col, body) >>> (_) { << true }
+    << false
+}
+
+fn expect_chroma_query_err(c chroma.Client, col string, emb string, n int) bool {
+    _ := c.query_filtered(col, emb, n, "", "", "") >>> (_) { << true }
+    << false
+}
+
+fn expect_qd_search_err(c $&qd.Client, col string, vec []string, thresh string) bool {
+    _ := c.search_filtered(col, vec, "", 5, thresh, true) >>> (_) { << true }
+    << false
+}
+
+fn expect_es_err(c $&es.Client, mode int, arg string) bool {
+    if mode == 1 {
+        _ := c.index_doc(arg, "1", "{\"a\":1}") >>> (_) { << true }
+        << false
+    }
+    if mode == 2 {
+        _ := c.index_doc("idx1", "1", "[1,2]") >>> (_) { << true }
+        << false
+    }
+    if mode == 3 {
+        _ := c.search_scroll_start("idx1", "{\"query\":{\"match_all\":{}}}", arg) >>> (_) { << true }
+        << false
+    }
+    if mode == 4 {
+        _ := c.info() >>> (_) { << true }
+        << false
+    }
+    << false
+}
+
+fn expect_meili_err(c meili.MeiliClient, mode int, arg string) bool {
+    if mode == 1 {
+        _ := c.get_document(arg, "1") >>> (_) { << true }
+        << false
+    }
+    if mode == 2 {
+        _ := c.get_task(-1) >>> (_) { << true }
+        << false
+    }
+    if mode == 3 {
+        _ := c.multi_search("{\"not\":\"array\"}") >>> (_) { << true }
+        << false
+    }
+    if mode == 4 {
+        _ := c.add_documents("movies", arg) >>> (_) { << true }
+        << false
+    }
+    << false
+}
+
+fn expect_neo_err(c neo.Neo4jClient, mode int) bool {
+    if mode == 1 {
+        _ := c.execute("   ") >>> (_) { << true }
+        << false
+    }
+    if mode == 2 {
+        stmts := [neo.CypherStatement{statement: "RETURN 1", params_json: "[1,2]"}]
+        _ := c.execute_batch(stmts) >>> (_) { << true }
+        << false
+    }
+    if mode == 3 {
+        _ := c.execute("RETURN 1") >>> (_) { << true }
+        << false
+    }
+    << false
+}
+
+fn test_group_b_vector_search_graph() int {
+    pslash := mk_pct_slash()
+    qinj := mk_query_inj()
+
+    // 1. milvus finite vector & JSON object bounds + post-close latch
+    mvc := milvus.new_client("http://example.invalid:19530")
+    bad_cfg := milvus.CollectionConfig{name: "c", dimension: 0, metric_type: "COSINE"}
+    bad_ent := [milvus.VectorEntity{id: 1, vector: ["0.1", "NaN"], text: "x"}]
+    if !expect_milvus_create_err(mvc.clone_client(), bad_cfg) ||
+       !expect_milvus_insert_err(mvc.clone_client(), "c1", bad_ent) ||
+       !expect_milvus_hybrid_err(mvc.clone_client(), "c1", "[1,2]") {
+        eprintln("milvus bounds failed")
+        << 30
+    }
+    mvc_clone := mvc.clone_client()
+    _ := mvc.close()
+    if !mvc.is_closed() || !mvc_clone.is_closed() || mvc.probe_http() || mvc_clone.ping() {
+        eprintln("milvus post-close anti-redial failed")
+        << 31
+    }
+
+    // 2. chroma path segment & JSON array bounds + post-close latch
+    chc := chroma.new_client_v2("http://example.invalid:8000", pslash + "", "db1", "")
+    if chc.clone_client().add("col1", "[\"1\"]", "[[0.1]]", "[\"d\"]") {
+        eprintln("chroma invalid tenant segment accepted")
+        << 32
+    }
+    _ := chc.close()
+    ch2 := chroma.new_client("http://example.invalid:8000")
+    if ch2.clone_client().add("col1", "{\"not\":\"arr\"}", "[[0.1]]", "") ||
+       !expect_chroma_query_err(ch2.clone_client(), pslash + "", "[[0.1]]", 2) ||
+       !expect_chroma_query_err(ch2.clone_client(), "col1", "[[0.1]]", 0) {
+        eprintln("chroma JSON array / n_results bounds failed")
+        << 33
+    }
+    ch2_clone := ch2.clone_client()
+    _ := ch2.close()
+    if !ch2.is_closed() || !ch2_clone.is_closed() || ch2.probe_http() || ch2_clone.heartbeat() {
+        eprintln("chroma post-close anti-redial failed")
+        << 34
+    }
+
+    // 3. qdrant finite vector sanitization, path & threshold bounds + post-close latch
+    raw_f32 := [f32(1.5), f32(math.nan()), f32(math.inf(1))]
+    fmt_v := qd.format_vector_f32(&raw_f32)
+    if fmt_v.len != 3 || fmt_v[1] != "0" || fmt_v[2] != "0" {
+        eprintln("qdrant format_vector_f32 did not sanitize NaN/Inf")
+        << 35
+    }
+    $qc := qd.new_client("http://example.invalid:6333", "")
+    if qc.create_collection(pslash + "", 4, "Cosine") ||
+       qc.upsert_point("col1", 1, ["0.1", "Inf"], "{}") ||
+       !expect_qd_search_err($&qc, "col1", ["0.1", "0.2"], "NaN") {
+        eprintln("qdrant collection/vector/threshold bounds failed")
+        << 36
+    }
+    $qc_clone := qc.clone_client()
+    _ := qc.close()
+    if !qc.is_closed() || !qc_clone.is_closed() || qc.probe_http() || qc_clone.ping() {
+        eprintln("qdrant post-close anti-redial failed")
+        << 37
+    }
+
+    // 4. elasticsearch index/scroll/JSON bounds + post-close latch
+    $esc := es.new_client("http://example.invalid:9200")
+    if !expect_es_err($&esc, 1, pslash + "") || !expect_es_err($&esc, 2, "") || !expect_es_err($&esc, 3, qinj + "") {
+        eprintln("elasticsearch index/doc_json/scroll bounds failed")
+        << 38
+    }
+    $esc_clone := esc.clone_client()
+    _ := esc.close()
+    if !esc.is_closed() || !esc_clone.is_closed() || esc.probe_http() || !expect_es_err($&esc_clone, 4, "") {
+        eprintln("elasticsearch post-close anti-redial failed")
+        << 39
+    }
+
+    // 5. meilisearch uid/task/JSON bounds + post-close latch
+    mlc := meili.new_client("http://example.invalid:7700", "")
+    if !expect_meili_err(mlc.clone_client(), 4, "{\"bad\":1}") ||
+       !expect_meili_err(mlc.clone_client(), 1, pslash + "") ||
+       !expect_meili_err(mlc.clone_client(), 2, "") ||
+       !expect_meili_err(mlc.clone_client(), 3, "") {
+        eprintln("meilisearch uid/task/JSON bounds failed")
+        << 40
+    }
+    mlc_clone := mlc.clone_client()
+    _ := mlc.close()
+    if !mlc.is_closed() || !mlc_clone.is_closed() || mlc.probe_http() || mlc_clone.health() {
+        eprintln("meilisearch post-close anti-redial failed")
+        << 41
+    }
+
+    // 6. neo4j database segment, empty Cypher, batch propagation + post-close latch
+    bad_neo := neo.new_client("http://example.invalid:7474", "neo4j", "pw", pslash + "")
+    if !expect_neo_err(bad_neo.clone_client(), 3) {
+        eprintln("neo4j invalid database segment accepted")
+        << 42
+    }
+    _ := bad_neo.close()
+    nj := neo.new_client("http://example.invalid:7474", "neo4j", "pw", "neo4j")
+    if !expect_neo_err(nj.clone_client(), 1) || !expect_neo_err(nj.clone_client(), 2) {
+        eprintln("neo4j empty Cypher / batch params validation failed")
+        << 43
+    }
+    nj_clone := nj.clone_client()
+    _ := nj.close()
+    if !nj.is_closed() || !nj_clone.is_closed() || nj.probe_http() || !expect_neo_err(nj_clone, 3) {
+        eprintln("neo4j post-close anti-redial failed")
+        << 44
+    }
+    << 0
+}
+
+fn run() int {
+    r1 := test_group_a_s3_etcd_consul_nacos()
+    if r1 != 0 { << r1 }
+    r2 := test_group_c_clickhouse_influxdb_prometheus()
+    if r2 != 0 { << r2 }
+    r3 := test_group_b_vector_search_graph()
+    if r3 != 0 { << r3 }
+    println("V144_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("v144_a error: " + err.msg())
+        << 1
+    }
+}

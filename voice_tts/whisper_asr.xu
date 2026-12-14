@@ -1,0 +1,451 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+struct WhisperAttnBlock {
+    ln_w metal.F32Matrix
+    ln_b metal.F32Matrix
+    wq metal.F16Matrix
+    bq metal.F32Matrix
+    wk metal.F16Matrix
+    wv metal.F16Matrix
+    bv metal.F32Matrix
+    wo metal.F16Matrix
+    bo metal.F32Matrix
+}
+
+struct WhisperMlpBlock {
+    ln_w metal.F32Matrix
+    ln_b metal.F32Matrix
+    w0 metal.F16Matrix
+    b0 metal.F32Matrix
+    w2 metal.F16Matrix
+    b2 metal.F32Matrix
+}
+
+struct WhisperEncLayer {
+    attn WhisperAttnBlock
+    mlp WhisperMlpBlock
+}
+
+struct WhisperDecLayer {
+    self_attn WhisperAttnBlock
+    cross_attn WhisperAttnBlock
+    mlp WhisperMlpBlock
+}
+
+pub struct WhisperAsrEngine {
+    dev metal.Device
+    gg GgmlWhisperFile
+    n_state int
+    n_heads int
+    n_mlp int
+    n_audio_ctx int
+    n_text_ctx int
+    n_enc int
+    n_dec int
+    n_vocab int
+    conv1_w metal.F32Matrix
+    conv1_b metal.F32Matrix
+    conv2_w metal.F32Matrix
+    conv2_b metal.F32Matrix
+    enc_pos metal.F32Matrix
+    enc_layers []WhisperEncLayer
+    enc_ln_w metal.F32Matrix
+    enc_ln_b metal.F32Matrix
+    dec_pos []f32
+    dec_layers []WhisperDecLayer
+    dec_ln_w metal.F32Matrix
+    dec_ln_b metal.F32Matrix
+    tok_emb_f16 metal.F16Matrix
+    pub closed bool
+}
+
+fn qclose_f32_2(a $&metal.F32Matrix, b $&metal.F32Matrix) {
+    qclose_f32(a)
+    qclose_f32(b)
+}
+
+fn qclose_f32_4(a $&metal.F32Matrix, b $&metal.F32Matrix, c $&metal.F32Matrix, d $&metal.F32Matrix) {
+    qclose_f32_2(a, b)
+    qclose_f32_2(c, d)
+}
+
+fn qclose_f16_2(a $&metal.F16Matrix, b $&metal.F16Matrix) {
+    qclose_f16(a)
+    qclose_f16(b)
+}
+
+fn qclose_f16_4(a $&metal.F16Matrix, b $&metal.F16Matrix, c $&metal.F16Matrix, d $&metal.F16Matrix) {
+    qclose_f16_2(a, b)
+    qclose_f16_2(c, d)
+}
+
+fn close_attn_block(a $&WhisperAttnBlock) {
+    qclose_f32_2($&a.ln_w, $&a.ln_b)
+    qclose_f16_4($&a.wq, $&a.wk, $&a.wv, $&a.wo)
+    qclose_f32_2($&a.bq, $&a.bv)
+    qclose_f32($&a.bo)
+}
+
+fn close_mlp_block(m $&WhisperMlpBlock) {
+    qclose_f32_4($&m.ln_w, $&m.ln_b, $&m.b0, $&m.b2)
+    qclose_f16_2($&m.w0, $&m.w2)
+}
+
+fn load_attn_block(dev &metal.Device, gg &GgmlWhisperFile, lp string, ap string, d int) WhisperAttnBlock {
+    if d <= 0 { >> errors.new("voice_tts.whisper: invalid dim") }
+    $ln_w := gg.upload_f32(dev, lp + "_ln.weight", 1, d) >>>
+    $ln_b := gg.upload_f32(dev, lp + "_ln.bias", 1, d) >>> (e) { qclose_f32($&ln_w)
+        >> e }
+    $wq := gg.upload_f16(dev, ap + ".query.weight", d, d) >>> (e) { qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $bq := gg.upload_f32(dev, ap + ".query.bias", 1, d) >>> (e) { qclose_f16($&wq)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $wk := gg.upload_f16(dev, ap + ".key.weight", d, d) >>> (e) { qclose_f32($&bq)
+        qclose_f16($&wq)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $wv := gg.upload_f16(dev, ap + ".value.weight", d, d) >>> (e) { qclose_f16_2($&wk, $&wq)
+        qclose_f32($&bq)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $bv := gg.upload_f32(dev, ap + ".value.bias", 1, d) >>> (e) { qclose_f16_2($&wv, $&wk)
+        qclose_f16($&wq)
+        qclose_f32($&bq)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $wo := gg.upload_f16(dev, ap + ".out.weight", d, d) >>> (e) { qclose_f32_2($&bv, $&bq)
+        qclose_f16_2($&wv, $&wk)
+        qclose_f16($&wq)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    bo := gg.upload_f32(dev, ap + ".out.bias", 1, d) >>> (e) { qclose_f16_4($&wo, $&wv, $&wk, $&wq)
+        qclose_f32_2($&bv, $&bq)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    << WhisperAttnBlock{ln_w: ln_w, ln_b: ln_b, wq: wq, bq: bq, wk: wk, wv: wv, bv: bv, wo: wo, bo: bo}
+}
+
+fn load_mlp_block(dev &metal.Device, gg &GgmlWhisperFile, lp string, d int, mlp int) WhisperMlpBlock {
+    if d <= 0 || mlp <= 0 { >> errors.new("voice_tts.whisper: invalid mlp dim") }
+    $ln_w := gg.upload_f32(dev, lp + "mlp_ln.weight", 1, d) >>>
+    $ln_b := gg.upload_f32(dev, lp + "mlp_ln.bias", 1, d) >>> (e) { qclose_f32($&ln_w)
+        >> e }
+    $w0 := gg.upload_f16(dev, lp + "mlp.0.weight", mlp, d) >>> (e) { qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $b0 := gg.upload_f32(dev, lp + "mlp.0.bias", 1, mlp) >>> (e) { qclose_f16($&w0)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    $w2 := gg.upload_f16(dev, lp + "mlp.2.weight", d, mlp) >>> (e) { qclose_f32($&b0)
+        qclose_f16($&w0)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    b2 := gg.upload_f32(dev, lp + "mlp.2.bias", 1, d) >>> (e) { qclose_f16_2($&w2, $&w0)
+        qclose_f32($&b0)
+        qclose_f32_2($&ln_w, $&ln_b)
+        >> e }
+    << WhisperMlpBlock{ln_w: ln_w, ln_b: ln_b, w0: w0, b0: b0, w2: w2, b2: b2}
+}
+
+fn populate_whisper_weights(eng $&WhisperAsrEngine) int {
+    d := eng.n_state
+    mlp := eng.n_mlp
+    qclose_f32($&eng.conv1_w)
+    eng.conv1_w = eng.gg.upload_f32(&eng.dev, "encoder.conv1.weight", d, eng.gg.n_mels * 3) >>>
+    qclose_f32($&eng.conv1_b)
+    eng.conv1_b = eng.gg.upload_f32(&eng.dev, "encoder.conv1.bias", 1, d) >>>
+    qclose_f32($&eng.conv2_w)
+    eng.conv2_w = eng.gg.upload_f32(&eng.dev, "encoder.conv2.weight", d, d * 3) >>>
+    qclose_f32($&eng.conv2_b)
+    eng.conv2_b = eng.gg.upload_f32(&eng.dev, "encoder.conv2.bias", 1, d) >>>
+    qclose_f32($&eng.enc_pos)
+    eng.enc_pos = eng.gg.upload_f32(&eng.dev, "encoder.positional_embedding", eng.n_audio_ctx, d) >>>
+    for i in 0:eng.n_enc {
+        lp := "encoder.blocks." + str(i) + "."
+        $a := load_attn_block(&eng.dev, &eng.gg, lp + "attn", lp + "attn", d) >>>
+        m := load_mlp_block(&eng.dev, &eng.gg, lp, d, mlp) >>> (e) {
+            close_attn_block($&a)
+            >> e
+        }
+        eng.enc_layers.push(WhisperEncLayer{attn: a, mlp: m})
+    }
+    qclose_f32($&eng.enc_ln_w)
+    eng.enc_ln_w = eng.gg.upload_f32(&eng.dev, "encoder.ln_post.weight", 1, d) >>>
+    qclose_f32($&eng.enc_ln_b)
+    eng.enc_ln_b = eng.gg.upload_f32(&eng.dev, "encoder.ln_post.bias", 1, d) >>>
+    eng.dec_pos = eng.gg.read_f32("decoder.positional_embedding", eng.n_text_ctx * d) >>>
+    for i in 0:eng.n_dec {
+        lp := "decoder.blocks." + str(i) + "."
+        $sa := load_attn_block(&eng.dev, &eng.gg, lp + "attn", lp + "attn", d) >>>
+        $ca := load_attn_block(&eng.dev, &eng.gg, lp + "cross_attn", lp + "cross_attn", d) >>> (e) {
+            close_attn_block($&sa)
+            >> e
+        }
+        m := load_mlp_block(&eng.dev, &eng.gg, lp, d, mlp) >>> (e) {
+            close_attn_block($&ca)
+            close_attn_block($&sa)
+            >> e
+        }
+        eng.dec_layers.push(WhisperDecLayer{self_attn: sa, cross_attn: ca, mlp: m})
+    }
+    qclose_f32($&eng.dec_ln_w)
+    eng.dec_ln_w = eng.gg.upload_f32(&eng.dev, "decoder.ln.weight", 1, d) >>>
+    qclose_f32($&eng.dec_ln_b)
+    eng.dec_ln_b = eng.gg.upload_f32(&eng.dev, "decoder.ln.bias", 1, d) >>>
+    qclose_f16($&eng.tok_emb_f16)
+    eng.tok_emb_f16 = eng.gg.upload_f16(&eng.dev, "decoder.token_embedding.weight", eng.n_vocab, d) >>>
+    << 0
+}
+
+fn alloc_empty_whisper_engine(dev metal.Device, gg GgmlWhisperFile) WhisperAsrEngine {
+    $d0 := dev
+    $g0 := gg
+    if d0.is_closed() {
+        close_ggml_whisper($&g0)
+        >> errors.new("voice_tts.whisper: device closed")
+    }
+    d := g0.n_audio_state
+    n_heads := g0.n_audio_head
+    n_actx := g0.n_audio_ctx
+    n_tctx := g0.n_text_ctx
+    n_enc := g0.n_audio_layer
+    n_dec := g0.n_text_layer
+    n_voc := g0.n_vocab
+    $m0 := d0.matrix_f32(1, 1) >>> (e) { qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m1 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32($&m0)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m2 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_2($&m0, $&m1)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m3 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_2($&m0, $&m1)
+        qclose_f32($&m2)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m4 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_4($&m0, $&m1, $&m2, $&m3)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m5 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_4($&m0, $&m1, $&m2, $&m3)
+        qclose_f32($&m4)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m6 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_4($&m0, $&m1, $&m2, $&m3)
+        qclose_f32_2($&m4, $&m5)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m7 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_4($&m0, $&m1, $&m2, $&m3)
+        qclose_f32_2($&m4, $&m5)
+        qclose_f32($&m6)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    $m8 := d0.matrix_f32(1, 1) >>> (e) { qclose_f32_4($&m0, $&m1, $&m2, $&m3)
+        qclose_f32_4($&m4, $&m5, $&m6, $&m7)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    t16 := d0.matrix_f16(1, 1) >>> (e) { qclose_f32_4($&m0, $&m1, $&m2, $&m3)
+        qclose_f32_4($&m4, $&m5, $&m6, $&m7)
+        qclose_f32($&m8)
+        qclose_dev($&d0)
+        close_ggml_whisper($&g0)
+        >> e }
+    << WhisperAsrEngine{
+        dev: d0, gg: g0, n_state: d, n_heads: n_heads, n_mlp: d * 4,
+        n_audio_ctx: n_actx, n_text_ctx: n_tctx,
+        n_enc: n_enc, n_dec: n_dec, n_vocab: n_voc,
+        conv1_w: m0,
+        conv1_b: m1,
+        conv2_w: m2,
+        conv2_b: m3,
+        enc_pos: m4,
+        enc_layers: []WhisperEncLayer{},
+        enc_ln_w: m5,
+        enc_ln_b: m6,
+        dec_pos: []f32{},
+        dec_layers: []WhisperDecLayer{},
+        dec_ln_w: m7,
+        dec_ln_b: m8,
+        tok_emb_f16: t16,
+        closed: false
+    }
+}
+
+pub fn open_whisper_ggml_with_backend(path string, requested_backend string) WhisperAsrEngine {
+    $gg := open_whisper_ggml_file(path + "") >>>
+    _ := resolve_gpu_backend(requested_backend) >>> (e) {
+        close_ggml_whisper($&gg)
+        >> e
+    }
+    dev := metal.open() >>> (e) {
+        close_ggml_whisper($&gg)
+        >> e
+    }
+    $eng := alloc_empty_whisper_engine(dev, gg) >>>
+    _ := populate_whisper_weights($&eng) >>> (e) {
+        eng.close()
+        >> e
+    }
+    << eng
+}
+
+pub fn open_whisper_ggml(path string) WhisperAsrEngine {
+    << open_whisper_ggml_with_backend(path, BACKEND_AUTO) >>>
+}
+
+pub fn (w &WhisperAsrEngine) is_closed() bool {
+    << w.closed
+}
+
+pub fn (w $&WhisperAsrEngine) close() {
+    if w.closed { << }
+    w.closed = true
+    close_ggml_whisper($&w.gg)
+    qclose_f32($&w.conv1_w)
+    qclose_f32($&w.conv1_b)
+    qclose_f32($&w.conv2_w)
+    qclose_f32($&w.conv2_b)
+    qclose_f32($&w.enc_pos)
+    for i in 0:w.enc_layers.len {
+        close_attn_block($&w.enc_layers[i].attn)
+        close_mlp_block($&w.enc_layers[i].mlp)
+    }
+    qclose_f32($&w.enc_ln_w)
+    qclose_f32($&w.enc_ln_b)
+    for i in 0:w.dec_layers.len {
+        close_attn_block($&w.dec_layers[i].self_attn)
+        close_attn_block($&w.dec_layers[i].cross_attn)
+        close_mlp_block($&w.dec_layers[i].mlp)
+    }
+    qclose_f32($&w.dec_ln_w)
+    qclose_f32($&w.dec_ln_b)
+    qclose_f16($&w.tok_emb_f16)
+    qclose_dev($&w.dev)
+}
+
+fn (w $&WhisperAsrEngine) drop() {
+    w.close()
+}
+
+pub fn close_whisper_asr(w $&WhisperAsrEngine) {
+    w.close()
+}
+
+fn (w &WhisperAsrEngine) encode_audio(mel &metal.F32Matrix) metal.F32Matrix {
+    d := w.n_state
+    nh := w.n_heads
+    t_len := w.n_audio_ctx
+    if d <= 0 || nh <= 0 || d < nh || t_len <= 0 {
+        >> errors.new("voice_tts.whisper: invalid encoder state/head dimensions")
+    }
+    head_d := d / nh
+    c_shapes := [d, t_len * 2, d, t_len * 2, d, t_len, d, t_len]
+    $cm := alloc_f32_list(&w.dev, &c_shapes) >>>
+    $bat0 := w.dev.begin_batch() >>> (e) { close_temps($&cm)
+        >> e }
+    _ := bat0.conv1d_f32($&cm[0], mel, &w.conv1_w, &w.conv1_b, 3, 1, 1, 1, 1) >>> (e) { qclose_batch($&bat0)
+        close_temps($&cm)
+        >> e }
+    $sp1 := cm.split_mut(1)
+    _ := bat0.gelu_f32($&sp1.right[0], &sp1.left[0]) >>> (e) { qclose_batch($&bat0)
+        close_temps($&cm)
+        >> e }
+    $sp2 := cm.split_mut(2)
+    _ := bat0.conv1d_f32($&sp2.right[0], &sp2.left[1], &w.conv2_w, &w.conv2_b, 3, 2, 1, 1, 1) >>> (e) { qclose_batch($&bat0)
+        close_temps($&cm)
+        >> e }
+    $sp3 := cm.split_mut(3)
+    _ := bat0.gelu_f32($&sp3.right[0], &sp3.left[2]) >>> (e) { qclose_batch($&bat0)
+        close_temps($&cm)
+        >> e }
+    $f0 := bat0.commit() >>> (e) { qclose_batch($&bat0)
+        close_temps($&cm)
+        >> e }
+    _ := f0.wait() >>> (e) { qclose_fence($&f0)
+        qclose_batch($&bat0)
+        close_temps($&cm)
+        >> e }
+    qclose_fence($&f0)
+    qclose_batch($&bat0)
+    raw_c := mat_to_f32(&cm[3]) >>> (e) { close_temps($&cm)
+        >> e }
+    close_temps($&cm)
+
+    $tr := []f32{}
+    tr.resize_zero(t_len * d)
+    for ch in 0:d {
+        base := ch * t_len
+        for t in 0:t_len { tr[t * d + ch] = raw_c[base + t] }
+    }
+    $x_in := w.dev.matrix_f32(t_len, d) >>>
+    _ := x_in.write_f32(&tr) >>> (e) { qclose_f32($&x_in)
+        >> e }
+    $s := alloc_w_work(&w.dev, t_len, d, w.n_mlp) >>> (e) { qclose_f32($&x_in)
+        >> e }
+    $enc_out := w.dev.matrix_f32(t_len, d) >>> (e) { close_w_work($&s)
+        qclose_f32($&x_in)
+        >> e }
+
+    $bat := w.dev.begin_batch() >>> (e) { qclose_f32($&enc_out)
+        close_w_work($&s)
+        qclose_f32($&x_in)
+        >> e }
+    scale := 1.0 / math.sqrt(f64(head_d))
+    _ := w.record_encoder_layers($&bat, &x_in, $&s, $&enc_out, scale) >>> (e) {
+        qclose_batch($&bat)
+        qclose_f32($&enc_out)
+        close_w_work($&s)
+        qclose_f32($&x_in)
+        >> e
+    }
+    $f := bat.commit() >>> (e) {
+        qclose_batch($&bat)
+        qclose_f32($&enc_out)
+        close_w_work($&s)
+        qclose_f32($&x_in)
+        >> e
+    }
+    _ := f.wait() >>> (e) {
+        qclose_fence($&f)
+        qclose_batch($&bat)
+        qclose_f32($&enc_out)
+        close_w_work($&s)
+        qclose_f32($&x_in)
+        >> e
+    }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    qclose_f32($&x_in)
+    close_w_work($&s)
+    << enc_out
+}
+
+pub fn (w &WhisperAsrEngine) transcribe_pcm(pcm &[]f32, sr int, lang_hint string) string {
+    if w.closed { >> errors.new("voice_tts.whisper: engine closed") }
+    if pcm.len <= 0 || sr <= 0 { << "" }
+    if pcm.len > MAX_AUDIO_SAMPLES {
+        >> errors.new("voice_tts.whisper: audio buffer exceeds MAX_AUDIO_SAMPLES")
+    }
+    $mel := whisper_log_mel_metal(&w.dev, pcm, sr, &w.gg.mel_filters, w.gg.n_mels) >>>
+    $enc := w.encode_audio(&mel) >>> (e) { qclose_f32($&mel)
+        >> e }
+    qclose_f32($&mel)
+    txt := w.decode_greedy(&enc, lang_hint + "") >>> (e) {
+        qclose_f32($&enc)
+        >> e
+    }
+    qclose_f32($&enc)
+    << txt
+}

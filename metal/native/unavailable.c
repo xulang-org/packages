@@ -176,3 +176,19 @@ xu_int XM_API(rmsnorm_backward_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_i
 xu_int XM_API(batch_rmsnorm_backward_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f, xu_int g) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return XM_UNAVAILABLE; }
 xu_int XM_API(swiglu_backward_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e) { (void)a; (void)b; (void)c; (void)d; (void)e; return XM_UNAVAILABLE; }
 xu_int XM_API(batch_swiglu_backward_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return XM_UNAVAILABLE; }
+xu_int XM_API(conv1d_f32)(xu_int a, xu_int b, xu_int c, xu_int d, const xu_i64_span *e) { (void)a; (void)b; (void)c; (void)d; (void)e; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_conv1d_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, const xu_i64_span *f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return XM_UNAVAILABLE; }
+xu_int XM_API(conv_transpose1d_f32)(xu_int a, xu_int b, xu_int c, xu_int d, const xu_i64_span *e) { (void)a; (void)b; (void)c; (void)d; (void)e; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_conv_transpose1d_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, const xu_i64_span *f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return XM_UNAVAILABLE; }
+xu_int XM_API(snake_f32)(xu_int a, xu_int b, xu_int c, xu_int d) { (void)a; (void)b; (void)c; (void)d; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_snake_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e) { (void)a; (void)b; (void)c; (void)d; (void)e; return XM_UNAVAILABLE; }
+xu_int XM_API(leaky_relu_f32)(xu_int a, xu_int b, xu_int c) { (void)a; (void)b; (void)c; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_leaky_relu_f32)(xu_int a, xu_int b, xu_int c, xu_int d) { (void)a; (void)b; (void)c; (void)d; return XM_UNAVAILABLE; }
+xu_int XM_API(tanh_f32)(xu_int a, xu_int b) { (void)a; (void)b; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_tanh_f32)(xu_int a, xu_int b, xu_int c) { (void)a; (void)b; (void)c; return XM_UNAVAILABLE; }
+xu_int XM_API(adaln_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e) { (void)a; (void)b; (void)c; (void)d; (void)e; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_adaln_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return XM_UNAVAILABLE; }
+xu_int XM_API(bidirectional_attention_f16)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f, xu_int g) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_bidirectional_attention_f16)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f, xu_int g, xu_int h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return XM_UNAVAILABLE; }
+xu_int XM_API(rope_freqs_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return XM_UNAVAILABLE; }
+xu_int XM_API(batch_rope_freqs_f32)(xu_int a, xu_int b, xu_int c, xu_int d, xu_int e, xu_int f, xu_int g) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return XM_UNAVAILABLE; }

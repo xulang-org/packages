@@ -1,0 +1,308 @@
+@"github.com/xulang-org/packages/influxdb"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#net
+#strconv
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_influx_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("influxdb: unsupported content encoding: " + raw)
+}
+
+pub fn compress_write_body(lines &string, encoding string) string {
+    if strings.trim_space(lines).len == 0 { >> errors.new("influxdb: empty write payload") }
+    if lines.len > MAX_WRITE_BODY_BYTES { >> errors.new("influxdb: request body exceeds max size") }
+    norm := normalize_influx_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(lines) >>> (err) {
+            >> errors.new("influxdb: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(lines) >>> (err) {
+            >> errors.new("influxdb: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(lines)
+}
+
+fn join_influx_batch_lines(lines &[]string) string {
+    if lines.len == 0 { >> errors.new("influxdb: empty write batch") }
+    $buf := ""
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if buf.len > 0 { buf.push_byte(10) }
+        buf.push_str(ln)
+    }
+    if buf.len == 0 { >> errors.new("influxdb: empty write payload") }
+    << buf
+}
+
+pub fn parse_flux_csv_stream(csv &string, max_records int, on_record fn(FluxRecord) bool) int {
+    if max_records < 0 { >> errors.new("influxdb: negative max_records") }
+    $emitted := 0
+    $cols := []string{}
+    $pos := 0
+    while pos < csv.len {
+        $eol := pos
+        while eol < csv.len && ((*csv)[eol] & 255) != 10 { eol += 1 }
+        $line_end := eol
+        if line_end > pos && ((*csv)[line_end - 1] & 255) == 13 { line_end -= 1 }
+        line := (*csv)[pos:line_end] + ""
+        pos = eol + 1
+        trimmed := strings.trim_space(&line)
+        if trimmed.len == 0 || (trimmed[0] & 255) == 35 {
+            cols = []string{}
+            ->
+        }
+        fields := parse_csv_fields_ex(&line, true) >>>
+        if cols.len == 0 {
+            cols = fields
+            ->
+        }
+        if is_flux_error_header(&cols) {
+            $emsg := "Flux runtime error"
+            for c_i in 0:cols.len {
+                if cols[c_i] == "error" && c_i < fields.len && fields[c_i].len > 0 {
+                    emsg = fields[c_i] + ""
+                }
+            }
+            >> errors.new("influxdb: " + emsg)
+        }
+        if fields.len != cols.len {
+            >> errors.new("influxdb: Flux CSV column count mismatch")
+        }
+        $tbl := 0
+        for c_i in 0:cols.len {
+            if cols[c_i] == "table" && c_i < fields.len {
+                fs := fields[c_i]
+                n := strconv.atoi(&fs) >>> (_) {
+                    >> errors.new("influxdb: invalid Flux CSV table index")
+                }
+                tbl = n
+            }
+        }
+        emitted += 1
+        if max_records > 0 && emitted > max_records {
+            >> errors.new("influxdb: Flux CSV record count exceeds max_records budget")
+        }
+        $col_copy := []string{}
+        for k in 0:cols.len { col_copy.push(cols[k] + "") }
+        rec := FluxRecord{table: tbl, columns: col_copy, values: fields}
+        if !on_record(rec) {
+            << emitted
+        }
+    }
+    << emitted
+}
+
+fn influx_lines_have_explicit_ts(lines &string) bool {
+    parts := strings.split(lines, "\n")
+    $seen := false
+    for i in 0:parts.len {
+        ln := strings.trim_space(&parts[i])
+        if ln.len == 0 { -> }
+        seen = true
+        $sp := -1
+        $in_q := false
+        $j := 0
+        while j < ln.len {
+            b := ln[j] & 255
+            if b == 92 && j + 1 < ln.len {
+                j += 2
+                ->
+            }
+            if b == 34 { in_q = !in_q }
+            else if !in_q && b == 32 { sp = j }
+            j += 1
+        }
+        if sp <= 0 || sp + 1 >= ln.len { << false }
+        $first_sp := -1
+        $in_q2 := false
+        $k := 0
+        while k < ln.len {
+            b := ln[k] & 255
+            if b == 92 && k + 1 < ln.len {
+                k += 2
+                ->
+            }
+            if b == 34 { in_q2 = !in_q2 }
+            else if !in_q2 && b == 32 {
+                first_sp = k
+                <-
+            }
+            k += 1
+        }
+        if first_sp == sp { << false }
+        ts_part := ln[sp + 1:ln.len]
+        for d in 0:ts_part.len {
+            ch := ts_part[d] & 255
+            if d == 0 && ch == 45 && ts_part.len > 1 { -> }
+            if ch < 48 || ch > 57 { << false }
+        }
+    }
+    << seen
+}
+
+fn (c &Client) write_gzip_path(precision string) string {
+    $prec := precision
+    if prec.len == 0 { prec = "ns" }
+    << "/api/v2/write?org=" + url_encode_influx(&c.org) + "&bucket=" + url_encode_influx(&c.bucket) + "&precision=" + url_encode_influx(&prec)
+}
+
+pub fn (c $&Client) write_raw_compressed(lines string, encoding string) bool {
+    if c.is_closed() { >> errors.new("influxdb: client is closed") }
+    norm := normalize_influx_encoding(encoding) >>>
+    comp_body := compress_write_body(&lines, norm + "") >>>
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+    path := c.write_gzip_path("ns")
+    wait := c.effective_timeout_ns()
+    if c.secure {
+        $req := "POST " + path + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+        req = req + "Content-Encoding: " + norm + "\r\n"
+        if c.token.len > 0 { req = req + "Authorization: Token " + c.token + "\r\n" }
+        req = req + "Content-Type: text/plain; charset=utf-8\r\n"
+        req = req + "Content-Length: " + str(comp_body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        req = req + comp_body
+        ck := c.tls_cache_key()
+        $err_msg := ""
+        m := "POST"
+        resp := influx_try_tls_once(c, &ck, &req, &m, wait, $&err_msg)
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        if resp.status_code == 204 || (resp.status_code >= 200 && resp.status_code < 300) {
+            << true
+        }
+        >> errors.new("influxdb: " + norm + " write failed with status " + str(resp.status_code))
+    }
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial_ns(addr, wait) >>> (err) {
+        >> errors.new("influxdb: dial failed: " + err.msg())
+    }
+    $reusable := false
+    res := c.request_on_fd_limit(fd, "POST", path, comp_body, "text/plain; charset=utf-8", norm + "", "application/json", MAX_WRITE_BODY_BYTES, $&reusable) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    if res.status_code == 204 || (res.status_code >= 200 && res.status_code < 300) {
+        << true
+    }
+    >> errors.new("influxdb: " + norm + " write failed with status " + str(res.status_code))
+}
+
+pub fn (c $&Client) write_raw_gzip(lines string) bool {
+    << c.write_raw_compressed(lines, ENCODING_GZIP) >>>
+}
+
+pub fn (c $&Client) write_raw_lz4(lines string) bool {
+    << c.write_raw_compressed(lines, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&Client) write_lines_lz4(lines []string) bool {
+    joined := join_influx_batch_lines(&lines) >>>
+    << c.write_raw_lz4(joined) >>>
+}
+
+pub fn (p &Pool) write_raw_compressed(lines string, encoding string) bool {
+    norm := normalize_influx_encoding(encoding) >>>
+    comp_body := compress_write_body(&lines, norm + "") >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.write_raw_compressed(lines, norm) >>>
+    }
+    idemp := influx_lines_have_explicit_ts(&lines)
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("influxdb: pool closed or dial failed") }
+        $c := p.get()
+        path := c.write_gzip_path("ns")
+        $reusable := false
+        res := c.request_on_fd_limit(fd, "POST", path, comp_body + "", "text/plain; charset=utf-8", norm + "", "application/json", MAX_WRITE_BODY_BYTES, $&reusable) >>> (err) {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            err_msg := err.msg()
+            can_stale := !reusable && reused && !stale_retried && !p.is_closed() &&
+                ((idemp && transport.sp_is_stale_conn_err(&err_msg)) || influx_is_prewrite_stale_err(&err_msg))
+            if can_stale {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if res.status_code == 204 || (res.status_code >= 200 && res.status_code < 300) {
+            << true
+        }
+        >> errors.new("influxdb: " + norm + " write failed with status " + str(res.status_code))
+    }
+    << false
+}
+
+pub fn (p &Pool) write_raw_gzip(lines string) bool {
+    << p.write_raw_compressed(lines, ENCODING_GZIP) >>>
+}
+
+pub fn (p &Pool) write_raw_lz4(lines string) bool {
+    << p.write_raw_compressed(lines, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) write_lines_lz4(lines []string) bool {
+    joined := join_influx_batch_lines(&lines) >>>
+    << p.write_raw_lz4(joined) >>>
+}
+
+pub fn (p &Pool) query_flux_stream(flux string, max_body_bytes int, max_rows int, on_record fn(FluxRecord) bool) int {
+    if strings.trim_space(&flux).len == 0 { >> errors.new("influxdb: empty Flux query") }
+    if max_body_bytes < 0 { >> errors.new("influxdb: negative max_body_bytes") }
+    if max_rows < 0 { >> errors.new("influxdb: negative max_records") }
+    $eff_max := max_body_bytes
+    if eff_max == 0 || eff_max > MAX_WRITE_BODY_BYTES { eff_max = MAX_WRITE_BODY_BYTES }
+    if p.secure {
+        raw := p.query_flux(flux) >>>
+        if raw.len > eff_max { >> errors.new("influxdb: Flux response exceeds memory budget") }
+        << parse_flux_csv_stream(&raw, max_rows, on_record) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("influxdb: pool closed or dial failed") }
+        $c := p.get()
+        path := "/api/v2/query?org=" + url_encode_influx(&c.org)
+        $reusable := false
+        res := c.request_on_fd_limit(fd, "POST", path, flux + "", "application/vnd.flux", "", "application/csv", eff_max, $&reusable) >>> (err) {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            err_msg := err.msg()
+            if !reusable && reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if res.status_code < 200 || res.status_code >= 300 {
+            >> errors.new("influxdb: query failed with status " + str(res.status_code))
+        }
+        << parse_flux_csv_stream(&res.body, max_rows, on_record) >>>
+    }
+    << 0
+}

@@ -1,0 +1,148 @@
+@main
+#errors
+rag #"github.com/xulang-org/packages/rag"
+
+fn expect_load_json_err(path string) bool {
+    _ := rag.load_json(path + "") >>> (_) { << true }
+    << false
+}
+
+fn expect_open_sqlite_err(path string, tbl string, dim int) bool {
+    _ := rag.open_sqlite_store(path + "", tbl + "", dim) >>> (_) { << true }
+    << false
+}
+
+fn expect_sqlite_batch_err(sv $&rag.SqliteVectorStore, batch &[]rag.Chunk) bool {
+    _ := sv.upsert_batch(batch) >>> (_) { << true }
+    << false
+}
+
+fn expect_sqlite_search_err(sv &rag.SqliteVectorStore, q &[]f64) bool {
+    _ := sv.search(q, 2, "") >>> (_) { << true }
+    << false
+}
+
+fn sqlite_store_worker(sv rag.SqliteVectorStore, wid int, done_ch chan int) {
+    $h := sv
+    cid := "cw_" + str(wid)
+    _ := h.add_chunk(cid, "doc_c", "concurrent sqlite vector item " + str(wid), "c.md", "{}", &[1.0, 0.5, 0.0]) >>> (_) {
+        done_ch <- 0
+        <<
+    }
+    hits := h.search(&[1.0, 0.5, 0.0], 2, "doc_c") >>> (_) {
+        done_ch <- 0
+        <<
+    }
+    if hits.len == 0 {
+        done_ch <- 0
+        <<
+    }
+    done_ch <- 1
+}
+
+fn run() int {
+    $ms := rag.new_store(3)
+    _ := ms.add_chunk("c1", "doc1", "metal gpu kernel fusion", "a.md", "{\"tier\":\"pro\",\"rank\":10}", &[1.0, 0.0, 0.0]) >>>
+    _ := ms.add_chunk("c2", "doc2", "cuda tensor core quantized gemv", "b.md", "{\"tier\":\"pro\",\"rank\":20}", &[0.0, 1.0, 0.0]) >>>
+    _ := ms.add_chunk("c3", "doc3", "sqlite wal transactional vector store", "c.md", "{\"tier\":\"free\",\"rank\":5}", &[0.0, 0.0, 1.0]) >>>
+    freed := ms.compact_vectors()
+    if freed != 9 || !ms.is_compacted() || ms.compact_vectors() != 0 {
+        >> errors.new("rag compact_vectors state mismatch")
+    }
+
+    h_unfilt := ms.search(&[1.0, 0.0, 0.0], 1, "") >>>
+    if h_unfilt.len != 1 || h_unfilt[0].chunk.id != "c1" || h_unfilt[0].chunk.embedding.len != 3 {
+        >> errors.new("rag post-compact unfiltered search lost chunk embedding")
+    }
+    h_doc := ms.search(&[0.0, 1.0, 0.0], 2, "doc2") >>>
+    flts := [rag.meta_filter("tier", "eq", "pro"), rag.meta_filter("rank", "gt", "15")]
+    h_flt := ms.search_by_filters(&[0.0, 1.0, 0.0], 2, &flts) >>>
+    h_meta := ms.search_by_meta(&[1.0, 0.0, 0.0], 2, "", "tier", "pro") >>>
+    h_mmr := ms.search_mmr(&[1.0, 0.1, 0.0], 2, 0.7, "") >>>
+    h_hyb := ms.search_hybrid_filtered("cuda quantized", &[0.0, 1.0, 0.0], 2, 60, "doc2")
+    h_hyb_f := ms.search_hybrid_by_filters("metal kernel", &[1.0, 0.0, 0.0], 2, 60, &flts)
+    h_hyb_m := ms.search_hybrid_by_meta("sqlite wal", &[0.0, 0.0, 1.0], 2, 60, "", "tier", "free")
+    if h_doc.len != 1 || h_flt.len != 1 || h_flt[0].chunk.id != "c2" ||
+       h_meta.len != 2 || h_mmr.len != 2 || h_hyb.len != 1 || h_hyb_f.len == 0 || h_hyb_m.len != 1 {
+        >> errors.new("rag post-compact filtered/MMR/hybrid search broken")
+    }
+
+    _ := ms.upsert_chunk("c2", "doc2", "cuda hopper fp8 gemv updated", "b.md", "{\"tier\":\"pro\",\"rank\":25}", &[0.6, 0.8, 0.0]) >>>
+    if !ms.is_compacted() {
+        >> errors.new("rag upsert_chunk broke compaction invariant")
+    }
+    if ms.delete_doc("doc3") != 1 || !ms.is_compacted() || ms.len() != 2 {
+        >> errors.new("rag delete_doc after compaction failed")
+    }
+    if ms.search_bm25("sqlite", 2).len != 0 {
+        >> errors.new("rag delete_doc left stale BM25 terms")
+    }
+    jpath := "v136_compacted_store.json"
+    _ := ms.save_json(jpath + "") >>>
+    ms_loaded := rag.load_json(jpath + "") >>>
+    if ms_loaded.len() != 2 || (ms_loaded.search(&[0.6, 0.8, 0.0], 1, "doc2") >>>).len != 1 {
+        >> errors.new("rag save_json -> load_json after compaction failed")
+    }
+
+    if !expect_load_json_err("v136_bad1.json") || !expect_load_json_err("v136_bad2.json") {
+        >> errors.new("rag load_json failed to reject malformed JSON store")
+    }
+
+    db_path := "v136_rag_vec.db"
+    if !expect_open_sqlite_err(db_path + "", "9invalid", 3) ||
+       !expect_open_sqlite_err(db_path + "", "vec_tx", 0) {
+        >> errors.new("rag open_sqlite_store failed to reject invalid init arguments")
+    }
+
+    $sv := rag.open_sqlite_store(db_path + "", "vec_tx", 3) >>>
+    ok_batch := [
+        rag.Chunk{id: "b1", doc_id: "d1", text: "alpha", source: "1.md", metadata_json: "{}", embedding: [f32(1.0), f32(0.0), f32(0.0)]},
+        rag.Chunk{id: "b2", doc_id: "d1", text: "beta", source: "1.md", metadata_json: "{}", embedding: [f32(0.0), f32(1.0), f32(0.0)]}
+    ]
+    if (sv.upsert_batch(&ok_batch) >>>) != 2 || sv.cached_len() != 2 || (sv.count() >>>) != 2 {
+        >> errors.new("rag SqliteVectorStore.upsert_batch commit mismatch")
+    }
+
+    fail_batch := [
+        rag.Chunk{id: "b3", doc_id: "d2", text: "gamma", source: "2.md", metadata_json: "{}", embedding: [f32(0.0), f32(0.0), f32(1.0)]},
+        rag.Chunk{id: "id_too_long_99", doc_id: "d2", text: "delta", source: "2.md", metadata_json: "{}", embedding: [f32(0.5), f32(0.5), f32(0.0)]}
+    ]
+    if !expect_sqlite_batch_err($&sv, &fail_batch) || sv.cached_len() != 2 || (sv.count() >>>) != 2 {
+        >> errors.new("rag SqliteVectorStore.upsert_batch failed to roll back partial write")
+    }
+
+    if !expect_open_sqlite_err(db_path + "", "vec_tx", 4) {
+        >> errors.new("rag open_sqlite_store failed to reject stored vector dim mismatch")
+    }
+
+    w_ch := chan int{cap: 3}
+    for wi in 0:3 {
+        xu sqlite_store_worker(sv.dup(), wi, w_ch)
+    }
+    for _ in 0:3 {
+        if (<-w_ch) != 1 {
+            >> errors.new("rag SqliteVectorStore concurrent worker failed")
+        }
+    }
+    if sv.cached_len() != 5 || (sv.count() >>>) != 5 {
+        >> errors.new("rag SqliteVectorStore concurrent count mismatch")
+    }
+
+    sv_dup := sv.dup()
+    _ := sv.close() >>>
+    _ := sv.close() >>>
+    if !sv.is_closed() || !sv_dup.is_closed() || sv.cached_len() != 0 ||
+       !expect_sqlite_search_err(&sv, &[1.0, 0.0, 0.0]) ||
+       !expect_sqlite_search_err(&sv_dup, &[1.0, 0.0, 0.0]) {
+        >> errors.new("rag SqliteVectorStore close/post-close lifecycle failed")
+    }
+    println("V136_PART_C_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

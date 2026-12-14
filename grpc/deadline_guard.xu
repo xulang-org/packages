@@ -1,0 +1,200 @@
+@"github.com/xulang-org/packages/grpc"
+
+#crypto/tls
+#errors
+#net
+h2 #net/http2
+#os
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_H2_EMPTY_DATA_FRAMES = 64
+pub const MAX_H2_DATA_FRAMES = 16384
+
+fn enable_grpc_nosigpipe(fd int) {
+    net.set_nosigpipe(fd)
+}
+
+fn apply_grpc_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn apply_grpc_tls_timeout(tc $&tls.Conn, timeout_ns int) {
+    if timeout_ns > 0 {
+        _ := tc.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+    }
+}
+
+fn grpc_slice_timeout_ns(timeout_ns int, deadline_ns int) int {
+    if timeout_ns <= 0 { << 0 }
+    rem := deadline_ns - time.now()
+    if rem <= 0 { << -1 }
+    if rem < 1000000 { << 1000000 }
+    << rem
+}
+
+fn effective_grpc_timeout_ns(client_timeout_ns int, opts_timeout_ms int) int {
+    if opts_timeout_ms > 0 {
+        << opts_timeout_ms * 1000000
+    }
+    if client_timeout_ns > 0 {
+        << client_timeout_ns
+    }
+    << transport.DEFAULT_TIMEOUT_NS
+}
+
+fn read_exact_fd_until(fd int, need int, timeout_ns int, deadline_ns int) string {
+    if fd < 0 { >> errors.new("grpc: socket closed") }
+    if need <= 0 { << "" }
+    $buf := ""
+    while buf.len < need {
+        if timeout_ns > 0 {
+            slice_ns := grpc_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 { >> errors.new("grpc read deadline exceeded") }
+            apply_grpc_fd_timeout(fd, slice_ns)
+        }
+        want := need - buf.len
+        chunk := net.conn_read(fd, want) >>> (err) {
+            >> errors.new("grpc read error: " + err.msg())
+        }
+        if chunk.len == 0 {
+            >> errors.new("grpc read unexpected EOF")
+        }
+        buf = buf + chunk
+    }
+    << buf
+}
+
+fn write_all_fd_deadline(fd int, data string, timeout_ns int) bool {
+    if fd < 0 { >> errors.new("grpc: socket closed") }
+    enable_grpc_nosigpipe(fd)
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    $off := 0
+    while off < data.len {
+        if timeout_ns > 0 {
+            slice_ns := grpc_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 { >> errors.new("grpc write deadline exceeded") }
+            apply_grpc_fd_timeout(fd, slice_ns)
+        }
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (err) {
+            >> errors.new("grpc write error: " + err.msg())
+        }
+        if n <= 0 { >> errors.new("grpc: connection closed during write") }
+        off = off + n
+    }
+    apply_grpc_fd_timeout(fd, timeout_ns)
+    << true
+}
+
+fn read_h2_frame_fd_deadline(fd int, timeout_ns int) H2Frame {
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    hdr := read_exact_fd_until(fd, 9, timeout_ns, deadline_ns) >>>
+    flen := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    if flen > MAX_H2_FRAME_BYTES { >> errors.new("grpc: frame exceeds advertised limit") }
+    ftype := hdr[3] & 255
+    flags := hdr[4] & 255
+    stream_id := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $payload := ""
+    if flen > 0 {
+        payload = read_exact_fd_until(fd, flen, timeout_ns, deadline_ns) >>>
+    }
+    apply_grpc_fd_timeout(fd, timeout_ns)
+    << H2Frame{length: flen, frame_type: ftype, flags: flags, stream_id: stream_id, payload: payload}
+}
+
+fn read_exact_tls_until(tc $&tls.Conn, need int, timeout_ns int, deadline_ns int) string {
+    if need <= 0 { << "" }
+    $buf := ""
+    while buf.len < need {
+        if timeout_ns > 0 {
+            slice_ns := grpc_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 { >> errors.new("grpc TLS read deadline exceeded") }
+            apply_grpc_tls_timeout(tc, slice_ns)
+        }
+        chunk := tc.read(need - buf.len) >>> (err) { >> errors.new("grpc TLS read error: " + err.msg()) }
+        if chunk.len == 0 { >> errors.new("grpc TLS unexpected EOF") }
+        buf = buf + chunk
+    }
+    << buf
+}
+
+fn write_all_tls_deadline(tc $&tls.Conn, data string, timeout_ns int) bool {
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    $off := 0
+    while off < data.len {
+        if timeout_ns > 0 {
+            slice_ns := grpc_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 { >> errors.new("grpc TLS write deadline exceeded") }
+            apply_grpc_tls_timeout(tc, slice_ns)
+        }
+        part := data[off:data.len]
+        tc.write(&part) >>> (err) { >> errors.new("grpc TLS write error: " + err.msg()) }
+        off = off + part.len
+    }
+    apply_grpc_tls_timeout(tc, timeout_ns)
+    << true
+}
+
+fn read_h2_frame_tls_deadline(tc $&tls.Conn, timeout_ns int) H2Frame {
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    hdr := read_exact_tls_until(tc, 9, timeout_ns, deadline_ns) >>>
+    flen := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    if flen > MAX_H2_FRAME_BYTES { >> errors.new("grpc: frame exceeds advertised limit") }
+    ftype := hdr[3] & 255
+    flags := hdr[4] & 255
+    stream_id := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $payload := ""
+    if flen > 0 { payload = read_exact_tls_until(tc, flen, timeout_ns, deadline_ns) >>> }
+    apply_grpc_tls_timeout(tc, timeout_ns)
+    << H2Frame{length: flen, frame_type: ftype, flags: flags, stream_id: stream_id, payload: payload}
+}
+
+pub fn validate_h2_settings_payload(payload &string, flen int, require_min_window bool) int {
+    if flen % 6 != 0 || payload.len != flen {
+        >> errors.new("grpc: malformed SETTINGS length")
+    }
+    _ := h2.validate_settings_payload(payload) >>> (err) {
+        >> errors.new("grpc: " + err.msg())
+    }
+    if require_min_window {
+        for i in 0:(flen / 6) {
+            off := i * 6
+            key := ((payload[off] & 255) << 8) | (payload[off + 1] & 255)
+            b2 := payload[off + 2] & 255
+            val := ((b2 & 127) << 24) | ((payload[off + 3] & 255) << 16) | ((payload[off + 4] & 255) << 8) | (payload[off + 5] & 255)
+            if key == 4 && val < 65535 {
+                >> errors.new("grpc: reduced request window is unsupported")
+            }
+        }
+    }
+    << 0
+}
+
+pub fn is_grpc_retriable_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "mid-stream") ||
+       strings.contains(&low, "deadline") ||
+       strings.contains(&low, "timeout") {
+        << false
+    }
+    if strings.contains(&low, "grpc write error") ||
+       strings.contains(&low, "grpc tls write error") ||
+       strings.contains(&low, "connection closed during write") ||
+       strings.contains(&low, "grpc read unexpected eof") ||
+       strings.contains(&low, "grpc tls unexpected eof") ||
+       strings.contains(&low, "goaway received (code=0)") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "reset by peer") {
+        << true
+    }
+    << false
+}

@@ -63,6 +63,16 @@ static const uint64_t MAX_WORDS = UINT32_MAX - 255ULL;
 @property(nonatomic, strong) id<MTLComputePipelineState> rmsnormBwdDxPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> rmsnormBwdDwPipeline;
 @property(nonatomic, strong) id<MTLComputePipelineState> swigluBwdPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> conv1dPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> convTranspose1dPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> snakePipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> leakyReluPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> tanhPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> adalnPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> bidirectionalAttnF16Pipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> ropeFreqsPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> addChannelBiasPipeline;
+@property(nonatomic, strong) id<MTLComputePipelineState> convTransposeFoldPipeline;
 @property(nonatomic) xu_int children;
 @property(nonatomic) xu_int dispatches;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, MPSMatrixMultiplication *> *matrixKernels;
@@ -491,3 +501,4 @@ xu_int XM_API(fence_close)(xu_int h) { @autoreleasepool {
 
 #include "matrix_f32.inc"
 #include "batch_and_quant.inc"
+#include "audio_ops.inc"

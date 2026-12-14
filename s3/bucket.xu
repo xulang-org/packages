@@ -1,10 +1,109 @@
 @"github.com/xulang-org/packages/s3"
 
 #errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_OBJECT_KEY_BYTES = 1024
+pub const MAX_UPLOAD_OBJECT_BYTES = 67108864
+pub const MAX_DELETE_BATCH_KEYS = 1000
 
 pub struct BucketInfo {
     pub name string
     pub creation_date string
+}
+
+fn xml_tag_value(xml &string, tag string) string {
+    open := "<" + tag + ">"
+    close := "</" + tag + ">"
+    s := strings.index_of(xml, open + "")
+    if s < 0 { << "" }
+    rest := (*xml)[s + open.len:xml.len]
+    e := strings.index_of(&rest, close + "")
+    if e < 0 { << "" }
+    << rest[0:e]
+}
+
+fn xml_all_blocks(xml &string, tag string) []string {
+    open := "<" + tag + ">"
+    close := "</" + tag + ">"
+    $out := []string{}
+    $pos := 0
+    while pos < xml.len {
+        tail := (*xml)[pos:xml.len]
+        s := strings.index_of(&tail, open + "")
+        if s < 0 { <- }
+        after := tail[s + open.len:tail.len]
+        e := strings.index_of(&after, close + "")
+        if e < 0 { <- }
+        out.push(after[0:e])
+        pos = pos + s + open.len + e + close.len
+    }
+    << out
+}
+
+fn xml_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 38 { out.push_str("&amp;") }
+        else if b == 60 { out.push_str("&lt;") }
+        else if b == 62 { out.push_str("&gt;") }
+        else if b == 34 { out.push_str("&quot;") }
+        else if b == 39 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+    << out
+}
+
+fn validate_s3_bucket(bucket &string) int {
+    _ := transport.validate_url_path_segment(bucket, "s3 bucket") >>>
+    if bucket.len < 1 || bucket.len > 63 || strings.contains(bucket, "..") {
+        >> errors.new("s3: invalid bucket name length or dots")
+    }
+    for i in 0:bucket.len {
+        b := (*bucket)[i] & 255
+        is_alnum := (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        is_mid := is_alnum || b == 45 || b == 46
+        if !is_mid {
+            >> errors.new("s3: invalid character in bucket name")
+        }
+        if (i == 0 || i + 1 == bucket.len) && !is_alnum {
+            >> errors.new("s3: bucket name must start and end with lowercase letter or digit")
+        }
+    }
+    << 0
+}
+
+fn validate_s3_object_key(raw_key &string) string {
+    $k := (*raw_key) + ""
+    while k.len > 0 && (k[0] & 255) == 47 {
+        k = k[1:k.len]
+    }
+    if k.len == 0 || k.len > MAX_OBJECT_KEY_BYTES {
+        >> errors.new("s3: invalid object key length")
+    }
+    for i in 0:k.len {
+        b := k[i] & 255
+        if b < 32 || b == 127 || b == 63 || b == 35 || b == 92 {
+            >> errors.new("s3: invalid character in object key")
+        }
+        if b == 37 && i + 2 < k.len {
+            h1 := k[i + 1] & 255
+            h2 := k[i + 2] & 255
+            if (h1 == 48 && h2 == 48) || (h1 == 50 && (h2 == 102 || h2 == 70)) || (h1 == 53 && (h2 == 99 || h2 == 67)) {
+                >> errors.new("s3: encoded slash or NUL in object key")
+            }
+        }
+    }
+    segs := strings.split(&k, "/")
+    for si in 0:segs.len {
+        seg := &segs[si]
+        if seg.len == 0 || *seg == "." || *seg == ".." {
+            >> errors.new("s3: path traversal or empty segment in object key")
+        }
+    }
+    << k
 }
 
 pub fn (c $&Client) make_bucket(bucket string) int {
@@ -13,6 +112,7 @@ pub fn (c $&Client) make_bucket(bucket string) int {
 }
 
 fn (c $&Client) make_bucket_at(fd int, bucket string, reusable $&bool) int {
+    _ := validate_s3_bucket(&bucket) >>>
     $body := ""
     if c.region.len > 0 && c.region != "us-east-1" {
         body = "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>" +
@@ -31,6 +131,7 @@ pub fn (c $&Client) bucket_exists(bucket string) bool {
 }
 
 fn (c $&Client) bucket_exists_at(fd int, bucket string, reusable $&bool) bool {
+    _ := validate_s3_bucket(&bucket) >>> (_) { << false }
     resp := c.request_at(fd, "HEAD", "/" + bucket, "", "", reusable) >>> (err) {
         << false
     }
@@ -43,9 +144,26 @@ pub fn (c $&Client) remove_bucket(bucket string) int {
 }
 
 fn (c $&Client) remove_bucket_at(fd int, bucket string, reusable $&bool) int {
+    _ := validate_s3_bucket(&bucket) >>>
     resp := c.request_at(fd, "DELETE", "/" + bucket, "", "", reusable) >>>
     if resp.status_code != 200 && resp.status_code != 204 {
         >> errors.new("s3: remove_bucket failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << 0
+}
+
+fn check_s3_200_xml_err(body &string, expected_tag string, ctx string) int {
+    if strings.contains(body, "<Error>") || strings.contains(body, "<Error ") {
+        code := xml_tag_value(body, "Code")
+        msg := xml_tag_value(body, "Message")
+        if code.len > 0 {
+            >> errors.new("s3: " + ctx + " XML error " + code + ": " + msg)
+        }
+    }
+    if expected_tag.len > 0 {
+        if !strings.contains(body, "<" + expected_tag) || !strings.contains(body, "</" + expected_tag + ">") {
+            >> errors.new("s3: malformed " + ctx + " XML response")
+        }
     }
     << 0
 }
@@ -59,6 +177,10 @@ fn (c $&Client) list_buckets_at(fd int, reusable $&bool) []BucketInfo {
     resp := c.request_ex_at(fd, "GET", "/", "", "", "", []string{}, []string{}, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("s3: list_buckets failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    _ := check_s3_200_xml_err(&resp.body, "ListAllMyBucketsResult", "list_buckets") >>> (err) {
+        *reusable = false
+        >> err
     }
     blocks := xml_all_blocks(&resp.body, "Bucket")
     $out := []BucketInfo{}

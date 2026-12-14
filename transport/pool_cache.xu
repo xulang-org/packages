@@ -1,0 +1,216 @@
+@"github.com/xulang-org/packages/transport"
+
+#crypto/tls
+#net/http
+#strings
+
+struct PoolCacheSlot {
+    closed bool
+    has_pool bool
+    key string
+    idle_ttl_ns int
+    ping_on_borrow bool
+    pool ConnPool
+}
+
+// PoolCache lazily manages and shares a ConnPool keyed by endpoint/TLS config
+// fingerprint, automatically rotating idle connections if a caller mutates
+// base_url or TLS settings after client construction while preserving custom
+// idle_ttl_ns and ping_on_borrow settings across rotations and latching
+// closed state after close() so closed clients never silently re-dial.
+pub struct PoolCache {
+    slot chan PoolCacheSlot
+    max_idle int
+}
+
+pub fn new_pool_cache(max_idle int) PoolCache {
+    mi := clamp_pool_max_idle(max_idle, 8)
+    ch := chan PoolCacheSlot{cap: 1}
+    ch <- PoolCacheSlot{
+        closed: false,
+        has_pool: false,
+        key: "",
+        idle_ttl_ns: DEFAULT_IDLE_TTL_NS,
+        ping_on_borrow: false,
+        pool: empty_conn_pool()
+    }
+    << PoolCache{slot: ch, max_idle: mi}
+}
+
+pub fn (c &PoolCache) dup() PoolCache {
+    << PoolCache{slot: c.slot, max_idle: c.max_idle}
+}
+
+pub fn (c &PoolCache) is_closed() bool {
+    st := <-c.slot
+    cl := st.closed
+    c.slot <- st
+    << cl
+}
+
+pub fn (c &PoolCache) set_idle_ttl_ns(ttl_ns int) {
+    if ttl_ns < 0 { << }
+    $st := <-c.slot
+    if st.closed {
+        c.slot <- st
+        <<
+    }
+    st.idle_ttl_ns = ttl_ns
+    has_cur := st.has_pool
+    cur_pool := st.pool.dup()
+    c.slot <- st
+    if has_cur {
+        cur_pool.set_idle_ttl_ns(ttl_ns)
+    }
+}
+
+pub fn (c &PoolCache) idle_ttl_ns() int {
+    st := <-c.slot
+    ttl := st.idle_ttl_ns
+    c.slot <- st
+    << ttl
+}
+
+pub fn (c &PoolCache) set_ping_on_borrow(enable bool) {
+    $st := <-c.slot
+    if st.closed {
+        c.slot <- st
+        <<
+    }
+    st.ping_on_borrow = enable
+    has_cur := st.has_pool
+    cur_pool := st.pool.dup()
+    c.slot <- st
+    if has_cur {
+        cur_pool.set_ping_on_borrow(enable)
+    }
+}
+
+pub fn (c &PoolCache) ping_on_borrow() bool {
+    st := <-c.slot
+    en := st.ping_on_borrow
+    c.slot <- st
+    << en
+}
+
+pub fn (c &PoolCache) has_active_pool() bool {
+    st := <-c.slot
+    active := !st.closed && st.has_pool && !st.pool.is_closed()
+    c.slot <- st
+    << active
+}
+
+pub fn (c &PoolCache) get_pool(cache_key &string, ep Endpoint, cfg tls.Config, timeout_ns int) ConnPool {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    $st := <-c.slot
+    if st.closed {
+        c.slot <- st
+        << empty_conn_pool()
+    }
+    if st.has_pool && st.key == *cache_key && !st.pool.is_closed() {
+        $reused := st.pool.dup()
+        reused.timeout_ns = wait
+        c.slot <- st
+        << reused
+    }
+    had_old := st.has_pool
+    old_pool := st.pool.dup()
+    ttl_ns := st.idle_ttl_ns
+    pob := st.ping_on_borrow
+    fresh := new_conn_pool(ep, cfg, c.max_idle, wait)
+    fresh.set_idle_ttl_ns(ttl_ns)
+    fresh.set_ping_on_borrow(pob)
+    st.has_pool = true
+    st.key = (*cache_key) + ""
+    st.pool = fresh.dup()
+    c.slot <- st
+    if had_old {
+        _ := old_pool.close()
+    }
+    << fresh
+}
+
+pub fn (c &PoolCache) seed_conn(cache_key &string, ep Endpoint, cfg tls.Config, timeout_ns int, conn Conn) int {
+    p := c.get_pool(cache_key, ep, cfg, timeout_ns)
+    << p.seed_conn(conn) >>>
+}
+
+pub fn (c &PoolCache) probe_http(cache_key &string, ep Endpoint, cfg tls.Config, timeout_ns int) bool {
+    if c.is_closed() { << false }
+    p := c.get_pool(cache_key, ep, cfg, timeout_ns)
+    << p.probe_http()
+}
+
+pub fn (c &PoolCache) ping(cache_key &string, ep Endpoint, cfg tls.Config, timeout_ns int) bool {
+    if c.is_closed() { << false }
+    p := c.get_pool(cache_key, ep, cfg, timeout_ns)
+    << p.ping()
+}
+
+pub fn (c &PoolCache) request_with_limit(cache_key &string, ep Endpoint, cfg tls.Config,
+                                         request string, method string, timeout_ns int, max_bytes int) http.Response {
+    p := c.get_pool(cache_key, ep, cfg, timeout_ns)
+    << p.request_with_limit(request, method, max_bytes) >>>
+}
+
+pub fn (c &PoolCache) request_timeout(cache_key &string, ep Endpoint, cfg tls.Config,
+                                      request string, method string, timeout_ns int) http.Response {
+    << c.request_with_limit(cache_key, ep, cfg, request, method, timeout_ns, MAX_MESSAGE_BYTES) >>>
+}
+
+pub fn (c &PoolCache) open_http_stream(cache_key &string, ep Endpoint, cfg tls.Config,
+                                       request string, timeout_ns int) HttpStream {
+    p := c.get_pool(cache_key, ep, cfg, timeout_ns)
+    << p.open_http_stream(request) >>>
+}
+
+pub fn (c &PoolCache) idle_count() int {
+    st := <-c.slot
+    $n := 0
+    if !st.closed && st.has_pool {
+        n = st.pool.idle_count()
+    }
+    c.slot <- st
+    << n
+}
+
+pub fn (c &PoolCache) evict_expired() int {
+    st := <-c.slot
+    has_cur := !st.closed && st.has_pool
+    cur_pool := st.pool.dup()
+    c.slot <- st
+    if !has_cur { << 0 }
+    << cur_pool.evict_expired()
+}
+
+pub fn (c &PoolCache) close() int {
+    $st := <-c.slot
+    had_old := st.has_pool
+    old_pool := st.pool.dup()
+    st.closed = true
+    st.has_pool = false
+    st.key = ""
+    st.pool = empty_conn_pool()
+    c.slot <- st
+    if had_old {
+        _ := old_pool.close()
+    }
+    << 0
+}
+
+// has_header_line reports whether any "Name: Value" entry in lines matches
+// name_lower case-insensitively.
+pub fn has_header_line(lines &[]string, name_lower string) bool {
+    if lines.len == 0 || name_lower.len == 0 { << false }
+    for i in 0:lines.len {
+        ln := &lines[i]
+        colon := strings.index_byte(ln, 58)
+        if colon == name_lower.len {
+            if ascii_eq_lower_range(ln, 0, colon, &name_lower) {
+                << true
+            }
+        }
+    }
+    << false
+}

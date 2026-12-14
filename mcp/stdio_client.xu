@@ -1,0 +1,281 @@
+@"github.com/xulang-org/packages/mcp"
+
+#encoding/json
+#errors
+#os
+#os/exec
+#strings
+
+pub const MAX_STDIO_LINE_BYTES = 10485760
+
+pub struct StdioClient {
+    pub server_name string
+    pub server_version string
+    cmd exec.Cmd
+    stdin os.File
+    stdout os.File
+    buf string
+    next_id int
+    pub closed bool
+}
+
+pub fn closed_stdio_client() StdioClient {
+    << StdioClient{
+        server_name: "",
+        server_version: "",
+        cmd: exec.command(""),
+        stdin: os.closed_file(),
+        stdout: os.closed_file(),
+        buf: "",
+        next_id: 1,
+        closed: true
+    }
+}
+
+pub fn connect_stdio(command string, args []string) StdioClient {
+    $cmd := exec.command(command)
+    for i in 0:args.len {
+        cmd.args.push(args[i] + "")
+    }
+    $sin := cmd.stdin_pipe() >>> (err) {
+        cmd.close_unstarted_pipes()
+        >> err
+    }
+    $sout := cmd.stdout_pipe() >>> (err) {
+        _ := close_file_quiet($&sin)
+        cmd.close_unstarted_pipes()
+        >> err
+    }
+    _ := cmd.start() >>> (err) {
+        _ := close_file_quiet($&sin)
+        _ := close_file_quiet($&sout)
+        >> err
+    }
+    << StdioClient{
+        server_name: "",
+        server_version: "",
+        cmd: cmd,
+        stdin: sin,
+        stdout: sout,
+        buf: "",
+        next_id: 1,
+        closed: false
+    }
+}
+
+fn write_file_all(f $&os.File, data &string) int {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := f.write(part) >>>
+        if n <= 0 { >> errors.new("mcp: stdio pipe closed during write") }
+        off += n
+    }
+    << 0
+}
+
+fn (c $&StdioClient) read_line_nonempty() string {
+    $scan_off := 0
+    for {
+        $nl := -1
+        for i in scan_off:c.buf.len {
+            if (c.buf[i] & 255) == 10 {
+                nl = i
+                <-
+            }
+        }
+        if nl >= 0 {
+            if nl > MAX_STDIO_LINE_BYTES {
+                c.buf = ""
+                _ := c.close_nowait()
+                >> errors.new("mcp: stdio response line exceeds max size")
+            }
+            $line := c.buf[0:nl]
+            c.buf = c.buf[nl + 1:c.buf.len]
+            scan_off = 0
+            if line.len > 0 && (line[line.len - 1] & 255) == 13 {
+                line = line[0:line.len - 1]
+            }
+            trimmed := strings.trim_space(&line)
+            if trimmed.len > 0 { << trimmed }
+            ->
+        }
+        if c.buf.len > MAX_STDIO_LINE_BYTES {
+            c.buf = ""
+            _ := c.close_nowait()
+            >> errors.new("mcp: stdio response line exceeds max size")
+        }
+        scan_off = c.buf.len
+        chunk := c.stdout.read(8192) >>> (err) {
+            c.buf = ""
+            _ := c.close_nowait()
+            >> err
+        }
+        if chunk.len == 0 {
+            rem := strings.trim_space(&c.buf)
+            c.buf = ""
+            if rem.len > 0 { << rem }
+            _ := c.close_nowait()
+            >> errors.new("mcp: stdio server closed (EOF)")
+        }
+        c.buf = c.buf + chunk
+    }
+    << ""
+}
+
+fn should_skip_stdio_message(payload &string, expected_id int) bool {
+    doc := json.parse_arena(payload)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    root := doc.root()
+    if doc_has(&doc, root, "method") && (!doc_has(&doc, root, "id") || (!doc_has(&doc, root, "result") && !doc_has(&doc, root, "error"))) {
+        << true
+    }
+    idp := extract_id_json(&doc, root)
+    if idp.has_id && idp.id_json != str(expected_id) {
+        << true
+    }
+    << false
+}
+
+fn (c $&StdioClient) rpc_call(method string, params_json string, is_notif bool) RpcResult {
+    if c.closed {
+        >> errors.new("mcp: stdio client is closed")
+    }
+    if method.len == 0 {
+        >> errors.new("mcp: empty RPC method")
+    }
+    $id := 0
+    if !is_notif {
+        id = c.next_id
+        c.next_id += 1
+    }
+    enc_req := encode_rpc_request_checked(id, &method, &params_json, is_notif) >>>
+    line := enc_req + "\n"
+    if line.len > MAX_STDIO_LINE_BYTES {
+        >> errors.new("mcp: stdio request line exceeds max size")
+    }
+    _ := write_file_all($&c.stdin, &line) >>>
+    if is_notif {
+        empty := "{}"
+        doc := json.parse_arena(&empty)
+        rt := doc.root()
+        << RpcResult{doc: doc, node: rt}
+    }
+    for _ in 0:64 {
+        resp_line := c.read_line_nonempty() >>>
+        if should_skip_stdio_message(&resp_line, id) { -> }
+        << parse_rpc_response_json(&resp_line) >>>
+    }
+    >> errors.new("mcp: timed out waiting for matching stdio RPC response")
+}
+
+pub fn (c $&StdioClient) initialize() int {
+    rr := c.rpc_call("initialize", init_params_json(), false) >>>
+    doc := &rr.doc
+    res := rr.node
+    if doc_has(doc, res, "serverInfo") {
+        si := doc_get_or(doc, res, "serverInfo")
+        c.server_name = json_str_or(doc, si, "name", "")
+        c.server_version = json_str_or(doc, si, "version", "")
+    }
+    _ := c.rpc_call("notifications/initialized", "", true) >>>
+    << 0
+}
+
+pub fn (c $&StdioClient) ping() bool {
+    if c.closed { << false }
+    _ := c.rpc_call("ping", "", false) >>> (_) { << false }
+    << true
+}
+
+pub fn (c $&StdioClient) list_tools() []ToolInfo {
+    rr := c.rpc_call("tools/list", "{}", false) >>>
+    << parse_tools_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) call_tool(name string, arguments_json string) ToolResult {
+    if name.len == 0 { >> errors.new("mcp: empty tool name") }
+    args := normalize_mcp_args_json(&arguments_json) >>>
+    params := "{\"name\":" + json.quote(&name) + ",\"arguments\":" + args + "}"
+    rr := c.rpc_call("tools/call", params, false) >>>
+    << parse_tool_call_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) list_resources() []ResourceInfo {
+    rr := c.rpc_call("resources/list", "{}", false) >>>
+    << parse_resources_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) list_resource_templates() []ResourceTemplateInfo {
+    rr := c.rpc_call("resources/templates/list", "{}", false) >>>
+    << parse_resource_templates_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) complete(ref_type string, ref_id string, argument_name string, argument_value string) []string {
+    params := encode_complete_params(&ref_type, &ref_id, &argument_name, &argument_value)
+    rr := c.rpc_call("completion/complete", params, false) >>>
+    << parse_completion_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) read_resource(uri string) string {
+    if uri.len == 0 { >> errors.new("mcp: empty resource uri") }
+    params := "{\"uri\":" + json.quote(&uri) + "}"
+    rr := c.rpc_call("resources/read", params, false) >>>
+    << parse_resource_read_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) list_prompts() []PromptInfo {
+    rr := c.rpc_call("prompts/list", "{}", false) >>>
+    << parse_prompts_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) get_prompt(name string, arguments_json string) string {
+    if name.len == 0 { >> errors.new("mcp: empty prompt name") }
+    args := normalize_mcp_args_json(&arguments_json) >>>
+    params := "{\"name\":" + json.quote(&name) + ",\"arguments\":" + args + "}"
+    rr := c.rpc_call("prompts/get", params, false) >>>
+    << parse_prompt_get_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&StdioClient) set_logging_level(level string) int {
+    if !is_valid_log_level(&level) {
+        >> errors.new("mcp: invalid log level: " + level)
+    }
+    params := "{\"level\":" + json.quote(&level) + "}"
+    _ := c.rpc_call("logging/setLevel", params, false) >>>
+    << 0
+}
+
+fn write_file_quiet(f $&os.File, data &string) int {
+    _ := write_file_all(f, data) >>> (_) { << 0 }
+    << 0
+}
+
+pub fn (c &StdioClient) is_closed() bool {
+    << c.closed
+}
+
+pub fn (c $&StdioClient) close() int {
+    if c.closed { << 0 }
+    c.closed = true
+    exit_line := "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/exit\"}\n"
+    _ := write_file_quiet($&c.stdin, &exit_line)
+    _ := close_file_quiet($&c.stdin)
+    _ := close_file_quiet($&c.stdout)
+    cmd_ref := $&c.cmd
+    _ := cmd_ref.wait() >>>
+    << 0
+}
+
+// close_nowait closes client pipes after sending notifications/exit without
+// waiting on child exit; use this for external MCP servers that ignore
+// notifications/exit while inherited non-FD_CLOEXEC pipes keep stdin open.
+pub fn (c $&StdioClient) close_nowait() int {
+    if c.closed { << 0 }
+    c.closed = true
+    exit_line := "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/exit\"}\n"
+    _ := write_file_quiet($&c.stdin, &exit_line)
+    _ := close_file_quiet($&c.stdin)
+    _ := close_file_quiet($&c.stdout)
+    << 0
+}

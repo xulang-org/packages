@@ -1,0 +1,403 @@
+@main
+#context
+#database/sql/driver
+#errors
+#math
+#os
+#strings
+#time
+cron #"github.com/xulang-org/packages/cron"
+gpu #"github.com/xulang-org/packages/gpu"
+llm_metal #"github.com/xulang-org/packages/llm_metal"
+metal #"github.com/xulang-org/packages/metal"
+sqlite #"github.com/xulang-org/packages/sqlite"
+
+fn quiet_rm_b(p string) {
+    _ := os.remove(p) >>> (_) { << }
+}
+
+fn read_str_or_empty(p string) string {
+    << os.read(p) >>> (_) { << "" }
+}
+
+fn append_cron_log(entry string) {
+    prev := read_str_or_empty("./v134_cron.log")
+    _ := os.write("./v134_cron.log", prev + entry + "\n") >>> (_) { << }
+}
+
+fn cron_leap_cb(name &string, fire_at time.Time) {
+    _ := fire_at
+    append_cron_log("leap:" + (*name))
+}
+
+fn cron_fast_cb(name &string, fire_at time.Time) {
+    _ := fire_at
+    append_cron_log("fast:" + (*name))
+}
+
+fn cron_slow_cb(name &string, fire_at time.Time) {
+    _ := name
+    _ := fire_at
+    time.sleep(250000000)
+}
+
+fn cron_concurrent_mutator(sc cron.Scheduler, done_ch chan int) {
+    now_t := time.now_time()
+    _ := sc.add_job("bg_job", "@every 30s", now_t, cron_fast_cb) >>> (_) {
+        done_ch <- 0
+        <<
+    }
+    jobs := sc.list_jobs()
+    if jobs.len == 0 {
+        done_ch <- 0
+        <<
+    }
+    _ := sc.remove_job("bg_job")
+    done_ch <- 1
+}
+
+fn cron_loop_runner(sc cron.Scheduler, stop_ch chan int, done_ch chan int) {
+    n := sc.run_loop(15, stop_ch)
+    done_ch <- n
+}
+
+fn expect_cron_closed_add(sc &cron.Scheduler) bool {
+    _ := sc.add_job("after_close", "@every 5s", time.now_time(), cron_leap_cb) >>> (_) { << true }
+    << false
+}
+
+fn verify_cron_scheduler() int {
+    quiet_rm_b("./v134_cron.log")
+    sc := cron.new_scheduler()
+
+    // 2096-02-28T00:00:00Z = 3981225600; 2097-03-02T00:00:00Z = 4013020800.
+    // 2100 is NOT a leap year, so after 2096-02-29 the next Feb 29 is 2104-02-29 (> 5-year search horizon!).
+    // When run_due fires at 2097-03-02, leap_2096's next() fails and deactivates leap_2096,
+    // and MUST NOT abort subsequent due job every_10s!
+    t_reg := time.unix(3981225600, 0)
+    t_due := time.unix(4013020800, 0)
+    _ := sc.add_job("leap_2096", "0 0 29 2 *", t_reg, cron_leap_cb) >>>
+    _ := sc.add_job("every_10s", "@every 10s", t_reg, cron_fast_cb) >>>
+
+    mut_done := chan int{cap: 1}
+    xu cron_concurrent_mutator(sc.dup(), mut_done)
+    ran := sc.run_due(t_due)
+    if (<-mut_done) != 1 {
+        >> errors.new("cron concurrent dup() add/list/remove failed")
+    }
+    if ran != 2 || sc.job_runs("leap_2096") != 1 || sc.job_runs("every_10s") != 1 {
+        >> errors.new("cron.run_due aborted remaining due jobs when next() failed: ran=" + str(ran))
+    }
+    log_txt := os.read("./v134_cron.log") >>>
+    quiet_rm_b("./v134_cron.log")
+    if !strings.contains(&log_txt, "leap:leap_2096") || !strings.contains(&log_txt, "fast:every_10s") {
+        >> errors.new("cron callback log mismatch: " + log_txt)
+    }
+
+    // Per-job timeout isolation: 250ms slow job bounded by 40ms job_timeout_ns
+    sc.set_job_timeout_ns(40000000)
+    if sc.job_timeout_ns() != 40000000 {
+        >> errors.new("cron job_timeout_ns getter mismatch")
+    }
+    now_t := time.now_time()
+    _ := sc.add_job("slow_job", "@every 1s", time.unix(now_t.unix() - 5, 0), cron_slow_cb) >>>
+    t0 := time.now()
+    ran_slow := sc.run_due(now_t)
+    elapsed_ms := (time.now() - t0) / 1000000
+    if ran_slow < 1 || elapsed_ms > 200 {
+        >> errors.new("cron job_timeout_ns failed to isolate slow job: " + str(elapsed_ms) + "ms")
+    }
+
+    // Graceful close() wakes/stops run_loop without needing stop_ch signal
+    stop_ch := chan int{cap: 1}
+    loop_done := chan int{cap: 1}
+    xu cron_loop_runner(sc.dup(), stop_ch, loop_done)
+    time.sleep(25000000)
+    _ := sc.close()
+    _ := <-loop_done
+    if !sc.is_closed() || !expect_cron_closed_add(&sc) {
+        >> errors.new("cron post-close guard failed")
+    }
+    << 0
+}
+
+fn strip_sql_cell(c &string) string {
+    if c.len >= 2 && (*c)[1] == 58 { << (*c)[2:c.len] }
+    << (*c) + ""
+}
+
+fn verify_sqlite_dsn_and_deadline_interrupt() int {
+    db_file := "./v134_sqlite_dsn.db"
+    quiet_rm_b(db_file + "")
+    quiet_rm_b(db_file + "-wal")
+    quiet_rm_b(db_file + "-shm")
+
+    dsn := db_file + "?busy_timeout=75&_journal_mode=WAL&_foreign_keys=on&_txlock=immediate"
+    sc := sqlite.open_conn(dsn + "", sqlite.default_options())
+    if sc.is_closed() { >> errors.new("sqlite open_conn unexpectedly closed") }
+
+    dc := sqlite.open(dsn)
+    r_jm := dc.query("PRAGMA journal_mode", []driver.NamedValue{})
+    r_fk := dc.query("PRAGMA foreign_keys", []driver.NamedValue{})
+    r_bt := dc.query("PRAGMA busy_timeout", []driver.NamedValue{})
+    if r_jm.err.len > 0 || strings.to_lower(&strip_sql_cell(&r_jm.cells[0])) != "wal" {
+        >> errors.new("sqlite DSN _journal_mode=WAL failed: " + r_jm.err)
+    }
+    if r_fk.err.len > 0 || strip_sql_cell(&r_fk.cells[0]) != "1" {
+        >> errors.new("sqlite DSN _foreign_keys=on failed")
+    }
+    if r_bt.err.len > 0 || strip_sql_cell(&r_bt.cells[0]) != "75" {
+        >> errors.new("sqlite DSN busy_timeout=75 failed: " + strip_sql_cell(&r_bt.cells[0]))
+    }
+
+    // Execute expensive recursive CTE under 35ms context deadline -> interrupted by watchdog!
+    heavy_sql := "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt"
+    $cxl1 := context.with_timeout(35000000)
+    t0 := time.now()
+    hr1 := dc.query_context(&cxl1.ctx, heavy_sql, []driver.NamedValue{})
+    dt1_ms := (time.now() - t0) / 1000000
+    cxl1.cancel()
+    if hr1.err != "context deadline exceeded" || dt1_ms > 1500 {
+        >> errors.new("sqlite Conn.query_context deadline interrupt failed: err=" + hr1.err + " dt=" + str(dt1_ms) + "ms")
+    }
+
+    // Prepared statement query_context deadline interrupt + subsequent reuse on fast query
+    st := dc.prepare("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < ?) SELECT sum(x) FROM cnt")
+    $cxl2 := context.with_timeout(35000000)
+    hr2 := st.query_context(&cxl2.ctx, [driver.NamedValue{name: "", ordinal: 1, value: 50000000}])
+    cxl2.cancel()
+    if hr2.err != "context deadline exceeded" {
+        >> errors.new("sqlite Stmt.query_context deadline interrupt failed: " + hr2.err)
+    }
+
+    bg := context.background()
+    fast_r := st.query_context(&bg, [driver.NamedValue{name: "", ordinal: 1, value: 10}])
+    if fast_r.err.len > 0 || strip_sql_cell(&fast_r.cells[0]) != "55" {
+        >> errors.new("sqlite connection/stmt recovery after interrupt failed: " + fast_r.err)
+    }
+    _ := st.close()
+    _ := dc.close()
+    _ := sc.close_conn()
+    _ := sc.close_conn()
+    if !sc.is_closed() { >> errors.new("sqlite is_closed mismatch after close_conn") }
+    after_cl := dc.query("SELECT 1", []driver.NamedValue{})
+    if !strings.contains(&after_cl.err, "closed") {
+        >> errors.new("sqlite post-close query should fail: " + after_cl.err)
+    }
+
+    quiet_rm_b(db_file + "")
+    quiet_rm_b(db_file + "-wal")
+    quiet_rm_b(db_file + "-shm")
+    << 0
+}
+
+fn expect_gpu_gemm_err(dev $&gpu.Device, dst $&gpu.F32Matrix, a &gpu.F32Matrix, b &gpu.F32Matrix) bool {
+    _ := gpu.gemm_f32(dev, dst, a, b) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_add_err(dev $&gpu.Device, dst $&gpu.F32Matrix, a &gpu.F32Matrix, b &gpu.F32Matrix) bool {
+    _ := gpu.add_f32(dev, dst, a, b) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_rope_err(dev $&gpu.Device, dst $&gpu.F32Matrix, x &gpu.F32Matrix, hd int) bool {
+    _ := gpu.rope_f32(dev, dst, x, 0, hd, 10000.0) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_q4_dim_err(dev &gpu.Device, r int, c int) bool {
+    _ := dev.matrix_q4_0(r, c) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_q4_write_err(m $&gpu.Q4Matrix, raw &string) bool {
+    _ := m.write_bytes(raw) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_q4_gemv_err(dev $&gpu.Device, dst $&gpu.F32Matrix, x &gpu.F32Matrix, w &gpu.Q4Matrix) bool {
+    _ := gpu.gemv_q4_0_f32(dev, dst, x, w) >>> (_) { << true }
+    << false
+}
+
+fn expect_gpu_alloc_err(dev &gpu.Device) bool {
+    _ := dev.matrix_f32(2, 2) >>> (_) { << true }
+    << false
+}
+
+fn push_u64_le(buf $&string, v int) {
+    for s in 0:8 {
+        buf.push_str(string_from_byte((v >> (s * 8)) & 255))
+    }
+}
+
+fn push_f32_le(buf $&string, fv f64) {
+    bits := math.float32_bits(fv)
+    buf.push_str(string_from_byte(bits & 255))
+    buf.push_str(string_from_byte((bits >> 8) & 255))
+    buf.push_str(string_from_byte((bits >> 16) & 255))
+    buf.push_str(string_from_byte((bits >> 24) & 255))
+}
+
+fn build_tiny_safetensors(path string) int {
+    names := [
+        "embed_tokens.weight", "norm.weight", "lm_head.weight",
+        "layers.0.input_layernorm.weight", "layers.0.self_attn.q_proj.weight",
+        "layers.0.self_attn.k_proj.weight", "layers.0.self_attn.v_proj.weight",
+        "layers.0.self_attn.o_proj.weight", "layers.0.post_attention_layernorm.weight",
+        "layers.0.mlp.gate_proj.weight", "layers.0.mlp.up_proj.weight", "layers.0.mlp.down_proj.weight"
+    ]
+    shapes := [
+        "[8,4]", "[4]", "[8,4]",
+        "[4]", "[4,4]", "[4,4]", "[4,4]", "[4,4]", "[4]",
+        "[8,4]", "[8,4]", "[4,8]"
+    ]
+    counts := [32, 4, 32, 4, 16, 16, 16, 16, 4, 32, 32, 32]
+    $hdr := "{\"__metadata__\":{\"dim\":\"4\",\"hidden_dim\":\"8\",\"n_layers\":\"1\",\"n_heads\":\"1\",\"n_kv_heads\":\"1\",\"vocab_size\":\"8\",\"max_seq_len\":\"16\"}"
+    $off := 0
+    for i in 0:names.len {
+        blen := counts[i] * 4
+        hdr = hdr + ",\"" + names[i] + "\":{\"dtype\":\"F32\",\"shape\":" + shapes[i] + ",\"data_offsets\":[" + str(off) + "," + str(off + blen) + "]}"
+        off += blen
+    }
+    hdr = hdr + "}"
+    $raw := ""
+    push_u64_le($&raw, hdr.len)
+    raw = raw + hdr
+    total_elems := off / 4
+    for i in 0:total_elems {
+        push_f32_le($&raw, 0.02 * f64((i % 7) + 1))
+    }
+    _ := os.write(path, raw) >>>
+    << 0
+}
+
+fn expect_metal_kv_err(m &llm_metal.MetalModel, kv $&llm_metal.MetalKVCache) bool {
+    _ := llm_metal.forward_token_argmax(m, kv, 1) >>> (_) { << true }
+    << false
+}
+
+fn expect_metal_lora_mismatch_err(m &llm_metal.MetalModel, lora $&llm_metal.MetalLoRA) bool {
+    _ := llm_metal.train_lora_step(m, lora, &[1, 2], &[1], 0.001, 0.0) >>> (_) { << true }
+    << false
+}
+
+fn expect_metal_model_closed_err(m &llm_metal.MetalModel) bool {
+    _ := llm_metal.new_kv_cache(m, 8) >>> (_) { << true }
+    << false
+}
+
+fn verify_llm_metal_live() int {
+    st_path := "./v134_tiny.safetensors"
+    _ := build_tiny_safetensors(st_path + "") >>>
+    $m := llm_metal.load_safetensors_mmap(st_path + "", 16) >>>
+    $kv := llm_metal.new_kv_cache(&m, 16) >>>
+    $pkv := llm_metal.new_paged_kv_cache(&m, 16, 4) >>>
+    $lora := llm_metal.new_lora(&m, 2, 4.0) >>>
+
+    _ := llm_metal.forward_token_paged_argmax(&m, $&pkv, 1) >>>
+    if pkv.pos != 1 { >> errors.new("MetalPagedKVCache pos mismatch") }
+    pkv.reset()
+    if pkv.pos != 0 { >> errors.new("MetalPagedKVCache.reset failed") }
+    if !expect_metal_lora_mismatch_err(&m, $&lora) {
+        >> errors.new("train_lora_step length mismatch should fail")
+    }
+    _ := kv.close()
+    _ := pkv.close()
+    _ := lora.close()
+    if !kv.is_closed() || !pkv.is_closed() || !lora.is_closed() || !expect_metal_kv_err(&m, $&kv) {
+        >> errors.new("llm_metal closed KV / LoRA guard failed")
+    }
+    _ := m.close()
+    if !m.is_closed() || !expect_metal_model_closed_err(&m) {
+        >> errors.new("llm_metal closed MetalModel guard failed")
+    }
+    quiet_rm_b(st_path)
+    << 0
+}
+
+fn verify_gpu_and_llm_metal_boundaries() int {
+    $dev := gpu.open_backend("cpu") >>>
+    if dev.is_closed() || gpu.backend_name(dev.backend_id()) != "cpu" {
+        >> errors.new("gpu cpu open state mismatch")
+    }
+    $a := dev.matrix_f32(2, 3) >>>
+    $b := dev.matrix_f32(3, 2) >>>
+    $b_bad := dev.matrix_f32(4, 2) >>>
+    $dst := dev.matrix_f32(2, 2) >>>
+    _ := a.write_f32(&[f32(1.0), f32(2.0), f32(3.0), f32(4.0), f32(5.0), f32(6.0)]) >>>
+    _ := b.write_f32(&[f32(1.0), f32(0.0), f32(0.0), f32(1.0), f32(1.0), f32(1.0)]) >>>
+    _ := gpu.gemm_f32($&dev, $&dst, &a, &b) >>>
+    out := dst.to_f32() >>>
+    if math.abs(f64(out[0]) - 4.0) > 0.001 || math.abs(f64(out[3]) - 11.0) > 0.001 {
+        >> errors.new("gpu.gemm_f32 result mismatch")
+    }
+
+    $r_dst := dev.matrix_f32(2, 3) >>>
+    if !expect_gpu_gemm_err($&dev, $&dst, &a, &b_bad) ||
+       !expect_gpu_add_err($&dev, $&dst, &a, &b) ||
+       !expect_gpu_rope_err($&dev, $&r_dst, &a, 3) ||
+       !expect_gpu_q4_dim_err(&dev, 2, 30) {
+        >> errors.new("gpu shape/block-size validation missed invalid dimensions")
+    }
+    _ := r_dst.close()
+    $wq := dev.matrix_q4_0(2, 32) >>>
+    bad_raw := "short"
+    $xq := dev.matrix_f32(1, 32) >>>
+    $dq := dev.matrix_f32(1, 2) >>>
+    if !expect_gpu_q4_write_err($&wq, &bad_raw) || !expect_gpu_q4_gemv_err($&dev, $&dq, &xq, &wq) {
+        >> errors.new("gpu Q4_0 byte-length / uninitialized guard failed")
+    }
+    $ok_raw := ""
+    for _ in 0:36 { ok_raw.push_str(string_from_byte(0)) }
+    _ := wq.write_bytes(&ok_raw) >>>
+    _ := gpu.gemv_q4_0_f32($&dev, $&dq, &xq, &wq) >>>
+
+    _ := b.close()
+    _ := wq.close()
+    if !b.is_closed() || !wq.is_closed() ||
+       !expect_gpu_gemm_err($&dev, $&dst, &a, &b) ||
+       !expect_gpu_q4_gemv_err($&dev, $&dq, &xq, &wq) {
+        >> errors.new("gpu closed input matrix not rejected")
+    }
+
+    _ := a.close()
+    _ := b_bad.close()
+    _ := dst.close()
+    _ := xq.close()
+    _ := dq.close()
+    _ := dev.close()
+    if !dev.is_closed() || !a.is_closed() || !expect_gpu_alloc_err(&dev) {
+        >> errors.new("gpu closed device guard failed")
+    }
+
+    $scfg := llm_metal.default_sample_config()
+    scfg.temperature = 0.0
+    scfg.top_k = 4
+    scfg.repeat_penalty = 1.0
+    scfg.seed = 7
+    picked := llm_metal.sample_logits(&[f32(0.1), f32(2.5), f32(1.2)], &[]int{}, &scfg, 0)
+    if picked != 1 {
+        >> errors.new("llm_metal.sample_logits greedy pick mismatch: " + str(picked))
+    }
+    if metal.available() {
+        _ := verify_llm_metal_live() >>>
+    }
+    << 0
+}
+
+fn run() int {
+    _ := verify_cron_scheduler() >>>
+    _ := verify_sqlite_dsn_and_deadline_interrupt() >>>
+    _ := verify_gpu_and_llm_metal_boundaries() >>>
+    println("V134_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

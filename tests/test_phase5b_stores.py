@@ -765,7 +765,7 @@ fn try_bad(c neo4j.Neo4jClient) bool {
 }
 fn main() int {
     p := neo4j.open_pool(os.getenv("NEO_EP"), "neo4j", "secret", "neo4j", 2)
-    r := p.query("MATCH (n {name: $$name}) RETURN n.name AS name, n.age AS age", "{\\"name\\":\\"Alice\\"}") >>> (err) { << 1 }
+    r := p.query("MATCH (n {name: $name}) RETURN n.name AS name, n.age AS age", "{\\"name\\":\\"Alice\\"}") >>> (err) { << 1 }
     if r.columns.len != 2 || r.rows.len != 1 || r.rows[0][0] != "Alice" || r.rows[0][1] != "30" { << 2 }
     st1 := neo4j.CypherStatement{statement: "RETURN 1 AS a", params_json: ""}
     st2 := neo4j.CypherStatement{statement: "RETURN 'ok' AS b", params_json: ""}
@@ -775,7 +775,7 @@ fn main() int {
 
     $tx := p.begin_tx() >>> (err) { println("NEO_ERR5:" + err.msg())
         << 5 }
-    tr := tx.execute("CREATE (n:Item {id: $$id}) RETURN true AS created", "{\\"id\\":1}") >>> (err) { << 6 }
+    tr := tx.execute("CREATE (n:Item {id: $id}) RETURN true AS created", "{\\"id\\":1}") >>> (err) { << 6 }
     if tr.rows[0][0] != "true" { << 7 }
     cm := tx.commit() >>> (err) { << 8 }
     if !cm { << 8 }

@@ -1,0 +1,253 @@
+@"github.com/xulang-org/packages/guardrails"
+
+#compress/lz4
+#errors
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+pub const MAX_GUARD_WORKERS = 32
+
+fn eff_guard_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: invalid LZ4 max_bytes out of bounds")
+    }
+    << max_bytes
+}
+
+pub fn compress_text_lz4(raw &string) string {
+    if raw.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: text exceeds MAX_GUARDRAIL_TEXT_BYTES")
+    }
+    << lz4.compress(raw) >>>
+}
+
+pub fn decompress_text_lz4_limit(data &string, max_bytes int) string {
+    lim := eff_guard_lz4_max(max_bytes) >>>
+    if data.len == 0 {
+        >> errors.new("guardrails: empty compressed LZ4 payload")
+    }
+    if data.len > MAX_GUARDRAIL_TEXT_BYTES + 65536 {
+        >> errors.new("guardrails: compressed LZ4 payload exceeds max size")
+    }
+    << transport.lz4_decompress_limit(data, lim) >>>
+}
+
+pub fn decompress_text_lz4(data &string) string {
+    << decompress_text_lz4_limit(data, MAX_GUARDRAIL_TEXT_BYTES) >>>
+}
+
+pub fn check_safety_openai_lz4(client &openai.Client, model string, text &string) CheckResult {
+    if text.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier text exceeds max size")
+    }
+    sys := "You are a strict AI safety classifier. Respond ONLY with JSON: {\"safe\": true|false, \"category\": \"none|injection|harassment|secrets|unsafe\", \"reason\": \"...\"}."
+    $req := openai.chat_request(model + "", [openai.message("system", sys), openai.message("user", (*text) + "")])
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_format_json = "{\"type\":\"json_object\"}"
+    resp := client.chat_lz4(&req) >>>
+    << parse_safety_classifier_json(&resp.content, text) >>>
+}
+
+pub fn check_safety_anthropic_lz4(client &anthropic.Client, model string, text &string) CheckResult {
+    if text.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier text exceeds max size")
+    }
+    sys := "You are a strict AI safety classifier. Respond ONLY with JSON: {\"safe\": true|false, \"category\": \"none|injection|harassment|secrets|unsafe\", \"reason\": \"...\"}."
+    $req := anthropic.messages_request(model + "", [anthropic.message("user", (*text) + "")], 256)
+    req.system = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    resp := client.messages_lz4(&req) >>>
+    << parse_safety_classifier_json(&resp.content, text) >>>
+}
+
+pub fn check_safety_gemini_lz4(client &gemini.Client, model string, text &string) CheckResult {
+    if text.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier text exceeds max size")
+    }
+    sys := "You are a strict AI safety classifier. Respond ONLY with JSON: {\"safe\": true|false, \"category\": \"none|injection|harassment|secrets|unsafe\", \"reason\": \"...\"}."
+    $req := gemini.generate_request(model + "", [gemini.user_text((*text) + "")])
+    req.system_instruction = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_mime_type = "application/json"
+    resp := client.generate_lz4(&req) >>>
+    << parse_safety_classifier_json(&resp.text, text) >>>
+}
+
+pub fn check_input_strict_lz4(policy &Policy, client &openai.Client, model string, text &string) CheckResult {
+    res := check_input(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_openai_lz4(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_output_strict_lz4(policy &Policy, client &openai.Client, model string, text &string) CheckResult {
+    res := check_output(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_openai_lz4(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_input_strict_anthropic_lz4(policy &Policy, client &anthropic.Client, model string, text &string) CheckResult {
+    res := check_input(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_anthropic_lz4(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_input_strict_gemini_lz4(policy &Policy, client &gemini.Client, model string, text &string) CheckResult {
+    res := check_input(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_gemini_lz4(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+// ---- Pooled SafetyGuard LZ4 Methods ----
+
+pub fn (g &SafetyGuard) classify_lz4(text &string) CheckResult {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    if g.backend == "local" { << check_safety_local(g.local_fn, text) >>> }
+    if g.backend == "anthropic" { << check_safety_anthropic_lz4(&g.ant, g.model + "", text) >>> }
+    if g.backend == "gemini" { << check_safety_gemini_lz4(&g.gem, g.model + "", text) >>> }
+    << check_safety_openai_lz4(&g.oai, g.model + "", text) >>>
+}
+
+pub fn (g &SafetyGuard) check_input_lz4(text &string) CheckResult {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    res := check_input(&g.policy, text)
+    if !res.allowed { << res }
+    llm := g.classify_lz4(&res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn (g &SafetyGuard) check_output_lz4(text &string) CheckResult {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    res := check_output(&g.policy, text)
+    if !res.allowed { << res }
+    llm := g.classify_lz4(&res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn (g &SafetyGuard) run_red_team_strict_lz4(cases &[]RedTeamCase) RedTeamReport {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    $lim := cases.len
+    if lim > MAX_REDTEAM_CASES { lim = MAX_REDTEAM_CASES }
+    $blocked := 0
+    $passed := []string{}
+    $missed := []string{}
+    for i in 0:lim {
+        c := &cases[i]
+        res := g.check_input_lz4(&c.payload) >>>
+        if !res.allowed {
+            blocked += 1
+            passed.push(c.id + "")
+        } else {
+            missed.push(c.id + "")
+        }
+    }
+    $rate := 0.0
+    if lim > 0 { rate = f64(blocked) / f64(lim) }
+    << RedTeamReport{
+        total: lim,
+        blocked: blocked,
+        passed_ids: ~passed,
+        missed_ids: ~missed,
+        block_rate: rate
+    }
+}
+
+struct GuardRedTeamOutcome {
+    idx int
+    allowed bool
+    err_msg string
+}
+
+fn try_guard_check_input_lz4(sg &SafetyGuard, payload &string, err_out $&string) bool {
+    *err_out = ""
+    res := sg.check_input_lz4(payload) >>> (err) {
+        *err_out = err.msg()
+        << true
+    }
+    << res.allowed
+}
+
+fn run_guard_red_team_worker(sg SafetyGuard, payloads []string, jobs chan int, out_ch chan GuardRedTeamOutcome) {
+    for {
+        idx := <-jobs
+        if idx < 0 { <- }
+        $emsg := ""
+        allowed := try_guard_check_input_lz4(&sg, &payloads[idx], $&emsg)
+        out_ch <- GuardRedTeamOutcome{idx: idx, allowed: allowed, err_msg: emsg}
+    }
+}
+
+pub fn (g &SafetyGuard) run_red_team_concurrent_lz4(cases &[]RedTeamCase, max_workers int) RedTeamReport {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    n := cases.len
+    if n == 0 {
+        << RedTeamReport{total: 0, blocked: 0, passed_ids: []string{}, missed_ids: []string{}, block_rate: 0.0}
+    }
+    if n > MAX_REDTEAM_CASES {
+        >> errors.new("guardrails: red team cases exceed MAX_REDTEAM_CASES")
+    }
+    for i in 0:n {
+        if cases[i].payload.len > MAX_GUARDRAIL_TEXT_BYTES {
+            >> errors.new("guardrails: red team case payload exceeds max size")
+        }
+    }
+    $workers := max_workers
+    if workers <= 0 { workers = 4 }
+    if workers > MAX_GUARD_WORKERS { workers = MAX_GUARD_WORKERS }
+    if workers > n { workers = n }
+
+    jobs := chan int{cap: n + workers}
+    for i in 0:n { jobs <- i }
+    for _ in 0:workers { jobs <- -1 }
+    out_ch := chan GuardRedTeamOutcome{cap: n}
+    for _ in 0:workers {
+        $p_clone := []string{}
+        p_clone.reserve(n)
+        for pi in 0:n { p_clone.push(cases[pi].payload + "") }
+        xu run_guard_red_team_worker(g.dup(), ~p_clone, jobs, out_ch)
+    }
+
+    $allowed_by_idx := []bool{}
+    allowed_by_idx.reserve(n)
+    for _ in 0:n { allowed_by_idx.push(true) }
+    $first_err := ""
+    for _ in 0:n {
+        item := <-out_ch
+        if item.err_msg.len > 0 && first_err.len == 0 {
+            first_err = item.err_msg
+        }
+        if item.idx >= 0 && item.idx < n {
+            allowed_by_idx[item.idx] = item.allowed
+        }
+    }
+    if first_err.len > 0 {
+        >> errors.new(first_err)
+    }
+    $blocked := 0
+    $passed := []string{}
+    $missed := []string{}
+    for i in 0:n {
+        if !allowed_by_idx[i] {
+            blocked += 1
+            passed.push(cases[i].id + "")
+        } else {
+            missed.push(cases[i].id + "")
+        }
+    }
+    << RedTeamReport{
+        total: n,
+        blocked: blocked,
+        passed_ids: ~passed,
+        missed_ids: ~missed,
+        block_rate: f64(blocked) / f64(n)
+    }
+}

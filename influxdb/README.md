@@ -1,13 +1,12 @@
 # InfluxDB 2.x Driver for Xu
 
-`influxdb` 是专为 Xu 语言设计的原生 InfluxDB 2.x 时序数据库驱动与连接池库。无需依赖外部 C 库或第三方工具，通过纯 Xu 原生实现与 InfluxDB v2 REST API 的交互。
+`packages/influxdb` 是专为 Xu 语言设计的原生 InfluxDB 2.x 时序数据库驱动与双模连接池库，无需依赖外部 C 库，直接支持 InfluxDB v2 HTTP/HTTPS REST API。
 
 ## 特性
 
-- **Line Protocol 支持**：提供 `Point` 结构体，支持流畅追加 Measurement、Tags、Fields（string/int/float/bool）与时间戳，并支持原生批量 Line 协议字符串写入。
-- **Flux 查询引擎**：支持向 InfluxDB 发送 Flux 查询脚本并获取 Annotated CSV 结果。
-- **连接池支持**：通过共享状态通道管理连接借还与关闭，提供连接复用池 `open_pool_client` / `new_pool`。
-- **服务健康探测**：内置 `health()` 与 `ping()` API，随时探活节点健康状况。
+- **Line Protocol 有限浮点安全与精度控制**：提供 `Point` 结构体与 `O(N)` 线性批量构建器，支持 `write_point`、`write_points`、`write_points_precision`（严格校验精度为 `ns`/`us`/`ms`/`s`）、`write_line`、`write_raw`（内置 `MAX_WRITE_BODY_BYTES = 64 MiB` 上限）及按时间区间删除 `delete_data`，在 `add_field_f64` / `add_field_float` 与 `to_line` 入口拦截 `NaN`/`+Inf`/`-Inf`、空 measurement 及零字段数据点。
+- **Flux 查询与记录解析**：支持 `query_flux` 获取 Annotated CSV，以及 `query_flux_records` 直接解析结构化 `[]FluxRecord`。
+- **双模无锁连接池、`Client.is_closed()` 关闭防重拨门闩、借出探活与退避重试**：`influxdb.Client` 与 `influxdb.Pool`（`open_pool` / `open_pool_client` / `new_pool`）同时池化 `http://` 与 `https://` Keep-Alive 连接，统一提供 `is_closed()`（关闭后明文 TCP 与 TLS 均立即拒绝重拨）、`idle_count()`、`plain_idle_count()`、`tls_idle_count()`、`set_idle_ttl_ns()`、`idle_ttl_ns()`、`evict_expired()`、`set_ping_on_borrow()`、`ping_on_borrow()`、`probe_http()`、`ping()`、`set_timeout_ns()`、`timeout_ns()`、`set_max_retries()`、`max_retries()`、`dup()`、`seed_fd()` 与 `seed_tls_conn()`。
 
 ## 快速上手
 
@@ -15,77 +14,58 @@
 influxdb #github.com/xulang-org/packages/influxdb
 
 fn main() {
-    $client := influxdb.open(
-        "http://127.0.0.1:8086",
-        "my-super-secret-token",
-        "xu-org",
-        "xu-bucket"
-    )
-
-    // 1. 服务健康检查
-    is_ok := client.health() >>> (err) {
-        println("Health check failed: " + err.msg())
-        <<
-    }
-    println("InfluxDB health: " + str(is_ok))
-
-    // 2. 构造数据点并写入 (Line Protocol)
-    $pt := influxdb.new_point("cpu_metrics")
-    pt.add_tag("host", "server-01")
-    pt.add_tag("region", "ap-east")
-    pt.add_field_float("usage_user", "12.35")
-    pt.add_field_int("cores", 8)
-    pt.add_field_bool("is_active", true)
-
-    client.write_point(pt) >>> (err) {
-        println("Write point error: " + err.msg())
-        <<
-    }
-    println("Metric written successfully!")
-
-    // 3. 执行 Flux 查询
-    flux := "from(bucket: \"xu-bucket\") |> range(start: -1h) |> filter(fn: (r) => r._measurement == \"cpu_metrics\")"
-    csv := client.query_flux(flux) >>> (err) {
-        println("Flux query error: " + err.msg())
-        <<
-    }
-    println("Flux Result:\n" + csv)
-}
-```
-
-## 连接池使用
-
-```xu
-influxdb #github.com/xulang-org/packages/influxdb
-
-fn main() {
-    pool := influxdb.open_pool_client(
+    $pool := influxdb.open_pool(
         "http://127.0.0.1:8086",
         "my-super-secret-token",
         "xu-org",
         "xu-bucket",
-        5
+        8
     )
+    pool.set_idle_ttl_ns(30000000000)
+    pool.set_ping_on_borrow(true)
+    pool.set_max_retries(2)
 
-    $client := pool.get()
-    client.ping() >>> (err) {
-        println("Ping failed: " + err.msg())
+    $pt := influxdb.new_point("cpu_metrics")
+    pt.add_tag("host", "server-01")
+    pt.add_field_float("usage_user", "12.35")
+    pt.add_field_int("cores", 8)
+
+    pool.write_point(pt) >>> (err) {
+        pool.close()
+        <<
     }
 
+    flux := "from(bucket: \"xu-bucket\") |> range(start: -1h)"
+    records := pool.query_flux_records(flux) >>> (err) {
+        pool.close()
+        <<
+    }
+    println("Records: " + str(records.len))
     pool.close()
 }
 ```
 
-## 连接池迁移（1.0.0）
+## 连接池生命周期、借出探活与超时退避重试
 
-Pool 的业务方法使用池中借出的连接，完整成功响应按 HTTP 持久性归还；传输、HTTP、解析失败或返回 false 的操作淘汰连接。EOF、Connection: close 和未协商 keep-alive 的 HTTP/1.0 响应仍返回当前结果，但连接不再复用。
+- **借出探活与陈旧连接恢复**：支持 `set_ping_on_borrow(true)` / `ping_on_borrow()`（借出空闲明文或 TLS 连接时自动发送 `HEAD /ping` 校验存活，支持 `probe_http()` 与 `ping()`）；遇到陈旧明文空闲套接字自动淘汰并单次重拨，配合 `set_timeout_ns` / `timeout_ns` 与 `set_max_retries` / `max_retries` 支持网络错误及 HTTP `429`/`5xx` 指数退避重试。
+- **空闲 TTL 驱逐**：支持 `set_idle_ttl_ns(ttl_ns)` 与 `evict_expired()` 统一管理明文套接字与 `transport.PoolCache` TLS 会话的过期驱逐，所有套接字关闭均在通道临界区外执行。
+- **关闭一致性**：`close()` 幂等可重复调用；关闭后 `is_closed()` 返回 `true`，明文与 `https://` 业务方法立即返回 `influxdb: pool is closed`，不会在关闭后静默重建 `PoolCache` 重拨。
 
-池结构字面量中的 `idle` 改为共享 `state`，建议使用 `new_pool`/`open_pool` 构造。构造器和现有业务方法的调用方式保持一致；布尔方法继续返回 false，原来抛错的方法继续抛错。新增 `dup()` 克隆配置并共享连接和关闭状态，新增 `discard_conn(fd)` 用于失败连接。
+## TLS 与双向 mTLS
 
-`close()` 可重复调用，关闭后 `get_conn()` 返回 -1。关闭时正在使用的连接在归还时关闭；关闭与建连竞争时新连接也会关闭。手动借出的 fd 必须恰好归还或淘汰一次，不能在归还后继续持有它。`put_conn` 只接收本池实际借出的 fd。
+同时支持 `http://` 与 `https://` 端点。HTTPS 默认执行证书链与 SNI 校验（可通过 `set_tls_server_name` 覆盖），并可通过 `set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)` 配置自定义根证书与客户端双向 mTLS 证书，TLS 会话通过 `transport.PoolCache` 安全池化复用。
 
-`max_idle` 仅限制保留的空闲连接数量，未实现总连接上限、借用等待取消、闲置超时和寿命。配置型 Client/Pusher 的直接调用仍自行建连并关闭，应使用 Pool 业务方法获得连接复用。
+## `v1.49.0` 明文 HTTP 压缩限流、Gzip 批量写入与 Flux CSV 流式解析
 
-## TLS
+- 在明文 HTTP `request_on_fd_limit` 中接入 `Accept-Encoding: gzip, zstd` 与 `transport.read_response_fd_limit` 有界解压防炸弹。
+- 新增 `Content-Encoding: gzip` 批量写入 `Client.write_raw_gzip` / `Pool.write_raw_gzip`、无需一次性构造全量 `[]FluxRecord` 的增量流式解析 `parse_flux_csv_stream` 与 `Pool.query_flux_stream`，并在 `Pool` 全量方法补齐陈旧空闲套接字闪断单次重拨。
 
-`http://` and `https://` endpoints are accepted. HTTPS uses Xu `crypto/tls`, verifies the server against the system root pool, and sends the endpoint host as SNI. Secure business calls establish a verified TLS connection per request; manual fd pool APIs remain for plaintext sockets until the connection-object pool migration is complete.
+## `v1.53.0` 单调墙钟截止时间、无时间戳写后防重放与 Flux CSV 内嵌错误拦截
+
+- 明文 HTTP `request_on_fd_limit` 全面接入 `transport.roundtrip_fd_limit_timeout` 单调墙钟截止时间往返，并通过 `influx_should_retry_resp` 与 `influx_lines_have_explicit_ts` 区分显式带时间戳的幂等点与服务端打戳写入，确保无时间戳 `write_line`/`write_raw`/`write_raw_gzip`/`write_points` 在写后读 EOF 时绝不重放产生重复采样点。
+- `Pool` 全方法执行借用前 `Point`/精度/`delete_data` 时间窗与 Flux 非空预检，HTTP `4xx` 业务拒绝无损保留 Keep-Alive 连接；`parse_flux_csv_checked` 与 `parse_flux_csv_stream` 严格拦截未闭合 CSV 引号、列数不匹配、非法 `table` 索引以及 HTTP `200` 内嵌 `,error,reference` 运行时错误表。
+
+## `v1.56.0` 行协议出站有界 LZ4 批量压缩写入
+
+- 明文与 HTTPS 请求头统一升级为 `Accept-Encoding: gzip, zstd, lz4`，并在 `compress_stream.xu` 中新增 `ENCODING_GZIP`、`ENCODING_ZSTD`、`ENCODING_LZ4` 与 `compress_write_body`。
+- 为 `Client` 与 `Pool` 新增 `write_raw_compressed`、`write_raw_lz4` 与 `write_lines_lz4`（保留 `write_raw_gzip` 兼容），借连接前完成空负载与长度预检，显式时间戳幂等批次支持陈旧连接重拨，无时间戳批次严格限制仅写前断连重拨。

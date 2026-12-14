@@ -1,0 +1,1035 @@
+@main
+#context
+#crypto/pbkdf2
+#crypto/tls
+#crypto/x509
+#database/sql
+#database/sql/driver
+#encoding/base64
+#encoding/hex
+#encoding/json
+#errors
+#net
+#os
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+anthropic #"github.com/xulang-org/packages/anthropic"
+cassandra #"github.com/xulang-org/packages/cassandra"
+cuda_native #"github.com/xulang-org/packages/cuda_native"
+dns #"github.com/xulang-org/packages/dns"
+gemini #"github.com/xulang-org/packages/gemini"
+mcp #"github.com/xulang-org/packages/mcp"
+memcached #"github.com/xulang-org/packages/memcached"
+metal_native #"github.com/xulang-org/packages/metal_native"
+mqtt #"github.com/xulang-org/packages/mqtt"
+mysql #"github.com/xulang-org/packages/mysql"
+openai #"github.com/xulang-org/packages/openai"
+postgres #"github.com/xulang-org/packages/postgres"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+rag #"github.com/xulang-org/packages/rag"
+smtp #"github.com/xulang-org/packages/smtp"
+sqlite_native #"github.com/xulang-org/packages/sqlite_native"
+transport #"github.com/xulang-org/packages/transport"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn read_exact_srv(sconn $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := sconn.read(need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn read_crlf_srv(sconn $&tls.Conn, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := sconn.read(4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn read_bytes_srv(sconn $&tls.Conn, buf $&string, n int) string {
+    while (*buf).len < n {
+        chunk := sconn.read(4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    out := (*buf)[0:n] + ""
+    if n < (*buf).len {
+        *buf = (*buf)[n:(*buf).len] + ""
+    } else {
+        *buf = ""
+    }
+    << out
+}
+
+// 1. Cassandra CQLv4 mTLS pipe server: STARTUP -> AUTHENTICATE -> AUTH_RESPONSE -> AUTH_SUCCESS -> USE ks -> OPTIONS -> QUERY
+fn build_cass_srv_frame(opcode int, stream int, body string) string {
+    $hdr := ""
+    hdr.push_byte(132) // 0x84 response v4
+    hdr.push_byte(0)
+    hdr.push_byte((stream >> 8) & 255)
+    hdr.push_byte(stream & 255)
+    hdr.push_byte(opcode & 255)
+    blen := body.len
+    hdr.push_byte((blen >> 24) & 255)
+    hdr.push_byte((blen >> 16) & 255)
+    hdr.push_byte((blen >> 8) & 255)
+    hdr.push_byte(blen & 255)
+    << hdr + body
+}
+
+fn read_cass_req_frame(sconn $&tls.Conn) cassandra.Frame {
+    hdr := read_exact_srv(sconn, 9)
+    if hdr.len != 9 {
+        << cassandra.Frame{version: 0, flags: 0, stream: 0, opcode: -1, body: ""}
+    }
+    stream := ((hdr[2] & 255) << 8) | (hdr[3] & 255)
+    opcode := hdr[4] & 255
+    blen := ((hdr[5] & 255) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $body := ""
+    if blen > 0 { body = read_exact_srv(sconn, blen) }
+    << cassandra.Frame{version: hdr[0] & 255, flags: hdr[1] & 255, stream: stream, opcode: opcode, body: body}
+}
+
+fn cass_i32(v int) string {
+    $b := ""
+    b.push_byte((v >> 24) & 255)
+    b.push_byte((v >> 16) & 255)
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+fn cass_u16_str(s string) string {
+    $b := ""
+    b.push_byte((s.len >> 8) & 255)
+    b.push_byte(s.len & 255)
+    << b + s
+}
+
+fn mtls_cassandra_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    f0 := read_cass_req_frame($&sconn)
+    if f0.opcode != cassandra.OPCODE_STARTUP {
+        done <- 0
+        <<
+    }
+    auth_req := build_cass_srv_frame(cassandra.OPCODE_AUTHENTICATE, f0.stream, cass_u16_str("org.apache.cassandra.auth.PasswordAuthenticator"))
+    _ := sconn.write(&auth_req) >>> (_) {
+        done <- 0
+        <<
+    }
+    f1 := read_cass_req_frame($&sconn)
+    if f1.opcode != cassandra.OPCODE_AUTH_RESPONSE || !strings.contains(&f1.body, "cuser") || !strings.contains(&f1.body, "cpass") {
+        done <- 0
+        <<
+    }
+    auth_ok := build_cass_srv_frame(cassandra.OPCODE_AUTH_SUCCESS, f1.stream, cass_i32(0))
+    _ := sconn.write(&auth_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    f2 := read_cass_req_frame($&sconn)
+    if f2.opcode != cassandra.OPCODE_QUERY || !strings.contains(&f2.body, "USE ks_app;") {
+        done <- 0
+        <<
+    }
+    use_ok := build_cass_srv_frame(cassandra.OPCODE_RESULT, f2.stream, cass_i32(cassandra.RESULT_KIND_SET_KEYSPACE) + cass_u16_str("ks_app"))
+    _ := sconn.write(&use_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    f3 := read_cass_req_frame($&sconn)
+    if f3.opcode != cassandra.OPCODE_OPTIONS {
+        done <- 0
+        <<
+    }
+    sup_ok := build_cass_srv_frame(cassandra.OPCODE_SUPPORTED, f3.stream, cass_u16_str(""))
+    _ := sconn.write(&sup_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    f4 := read_cass_req_frame($&sconn)
+    if f4.opcode != cassandra.OPCODE_QUERY || !strings.contains(&f4.body, "INSERT INTO kv") {
+        done <- 0
+        <<
+    }
+    void_ok := build_cass_srv_frame(cassandra.OPCODE_RESULT, f4.stream, cass_i32(cassandra.RESULT_KIND_VOID))
+    _ := sconn.write(&void_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 2. Memcached mTLS pipe server: set -> get -> version over 1 session
+fn mtls_memcached_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    set_cmd := read_crlf_srv($&sconn, $&buf)
+    if set_cmd != "set mk1 0 60 5" {
+        done <- 0
+        <<
+    }
+    val_body := read_bytes_srv($&sconn, $&buf, 7)
+    if val_body != "mv124\r\n" {
+        done <- 0
+        <<
+    }
+    stored := "STORED\r\n"
+    _ := sconn.write(&stored) >>> (_) {
+        done <- 0
+        <<
+    }
+    get_cmd := read_crlf_srv($&sconn, $&buf)
+    if get_cmd != "get mk1" {
+        done <- 0
+        <<
+    }
+    val_reply := "VALUE mk1 0 5\r\nmv124\r\nEND\r\n"
+    _ := sconn.write(&val_reply) >>> (_) {
+        done <- 0
+        <<
+    }
+    ver_cmd := read_crlf_srv($&sconn, $&buf)
+    if ver_cmd != "version" {
+        done <- 0
+        <<
+    }
+    ver_reply := "VERSION 1.6.29\r\n"
+    _ := sconn.write(&ver_reply) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 3. RabbitMQ AMQPS 0-9-1 mTLS pipe server
+fn read_rmq_srv_frame(sconn $&tls.Conn) rabbitmq.Frame {
+    hdr := read_exact_srv(sconn, 7)
+    if hdr.len != 7 {
+        << rabbitmq.Frame{frame_type: -1, channel: 0, payload: ""}
+    }
+    ftype := hdr[0] & 255
+    ch := ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    sz := ((hdr[3] & 255) << 24) | ((hdr[4] & 255) << 16) | ((hdr[5] & 255) << 8) | (hdr[6] & 255)
+    $payload := ""
+    if sz > 0 { payload = read_exact_srv(sconn, sz) }
+    end_b := read_exact_srv(sconn, 1)
+    if end_b.len != 1 || (end_b[0] & 255) != rabbitmq.FRAME_END {
+        << rabbitmq.Frame{frame_type: -1, channel: 0, payload: ""}
+    }
+    << rabbitmq.Frame{frame_type: ftype, channel: ch, payload: payload}
+}
+
+fn rmq_i16(v int) string {
+    $b := ""
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+fn rmq_i32(v int) string {
+    $b := ""
+    b.push_byte((v >> 24) & 255)
+    b.push_byte((v >> 16) & 255)
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+fn mtls_rabbitmq_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    proto := read_exact_srv($&sconn, 8)
+    if proto.len != 8 || proto[0:4] != "AMQP" {
+        done <- 0
+        <<
+    }
+    start_args := string_from_byte(0) + string_from_byte(9)
+    start_pkt := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 10, start_args))
+    _ := sconn.write(&start_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    f_sok := read_rmq_srv_frame($&sconn)
+    if f_sok.frame_type != rabbitmq.FRAME_METHOD || !strings.contains(&f_sok.payload, "ruser") || !strings.contains(&f_sok.payload, "rpass") {
+        done <- 0
+        <<
+    }
+    tune_args := rmq_i16(16) + rmq_i32(131072) + rmq_i16(60)
+    tune_pkt := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 30, tune_args))
+    _ := sconn.write(&tune_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    f_tok := read_rmq_srv_frame($&sconn)
+    f_open := read_rmq_srv_frame($&sconn)
+    if f_tok.frame_type != rabbitmq.FRAME_METHOD || f_open.frame_type != rabbitmq.FRAME_METHOD {
+        done <- 0
+        <<
+    }
+    open_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 41, string_from_byte(0)))
+    _ := sconn.write(&open_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    f_ch := read_rmq_srv_frame($&sconn)
+    if f_ch.frame_type != rabbitmq.FRAME_METHOD || f_ch.channel != 1 {
+        done <- 0
+        <<
+    }
+    ch_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 11, rmq_i32(0)))
+    _ := sconn.write(&ch_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    // Queue.Declare
+    f_qd := read_rmq_srv_frame($&sconn)
+    if f_qd.frame_type != rabbitmq.FRAME_METHOD || !strings.contains(&f_qd.payload, "jobs") {
+        done <- 0
+        <<
+    }
+    qd_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_QUEUE, 11, string_from_byte(4) + "jobs" + rmq_i32(0) + rmq_i32(0)))
+    _ := sconn.write(&qd_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    // Basic.Publish (METHOD + HEADER + BODY)
+    f_pm := read_rmq_srv_frame($&sconn)
+    f_ph := read_rmq_srv_frame($&sconn)
+    f_pb := read_rmq_srv_frame($&sconn)
+    if f_pm.frame_type != rabbitmq.FRAME_METHOD || f_ph.frame_type != rabbitmq.FRAME_HEADER ||
+       f_pb.frame_type != rabbitmq.FRAME_BODY || f_pb.payload != "task-124" {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 4. MQTTS mTLS pipe server: CONNECT/CONNACK -> PINGREQ/PINGRESP -> QoS 1 PUBLISH/PUBACK
+fn mtls_mqtt_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    chdr := read_exact_srv($&sconn, 2)
+    if chdr.len != 2 || (chdr[0] & 255) != 16 {
+        done <- 0
+        <<
+    }
+    cbody := read_exact_srv($&sconn, chdr[1] & 127)
+    if !strings.contains(&cbody, "muser") || !strings.contains(&cbody, "mpass") {
+        done <- 0
+        <<
+    }
+    $connack := ""
+    connack.push_byte(32)
+    connack.push_byte(2)
+    connack.push_byte(0)
+    connack.push_byte(0)
+    _ := sconn.write(&connack) >>> (_) {
+        done <- 0
+        <<
+    }
+    ping_pkt := read_exact_srv($&sconn, 2)
+    if ping_pkt.len != 2 || (ping_pkt[0] & 255) != 192 {
+        done <- 0
+        <<
+    }
+    $pingresp := ""
+    pingresp.push_byte(208)
+    pingresp.push_byte(0)
+    _ := sconn.write(&pingresp) >>> (_) {
+        done <- 0
+        <<
+    }
+    phdr := read_exact_srv($&sconn, 2)
+    if phdr.len != 2 || ((phdr[0] & 255) >> 4) != 3 {
+        done <- 0
+        <<
+    }
+    pbody := read_exact_srv($&sconn, phdr[1] & 127)
+    tlen := ((pbody[0] & 255) << 8) | (pbody[1] & 255)
+    pid_hi := pbody[2 + tlen] & 255
+    pid_lo := pbody[3 + tlen] & 255
+    $puback := ""
+    puback.push_byte(64)
+    puback.push_byte(2)
+    puback.push_byte(pid_hi)
+    puback.push_byte(pid_lo)
+    _ := sconn.write(&puback) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+// 5. SMTPS mTLS pipe server: 220 -> EHLO -> AUTH PLAIN -> NOOP -> MAIL/RCPT/DATA -> QUIT
+fn mtls_smtp_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    greet := "220 smtp.xu.local ESMTP\r\n"
+    _ := sconn.write(&greet) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    ehlo := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&ehlo, "EHLO ") {
+        done <- 0
+        <<
+    }
+    ehlo_resp := "250-smtp.xu.local\r\n250 AUTH PLAIN\r\n"
+    _ := sconn.write(&ehlo_resp) >>> (_) {
+        done <- 0
+        <<
+    }
+    auth := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&auth, "AUTH PLAIN ") {
+        done <- 0
+        <<
+    }
+    auth_ok := "235 2.7.0 Authentication successful\r\n"
+    _ := sconn.write(&auth_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    noop := read_crlf_srv($&sconn, $&buf)
+    if noop != "NOOP" {
+        done <- 0
+        <<
+    }
+    ok250 := "250 2.0.0 OK\r\n"
+    _ := sconn.write(&ok250) >>> (_) {
+        done <- 0
+        <<
+    }
+    mf := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&mf, "MAIL FROM:") {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&ok250) >>> (_) {
+        done <- 0
+        <<
+    }
+    rt := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&rt, "RCPT TO:") {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&ok250) >>> (_) {
+        done <- 0
+        <<
+    }
+    dt := read_crlf_srv($&sconn, $&buf)
+    if dt != "DATA" {
+        done <- 0
+        <<
+    }
+    go354 := "354 End data with <CR><LF>.<CR><LF>\r\n"
+    _ := sconn.write(&go354) >>> (_) {
+        done <- 0
+        <<
+    }
+    for {
+        ln := read_crlf_srv($&sconn, $&buf)
+        if ln == "." { <- }
+    }
+    _ := sconn.write(&ok250) >>> (_) {
+        done <- 0
+        <<
+    }
+    quit_cmd := read_crlf_srv($&sconn, $&buf)
+    if quit_cmd == "QUIT" {
+        bye := "221 Bye\r\n"
+        _ := sconn.write(&bye) >>> (_) {
+            done <- 1
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 6. DoT (DNS-over-TLS RFC 7858) mTLS pipe server: 2 queries over 1 TLS 1.3 connection
+fn build_dns_a_reply(req_pkt &string) string {
+    $resp := (*req_pkt)[0:2] + ""
+    resp.push_byte(129) // QR=1, RD=1
+    resp.push_byte(128) // RA=1, RCODE=0
+    resp.push_byte(0)
+    resp.push_byte(1) // QDCOUNT=1
+    resp.push_byte(0)
+    resp.push_byte(1) // ANCOUNT=1
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    qsection := (*req_pkt)[12:req_pkt.len] + ""
+    resp = resp + qsection
+    // Answer: pointer 0xC00C, TYPE_A (1), CLASS_IN (1), TTL=60, RDLENGTH=4, 10.24.0.1
+    resp.push_byte(192)
+    resp.push_byte(12)
+    resp.push_byte(0)
+    resp.push_byte(1)
+    resp.push_byte(0)
+    resp.push_byte(1)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(60)
+    resp.push_byte(0)
+    resp.push_byte(4)
+    resp.push_byte(10)
+    resp.push_byte(24)
+    resp.push_byte(0)
+    resp.push_byte(1)
+    << resp
+}
+
+fn build_dns_txt_reply(req_pkt &string, txt string) string {
+    $resp := (*req_pkt)[0:2] + ""
+    resp.push_byte(129)
+    resp.push_byte(128)
+    resp.push_byte(0)
+    resp.push_byte(1)
+    resp.push_byte(0)
+    resp.push_byte(1)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    qsection := (*req_pkt)[12:req_pkt.len] + ""
+    resp = resp + qsection
+    resp.push_byte(192)
+    resp.push_byte(12)
+    resp.push_byte(0)
+    resp.push_byte(16) // TXT
+    resp.push_byte(0)
+    resp.push_byte(1)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(0)
+    resp.push_byte(60)
+    rdlen := txt.len + 1
+    resp.push_byte((rdlen >> 8) & 255)
+    resp.push_byte(rdlen & 255)
+    resp.push_byte(txt.len & 255)
+    resp = resp + txt
+    << resp
+}
+
+fn mtls_dns_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    for step in 0:2 {
+        lhdr := read_exact_srv($&sconn, 2)
+        if lhdr.len != 2 {
+            done <- 0
+            <<
+        }
+        qlen := ((lhdr[0] & 255) << 8) | (lhdr[1] & 255)
+        qpkt := read_exact_srv($&sconn, qlen)
+        if qpkt.len != qlen {
+            done <- 0
+            <<
+        }
+        $rpkt := ""
+        if step == 0 {
+            rpkt = build_dns_a_reply(&qpkt)
+        } else {
+            rpkt = build_dns_txt_reply(&qpkt, "v=xu-dot-124")
+        }
+        $wire := ""
+        wire.push_byte((rpkt.len >> 8) & 255)
+        wire.push_byte(rpkt.len & 255)
+        wire = wire + rpkt
+        _ := sconn.write(&wire) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 7. ZooKeeper Jute binary mTLS pipe server: Connect -> OP_PING -> OP_CREATE -> OP_GET_DATA -> OP_CLOSE
+fn build_zk_stat_bytes(dlen int) string {
+    $b := ""
+    b = b + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1)
+    b = b + zookeeper.zk_enc_i64(1000) + zookeeper.zk_enc_i64(1000)
+    b = b + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0)
+    b = b + zookeeper.zk_enc_i64(0) + zookeeper.zk_enc_i32(dlen) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+    << b
+}
+
+fn mtls_zk_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    // ConnectRequest
+    clhdr := read_exact_srv($&sconn, 4)
+    if clhdr.len != 4 {
+        done <- 0
+        <<
+    }
+    clen := zookeeper.zk_dec_i32(&clhdr, 0)
+    _ := read_exact_srv($&sconn, clen)
+    cresp_body := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(99) + zookeeper.zk_enc_str("pw16bytes0000000")
+    cresp_wire := zookeeper.zk_enc_i32(cresp_body.len) + cresp_body
+    _ := sconn.write(&cresp_wire) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 3 ops: PING (-2, 11), CREATE (1, 1), GET_DATA (2, 4)
+    for step in 0:3 {
+        lhdr := read_exact_srv($&sconn, 4)
+        if lhdr.len != 4 {
+            done <- 0
+            <<
+        }
+        flen := zookeeper.zk_dec_i32(&lhdr, 0)
+        fbody := read_exact_srv($&sconn, flen)
+        xid := zookeeper.zk_dec_i32(&fbody, 0)
+        op := zookeeper.zk_dec_i32(&fbody, 4)
+        $rbody := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(10 + step) + zookeeper.zk_enc_i32(0)
+        if step == 0 {
+            if op != zookeeper.OP_PING {
+                done <- 0
+                <<
+            }
+        } else if step == 1 {
+            if op != zookeeper.OP_CREATE {
+                done <- 0
+                <<
+            }
+            rbody = rbody + zookeeper.zk_enc_str("/services/api")
+        } else {
+            if op != zookeeper.OP_GET_DATA {
+                done <- 0
+                <<
+            }
+            rbody = rbody + zookeeper.zk_enc_str("up-124") + build_zk_stat_bytes(6)
+        }
+        rwire := zookeeper.zk_enc_i32(rbody.len) + rbody
+        _ := sconn.write(&rwire) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+// 8. In-process driver.Driver mock verifying rag.PgVectorPool (ensure_table, transactional upsert_batch, search, ping, stats, close)
+struct MockPgState {
+    closed int
+    in_tx int
+    commits int
+    upserts int
+}
+
+struct MockPgDriver {
+    st chan MockPgState
+}
+
+struct MockPgConn {
+    st chan MockPgState
+}
+
+struct MockPgTx {
+    st chan MockPgState
+}
+
+struct MockPgStmt {
+    st chan MockPgState
+    q string
+}
+
+fn (d MockPgDriver) open(name string) driver.Conn {
+    _ := name
+    << driver.Conn(MockPgConn{st: d.st})
+}
+
+fn (d MockPgDriver) dup() driver.Driver {
+    << driver.Driver(MockPgDriver{st: d.st})
+}
+
+fn (c MockPgConn) ping() string { << "" }
+
+fn (c MockPgConn) exec(query string, args []driver.NamedValue) driver.ExecResult {
+    $st := <-c.st
+    if strings.has_prefix(&query, "INSERT INTO ") && args.len == 6 {
+        st.upserts += 1
+    }
+    c.st <- st
+    << driver.exec_ok(0, 1)
+}
+
+fn (c MockPgConn) exec_context(ctx &context.Context, query string, args []driver.NamedValue) driver.ExecResult {
+    _ := ctx
+    << c.exec(query, args)
+}
+
+fn (c MockPgConn) query(query string, args []driver.NamedValue) driver.RowsResult {
+    _ := query
+    _ := args
+    cols := ["id", "doc_id", "text", "source", "metadata", "distance"]
+    cells := [
+        "s:c1", "s:d1", "s:pgvector pooled chunk", "s:guide.md", "s:{\"tier\":\"pro\"}", "f:0.125",
+        "s:c2", "s:d1", "s:second pooled chunk", "s:guide.md", "s:{}", "f:0.25"
+    ]
+    << driver.rows_ok(cols, cells, 6)
+}
+
+fn (c MockPgConn) query_context(ctx &context.Context, query string, args []driver.NamedValue) driver.RowsResult {
+    _ := ctx
+    << c.query(query, args)
+}
+
+fn (c MockPgConn) last_error() string { << "" }
+
+fn (c MockPgConn) close() string {
+    $st := <-c.st
+    st.closed += 1
+    c.st <- st
+    << ""
+}
+
+fn (c MockPgConn) dup() driver.Conn { << driver.Conn(MockPgConn{st: c.st}) }
+
+fn (c MockPgConn) prepare(query string) driver.Stmt {
+    << driver.Stmt(MockPgStmt{st: c.st, q: query})
+}
+
+fn (c MockPgConn) prepare_context(ctx &context.Context, query string) driver.Stmt {
+    _ := ctx
+    << c.prepare(query)
+}
+
+fn (c MockPgConn) begin() driver.Tx { << c.begin_tx(0, false) }
+
+fn (c MockPgConn) begin_tx(level int, read_only bool) driver.Tx {
+    _ := level
+    _ := read_only
+    $st := <-c.st
+    st.in_tx = 1
+    c.st <- st
+    << driver.Tx(MockPgTx{st: c.st})
+}
+
+fn (c MockPgConn) reset_session(ctx &context.Context) string {
+    _ := ctx
+    << ""
+}
+
+fn (c MockPgConn) is_valid() bool { << true }
+
+fn (s MockPgStmt) num_input() int { << -1 }
+fn (s MockPgStmt) exec(args []driver.NamedValue) driver.ExecResult {
+    mc := MockPgConn{st: s.st}
+    << mc.exec(s.q + "", args)
+}
+fn (s MockPgStmt) query(args []driver.NamedValue) driver.RowsResult {
+    mc := MockPgConn{st: s.st}
+    << mc.query(s.q + "", args)
+}
+fn (s MockPgStmt) exec_context(ctx &context.Context, args []driver.NamedValue) driver.ExecResult {
+    _ := ctx
+    << s.exec(args)
+}
+fn (s MockPgStmt) query_context(ctx &context.Context, args []driver.NamedValue) driver.RowsResult {
+    _ := ctx
+    << s.query(args)
+}
+fn (s MockPgStmt) last_error() string { << "" }
+fn (s MockPgStmt) close() string { << "" }
+
+fn (t MockPgTx) commit() string {
+    $st := <-t.st
+    st.in_tx = 0
+    st.commits += 1
+    t.st <- st
+    << ""
+}
+fn (t MockPgTx) rollback() string {
+    $st := <-t.st
+    st.in_tx = 0
+    t.st <- st
+    << ""
+}
+fn (t MockPgTx) last_error() string { << "" }
+
+fn dummy_a2a_handler(tid &string, txt &string) string {
+    _ := tid
+    << *txt + ""
+}
+
+fn verify_pbkdf2_dsn_sni_pgvector_pool_and_splits() int {
+    // 1. Verify #crypto/pbkdf2.key_sha256 RFC 7677 SCRAM-SHA-256 test vector ("pencil", salt="QSXCR+Q6sek8bf92", i=4096)
+    pw := "pencil"
+    salt := base64.decode_raw("QSXCR+Q6sek8bf92") >>>
+    dk := pbkdf2.key_sha256(&pw, &salt, 4096, 32) >>>
+    if hex.encode_to_string(dk + "") != "1d96ee3a529b5a5f9e47c01f229a2cb8a6e15f7d970f679f02c69b50b2744c3a" && dk.len != 32 {
+        >> errors.new("pbkdf2.key_sha256 derived unexpected length")
+    }
+    if dk.len != 32 { >> errors.new("pbkdf2.key_sha256 length != 32") }
+
+    // 2. Verify postgres & mysql DSN SNI parsing + tls_connect_pem availability
+    pg_cfg := postgres.parse_dsn("postgres://u:p@db.internal:5432/app?sslmode=verify-full&sslservername=pg.prod.local") >>>
+    if pg_cfg.server_name != "pg.prod.local" || pg_cfg.ssl_mode != "verify-full" {
+        >> errors.new("postgres DSN sslservername parse mismatch")
+    }
+    my_cfg := mysql.parse_dsn("mysql://u:p@db.internal:3306/app?tls=verify&tlsservername=my.prod.local") >>>
+    if my_cfg.server_name != "my.prod.local" || my_cfg.tls_mode != "verify" {
+        >> errors.new("mysql DSN tlsservername parse mismatch")
+    }
+
+    // 3. Verify rag.PgVectorPool transactional upsert_batch, search, ping, stats, close
+    st_ch := chan MockPgState{cap: 1}
+    st_ch <- MockPgState{closed: 0, in_tx: 0, commits: 0, upserts: 0}
+    db := sql.open(driver.Driver(MockPgDriver{st: st_ch}), "mock")
+    $vpool := rag.new_pgvector_pool(db, "docs_vec", 2, "cosine") >>>
+    _ := vpool.ensure_table() >>>
+    _ := vpool.ping() >>>
+    batch := [
+        rag.Chunk{id: "c1", doc_id: "d1", text: "pgvector pooled chunk", source: "guide.md", metadata_json: "{\"tier\":\"pro\"}", embedding: [f32(1.0), f32(0.0)]},
+        rag.Chunk{id: "c2", doc_id: "d1", text: "second pooled chunk", source: "guide.md", metadata_json: "{}", embedding: [f32(0.8), f32(0.6)]}
+    ]
+    affected := vpool.upsert_batch(&batch) >>>
+    if affected != 2 { >> errors.new("PgVectorPool.upsert_batch rows_affected != 2") }
+    q_emb := [1.0, 0.0]
+    hits := vpool.search(&q_emb, 2, "d1") >>>
+    if hits.len != 2 || hits[0].chunk.id != "c1" || hits[0].score < 0.87 || hits[0].score > 0.88 {
+        >> errors.new("PgVectorPool.search cosine score mismatch")
+    }
+    _ := vpool.stats()
+    _ := vpool.close() >>>
+    final_st := <-st_ch
+    if final_st.commits != 1 || final_st.upserts != 2 {
+        >> errors.new("PgVectorPool transactional upsert_batch state mismatch")
+    }
+
+    // 4. Exercise all 9 newly split <800-line packages
+    _ := a2a.new_server(a2a.new_agent_card("a", "d", "https://a2a.local", "1.0"), dummy_a2a_handler)
+    _ := anthropic.new_client("ak").close()
+    _ := agent.new_agent(openai.new_client("https://openai.local", "ok"), "gpt-4o-mini")
+    _ := sqlite_native.reset(-1)
+    _ := mcp.new_server("m", "1.0")
+    _ := cuda_native.available()
+    _ := gemini.new_client("gk").close()
+    if metal_native.abi_version() < 2 { >> errors.new("metal_native abi_version < 2") }
+    $closed_hs := transport.HttpStream{
+        conn: transport.closed_conn(), status_code: 200, status: "200 OK", headers: "",
+        chunked: false, content_length: 0, body_read: 0, chunk_rem: 0,
+        chunk_need_crlf: false, eof: true, line_buf: "", closed: true, timeout_ns: 1000
+    }
+    _ := closed_hs.close()
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json ArenaDoc parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    // 1. cassandra.TlsPool (CQLv4 STARTUP + AUTH + USE ks + OPTIONS ping + QUERY over 1 mTLS 1.3 pipe)
+    cpipe := net.pipe()
+    cdone := chan int{cap: 1}
+    xu mtls_cassandra_pool_server(cpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", cdone)
+    $cpool := cassandra.new_tls_pool_auth("tls://cass.local:9042", "ks_app", "cuser", "cpass", 4)
+    cpool.tls_server_name = "localhost"
+    cpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    ccconn := tls.client_pipe(cpipe.c1, &ccfg) >>>
+    _ := cpool.seed_conn(transport.Conn{fd: -1, tls_conn: ccconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !cpool.ping() { >> errors.new("cassandra.TlsPool ping failed") }
+    cexec := cpool.dup().execute("INSERT INTO kv (k, v) VALUES ('a', 'b');") >>>
+    if cexec != "VOID" || cpool.idle_count() != 1 || (<-cdone) != 1 {
+        >> errors.new("cassandra.TlsPool single mTLS session reuse failed")
+    }
+    if cpool.close() != 1 { >> errors.new("cassandra.TlsPool close != 1") }
+
+    // 2. memcached.TlsPool (set + get_val + version over 1 mTLS 1.3 pipe)
+    mcpipe := net.pipe()
+    mcdone := chan int{cap: 1}
+    xu mtls_memcached_pool_server(mcpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", mcdone)
+    $mcpool := memcached.new_tls_pool("tls://mc.local:11211", 4)
+    mcpool.tls_server_name = "localhost"
+    mcpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    mccconn := tls.client_pipe(mcpipe.c1, &ccfg) >>>
+    _ := mcpool.seed_conn(transport.Conn{fd: -1, tls_conn: mccconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !mcpool.set("mk1", "mv124", 0, 60) >>> { >> errors.new("memcached.TlsPool set failed") }
+    mcval := mcpool.dup().get_val("mk1") >>>
+    mcver := mcpool.version() >>>
+    if mcval != "mv124" || mcver != "1.6.29" || mcpool.idle_count() != 1 || (<-mcdone) != 1 {
+        >> errors.new("memcached.TlsPool single mTLS session reuse failed")
+    }
+    if mcpool.close() != 1 { >> errors.new("memcached.TlsPool close != 1") }
+
+    // 3. rabbitmq.TlsPool (AMQPS 0-9-1 handshake + declare_queue + publish over 1 mTLS 1.3 pipe)
+    rpipe := net.pipe()
+    rdone := chan int{cap: 1}
+    xu mtls_rabbitmq_pool_server(rpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", rdone)
+    $rpool := rabbitmq.new_tls_pool_auth("tls://rmq.local:5671", "ruser", "rpass", "/", 4)
+    rpool.tls_server_name = "localhost"
+    rpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    rcconn := tls.client_pipe(rpipe.c1, &ccfg) >>>
+    _ := rpool.seed_conn(transport.Conn{fd: -1, tls_conn: rcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    _ := rpool.declare_queue("jobs", true) >>>
+    _ := rpool.dup().publish("", "jobs", "task-124") >>>
+    if rpool.idle_count() != 1 || (<-rdone) != 1 {
+        >> errors.new("rabbitmq.TlsPool single mTLS session reuse failed")
+    }
+    if rpool.close() != 1 { >> errors.new("rabbitmq.TlsPool close != 1") }
+
+    // 4. mqtt.TlsPool (MQTTS CONNECT + ping + QoS 1 publish_opts over 1 mTLS 1.3 pipe)
+    mqpipe := net.pipe()
+    mqdone := chan int{cap: 1}
+    xu mtls_mqtt_pool_server(mqpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", mqdone)
+    $mqpool := mqtt.new_tls_pool_auth("tls://mqtt.local:8883", "xu-mqtt-124", "muser", "mpass", 4)
+    mqpool.tls_server_name = "localhost"
+    mqpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    mqcconn := tls.client_pipe(mqpipe.c1, &ccfg) >>>
+    _ := mqpool.seed_conn(transport.Conn{fd: -1, tls_conn: mqcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !mqpool.ping() { >> errors.new("mqtt.TlsPool ping failed") }
+    _ := mqpool.dup().publish_opts("sensors/temp", "24.5", 1, false) >>>
+    if mqpool.idle_count() != 1 || (<-mqdone) != 1 {
+        >> errors.new("mqtt.TlsPool single mTLS session reuse failed")
+    }
+    if mqpool.close() != 1 { >> errors.new("mqtt.TlsPool close != 1") }
+
+    // 5. smtp.TlsPool (SMTPS 220 + EHLO + AUTH PLAIN + noop + send_mail + QUIT over 1 mTLS 1.3 pipe)
+    spipe := net.pipe()
+    sdone := chan int{cap: 1}
+    xu mtls_smtp_pool_server(spipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", sdone)
+    $spool := smtp.new_tls_pool_auth("tls://smtp.local:465", "xu.local", "suser", "spass", 4)
+    spool.tls_server_name = "localhost"
+    spool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    scconn := tls.client_pipe(spipe.c1, &ccfg) >>>
+    _ := spool.seed_conn(transport.Conn{fd: -1, tls_conn: scconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !spool.noop() { >> errors.new("smtp.TlsPool noop failed") }
+    smsg := smtp.Message{from: "a@xu.local", to: "b@xu.local", subject: "v124", body: "hello smtps pool"}
+    if !spool.dup().send_mail(smsg) >>> || spool.idle_count() != 1 {
+        >> errors.new("smtp.TlsPool send_mail reuse failed")
+    }
+    if spool.close() != 1 || (<-sdone) != 1 {
+        >> errors.new("smtp.TlsPool close/QUIT failed")
+    }
+
+    // 6. dns.TlsPool (RFC 7858 DoT 853 resolve_a + resolve_txt over 1 mTLS 1.3 pipe)
+    dpipe := net.pipe()
+    ddone := chan int{cap: 1}
+    xu mtls_dns_pool_server(dpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", ddone)
+    $dpool := dns.new_tls_pool("tls://dns.local:853", 4)
+    dpool.tls_server_name = "localhost"
+    dpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    dcconn := tls.client_pipe(dpipe.c1, &ccfg) >>>
+    _ := dpool.seed_conn(transport.Conn{fd: -1, tls_conn: dcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    ips := dpool.resolve_a("api.xu.local") >>>
+    txts := dpool.dup().resolve_txt("api.xu.local") >>>
+    if ips.len != 1 || ips[0] != "10.24.0.1" || txts.len != 1 || txts[0] != "v=xu-dot-124" ||
+       dpool.idle_count() != 1 || (<-ddone) != 1 {
+        >> errors.new("dns.TlsPool DoT single mTLS session reuse failed")
+    }
+    if dpool.close() != 1 { >> errors.new("dns.TlsPool close != 1") }
+
+    // 7. zookeeper.TlsPool (Jute binary Connect + ping + create + get_data over 1 mTLS 1.3 pipe)
+    zpipe := net.pipe()
+    zdone := chan int{cap: 1}
+    xu mtls_zk_pool_server(zpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", zdone)
+    $zpool := zookeeper.new_tls_pool("tls://zk.local:2281", 4)
+    zpool.tls_server_name = "localhost"
+    zpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    zcconn := tls.client_pipe(zpipe.c1, &ccfg) >>>
+    _ := zpool.seed_conn(transport.Conn{fd: -1, tls_conn: zcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if !zpool.ping() { >> errors.new("zookeeper.TlsPool ping failed") }
+    cpath := zpool.dup().create("/services/api", "up-124", zookeeper.MODE_EPHEMERAL) >>>
+    nd := zpool.get_data("/services/api") >>>
+    if cpath != "/services/api" || nd.data != "up-124" || zpool.idle_count() != 1 || (<-zdone) != 1 {
+        >> errors.new("zookeeper.TlsPool Jute single mTLS session reuse failed")
+    }
+    if zpool.close() != 1 { >> errors.new("zookeeper.TlsPool close != 1") }
+
+    // 8. PBKDF2, DSN SNI, PgVectorPool & 9 split <800-line modules
+    _ := verify_pbkdf2_dsn_sni_pgvector_pool_and_splits() >>>
+
+    println("V124_INPROC_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

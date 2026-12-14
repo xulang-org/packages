@@ -1,0 +1,320 @@
+@"github.com/xulang-org/packages/agent"
+
+#encoding/json
+#errors
+#strings
+openai #github.com/xulang-org/packages/openai
+mcp #github.com/xulang-org/packages/mcp
+a2a #github.com/xulang-org/packages/a2a
+transport #github.com/xulang-org/packages/transport
+
+pub fn new_local_agent(model string, handler fn(&openai.ChatRequest) openai.ChatResponse) Agent {
+    inert_cli := openai.new_client("http://127.0.0.1:0", "")
+    _ := inert_cli.close()
+    $ag := new_agent(inert_cli, model)
+    ag.has_local_chat = true
+    ag.local_chat_fn = handler
+    << ag
+}
+
+pub fn (a $&Agent) set_local_chat_handler(handler fn(&openai.ChatRequest) openai.ChatResponse) {
+    a.has_local_chat = true
+    a.local_chat_fn = handler
+}
+
+fn parse_local_mcp_tools_resp(raw &string) []mcp.ToolInfo {
+    doc := json.parse_arena(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("agent: malformed local MCP tools/list response")
+    }
+    root := doc.root()
+    if transport.arena_has(&doc, root, "error") {
+        en := transport.arena_get(&doc, root, "error")
+        msg := transport.arena_str_or(&doc, en, "message", "local MCP error")
+        >> errors.new("agent: " + msg)
+    }
+    rn := transport.arena_get(&doc, root, "result")
+    if rn < 0 || !doc.is_dict(rn) {
+        >> errors.new("agent: missing result in local MCP tools/list response")
+    }
+    tn := transport.arena_get(&doc, rn, "tools")
+    $out := []mcp.ToolInfo{}
+    if tn < 0 || !doc.is_list(tn) { << out }
+    cnt := doc.count(tn)
+    for i in 0:cnt {
+        item := doc.at(tn, i)
+        if item >= 0 && doc.is_dict(item) {
+            nm := transport.arena_str_or(&doc, item, "name", "")
+            desc := transport.arena_str_or(&doc, item, "description", "")
+            $schema := "{\"type\":\"object\"}"
+            if transport.arena_has(&doc, item, "inputSchema") {
+                sn := transport.arena_get(&doc, item, "inputSchema")
+                enc := transport.encode_arena_or(&doc, sn, "")
+                if enc.len > 0 { schema = sanitize_tool_schema_json(&enc) }
+            }
+            if is_valid_tool_name(&nm) {
+                out.push(mcp.ToolInfo{
+                    name: nm,
+                    description: desc,
+                    input_schema_json: schema,
+                    annotations: mcp.empty_tool_annotations()
+                })
+            }
+        }
+    }
+    << out
+}
+
+pub fn list_local_mcp_tools(srv $&mcp.Server) []mcp.ToolInfo {
+    if srv.is_closed() {
+        >> errors.new("agent: local MCP server is closed")
+    }
+    req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    raw := srv.handle_json_line(&req)
+    << parse_local_mcp_tools_resp(&raw) >>>
+}
+
+pub fn call_local_mcp_tool(srv $&mcp.Server, name string, args_json string) mcp.ToolResult {
+    if srv.is_closed() {
+        << mcp.error_result("mcp error: local MCP server is closed")
+    }
+    if !is_valid_tool_name(&name) {
+        << mcp.error_result("mcp error: invalid tool name")
+    }
+    norm_args := normalize_tool_arguments_json(&args_json) >>> (err) {
+        << mcp.error_result("mcp error: " + err.msg())
+    }
+    req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":" +
+           json.quote(&name) + ",\"arguments\":" + norm_args + "}}"
+    raw := srv.handle_json_line(&req)
+    doc := json.parse_arena(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << mcp.error_result("mcp error: malformed JSON-RPC response")
+    }
+    root := doc.root()
+    if transport.arena_has(&doc, root, "error") {
+        en := transport.arena_get(&doc, root, "error")
+        msg := transport.arena_str_or(&doc, en, "message", "tool call failed")
+        << mcp.error_result("mcp error: " + msg)
+    }
+    rn := transport.arena_get(&doc, root, "result")
+    if rn < 0 || !doc.is_dict(rn) {
+        << mcp.error_result("mcp error: missing result object")
+    }
+    $is_err := false
+    if transport.arena_has(&doc, rn, "isError") {
+        bn := transport.arena_get(&doc, rn, "isError")
+        if bn >= 0 && doc.is_bool(bn) {
+            is_err = doc.as_bool(bn) >>> (_) { << mcp.error_result("mcp error: invalid isError") }
+        }
+    }
+    $structured := ""
+    if transport.arena_has(&doc, rn, "structuredContent") {
+        scn := transport.arena_get(&doc, rn, "structuredContent")
+        structured = transport.encode_arena_or(&doc, scn, "")
+    }
+    $items := []mcp.ContentItem{}
+    if transport.arena_has(&doc, rn, "content") {
+        cn := transport.arena_get(&doc, rn, "content")
+        if cn >= 0 && doc.is_list(cn) {
+            cnt := doc.count(cn)
+            for i in 0:cnt {
+                ci := doc.at(cn, i)
+                if ci >= 0 && doc.is_dict(ci) {
+                    kind := transport.arena_str_or(&doc, ci, "type", "text")
+                    txt := transport.arena_str_or(&doc, ci, "text", "")
+                    mt := transport.arena_str_or(&doc, ci, "mimeType", "")
+                    data := transport.arena_str_or(&doc, ci, "data", "")
+                    items.push(mcp.ContentItem{kind: kind, text: txt, mime_type: mt, data: data})
+                }
+            }
+        }
+    }
+    << mcp.ToolResult{content: ~items, is_error: is_err, structured_content_json: structured}
+}
+
+pub fn (a &Agent) run_with_local_mcp(user_prompt string, srv $&mcp.Server) RunResult {
+    if a.is_closed() { >> errors.new("agent: agent is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := mcp.new_http_client("http://127.0.0.1:0")
+    _ := dummy_http.close()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $history := build_initial_history(a, &user_prompt)
+    << run_loop_history_all(a, $&history, false, $&dummy_http, false, $&dummy_stdio, true, srv, false, ignore_agent_ev) >>>
+}
+
+pub fn (a &Agent) run_stream_with_local_mcp(user_prompt string, srv $&mcp.Server,
+                                            on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() { >> errors.new("agent: agent is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := mcp.new_http_client("http://127.0.0.1:0")
+    _ := dummy_http.close()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $history := build_initial_history(a, &user_prompt)
+    << run_loop_history_all(a, $&history, false, $&dummy_http, false, $&dummy_stdio, true, srv, true, on_event) >>>
+}
+
+pub fn (s $&Session) send_with_local_mcp(user_prompt string, srv $&mcp.Server) RunResult {
+    if s.closed || s.agent.is_closed() { >> errors.new("agent: session is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := mcp.new_http_client("http://127.0.0.1:0")
+    _ := dummy_http.close()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $working := copy_messages(&s.messages)
+    working.push(openai.message("user", user_prompt))
+    res := run_loop_history_all(&s.agent, $&working, false, $&dummy_http, false, $&dummy_stdio, true, srv, false, ignore_agent_ev) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn (s $&Session) send_stream_with_local_mcp(user_prompt string, srv $&mcp.Server,
+                                                on_event fn(AgentEvent) bool) RunResult {
+    if s.closed || s.agent.is_closed() { >> errors.new("agent: session is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    $dummy_http := mcp.new_http_client("http://127.0.0.1:0")
+    _ := dummy_http.close()
+    $dummy_stdio := mcp.closed_stdio_client()
+    $working := copy_messages(&s.messages)
+    working.push(openai.message("user", user_prompt))
+    res := run_loop_history_all(&s.agent, $&working, false, $&dummy_http, false, $&dummy_stdio, true, srv, true, on_event) >>>
+    s.messages = ~working
+    << res
+}
+
+pub fn discover_local_a2a_skills_prompt(srv &a2a.Server) string {
+    if srv.is_closed() {
+        >> errors.new("agent: local A2A server is closed")
+    }
+    card := &srv.card
+    $out := "Remote A2A Agent: " + card.name + " (" + card.version + ") - " + card.description
+    for i in 0:card.skills.len {
+        sk := &card.skills[i]
+        out.push_str("\n- [" + sk.id + "] " + sk.name + ": " + sk.description)
+    }
+    << out
+}
+
+fn is_valid_local_a2a_task_id(tid &string) bool {
+    if tid.len > a2a.MAX_TASK_ID_BYTES { << false }
+    for i in 0:tid.len {
+        b := (*tid)[i] & 255
+        if b < 32 || b == 127 { << false }
+    }
+    << true
+}
+
+pub fn delegate_to_local_a2a(srv &a2a.Server, task_id string, prompt_text string) string {
+    if srv.is_closed() {
+        >> errors.new("agent: local A2A server is closed")
+    }
+    if !is_valid_local_a2a_task_id(&task_id) {
+        >> errors.new("agent: invalid A2A task_id")
+    }
+    if prompt_text.len > MAX_AGENT_INPUT_BYTES {
+        >> errors.new("agent: A2A prompt exceeds max size")
+    }
+    req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":" +
+           json.quote(&task_id) + ",\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":" +
+           json.quote(&prompt_text) + "}]}}}"
+    raw := srv.handle_rpc(&req)
+    doc := json.parse_arena(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("agent: malformed local A2A JSON-RPC response")
+    }
+    root := doc.root()
+    if transport.arena_has(&doc, root, "error") {
+        en := transport.arena_get(&doc, root, "error")
+        msg := transport.arena_str_or(&doc, en, "message", "A2A task failed")
+        >> errors.new("agent: " + msg)
+    }
+    rn := transport.arena_get(&doc, root, "result")
+    if rn < 0 || !doc.is_dict(rn) {
+        >> errors.new("agent: missing result in local A2A response")
+    }
+    out_str := transport.arena_str_or(&doc, rn, "output", "")
+    if out_str.len > 0 { << out_str }
+    if transport.arena_has(&doc, rn, "artifacts") {
+        an := transport.arena_get(&doc, rn, "artifacts")
+        if an >= 0 && doc.is_list(an) && doc.count(an) > 0 {
+            a0 := doc.at(an, 0)
+            if a0 >= 0 && doc.is_dict(a0) && transport.arena_has(&doc, a0, "parts") {
+                pn := transport.arena_get(&doc, a0, "parts")
+                if pn >= 0 && doc.is_list(pn) && doc.count(pn) > 0 {
+                    p0 := doc.at(pn, 0)
+                    txt := transport.arena_str_or(&doc, p0, "text", "")
+                    if txt.len > 0 { << txt }
+                }
+            }
+        }
+    }
+    << ""
+}
+
+pub fn run_handoff_local(team &HandoffTeam, handler fn(&openai.ChatRequest) openai.ChatResponse,
+                         model string, user_prompt string, max_handoffs int) HandoffResult {
+    if team.agents.len == 0 {
+        >> errors.new("agent: HandoffTeam has no agents")
+    }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES {
+        >> errors.new("agent: input exceeds max size")
+    }
+    if max_handoffs > MAX_AGENT_TURNS {
+        >> errors.new("agent: max_handoffs exceeds limit")
+    }
+    $cur := team.entry + ""
+    if cur.len == 0 { cur = team.agents[0].name + "" }
+    $limit := max_handoffs
+    if limit < 0 { limit = 0 }
+    $roster := "Team agents available for delegation:"
+    for i in 0:team.agents.len {
+        ag := &team.agents[i]
+        roster.push_str("\n- " + ag.name + ": " + ag.instructions)
+    }
+    roster.push_str("\nTo hand off control, respond ONLY with: HANDOFF:<agent_name> <reason>")
+
+    $trace := []string{}
+    $msgs := [openai.message("user", user_prompt + "")]
+    $handoffs := 0
+    $turn_box := [0]
+    $final_content := ""
+
+    while turn_box[0] <= limit {
+        idx := find_handoff_agent_idx(&team.agents, &cur)
+        if idx < 0 {
+            >> errors.new("agent: unknown HandoffAgent: " + cur)
+        }
+        trace.push(cur + "")
+        ag := &team.agents[idx]
+        sys := "You are agent '" + ag.name + "'. " + ag.instructions + "\n" + roster
+        $req_msgs := [openai.message("system", sys)]
+        for mi in 0:msgs.len {
+            req_msgs.push(openai.message(msgs[mi].role + "", msgs[mi].content + ""))
+        }
+        req := openai.chat_request(model + "", ~req_msgs)
+        resp := handler(&req)
+        _ := bump_turn($&turn_box)
+        out_txt := strings.trim_space(&resp.content)
+        hd := parse_handoff_directive(&out_txt)
+        if hd.len == 2 {
+            next_name := hd[0]
+            note := hd[1]
+            if find_handoff_agent_idx(&team.agents, &next_name) < 0 || handoffs >= limit {
+                final_content = out_txt
+                <-
+            }
+            handoffs += 1
+            msgs.push(openai.message("assistant", "[" + cur + " handed off to " + next_name + "] " + note))
+            cur = next_name
+            ->
+        }
+        final_content = out_txt
+        <-
+    }
+    << HandoffResult{
+        final_agent: cur,
+        content: final_content,
+        route_trace: ~trace,
+        handoffs: handoffs,
+        turns: turn_box[0]
+    }
+}

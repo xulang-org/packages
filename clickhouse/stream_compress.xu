@@ -1,0 +1,252 @@
+@"github.com/xulang-org/packages/clickhouse"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#net
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_ch_encoding(encoding &string) string {
+    trimmed := strings.trim_space(encoding)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("clickhouse: unsupported compression encoding " + (*encoding))
+}
+
+pub fn compress_query_body(sql_query &string, encoding string) string {
+    norm := normalize_ch_encoding(&encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(sql_query) >>> (err) {
+            >> errors.new("clickhouse: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_LZ4 {
+        << lz4.compress(sql_query)
+    }
+    << zstd.compress(sql_query) >>> (err) {
+        >> errors.new("clickhouse: zstd compress failed: " + err.msg())
+    }
+}
+
+pub fn parse_tsv_stream(raw &string, max_rows int, on_row fn([]string) bool) int {
+    $cur_row := []string{}
+    $cur_cell := ""
+    $rows_emitted := 0
+    $i := 0
+    while i < raw.len {
+        c := (*raw)[i] & 255
+        if c == 9 {
+            cur_row.push(cur_cell + "")
+            cur_cell = ""
+        } else if c == 10 {
+            if cur_cell.len > 0 && (cur_cell[cur_cell.len - 1] & 255) == 13 {
+                cur_cell = cur_cell[0:(cur_cell.len - 1)]
+            }
+            cur_row.push(cur_cell + "")
+            cur_cell = ""
+            rows_emitted += 1
+            if max_rows > 0 && rows_emitted > max_rows {
+                >> errors.new("clickhouse: TSV row count exceeds max_rows budget")
+            }
+            row_copy := copy_row(&cur_row)
+            cur_row = []string{}
+            if !on_row(row_copy) {
+                << rows_emitted
+            }
+        } else if c == 92 && i + 1 < raw.len {
+            i = i + 1
+            nc := (*raw)[i] & 255
+            if nc == 116 { cur_cell.push_byte(9) }
+            else if nc == 110 { cur_cell.push_byte(10) }
+            else if nc == 92 { cur_cell.push_byte(92) }
+            else if nc == 48 { cur_cell.push_byte(0) }
+            else { cur_cell.push_byte(nc) }
+        } else {
+            cur_cell.push_byte(c)
+        }
+        i = i + 1
+    }
+    if cur_cell.len > 0 || cur_row.len > 0 {
+        if cur_cell.len > 0 && (cur_cell[cur_cell.len - 1] & 13) == 13 && (cur_cell[cur_cell.len - 1] & 255) == 13 {
+            cur_cell = cur_cell[0:(cur_cell.len - 1)]
+        }
+        cur_row.push(cur_cell + "")
+        rows_emitted += 1
+        if max_rows > 0 && rows_emitted > max_rows {
+            >> errors.new("clickhouse: TSV row count exceeds max_rows budget")
+        }
+        _ := on_row(copy_row(&cur_row))
+    }
+    << rows_emitted
+}
+
+fn (c $&Client) roundtrip_compressed(sql_query string, encoding string) Response {
+    if c.is_closed() { >> errors.new("clickhouse: client is closed") }
+    if sql_query.len > MAX_QUERY_BODY_BYTES { >> errors.new("clickhouse: query body exceeds max size") }
+    _ := c.validate_ch_headers() >>>
+    norm := normalize_ch_encoding(&encoding) >>>
+    comp_body := compress_query_body(&sql_query, norm + "") >>>
+    wait := c.effective_timeout_ns()
+    if c.secure {
+        $req := "POST /?enable_http_compression=1 HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+        req = req + "Content-Encoding: " + norm + "\r\n"
+        if c.user.len > 0 { req = req + "X-ClickHouse-User: " + c.user + "\r\n" }
+        if c.password.len > 0 { req = req + "X-ClickHouse-Key: " + c.password + "\r\n" }
+        if c.database.len > 0 { req = req + "X-ClickHouse-Database: " + c.database + "\r\n" }
+        req = req + "Content-Type: text/plain; charset=utf-8\r\n"
+        req = req + "Content-Length: " + str(comp_body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        req = req + comp_body
+        ck := c.tls_cache_key()
+        $err_msg := ""
+        resp := ch_try_tls_once(c, &ck, &req, wait, $&err_msg)
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        if resp.status_code < 200 || resp.status_code >= 300 {
+            >> errors.new("clickhouse: HTTP status " + str(resp.status_code))
+        }
+        qid := ch_lookup_header(&resp.headers, "x-clickhouse-query-id")
+        sum := ch_lookup_header(&resp.headers, "x-clickhouse-summary")
+        << Response{status_code: resp.status_code, query_id: qid, summary: sum, body: resp.body}
+    }
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial_ns(addr, wait) >>> (err) {
+        >> errors.new("clickhouse: dial failed: " + err.msg())
+    }
+    $reusable := false
+    res := c.request_on_fd_limit(fd, "enable_http_compression=1", comp_body, norm, MAX_QUERY_BODY_BYTES, $&reusable) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    if res.status_code < 200 || res.status_code >= 300 {
+        >> errors.new("clickhouse: HTTP status " + str(res.status_code))
+    }
+    << res
+}
+
+pub fn (c $&Client) exec_compressed(sql_query string, encoding string) int {
+    _ := c.roundtrip_compressed(sql_query, encoding) >>>
+    << 0
+}
+
+pub fn (c $&Client) exec_gzip(sql_query string) int {
+    << c.exec_compressed(sql_query, ENCODING_GZIP) >>>
+}
+
+pub fn (c $&Client) exec_lz4(sql_query string) int {
+    << c.exec_compressed(sql_query, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&Client) query_compressed(sql_query string, encoding string) string {
+    res := c.roundtrip_compressed(sql_query, encoding) >>>
+    << res.body
+}
+
+pub fn (c $&Client) query_lz4(sql_query string) string {
+    << c.query_compressed(sql_query, ENCODING_LZ4) >>>
+}
+
+fn (p &Pool) roundtrip_compressed(sql_query string, encoding string) Response {
+    if sql_query.len > MAX_QUERY_BODY_BYTES { >> errors.new("clickhouse: query body exceeds max size") }
+    norm := normalize_ch_encoding(&encoding) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.roundtrip_compressed(sql_query, norm) >>>
+    }
+    ro := is_ch_readonly_sql(&sql_query)
+    comp_body := compress_query_body(&sql_query, norm + "") >>>
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("clickhouse: pool closed or dial failed") }
+        $c := p.get()
+        $reusable := false
+        res := c.request_on_fd_limit(fd, "enable_http_compression=1", comp_body + "", norm + "", MAX_QUERY_BODY_BYTES, $&reusable) >>> (err) {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            err_msg := err.msg()
+            can_stale := !reusable && reused && !stale_retried && !p.is_closed() &&
+                ((ro && transport.sp_is_stale_conn_err(&err_msg)) || ch_is_prewrite_stale_err(&err_msg))
+            if can_stale {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if res.status_code < 200 || res.status_code >= 300 {
+            >> errors.new("clickhouse: HTTP status " + str(res.status_code))
+        }
+        << res
+    }
+    << Response{status_code: 0, query_id: "", summary: "", body: ""}
+}
+
+pub fn (p &Pool) exec_compressed(sql_query string, encoding string) int {
+    _ := p.roundtrip_compressed(sql_query, encoding) >>>
+    << 0
+}
+
+pub fn (p &Pool) exec_gzip(sql_query string) int {
+    << p.exec_compressed(sql_query, ENCODING_GZIP) >>>
+}
+
+pub fn (p &Pool) exec_lz4(sql_query string) int {
+    << p.exec_compressed(sql_query, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) query_compressed(sql_query string, encoding string) string {
+    res := p.roundtrip_compressed(sql_query, encoding) >>>
+    << res.body
+}
+
+pub fn (p &Pool) query_lz4(sql_query string) string {
+    << p.query_compressed(sql_query, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) query_tsv_stream(sql_query string, max_body_bytes int, max_rows int, on_row fn([]string) bool) int {
+    if sql_query.len > MAX_QUERY_BODY_BYTES { >> errors.new("clickhouse: query body exceeds max size") }
+    if max_body_bytes < 0 { >> errors.new("clickhouse: negative max_body_bytes") }
+    if max_rows < 0 { >> errors.new("clickhouse: negative max_rows") }
+    $eff_max := max_body_bytes
+    if eff_max == 0 || eff_max > MAX_QUERY_BODY_BYTES { eff_max = MAX_QUERY_BODY_BYTES }
+    if p.secure {
+        raw := p.query(sql_query) >>>
+        if raw.len > eff_max { >> errors.new("clickhouse: query response exceeds memory budget") }
+        << parse_tsv_stream(&raw, max_rows, on_row) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("clickhouse: pool closed or dial failed") }
+        $c := p.get()
+        $reusable := false
+        res := c.request_on_fd_limit(fd, "", sql_query + "", "", eff_max, $&reusable) >>> (err) {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            err_msg := err.msg()
+            if !reusable && reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if res.status_code < 200 || res.status_code >= 300 {
+            >> errors.new("clickhouse: HTTP status " + str(res.status_code))
+        }
+        << parse_tsv_stream(&res.body, max_rows, on_row) >>>
+    }
+    << 0
+}

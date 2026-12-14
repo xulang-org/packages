@@ -1,0 +1,463 @@
+@main
+
+#compress/gzip
+#errors
+#ffi
+#net
+#os
+#strings
+cassandra #"github.com/xulang-org/packages/cassandra"
+clickhouse #"github.com/xulang-org/packages/clickhouse"
+influxdb #"github.com/xulang-org/packages/influxdb"
+mongodb #"github.com/xulang-org/packages/mongodb"
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            if xu_target_os() == 0 {
+                ffi.write_u32(buf, 12, u32(1))
+                np := ffi.offset(buf, 12)
+                _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(4130), np, u32(4))
+                _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(4130), np, u32(4))
+            }
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v149_b: " + msg) }
+    << 0
+}
+
+fn close_fd_q(fd int) {
+    if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } }
+}
+
+fn try_read_fd(fd int, n int) string {
+    << net.conn_read(fd, n) >>> (_) { << "" }
+}
+
+fn b2i(ok bool) int {
+    if ok { << 1 }
+    << 0
+}
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn keep_all_str(s string) bool { << s.len >= 0 }
+fn keep_all_row(r []string) bool { << r.len > 0 }
+fn keep_all_flux(rec influxdb.FluxRecord) bool { << rec.values.len > 0 }
+fn keep_all_cass(rr cassandra.RowsResult) bool { << rr.columns.len >= 0 }
+fn stop_first_doc(doc string) bool { << doc.len < 0 }
+
+fn pg_be32(n int) string {
+    $s := ""
+    s.push_byte((n >> 24) & 255)
+    s.push_byte((n >> 16) & 255)
+    s.push_byte((n >> 8) & 255)
+    s.push_byte(n & 255)
+    << s
+}
+
+fn pg_pkt(typ int, body string) string {
+    $s := ""
+    s.push_byte(typ & 255)
+    << s + pg_be32(body.len + 4) + body
+}
+
+fn pg_copy_peer(fd int, done chan int) { done <- pg_copy_peer_run(fd) }
+fn pg_copy_peer_run(fd int) int {
+    q1 := try_read_fd(fd, 1024)
+    if q1.len == 0 { << 0 }
+    $h_body := ""
+    for _ in 0:5 { h_body.push_byte(0) }
+    msg := pg_pkt(72, h_body) + pg_pkt(100, "1\ta\n") + pg_pkt(100, "2\tb\n") + pg_pkt(99, "") + pg_pkt(67, "COPY 2" + string_from_byte(0)) + pg_pkt(90, "I")
+    if !write_all_fd(fd, msg) { << 0 }
+    q2 := try_read_fd(fd, 1024)
+    if q2.len == 0 { << 0 }
+    << b2i(write_all_fd(fd, pg_pkt(67, "BEGIN" + string_from_byte(0)) + pg_pkt(90, "T")))
+}
+
+fn mysql_pkt(seq int, payload string) string {
+    $h := ""
+    n := payload.len
+    h.push_byte(n & 255)
+    h.push_byte((n >> 8) & 255)
+    h.push_byte((n >> 16) & 255)
+    h.push_byte(seq & 255)
+    << h + payload
+}
+
+fn mysql_lstr(s string) string {
+    $p := ""
+    p.push_byte(s.len & 255)
+    << p + s
+}
+
+fn mysql_stream_peer(fd int, done chan int) { done <- mysql_stream_peer_run(fd) }
+fn mysql_stream_peer_run(fd int) int {
+    q := try_read_fd(fd, 1024)
+    if q.len == 0 { << 0 }
+    $col := mysql_lstr("def") + mysql_lstr("db") + mysql_lstr("t") + mysql_lstr("t") + mysql_lstr("k") + mysql_lstr("k")
+    col.push_byte(12)
+    col.push_byte(33)
+    for _ in 0:5 { col.push_byte(0) }
+    col.push_byte(253)
+    for _ in 0:5 { col.push_byte(0) }
+    $eof := ""
+    eof.push_byte(254)
+    for _ in 0:4 { eof.push_byte(0) }
+    resp := mysql_pkt(1, string_from_byte(1)) + mysql_pkt(2, col) + mysql_pkt(3, ~eof) + mysql_pkt(4, mysql_lstr("r1")) + mysql_pkt(5, mysql_lstr("r2")) + mysql_pkt(6, eof)
+    << b2i(write_all_fd(fd, resp))
+}
+
+fn test_transport_pg_and_mysql_streaming_bounds() int {
+    tp1 := make_pair() >>>
+    _ := write_all_fd(tp1[1], "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokSMUGGLED")
+    $reusable1 := true
+    r1 := transport.read_response_fd_limit(tp1[0], "GET", 1024, $&reusable1) >>>
+    assert_ok(r1.body == "ok" && !reusable1, "transport trailing pipelined bytes must mark non-reusable") >>>
+    close_fd_q(tp1[0])
+    close_fd_q(tp1[1])
+
+    pgp := make_pair() >>>
+    pg_done := chan int{cap: 1}
+    xu pg_copy_peer(pgp[1], pg_done)
+    pc := postgres.conn_from_fd(pgp[0]) >>>
+    n_bytes := pc.copy_to_stream("COPY items TO STDOUT", 1024, keep_all_str) >>>
+    assert_ok(n_bytes == 8, "postgres copy_to_stream streamed 8 bytes") >>>
+    dc := pc.conn()
+    tx1 := dc.begin_tx(0, false)
+    assert_ok(tx1.last_error().len == 0, "postgres outer begin_tx ok") >>>
+    tx2 := dc.begin_tx(0, false)
+    e2 := tx2.last_error()
+    assert_ok(strings.contains(&e2, "already active") && (<-pg_done) == 1, "postgres nested begin_tx rejected") >>>
+    close_fd_q(pgp[0])
+    close_fd_q(pgp[1])
+
+    stale := make_pair() >>>
+    close_fd_q(stale[1])
+    live := make_pair() >>>
+    my_done := chan int{cap: 1}
+    xu mysql_stream_peer(live[1], my_done)
+    $mwp := mysql.new_wire_pool("root:p@tcp(127.0.0.1:3306)/db?tls=false", 4)
+    mwp.put_conn(stale[0])
+    mwp.put_conn(live[0])
+    nrows := mwp.query_stream_sql("SELECT k FROM t", 4096, keep_all_row) >>>
+    assert_ok(nrows == 2 && (<-my_done) == 1 && mwp.idle_count() == 1, "mysql WirePool query_stream_sql + stale redial") >>>
+    mwp.close()
+    close_fd_q(live[1])
+    << 0
+}
+
+fn expect_ch_rows_err(raw &string, cap_rows int) bool {
+    _ := clickhouse.parse_tsv_stream(raw, cap_rows, keep_all_row) >>> (_) { << true }
+    << false
+}
+
+fn expect_influx_stream_err(p &influxdb.Pool, lim int) bool {
+    _ := p.query_flux_stream("from(bucket:\"b\")", lim, 100, keep_all_flux) >>> (_) { << true }
+    << false
+}
+
+fn ch_http_peer(fd int, gz_tsv string, done chan int) { done <- ch_http_peer_run(fd, gz_tsv) }
+fn ch_http_peer_run(fd int, gz_tsv string) int {
+    req1 := try_read_fd(fd, 4096)
+    if !strings.contains(&req1, "Accept-Encoding: gzip, zstd") { << 0 }
+    resp1 := "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + str(gz_tsv.len) + "\r\n\r\n" + gz_tsv
+    if !write_all_fd(fd, resp1) { << 0 }
+    req2 := try_read_fd(fd, 4096)
+    if !strings.contains(&req2, "Content-Encoding: gzip") { << 0 }
+    << b2i(write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+}
+
+fn influx_http_peer(fd int, gz_bomb string, done chan int) { done <- influx_http_peer_run(fd, gz_bomb) }
+fn influx_http_peer_run(fd int, gz_bomb string) int {
+    req1 := try_read_fd(fd, 4096)
+    if !strings.contains(&req1, "Content-Encoding: gzip") { << 0 }
+    if !write_all_fd(fd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n") { << 0 }
+    req2 := try_read_fd(fd, 4096)
+    if req2.len == 0 { << 0 }
+    resp2 := "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + str(gz_bomb.len) + "\r\n\r\n" + gz_bomb
+    << b2i(write_all_fd(fd, resp2))
+}
+
+fn test_clickhouse_and_influxdb_gzip_streaming_and_redial() int {
+    tsv := "1\talpha\n2\tbeta\n3\tgamma\n"
+    assert_ok(expect_ch_rows_err(&tsv, 2), "clickhouse parse_tsv_stream enforces max_rows") >>>
+    gz_tsv := gzip.compress(&tsv) >>>
+
+    stale_c := make_pair() >>>
+    close_fd_q(stale_c[1])
+    live_c := make_pair() >>>
+    cdone := chan int{cap: 1}
+    xu ch_http_peer(live_c[1], gz_tsv, cdone)
+    $chp := clickhouse.open_pool("http://ch.local:8123", "default", "", "default", 4)
+    _ := chp.seed_fd(live_c[0]) >>>
+    _ := chp.seed_fd(stale_c[0]) >>>
+    cnt := chp.query_tsv_stream("SELECT id, name FROM t", 4096, 10, keep_all_row) >>>
+    _ := chp.exec_gzip("INSERT INTO demo VALUES (1)") >>>
+    assert_ok(cnt == 3 && (<-cdone) == 1 && chp.idle_count() == 1, "clickhouse.Pool gzip stream + exec_gzip + stale redial") >>>
+    chp.close()
+    close_fd_q(live_c[1])
+
+    csv := ",result,table,_value\r\n,_result,0,10.5\r\n,_result,0,20.5\r\n"
+    assert_ok(influxdb.parse_flux_csv_stream(&csv, 10, keep_all_flux) >>> == 2, "influxdb parse_flux_csv_stream") >>>
+    gz_csv := gzip.compress(&csv) >>>
+    stale_i := make_pair() >>>
+    close_fd_q(stale_i[1])
+    live_i := make_pair() >>>
+    idone := chan int{cap: 1}
+    xu influx_http_peer(live_i[1], gz_csv, idone)
+    $ifp := influxdb.open_pool("http://influx.local:8086", "tok", "org", "bkt", 4)
+    _ := ifp.seed_fd(live_i[0]) >>>
+    _ := ifp.seed_fd(stale_i[0]) >>>
+    assert_ok(ifp.write_raw_gzip("cpu val=1i") >>>, "influxdb.Pool write_raw_gzip + stale redial") >>>
+    assert_ok(expect_influx_stream_err(&ifp, 16) && (<-idone) == 1, "influxdb.Pool gzip bomb budget guard") >>>
+    ifp.close()
+    close_fd_q(live_i[1])
+    << 0
+}
+
+fn cass_frame(opcode int, stream int, body string) string {
+    $h := ""
+    h.push_byte(132)
+    h.push_byte(0)
+    h.push_byte((stream >> 8) & 255)
+    h.push_byte(stream & 255)
+    h.push_byte(opcode & 255)
+    << h + pg_be32(body.len) + body
+}
+
+fn cass_sstr(s string) string {
+    $h := ""
+    h.push_byte((s.len >> 8) & 255)
+    h.push_byte(s.len & 255)
+    << h + s
+}
+
+fn cass_paged_peer(fd int, loop_bug bool, done chan int) { done <- cass_paged_peer_run(fd, loop_bug) }
+fn cass_paged_peer_run(fd int, loop_bug bool) int {
+    for step in 0:2 {
+        hdr := read_exact_fd(fd, 9)
+        if hdr.len != 9 { << 0 }
+        st := ((hdr[2] & 255) << 8) | (hdr[3] & 255)
+        bl := ((hdr[5] & 255) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+        _ := read_exact_fd(fd, bl)
+        $flags := 0x0001
+        $pstate := ""
+        if step == 0 || loop_bug {
+            flags = 0x0003
+            pstate = pg_be32(3) + "ps1"
+        }
+        meta := pg_be32(flags) + pg_be32(1) + pstate + cass_sstr("ks") + cass_sstr("tbl") + cass_sstr("v") + string_from_byte(0) + string_from_byte(13)
+        body := pg_be32(2) + meta + pg_be32(1) + pg_be32(2) + "ok"
+        if !write_all_fd(fd, cass_frame(8, st, body)) { << 0 }
+    }
+    << 1
+}
+
+fn expect_cass_loop_err(p &cassandra.Pool) bool {
+    _ := p.query_paged_stream("SELECT v FROM tbl", cassandra.CONSISTENCY_ONE, 1, 8, 100, keep_all_cass) >>> (_) { << true }
+    << false
+}
+
+fn expect_mongo_tamper_err(raw string) bool {
+    _ := mongodb.decode_wire_msg_doc(raw) >>> (_) { << true }
+    << false
+}
+
+fn mongo_stream_peer(fd int, done chan int) { done <- mongo_stream_peer_run(fd) }
+fn mongo_stream_peer_run(fd int) int {
+    hdr1 := read_exact_fd(fd, 16)
+    if hdr1.len != 16 { << 0 }
+    rid1 := mongodb.decode_i32(&hdr1, 4)
+    _ := read_exact_fd(fd, mongodb.decode_i32(&hdr1, 0) - 16)
+    d1 := mongodb.build_doc(mongodb.bson_string("name", "doc1"))
+    cur := mongodb.build_doc(mongodb.bson_int64("id", 999) + mongodb.bson_string("ns", "app.items") + mongodb.bson_array("firstBatch", mongodb.build_doc(mongodb.bson_doc("0", d1))))
+    rep1_doc := mongodb.build_doc(mongodb.bson_int32("ok", 1) + mongodb.bson_doc("cursor", cur))
+    rep1 := mongodb.encode_op_compressed_zstd(501, rid1, rep1_doc) >>> (_) { << 0 }
+    if rep1.len == 0 || !write_all_fd(fd, rep1) { << 0 }
+    hdr2 := read_exact_fd(fd, 16)
+    if hdr2.len != 16 { << 0 }
+    rid2 := mongodb.decode_i32(&hdr2, 4)
+    rest2 := read_exact_fd(fd, mongodb.decode_i32(&hdr2, 0) - 16)
+    cmd2 := mongodb.decode_op_msg_doc(hdr2 + rest2) >>> (_) { << 0 }
+    if cmd2.len == 0 || mongodb.find_bson_string(cmd2, "killCursors") != "items" { << 0 }
+    rep2 := mongodb.encode_op_compressed_zstd(502, rid2, mongodb.build_doc(mongodb.bson_int32("ok", 1))) >>> (_) { << 0 }
+    << b2i(rep2.len > 0 && write_all_fd(fd, rep2))
+}
+
+fn expect_s3_order_err(p &s3.Pool) bool {
+    parts := [s3.CompletedPart{part_number: 2, etag: "\"e2\""}, s3.CompletedPart{part_number: 1, etag: "\"e1\""}]
+    _ := p.complete_multipart_upload("bkt", "obj", "u1", parts) >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_md5_err(p &s3.Pool) bool {
+    _ := p.put_object_checked("bkt", "obj.txt", "hello-s3", "text/plain") >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_200_xml_err(p &s3.Pool) bool {
+    parts := [s3.CompletedPart{part_number: 1, etag: "\"e1\""}]
+    _ := p.complete_multipart_upload("bkt", "obj.txt", "u1", parts) >>> (_) { << true }
+    << false
+}
+
+fn s3_peer(fd int, done chan int) { done <- s3_peer_run(fd) }
+fn s3_peer_run(fd int) int {
+    r1 := try_read_fd(fd, 4096)
+    if !strings.contains(&r1, "Content-MD5:") { << 0 }
+    _ := write_all_fd(fd, "HTTP/1.1 200 OK\r\nETag: \"00000000000000000000000000000000\"\r\nContent-Length: 0\r\n\r\n")
+    r2 := try_read_fd(fd, 4096)
+    if r2.len == 0 { << 0 }
+    xml_err := "<Error><Code>InternalError</Code><Message>disk full</Message></Error>"
+    _ := write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Length: " + str(xml_err.len) + "\r\n\r\n" + xml_err)
+    r3 := try_read_fd(fd, 4096)
+    if r3.len == 0 { << 0 }
+    _ := write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"ok\"\r\n\r\n")
+    chunks := ["0123", "4567", "89"]
+    for i in 0:3 {
+        ri := try_read_fd(fd, 4096)
+        if ri.len == 0 { << 0 }
+        c := chunks[i]
+        _ := write_all_fd(fd, "HTTP/1.1 206 Partial Content\r\nContent-Length: " + str(c.len) + "\r\n\r\n" + c)
+    }
+    << 1
+}
+
+fn test_cassandra_mongodb_and_s3_bounds() int {
+    stale_ca := make_pair() >>>
+    close_fd_q(stale_ca[1])
+    live_ca := make_pair() >>>
+    cadone := chan int{cap: 1}
+    xu cass_paged_peer(live_ca[1], false, cadone)
+    $cp := cassandra.new_pool("cass.local:9042", "", 4)
+    cp.put_conn(stale_ca[0])
+    cp.put_conn(live_ca[0])
+    crows := cp.query_paged_stream("SELECT v FROM tbl", cassandra.CONSISTENCY_ONE, 1, 8, 100, keep_all_cass) >>>
+    assert_ok(crows == 2 && (<-cadone) == 1 && cp.idle_count() == 1, "cassandra.Pool query_paged_stream + stale redial") >>>
+    cp.close()
+    close_fd_q(live_ca[1])
+
+    loop_ca := make_pair() >>>
+    ldone := chan int{cap: 1}
+    xu cass_paged_peer(loop_ca[1], true, ldone)
+    $cp2 := cassandra.new_pool("cass.local:9042", "", 4)
+    cp2.put_conn(loop_ca[0])
+    assert_ok(expect_cass_loop_err(&cp2) && (<-ldone) == 1, "cassandra non-advancing paging_state loop guard") >>>
+    cp2.close()
+    close_fd_q(loop_ca[1])
+
+    ok_doc := mongodb.build_doc(mongodb.bson_int32("ok", 1))
+    zpkt := mongodb.encode_op_compressed_zstd(10, 1, ok_doc) >>>
+    assert_ok(mongodb.is_bson_ok(mongodb.decode_wire_msg_doc(zpkt + "") >>>), "mongodb OP_COMPRESSED zstd decode") >>>
+    tampered := zpkt[0:20] + mongodb.encode_i32(4096) + zpkt[24:zpkt.len]
+    assert_ok(expect_mongo_tamper_err(tampered), "mongodb OP_COMPRESSED uncompressedSize mismatch guard") >>>
+
+    stale_m := make_pair() >>>
+    close_fd_q(stale_m[1])
+    live_m := make_pair() >>>
+    mdone := chan int{cap: 1}
+    xu mongo_stream_peer(live_m[1], mdone)
+    $mp := mongodb.new_pool("mongo.local:27017", 4)
+    mp.put(mongodb.Client{fd: stale_m[0], addr: "mongo.local:27017", next_req_id: 1})
+    mp.put(mongodb.Client{fd: live_m[0], addr: "mongo.local:27017", next_req_id: 1})
+    emitted := mp.find_stream("app", "items", "", 1, 4096, stop_first_doc) >>>
+    assert_ok(emitted == 1 && (<-mdone) == 1 && mp.idle_count() == 1, "mongodb.Pool OP_COMPRESSED find_stream auto killCursors + stale redial") >>>
+    mp.close()
+    close_fd_q(live_m[1])
+
+    stale_s3 := make_pair() >>>
+    close_fd_q(stale_s3[1])
+    live_s3 := make_pair() >>>
+    s3done := chan int{cap: 1}
+    xu s3_peer(live_s3[1], s3done)
+    $s3p := s3.open_pool("http://s3.local:9000", "ak", "sk", "us-east-1", 4)
+    assert_ok(expect_s3_order_err(&s3p), "s3 complete_multipart_upload ascending part_number guard") >>>
+    _ := s3p.seed_fd(live_s3[0]) >>>
+    _ := s3p.seed_fd(stale_s3[0]) >>>
+    assert_ok(expect_s3_md5_err(&s3p), "s3.Pool put_object_checked MD5 mismatch + stale redial") >>>
+    assert_ok(expect_s3_200_xml_err(&s3p), "s3.Pool complete_multipart_upload HTTP 200 Error XML guard") >>>
+    got_bytes := s3p.get_object_stream("bkt", "big.bin", 4, 64, keep_all_str) >>>
+    assert_ok(got_bytes == 10 && (<-s3done) == 1 && s3p.idle_count() == 1, "s3.Pool get_object_stream chunked range streaming") >>>
+    s3p.close()
+    close_fd_q(live_s3[1])
+    << 0
+}
+
+fn run_all() int {
+    _ := test_transport_pg_and_mysql_streaming_bounds() >>>
+    _ := test_clickhouse_and_influxdb_gzip_streaming_and_redial() >>>
+    _ := test_cassandra_mongodb_and_s3_bounds() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v149_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v149_stream_db_s3_bounds_b")
+    << 0
+}

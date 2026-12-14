@@ -403,8 +403,8 @@ static BOOL ensure_ai_pipelines(XMDevice *d) {
         "    uint2 gid [[thread_position_in_grid]]) {\n"
         "    if (gid.x < cols && gid.y < rows) {\n"
         "        float gv = g[gid.y * gs + gid.x];\n"
-        "        float t = tanh(0.7978845608f * (gv + 0.044715f * gv * gv * gv));\n"
-        "        dst[gid.y * ds + gid.x] = (0.5f * gv * (1.0f + t)) * u[gid.y * us + gid.x];\n"
+        "        float gelu = (gv >= 10.0f) ? gv : ((gv <= -10.0f) ? 0.0f : (0.5f * gv * (1.0f + tanh(clamp(0.7978845608f * (gv + 0.044715f * gv * gv * gv), -20.0f, 20.0f)))));\n"
+        "        dst[gid.y * ds + gid.x] = gelu * u[gid.y * us + gid.x];\n"
         "    }\n"
         "}\n"
         "kernel void xu_silu_f32(device const float *x [[buffer(0)]], device float *dst [[buffer(1)]],\n"
@@ -438,8 +438,7 @@ static BOOL ensure_ai_pipelines(XMDevice *d) {
         "    uint2 gid [[thread_position_in_grid]]) {\n"
         "    if (gid.x < cols && gid.y < rows) {\n"
         "        float v = x[gid.y * xs + gid.x];\n"
-        "        float t = tanh(0.7978845608f * (v + 0.044715f * v * v * v));\n"
-        "        dst[gid.y * ds + gid.x] = 0.5f * v * (1.0f + t);\n"
+        "        dst[gid.y * ds + gid.x] = (v >= 10.0f) ? v : ((v <= -10.0f) ? 0.0f : (0.5f * v * (1.0f + tanh(clamp(0.7978845608f * (v + 0.044715f * v * v * v), -20.0f, 20.0f)))));\n"
         "    }\n"
         "}\n"
         "kernel void xu_scale_f32(device const float *x [[buffer(0)]], device float *dst [[buffer(1)]],\n"
@@ -1091,7 +1090,8 @@ static xu_int binary_elem_f32(xu_int bh, xu_int dst, xu_int ah, xu_int bh_m, int
         if (!batch) RETURN(berr);
     }
     if (a.owner != c.owner || b.owner != c.owner) RETURN(XM_DEVICE);
-    if (c.rows != a.rows || c.columns != a.columns || b.rows != a.rows || b.columns != a.columns) RETURN(XM_SHAPE);
+    BOOL b_row_bcast = (mode == 0 && b.rows == 1 && b.columns == a.columns && a.rows > 1);
+    if (c.rows != a.rows || c.columns != a.columns || (!b_row_bcast && (b.rows != a.rows || b.columns != a.columns))) RETURN(XM_SHAPE);
     if (c == a || c == b) RETURN(XM_ALIAS);
     NSArray<XMBuffer *> *inputs = (a == b) ? @[a] : @[a, b];
     if (!op_can_access(batch, c, inputs)) RETURN(XM_BUSY);
@@ -1107,7 +1107,9 @@ static xu_int binary_elem_f32(xu_int bh, xu_int dst, xu_int ah, xu_int bh_m, int
         id<MTLComputeCommandEncoder> enc = [command computeCommandEncoder];
         if (!enc) RETURN(XM_COMMAND);
         uint32_t rows = (uint32_t)c.rows, cols = (uint32_t)c.columns;
-        uint32_t as = (uint32_t)(a.rowBytes / 4), bs = (uint32_t)(b.rowBytes / 4), ds = (uint32_t)(c.rowBytes / 4);
+        uint32_t as = (uint32_t)(a.rowBytes / 4);
+        uint32_t bs = b_row_bcast ? 0u : (uint32_t)(b.rowBytes / 4);
+        uint32_t ds = (uint32_t)(c.rowBytes / 4);
         NSUInteger tx = MIN((NSUInteger)16, pipe.maxTotalThreadsPerThreadgroup);
         NSUInteger ty = MIN((NSUInteger)16, pipe.maxTotalThreadsPerThreadgroup / MAX((NSUInteger)1, tx));
         [enc setComputePipelineState:pipe];

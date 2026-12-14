@@ -1,13 +1,20 @@
 @"github.com/xulang-org/packages/prometheus"
 
 #net
-#net/http
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_REGISTRY_METRICS = 4096
+pub const DEFAULT_METRICS_TIMEOUT_NS = 5000000000
+pub const MAX_METRICS_REQ_BODY_BYTES = 4096
 
 struct RegistryState {
     pub counters []Counter
     pub gauges []Gauge
     pub histograms []Histogram
     pub summaries []Summary
+    pub max_metrics int
+    pub dropped_metrics int
+    pub closed bool
 }
 
 pub struct Registry {
@@ -20,37 +27,182 @@ pub fn new_registry() Registry {
         counters: []Counter{},
         gauges: []Gauge{},
         histograms: []Histogram{},
-        summaries: []Summary{}
+        summaries: []Summary{},
+        max_metrics: MAX_REGISTRY_METRICS,
+        dropped_metrics: 0,
+        closed: false
     }
     << Registry{state: ch}
 }
 
+pub fn (r &Registry) dup() Registry {
+    << Registry{state: r.state}
+}
+
+fn registry_total_count(st &RegistryState) int {
+    << st.counters.len + st.gauges.len + st.histograms.len + st.summaries.len
+}
+
+pub fn (r &Registry) is_closed() bool {
+    st := <-r.state
+    cl := st.closed
+    r.state <- st
+    << cl
+}
+
+pub fn (r &Registry) close() int {
+    $st := <-r.state
+    st.closed = true
+    st.counters = []Counter{}
+    st.gauges = []Gauge{}
+    st.histograms = []Histogram{}
+    st.summaries = []Summary{}
+    r.state <- st
+    << 0
+}
+
+pub fn (r &Registry) clear() {
+    $st := <-r.state
+    if !st.closed {
+        st.counters = []Counter{}
+        st.gauges = []Gauge{}
+        st.histograms = []Histogram{}
+        st.summaries = []Summary{}
+        st.dropped_metrics = 0
+    }
+    r.state <- st
+}
+
+pub fn (r &Registry) set_max_metrics(limit int) {
+    $lim := limit
+    if lim <= 0 || lim > MAX_REGISTRY_METRICS {
+        lim = MAX_REGISTRY_METRICS
+    }
+    $st := <-r.state
+    if !st.closed {
+        st.max_metrics = lim
+    }
+    r.state <- st
+}
+
+pub fn (r &Registry) max_metrics() int {
+    st := <-r.state
+    lim := st.max_metrics
+    r.state <- st
+    << lim
+}
+
+pub fn (r &Registry) metric_count() int {
+    st := <-r.state
+    $n := 0
+    if !st.closed {
+        n = registry_total_count(&st)
+    }
+    r.state <- st
+    << n
+}
+
+pub fn (r &Registry) dropped_metrics() int {
+    st := <-r.state
+    n := st.dropped_metrics
+    r.state <- st
+    << n
+}
+
 pub fn (r $&Registry) register_counter(c Counter) {
     $st := <-r.state
+    if st.closed {
+        r.state <- st
+        <<
+    }
+    for i in 0:st.counters.len {
+        if st.counters[i].name == c.name {
+            st.counters[i] = c
+            r.state <- st
+            <<
+        }
+    }
+    if registry_total_count(&st) >= st.max_metrics {
+        st.dropped_metrics += 1
+        r.state <- st
+        <<
+    }
     st.counters.push(c)
     r.state <- st
 }
 
 pub fn (r $&Registry) register_gauge(g Gauge) {
     $st := <-r.state
+    if st.closed {
+        r.state <- st
+        <<
+    }
+    for i in 0:st.gauges.len {
+        if st.gauges[i].name == g.name {
+            st.gauges[i] = g
+            r.state <- st
+            <<
+        }
+    }
+    if registry_total_count(&st) >= st.max_metrics {
+        st.dropped_metrics += 1
+        r.state <- st
+        <<
+    }
     st.gauges.push(g)
     r.state <- st
 }
 
 pub fn (r $&Registry) register_histogram(h Histogram) {
     $st := <-r.state
+    if st.closed {
+        r.state <- st
+        <<
+    }
+    for i in 0:st.histograms.len {
+        if st.histograms[i].name == h.name {
+            st.histograms[i] = h
+            r.state <- st
+            <<
+        }
+    }
+    if registry_total_count(&st) >= st.max_metrics {
+        st.dropped_metrics += 1
+        r.state <- st
+        <<
+    }
     st.histograms.push(h)
     r.state <- st
 }
 
 pub fn (r $&Registry) register_summary(s Summary) {
     $st := <-r.state
+    if st.closed {
+        r.state <- st
+        <<
+    }
+    for i in 0:st.summaries.len {
+        if st.summaries[i].name == s.name {
+            st.summaries[i] = s
+            r.state <- st
+            <<
+        }
+    }
+    if registry_total_count(&st) >= st.max_metrics {
+        st.dropped_metrics += 1
+        r.state <- st
+        <<
+    }
     st.summaries.push(s)
     r.state <- st
 }
 
 pub fn (r &Registry) gather() string {
     st := <-r.state
+    if st.closed {
+        r.state <- st
+        << ""
+    }
     $out := ""
     for i in 0:st.counters.len {
         out.push_str(st.counters[i].format())
@@ -74,45 +226,65 @@ pub fn (r &Registry) metrics_http_response() string {
        str(body.len) + "\r\nConnection: close\r\n\r\n" + body
 }
 
-fn close_quiet(fd int) {
-    if fd >= 0 {
-        net.conn_close(fd) >>> (_) { << }
+fn handle_metrics_fd(r &Registry, fd int, timeout_ns int) {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_METRICS_TIMEOUT_NS }
+    $ic := transport.new_inbound_http_conn(fd)
+    req := transport.read_inbound_http_request($&ic, wait, transport.MAX_INBOUND_HEADER_BYTES, MAX_METRICS_REQ_BODY_BYTES)
+    if !req.ok {
+        if !req.clean_eof {
+            err_body := req.err_msg + ""
+            _ := transport.write_inbound_http_response_timeout(fd, transport.inbound_status_line(req.err_status), "", "text/plain; charset=utf-8", &err_body, false, wait)
+        }
+        _ := ic.close()
+        <<
     }
+    if req.path == "/metrics" || req.path == "/" {
+        if req.method == "GET" {
+            body := r.gather()
+            _ := transport.write_inbound_http_response_lz4(fd, "HTTP/1.1 200 OK", "", "text/plain; version=0.0.4; charset=utf-8", &body, &req.headers, false, wait)
+        } else if req.method == "HEAD" {
+            body := r.gather()
+            head_resp := "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: " +
+                         str(body.len) + "\r\nConnection: close\r\n\r\n"
+            _ := transport.write_inbound_all_deadline(fd, &head_resp, wait)
+        } else {
+            mna := "method not allowed"
+            _ := transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 405 Method Not Allowed", "Allow: GET, HEAD\r\n", "text/plain; charset=utf-8", &mna, false, wait)
+        }
+        _ := ic.close()
+        <<
+    }
+    nf := "not found"
+    _ := transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 404 Not Found", "", "text/plain; charset=utf-8", &nf, false, wait)
+    _ := ic.close()
 }
 
-fn write_all_http(fd int, raw &string) {
-    $off := 0
-    while off < raw.len {
-        part := (*raw)[off:raw.len]
-        n := net.conn_write(fd, &part) >>> (_) { << }
-        if n <= 0 { << }
-        off += n
-    }
+pub fn (r &Registry) serve_metrics_conn(fd int, timeout_ns int) int {
+    if fd < 0 { << 0 }
+    handle_metrics_fd(r, fd, timeout_ns)
+    << 0
 }
 
 pub fn (r &Registry) serve_metrics_once(lfd int) int {
     fd := net.accept(lfd) >>>
-    $req := http.new_request()
-    _ := req.read(fd) >>> (err) {
-        close_quiet(fd)
-        >> err
-    }
-    if req.method() == "GET" && (req.path() == "/metrics" || req.path() == "/") {
-        resp := r.metrics_http_response()
-        write_all_http(fd, &resp)
-        close_quiet(fd)
-        << 0
-    }
-    not_found := "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-    write_all_http(fd, &not_found)
-    close_quiet(fd)
+    handle_metrics_fd(r, fd, DEFAULT_METRICS_TIMEOUT_NS)
     << 0
 }
 
 pub fn (r &Registry) serve_metrics(addr string) int {
     lfd := net.listen(addr + "") >>>
     for {
-        _ := r.serve_metrics_once(lfd) >>> (_) { -> }
+        if lfd < 0 || r.is_closed() { <- }
+        fd := net.accept(lfd) >>> (_) { <- }
+        if r.is_closed() {
+            _ := net.conn_close(fd) >>> (_) { << 0 }
+            <-
+        }
+        handle_metrics_fd(r, fd, DEFAULT_METRICS_TIMEOUT_NS)
+    }
+    if lfd >= 0 {
+        _ := net.conn_close(lfd) >>> (_) { << 0 }
     }
     << 0
 }

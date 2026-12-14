@@ -1,0 +1,263 @@
+@"github.com/xulang-org/packages/openai"
+
+#encoding/json
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+fn copy_tcs(src &[]ToolCall) []ToolCall {
+    $out := []ToolCall{}
+    for i in 0:src.len {
+        out.push(ToolCall{
+            id: src[i].id + "",
+            kind: src[i].kind + "",
+            name: src[i].name + "",
+            arguments: src[i].arguments + ""
+        })
+    }
+    << out
+}
+
+fn try_pool_open_stream(c &Client, cache_key &string, ep &transport.Endpoint, raw_req &string, wait_ns int, err_out $&string) transport.HttpStream {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait_ns)
+    }
+    hs := c.pool.open_http_stream(cache_key, ep_copy, cfg, (*raw_req) + "", wait_ns) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait_ns)
+    }
+    << hs
+}
+
+fn open_http_stream_retry_suffix(c &Client, suffix string, body &string) transport.HttpStream {
+    if c.is_closed() {
+        >> errors.new("openai: client is closed")
+    }
+    if c.is_local() {
+        << local_open_stream(c, suffix, body) >>>
+    }
+    bu := c.base_url + ""
+    ak := c.api_key + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_http_request_stream("POST", &ep, suffix, &ak, &c.extra_headers, body) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        wait_ns := c.effective_timeout_ns()
+        $dial_err := ""
+        $hs := try_pool_open_stream(c, &cache_key, &ep, &raw_req, wait_ns, $&dial_err)
+        if dial_err.len > 0 {
+            if attempt < max_r && transport.is_retriable_http_client_err(&dial_err) {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        err_body := hs.read_all_body_quiet()
+        _ := hs.close()
+        err_msg := extract_http_error_msg(hs.status_code, &err_body)
+        if (hs.status_code == 429 || hs.status_code >= 500) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
+            attempt += 1
+            ->
+        }
+        if hs.status_code != 0 {
+            >> errors.code(hs.status_code, err_msg)
+        }
+        >> errors.new(err_msg)
+    }
+    >> errors.new("openai: stream failed")
+}
+
+fn arena_node_str_or(doc &json.ArenaDoc, n int) string {
+    << doc.as_string(n) >>> (_) { << "" }
+}
+
+fn emit_chat_done_delta(out &ChatResponse, use_cb bool, on_delta fn(StreamDelta) bool,
+                        has_ch bool, delta_ch chan StreamDelta) {
+    if use_cb {
+        _ := on_delta(StreamDelta{
+            content: "", reasoning_content: "", finish_reason: out.finish_reason + "",
+            tool_calls: []ToolCall{}, has_usage: false,
+            usage: out.usage, done: true
+        })
+    } else if has_ch {
+        delta_ch <- StreamDelta{
+            content: "", reasoning_content: "", finish_reason: out.finish_reason + "",
+            tool_calls: []ToolCall{}, has_usage: false,
+            usage: out.usage, done: true
+        }
+    }
+}
+
+fn consume_chat_sse_stream(hs $&transport.HttpStream, model_hint string,
+                           use_cb bool, on_delta fn(StreamDelta) bool,
+                           has_ch bool, delta_ch chan StreamDelta) ChatResponse {
+    $out := ChatResponse{
+        id: "",
+        model: model_hint,
+        content: "",
+        reasoning_content: "",
+        finish_reason: "",
+        tool_calls: []ToolCall{},
+        usage: Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+    }
+    $doc := json.new_arena_doc(4096)
+    $stopped := false
+    $stopped_by_cb := false
+    $emitted_done := false
+    $event_count := 0
+    while !stopped {
+        ev := hs.next_sse_event() >>> (err) {
+            _ := hs.close()
+            >> err
+        }
+        if !ev.ok { <- }
+        event_count += 1
+        if event_count > MAX_STREAM_EVENTS {
+            _ := hs.close()
+            >> errors.new("openai: SSE stream event count exceeds max limit")
+        }
+        payload := strings.trim_space(&ev.data)
+        if payload == "[DONE]" {
+            emit_chat_done_delta(&out, use_cb, on_delta, has_ch, delta_ch)
+            emitted_done = true
+            stopped = true
+            <-
+        }
+        if payload.len > 0 {
+            json.parse_arena_into($&doc, &payload)
+            if !doc.ok() || !doc.is_dict(doc.root()) {
+                _ := hs.close()
+                >> errors.new("openai: malformed SSE JSON frame")
+            }
+            root := doc.root()
+            enode := doc_get_or(&doc, root, "error")
+            if (enode >= 0 && !doc.is_null(enode)) || ev.event == "error" {
+                $emsg := "openai: SSE stream error"
+                if enode >= 0 && doc.is_dict(enode) {
+                    m := json_str_or(&doc, enode, "message", "")
+                    if m.len > 0 { emsg = m }
+                } else if enode >= 0 && doc.is_string(enode) {
+                    m := arena_node_str_or(&doc, enode)
+                    if m.len > 0 { emsg = m }
+                }
+                _ := hs.close()
+                >> errors.new(emsg)
+            }
+            if out.id.len == 0 { out.id = json_str_or(&doc, root, "id", "") }
+            mname := json_str_or(&doc, root, "model", "")
+            if mname.len > 0 { out.model = mname }
+            $delta_content := ""
+            $delta_reasoning := ""
+            $delta_fr := ""
+            $delta_tcs := []ToolCall{}
+            choices := doc_get_or(&doc, root, "choices")
+            if choices >= 0 && doc.is_list(choices) && doc.count(choices) > 0 {
+                ch0 := doc_at_or(&doc, choices, 0)
+                $fr := json_str_or(&doc, ch0, "finish_reason", "")
+                if fr.len > 0 {
+                    out.finish_reason = fr
+                    delta_fr = fr
+                }
+                dn := doc_get_or(&doc, ch0, "delta")
+                if dn >= 0 {
+                    delta_content = json_str_or(&doc, dn, "content", "")
+                    if delta_content.len > 0 {
+                        if out.content.len + out.reasoning_content.len + delta_content.len > MAX_STREAM_ACCUM_BYTES {
+                            _ := hs.close()
+                            >> errors.new("openai: SSE stream accumulated content exceeds max size")
+                        }
+                        out.content = out.content + delta_content
+                    }
+                    delta_reasoning = parse_reasoning(&doc, dn)
+                    if delta_reasoning.len > 0 {
+                        if out.content.len + out.reasoning_content.len + delta_reasoning.len > MAX_STREAM_ACCUM_BYTES {
+                            _ := hs.close()
+                            >> errors.new("openai: SSE stream accumulated reasoning exceeds max size")
+                        }
+                        out.reasoning_content = out.reasoning_content + delta_reasoning
+                    }
+                    delta_tcs = merge_stream_tool_calls(&doc, dn, $&out.tool_calls) >>> (err) {
+                        _ := hs.close()
+                        >> err
+                    }
+                }
+            }
+            $has_u := false
+            un := doc_get_or(&doc, root, "usage")
+            if un >= 0 && doc.is_dict(un) {
+                has_u = true
+                out.usage = parse_usage(&doc, root)
+            }
+            if use_cb {
+                sd_cb := StreamDelta{
+                    content: delta_content + "", reasoning_content: delta_reasoning + "",
+                    finish_reason: delta_fr + "",
+                    tool_calls: copy_tcs(&delta_tcs), has_usage: has_u,
+                    usage: out.usage, done: false
+                }
+                if !on_delta(sd_cb) {
+                    stopped = true
+                    stopped_by_cb = true
+                    <-
+                }
+            } else if has_ch {
+                sd_ch := StreamDelta{
+                    content: delta_content + "", reasoning_content: delta_reasoning + "",
+                    finish_reason: delta_fr + "",
+                    tool_calls: copy_tcs(&delta_tcs), has_usage: has_u,
+                    usage: out.usage, done: false
+                }
+                delta_ch <- sd_ch
+            }
+        }
+    }
+    _ := hs.close()
+    if !emitted_done && !stopped_by_cb {
+        emit_chat_done_delta(&out, use_cb, on_delta, has_ch, delta_ch)
+    }
+    << out
+}
+
+fn chat_stream_impl(c &Client, req &ChatRequest, use_cb bool, on_delta fn(StreamDelta) bool,
+                    has_ch bool, delta_ch chan StreamDelta) ChatResponse {
+    body := encode_chat_body(req, true) >>>
+    if c.local_mode() == 2 {
+        << local_typed_chat_stream(c, req, use_cb, on_delta, has_ch, delta_ch) >>>
+    }
+    $hs := open_http_stream_retry_suffix(c, "/v1/chat/completions", &body) >>>
+    << consume_chat_sse_stream($&hs, req.model + "", use_cb, on_delta, has_ch, delta_ch) >>>
+}
+
+pub fn (c &Client) chat_stream(req &ChatRequest, on_delta fn(StreamDelta) bool) ChatResponse {
+    dummy_ch := chan StreamDelta{cap: 1}
+    << chat_stream_impl(c, req, true, on_delta, false, dummy_ch) >>>
+}
+
+fn ignore_delta(d StreamDelta) bool {
+    _ := d
+    << true
+}
+
+pub fn (c &Client) chat_stream_chan(req &ChatRequest, delta_ch chan StreamDelta) ChatResponse {
+    << chat_stream_impl(c, req, false, ignore_delta, true, delta_ch) >>>
+}

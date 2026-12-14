@@ -1,0 +1,323 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+mmap #os/mmap
+metal #"github.com/xulang-org/packages/metal"
+
+pub struct GgmlTensor {
+    pub name string
+    pub n_dims int
+    pub ne0 int
+    pub ne1 int
+    pub ne2 int
+    pub ttype int
+    pub offset int
+    pub n_elems int
+}
+
+pub struct GgmlWhisperFile {
+    mp mmap.Mapping
+    pub n_vocab int
+    pub n_audio_ctx int
+    pub n_audio_state int
+    pub n_audio_head int
+    pub n_audio_layer int
+    pub n_text_ctx int
+    pub n_text_state int
+    pub n_text_head int
+    pub n_text_layer int
+    pub n_mels int
+    pub ftype int
+    pub mel_filters []f32
+    pub vocab []string
+    tensors []GgmlTensor
+    pub closed bool
+}
+
+fn mmap_u32(mp $&mmap.Mapping, off int) int {
+    v := mp.u32_le(off) >>> (e) {
+        qclose_mmap(mp)
+        >> e
+    }
+    << v
+}
+
+fn mmap_str(mp $&mmap.Mapping, off int, n int) string {
+    s := mp.string_at(off, n) >>> (e) {
+        qclose_mmap(mp)
+        >> e
+    }
+    << s
+}
+
+fn validate_ggml_whisper_hparams(hp &[]int) int {
+    n_vocab := hp[0]
+    n_actx := hp[1]
+    n_astate := hp[2]
+    n_ahead := hp[3]
+    n_alayer := hp[4]
+    n_tctx := hp[5]
+    n_tstate := hp[6]
+    n_thead := hp[7]
+    n_tlayer := hp[8]
+    n_mels := hp[9]
+    if n_vocab < 50365 || n_vocab > MAX_WHISPER_VOCAB {
+        >> errors.new("voice_tts.whisper: invalid ggml n_vocab")
+    }
+    if n_actx <= 0 || n_actx > 16384 || n_tctx < 90 || n_tctx > 16384 {
+        >> errors.new("voice_tts.whisper: invalid ggml audio/text context length")
+    }
+    if n_astate <= 0 || n_astate > 8192 || n_ahead <= 0 || n_astate % n_ahead != 0 {
+        >> errors.new("voice_tts.whisper: invalid ggml audio state/head dimensions")
+    }
+    if n_tstate != n_astate || n_thead != n_ahead {
+        >> errors.new("voice_tts.whisper: mismatched text/audio state or head dimensions")
+    }
+    if n_alayer <= 0 || n_alayer > 128 || n_tlayer <= 0 || n_tlayer > 128 {
+        >> errors.new("voice_tts.whisper: invalid ggml encoder/decoder layer count")
+    }
+    if n_mels <= 0 || n_mels > 256 {
+        >> errors.new("voice_tts.whisper: invalid ggml n_mels")
+    }
+    << 0
+}
+
+pub fn open_whisper_ggml_file(path string) GgmlWhisperFile {
+    $mp := mmap.open(path + "") >>>
+    total := mp.len()
+    if total < 64 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: file too small")
+    }
+    magic := mmap_u32($&mp, 0) >>>
+    if magic != 0x67676d6c {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: bad ggml magic")
+    }
+    $hp := []int{}
+    for i in 0:11 { hp.push(mmap_u32($&mp, 4 + i * 4) >>>) }
+    _ := validate_ggml_whisper_hparams(&hp) >>> (e) {
+        qclose_mmap($&mp)
+        >> e
+    }
+    $off := 48
+    n_mel_f := mmap_u32($&mp, off) >>>
+    n_fft_f := mmap_u32($&mp, off + 4) >>>
+    off += 8
+    if n_mel_f != hp[9] || n_fft_f != 201 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: invalid ggml mel filter dimensions")
+    }
+    mf_cnt := n_mel_f * n_fft_f
+    if mf_cnt <= 0 || mf_cnt > (total - off) / 4 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: truncated ggml mel filter table")
+    }
+    $mf := []f32{}
+    mf.resize_zero(mf_cnt)
+    _ := mp.read_f32_slice_le(off, $&mf, 0, mf_cnt) >>> (e) {
+        qclose_mmap($&mp)
+        >> e
+    }
+    for mi in 0:mf.len {
+        if !is_finite_f64(f64(mf[mi])) {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: corrupted non-finite ggml mel filter")
+        }
+    }
+    off += mf_cnt * 4
+
+    if off + 4 > total {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: missing ggml vocab count")
+    }
+    n_tok := mmap_u32($&mp, off) >>>
+    off += 4
+    if n_tok <= 0 || n_tok > MAX_WHISPER_VOCAB || n_tok > (total - off) / 4 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: invalid ggml vocab count")
+    }
+    $vocab := []string{}
+    vocab.reserve(n_tok)
+    for _ in 0:n_tok {
+        if off + 4 > total {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: truncated ggml vocab entry header")
+        }
+        tlen := mmap_u32($&mp, off) >>>
+        off += 4
+        if tlen < 0 || tlen > 4096 || tlen > total - off {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: invalid ggml vocab token length")
+        }
+        tok := mmap_str($&mp, off, tlen) >>>
+        off += tlen
+        vocab.push(tok)
+    }
+
+    $tens := []GgmlTensor{}
+    while off + 12 <= total {
+        if tens.len >= MAX_WHISPER_TENSORS {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: too many ggml tensors")
+        }
+        n_dims := mmap_u32($&mp, off) >>>
+        name_len := mmap_u32($&mp, off + 4) >>>
+        ttype := mmap_u32($&mp, off + 8) >>>
+        off += 12
+        if n_dims < 1 || n_dims > 3 || name_len <= 0 || name_len > 1024 || (ttype != 0 && ttype != 1) {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: invalid ggml tensor header")
+        }
+        if n_dims * 4 + name_len > total - off {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: truncated ggml tensor metadata")
+        }
+        $ne0 := mmap_u32($&mp, off) >>>
+        $ne1 := 1
+        $ne2 := 1
+        if n_dims >= 2 { ne1 = mmap_u32($&mp, off + 4) >>> }
+        if n_dims >= 3 { ne2 = mmap_u32($&mp, off + 8) >>> }
+        if ne0 <= 0 || ne1 <= 0 || ne2 <= 0 || ne0 > MAX_ST_TENSOR_ELEMS / ne1 || (ne0 * ne1) > MAX_ST_TENSOR_ELEMS / ne2 {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: invalid ggml tensor shape")
+        }
+        off += n_dims * 4
+        tname := mmap_str($&mp, off, name_len) >>>
+        off += name_len
+        n_elems := ne0 * ne1 * ne2
+        $bpe := 4
+        if ttype == 1 { bpe = 2 }
+        if n_elems > (total - off) / bpe {
+            qclose_mmap($&mp)
+            >> errors.new("voice_tts.whisper: truncated ggml tensor payload " + tname)
+        }
+        tens.push(GgmlTensor{
+            name: tname, n_dims: n_dims, ne0: ne0, ne1: ne1, ne2: ne2,
+            ttype: ttype, offset: off, n_elems: n_elems
+        })
+        off += n_elems * bpe
+    }
+    if off != total || tens.len == 0 {
+        qclose_mmap($&mp)
+        >> errors.new("voice_tts.whisper: power-cut truncated ggml tensor stream")
+    }
+
+    << GgmlWhisperFile{
+        mp: mp,
+        n_vocab: hp[0], n_audio_ctx: hp[1], n_audio_state: hp[2], n_audio_head: hp[3], n_audio_layer: hp[4],
+        n_text_ctx: hp[5], n_text_state: hp[6], n_text_head: hp[7], n_text_layer: hp[8],
+        n_mels: hp[9], ftype: hp[10],
+        mel_filters: ~mf, vocab: ~vocab, tensors: ~tens, closed: false
+    }
+}
+
+pub fn (g &GgmlWhisperFile) is_closed() bool { << g.closed }
+
+pub fn (g $&GgmlWhisperFile) close() {
+    if g.closed { << }
+    g.closed = true
+    qclose_mmap($&g.mp)
+}
+
+fn (g $&GgmlWhisperFile) drop() {
+    g.close()
+}
+
+pub fn close_ggml_whisper(g $&GgmlWhisperFile) { g.close() }
+
+fn (g &GgmlWhisperFile) find(name string) GgmlTensor {
+    if g.closed { >> errors.new("voice_tts.whisper: ggml file closed") }
+    for i in 0:g.tensors.len {
+        if g.tensors[i].name == name { << g.tensors[i] }
+    }
+    >> errors.new("voice_tts.whisper: missing tensor " + name)
+}
+
+pub fn (g &GgmlWhisperFile) read_f32(name string, expected int) []f32 {
+    t := g.find(name + "") >>>
+    if expected > 0 && t.n_elems != expected {
+        >> errors.new("voice_tts.whisper: shape mismatch for " + name)
+    }
+    if t.ttype == 0 {
+        $vals := []f32{}
+        vals.resize_zero(t.n_elems)
+        _ := g.mp.read_f32_slice_le(t.offset, $&vals, 0, t.n_elems) >>>
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    if t.ttype == 1 {
+        raw := g.mp.string_at(t.offset, t.n_elems * 2) >>>
+        $vals := []f32{}
+        vals.reserve(t.n_elems)
+        for i in 0:t.n_elems {
+            hb := (raw[i * 2] & 255) | ((raw[i * 2 + 1] & 255) << 8)
+            vals.push(f16_bits_to_f32(hb))
+        }
+        _ := check_finite_st_f32(&vals, &name) >>>
+        << vals
+    }
+    >> errors.new("voice_tts.whisper: unsupported ttype for " + name)
+}
+
+pub fn (g &GgmlWhisperFile) upload_f32(dev &metal.Device, name string, rows int, cols int) metal.F32Matrix {
+    if rows <= 0 || cols <= 0 || rows > MAX_ST_TENSOR_ELEMS / cols {
+        >> errors.new("voice_tts.whisper: invalid upload_f32 shape for " + name)
+    }
+    vals := g.read_f32(name + "", rows * cols) >>>
+    $m := dev.matrix_f32(rows, cols) >>>
+    _ := m.write_f32(&vals) >>> (e) { qclose_f32($&m)
+        >> e }
+    << m
+}
+
+pub fn (g &GgmlWhisperFile) upload_f16(dev &metal.Device, name string, rows int, cols int) metal.F16Matrix {
+    if rows <= 0 || cols <= 0 || rows > MAX_ST_TENSOR_ELEMS / cols {
+        >> errors.new("voice_tts.whisper: invalid upload_f16 shape for " + name)
+    }
+    t := g.find(name + "") >>>
+    if t.n_elems != rows * cols { >> errors.new("voice_tts.whisper: f16 size mismatch for " + name) }
+    if t.ttype == 1 {
+        raw := g.mp.string_at(t.offset, t.n_elems * 2) >>>
+        $dst := dev.matrix_f16(rows, cols) >>>
+        _ := dst.write_bytes(&raw) >>> (e) { qclose_f16($&dst)
+            >> e }
+        << dst
+    }
+    $tmp := g.upload_f32(dev, name + "", rows, cols) >>>
+    $dst := dev.matrix_f16(rows, cols) >>> (e) { qclose_f32($&tmp)
+        >> e }
+    $f := metal.f32_to_f16($&dst, &tmp) >>> (e) { qclose_f32($&tmp)
+        qclose_f16($&dst)
+        >> e }
+    _ := f.wait() >>> (e) { qclose_fence($&f)
+        qclose_f32($&tmp)
+        qclose_f16($&dst)
+        >> e }
+    qclose_fence($&f)
+    qclose_f32($&tmp)
+    << dst
+}
+
+pub fn (g &GgmlWhisperFile) read_f16_row_f32(name string, row int, cols int) []f32 {
+    t := g.find(name + "") >>>
+    if row < 0 || cols <= 0 || row >= t.n_elems / cols || (row + 1) * cols > t.n_elems {
+        >> errors.new("voice_tts.whisper: token embedding row out of bounds for " + name)
+    }
+    if t.ttype == 1 {
+        off := t.offset + row * cols * 2
+        raw := g.mp.string_at(off, cols * 2) >>>
+        $vals := []f32{}
+        vals.reserve(cols)
+        for i in 0:cols {
+            hb := (raw[i * 2] & 255) | ((raw[i * 2 + 1] & 255) << 8)
+            vals.push(f16_bits_to_f32(hb))
+        }
+        << vals
+    }
+    off := t.offset + row * cols * 4
+    $vals := []f32{}
+    vals.resize_zero(cols)
+    _ := g.mp.read_f32_slice_le(off, $&vals, 0, cols) >>>
+    << vals
+}

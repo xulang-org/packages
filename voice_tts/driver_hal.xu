@@ -1,0 +1,174 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+metal #"github.com/xulang-org/packages/metal"
+
+pub const BACKEND_AUTO = "auto"
+pub const BACKEND_METAL = "metal"
+pub const BACKEND_CUDA = "cuda"
+pub const BACKEND_VULKAN = "vulkan"
+pub const BACKEND_CPU = "cpu"
+
+pub const PLATFORM_EMBEDDED = "embedded"
+pub const PLATFORM_MOBILE = "mobile"
+pub const PLATFORM_DESKTOP = "desktop"
+pub const PLATFORM_SERVER = "server"
+
+pub const PCM_FORMAT_F32LE = "f32le"
+pub const PCM_FORMAT_S16LE = "s16le"
+
+// AudioStreamFormat decouples core synthesis/ASR PCM buffers from platform-specific
+// audio hardware drivers (embedded I2S/PDM DMA, mobile CoreAudio/AAudio, desktop
+// AudioUnit/WASAPI/ALSA, or headless server RTP/WebSocket/HTTP PCM sinks) and UI layers.
+pub struct AudioStreamFormat {
+    pub platform string
+    pub sample_rate int
+    pub channels int
+    pub frame_samples int
+    pub pcm_format string
+}
+
+pub struct AudioDriverInfo {
+    pub backend string
+    pub platform string
+    pub gpu_accelerated bool
+    pub max_audio_samples int
+}
+
+pub fn default_audio_format(platform string, sample_rate int) AudioStreamFormat {
+    $plat := platform + ""
+    if plat != PLATFORM_EMBEDDED && plat != PLATFORM_MOBILE &&
+       plat != PLATFORM_DESKTOP && plat != PLATFORM_SERVER {
+        plat = PLATFORM_SERVER
+    }
+    $sr := sample_rate
+    if sr <= 0 || sr > 384000 { sr = 24000 }
+    $frame_n := (sr * 20) / 1000
+    if plat == PLATFORM_EMBEDDED {
+        frame_n = (sr * 10) / 1000
+    } else if plat == PLATFORM_SERVER {
+        frame_n = (sr * 40) / 1000
+    }
+    if frame_n < 1 { frame_n = 1 }
+    $fmt := PCM_FORMAT_F32LE
+    if plat == PLATFORM_EMBEDDED { fmt = PCM_FORMAT_S16LE }
+    << AudioStreamFormat{
+        platform: plat,
+        sample_rate: sr,
+        channels: 1,
+        frame_samples: frame_n,
+        pcm_format: fmt
+    }
+}
+
+pub fn validate_audio_stream_format(fmt &AudioStreamFormat) int {
+    if fmt.platform != PLATFORM_EMBEDDED && fmt.platform != PLATFORM_MOBILE &&
+       fmt.platform != PLATFORM_DESKTOP && fmt.platform != PLATFORM_SERVER {
+        >> errors.new("voice_tts.hal: unsupported platform profile: " + fmt.platform)
+    }
+    if fmt.sample_rate < 8000 || fmt.sample_rate > 384000 {
+        >> errors.new("voice_tts.hal: sample_rate out of driver range [8000, 384000]")
+    }
+    if fmt.channels < 1 || fmt.channels > 8 {
+        >> errors.new("voice_tts.hal: channels out of driver range [1, 8]")
+    }
+    if fmt.frame_samples <= 0 || fmt.frame_samples > MAX_AUDIO_SAMPLES / fmt.channels {
+        >> errors.new("voice_tts.hal: frame_samples out of bounds")
+    }
+    if fmt.pcm_format != PCM_FORMAT_F32LE && fmt.pcm_format != PCM_FORMAT_S16LE {
+        >> errors.new("voice_tts.hal: unsupported pcm_format: " + fmt.pcm_format)
+    }
+    << 0
+}
+
+pub fn backend_available(backend string) bool {
+    if backend == BACKEND_CPU { << true }
+    if backend == BACKEND_METAL { << metal.available() }
+    if backend == BACKEND_AUTO { << metal.available() }
+    << false
+}
+
+pub fn resolve_gpu_backend(requested string) string {
+    $req := requested + ""
+    if req.len == 0 { req = BACKEND_AUTO }
+    if req != BACKEND_AUTO && req != BACKEND_METAL &&
+       req != BACKEND_CUDA && req != BACKEND_VULKAN && req != BACKEND_CPU {
+        >> errors.new("voice_tts.hal: unknown compute backend: " + req)
+    }
+    if req == BACKEND_AUTO || req == BACKEND_METAL {
+        if metal.available() { << BACKEND_METAL }
+        >> errors.new("voice_tts.hal: Metal GPU driver unavailable")
+    }
+    >> errors.new("voice_tts.hal: GPU backend driver not enabled on this target: " + req)
+}
+
+pub fn probe_driver_info(platform string, requested_backend string) AudioDriverInfo {
+    $plat := platform + ""
+    if plat != PLATFORM_EMBEDDED && plat != PLATFORM_MOBILE &&
+       plat != PLATFORM_DESKTOP && plat != PLATFORM_SERVER {
+        plat = PLATFORM_SERVER
+    }
+    if (requested_backend == BACKEND_AUTO || requested_backend == BACKEND_METAL || requested_backend.len == 0) && metal.available() {
+        << AudioDriverInfo{
+            backend: BACKEND_METAL,
+            platform: plat,
+            gpu_accelerated: true,
+            max_audio_samples: MAX_AUDIO_SAMPLES
+        }
+    }
+    << AudioDriverInfo{
+        backend: BACKEND_CPU,
+        platform: plat,
+        gpu_accelerated: false,
+        max_audio_samples: MAX_AUDIO_SAMPLES
+    }
+}
+
+// pcm_f32_to_s16le converts normalized [-1.0, 1.0] float32 PCM into little-endian
+// 16-bit signed PCM bytes for embedded DMA / mobile / desktop audio output drivers.
+pub fn pcm_f32_to_s16le(pcm &[]f32) string {
+    if pcm.len <= 0 { << "" }
+    if pcm.len > MAX_AUDIO_SAMPLES {
+        >> errors.new("voice_tts.hal: PCM buffer exceeds MAX_AUDIO_SAMPLES")
+    }
+    $out := ""
+    for i in 0:pcm.len {
+        $v := f64(pcm[i])
+        if !is_finite_f64(v) { v = 0.0 }
+        if v > 1.0 { v = 1.0 }
+        if v < -1.0 { v = -1.0 }
+        $iv := int(v * 32767.0)
+        if iv > 32767 { iv = 32767 }
+        if iv < -32768 { iv = -32768 }
+        u := iv & 65535
+        out.push_byte(u & 255)
+        out.push_byte((u >> 8) & 255)
+    }
+    << out
+}
+
+// pcm_s16le_to_f32 converts little-endian 16-bit signed PCM bytes from embedded
+// I2S/PDM DMA or mobile/desktop microphone drivers into normalized [-1.0, 1.0] f32 PCM.
+pub fn pcm_s16le_to_f32(raw &string) []f32 {
+    if raw.len <= 0 { << []f32{} }
+    if (raw.len & 1) != 0 {
+        >> errors.new("voice_tts.hal: odd s16le byte length")
+    }
+    n_samples := raw.len / 2
+    if n_samples > MAX_AUDIO_SAMPLES {
+        >> errors.new("voice_tts.hal: s16le buffer exceeds MAX_AUDIO_SAMPLES")
+    }
+    $out := []f32{}
+    out.reserve(n_samples)
+    inv := 1.0 / 32767.0
+    for i in 0:n_samples {
+        u := ((*raw)[i * 2] & 255) | (((*raw)[i * 2 + 1] & 255) << 8)
+        $sv := u
+        if sv >= 32768 { sv = sv - 65536 }
+        $fv := f64(sv) * inv
+        if fv < -1.0 { fv = -1.0 }
+        if fv > 1.0 { fv = 1.0 }
+        out.push(f32(fv))
+    }
+    << out
+}

@@ -1,0 +1,399 @@
+@main
+#errors
+#net
+#os
+#strings
+#time
+dns #"github.com/xulang-org/packages/dns"
+smtp #"github.com/xulang-org/packages/smtp"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+
+fn read_exact_srv(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn read_crlf_fd(fd int, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn write_all_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn accept_fd_or_neg1(ln $&net.Listener) int {
+    c := ln.accept() >>> (_) { << -1 }
+    << c.descriptor() >>> (_) { << -1 }
+}
+
+fn dial_unix_fd(sock &string) int {
+    c := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", (*sock) + "") >>>) >>>
+    << c.descriptor() >>>
+}
+
+fn expect_dns_parse_err(pkt string) string {
+    _ := dns.parse_response(pkt) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_dns_pool_a_err(p &dns.DnsPool, dom string) string {
+    _ := p.resolve_a(dom) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn dns_u16(v int) string {
+    << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+
+fn dns_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: NXDOMAIN (rcode 3) keeps conn in DnsPool, then A record succeeds on SAME socket, then tx_id mismatch evicts!
+    fd1 := accept_fd_or_neg1($&l)
+    for step in 0:3 {
+        lh := read_exact_srv(fd1, 2)
+        if lh.len != 2 {
+            done <- 0
+            <<
+        }
+        ql := ((lh[0] & 255) << 8) | (lh[1] & 255)
+        qp := read_exact_srv(fd1, ql)
+        $tx := qp[0:2] + ""
+        $flags := dns_u16(33152) // 0x8180
+        $anc := dns_u16(0)
+        $ans := ""
+        if step == 0 {
+            flags = dns_u16(33155) // 0x8183 NXDOMAIN
+        } else if step == 1 {
+            anc = dns_u16(1)
+            ans = string_from_byte(192) + string_from_byte(12) + dns_u16(1) + dns_u16(1) +
+                  dns_u16(0) + dns_u16(60) + dns_u16(4) +
+                  string_from_byte(10) + string_from_byte(39) + string_from_byte(0) + string_from_byte(1)
+        } else {
+            tx = dns_u16((((qp[0] & 255) << 8) | (qp[1] & 255)) ^ 255)
+        }
+        rp := tx + flags + dns_u16(1) + anc + dns_u16(0) + dns_u16(0) + qp[12:qp.len] + ans
+        if !write_all_srv(fd1, dns_u16(rp.len) + rp) {
+            done <- 0
+            <<
+        }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_dns_bounds() int {
+    root_d := "."
+    bad_sp := "bad host.com"
+    bad_empty := "a..b"
+    if !dns.validate_domain(&root_d) || dns.validate_domain(&bad_sp) || dns.validate_domain(&bad_empty) {
+        >> errors.new("dns validate_domain root/space/empty-label check failed")
+    }
+    if !strings.contains(&expect_dns_parse_err("short"), "invalid packet length") {
+        >> errors.new("dns short packet check failed")
+    }
+    // Missing QR bit (flags = 0x0100)
+    no_qr := dns_u16(1) + dns_u16(256) + dns_u16(0) + dns_u16(0) + dns_u16(0) + dns_u16(0)
+    if !strings.contains(&expect_dns_parse_err(no_qr), "missing QR response bit") {
+        >> errors.new("dns missing QR response bit check failed")
+    }
+    // Compression pointer into 12-byte DNS header (0xC0 0x04 -> ptr=4 < 12)
+    hdr_ptr := dns_u16(1) + dns_u16(33152) + dns_u16(1) + dns_u16(0) + dns_u16(0) + dns_u16(0) +
+               string_from_byte(192) + string_from_byte(4) + dns_u16(1) + dns_u16(1)
+    if !strings.contains(&expect_dns_parse_err(hdr_ptr), "malformed question entry") {
+        >> errors.new("dns compression pointer into header (ptr < 12) check failed")
+    }
+    // Non-TC packet claiming ancount=2 with 0 answers present
+    trunc_rr := dns_u16(1) + dns_u16(33152) + dns_u16(0) + dns_u16(2) + dns_u16(0) + dns_u16(0)
+    if !strings.contains(&expect_dns_parse_err(trunc_rr), "truncated resource record") {
+        >> errors.new("dns truncated non-TC RR section check failed")
+    }
+
+    sock := "./v139_dns.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu dns_mock_srv(ln, done)
+
+    $dp := dns.open_pool("127.0.0.1:1", 4)
+    _ := dp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    if !strings.contains(&expect_dns_pool_a_err(&dp, "bad domain"), "invalid domain") || dp.idle_count() != 1 {
+        >> errors.new("dns invalid domain precheck should not consume pooled socket")
+    }
+    e_nx := expect_dns_pool_a_err(&dp, "missing.xu.local")
+    if !strings.contains(&e_nx, "rcode 3") || dp.idle_count() != 1 {
+        >> errors.new("dns NXDOMAIN should preserve synchronized pooled socket: " + e_nx)
+    }
+    ips := dp.resolve_a("ok.xu.local") >>>
+    if ips.len != 1 || ips[0] != "10.39.0.1" || dp.idle_count() != 1 {
+        >> errors.new("dns reuse after NXDOMAIN failed")
+    }
+    e_tx := expect_dns_pool_a_err(&dp, "desync.xu.local")
+    if !strings.contains(&e_tx, "transaction id mismatch") || dp.idle_count() != 0 {
+        >> errors.new("dns tx_id mismatch did not evict socket: " + e_tx)
+    }
+    dp.close()
+    if (<-done) != 1 { >> errors.new("dns mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn expect_smtp_status_err(line string, prev int) string {
+    _ := smtp.parse_smtp_status_line(&line, prev) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_smtp_addr_err(addr string) string {
+    _ := smtp.validate_envelope_addr(&addr) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_smtp_pool_send_err(p &smtp.SmtpPool, msg smtp.Message) string {
+    _ := p.send_mail(msg) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn smtp_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    fd := accept_fd_or_neg1($&l)
+    $buf := ""
+    // 1) Mail 1: 550 on RCPT TO -> client sends automatic RSET -> 250 Reset OK -> conn returns to SmtpPool!
+    if read_crlf_fd(fd, $&buf) != "MAIL FROM:<a@xu.local>" {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd, "250 OK\r\n")
+    if read_crlf_fd(fd, $&buf) != "RCPT TO:<deny@xu.local>" {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd, "550 User unknown\r\n")
+    if read_crlf_fd(fd, $&buf) != "RSET" {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd, "250 Reset OK\r\n")
+
+    // 2) Mail 2 on SAME socket: full delivery succeeds!
+    if read_crlf_fd(fd, $&buf) != "MAIL FROM:<a@xu.local>" {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd, "250 OK\r\n")
+    if read_crlf_fd(fd, $&buf) != "RCPT TO:<ok@xu.local>" {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd, "250 OK\r\n")
+    if read_crlf_fd(fd, $&buf) != "DATA" {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd, "354 Start mail input\r\n")
+    for {
+        ln_s := read_crlf_fd(fd, $&buf)
+        if ln_s == "." { <- }
+    }
+    _ := write_all_srv(fd, "250 Queued\r\n")
+
+    // 3) Mail 3: 421 Service shutting down -> evicts from SmtpPool!
+    _ := read_crlf_fd(fd, $&buf)
+    _ := write_all_srv(fd, "421 Service shutting down\r\n")
+    time.sleep(3000000)
+    _ := net.conn_close(fd) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_smtp_bounds() int {
+    if !strings.contains(&expect_smtp_addr_err("evil>@xu.local\r\nRCPT TO:<x"), "invalid control or angle-bracket") ||
+       !strings.contains(&expect_smtp_addr_err("a<b@xu.local"), "angle-bracket") {
+        >> errors.new("smtp envelope angle-bracket/CRLF injection check failed")
+    }
+    if !strings.contains(&expect_smtp_status_err("XYZ broken\r\n", 0), "invalid 3-digit status code") ||
+       !strings.contains(&expect_smtp_status_err("250/badsep\r\n", 0), "invalid status code separator") ||
+       !strings.contains(&expect_smtp_status_err("251 Second\r\n", 250), "mismatched multiline status codes") {
+        >> errors.new("smtp status line parser validation failed")
+    }
+
+    sock := "./v139_smtp.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu smtp_mock_srv(ln, done)
+
+    $sp := smtp.open_pool("smtp://127.0.0.1:1", 4)
+    _ := sp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    m_deny := smtp.Message{from: "a@xu.local", to: "deny@xu.local", subject: "s1", body: "hi"}
+    e550 := expect_smtp_pool_send_err(&sp, m_deny)
+    if !strings.contains(&e550, "550") || sp.idle_count() != 1 {
+        >> errors.new("smtp 550 RCPT TO with RSET recovery should keep conn in pool: " + e550)
+    }
+    m_ok := smtp.Message{from: "a@xu.local", to: "ok@xu.local", subject: "s2", body: ".leading dot body"}
+    if !sp.send_mail(m_ok) >>> || sp.idle_count() != 1 {
+        >> errors.new("smtp reuse after 550 RSET recovery failed")
+    }
+    m_ok2 := smtp.Message{from: "a@xu.local", to: "ok@xu.local", subject: "s3", body: "bye"}
+    e421 := expect_smtp_pool_send_err(&sp, m_ok2)
+    if !strings.contains(&e421, "421") || sp.idle_count() != 0 {
+        >> errors.new("smtp 421 shutdown response did not evict conn: " + e421)
+    }
+    sp.close()
+    if (<-done) != 1 { >> errors.new("smtp mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn expect_zk_path_err(path string) string {
+    _ := zookeeper.validate_zk_path(&path) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_zk_4lw_err(cmd string) string {
+    _ := zookeeper.validate_zk_4lw_cmd(&cmd) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_zk_pool_get_err(p &zookeeper.Pool, path string) string {
+    _ := p.get_data(path) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn zk_handshake_srv(fd int, sid int) bool {
+    lh := read_exact_srv(fd, 4)
+    if lh.len != 4 { << false }
+    _ := read_exact_srv(fd, zookeeper.zk_dec_i32(&lh, 0))
+    cb := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(sid) + zookeeper.zk_enc_str("0123456789abcdef")
+    << write_all_srv(fd, zookeeper.zk_enc_i32(cb.len) + cb)
+}
+
+fn zk_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: reply with unexpected xid = 777 -> must fail immediately (NO infinite loop!) and evict
+    fd1 := accept_fd_or_neg1($&l)
+    if zk_handshake_srv(fd1, 101) {
+        lh1 := read_exact_srv(fd1, 4)
+        if lh1.len == 4 {
+            _ := read_exact_srv(fd1, zookeeper.zk_dec_i32(&lh1, 0))
+            rb1 := zookeeper.zk_enc_i32(777) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i32(0)
+            _ := write_all_srv(fd1, zookeeper.zk_enc_i32(rb1.len) + rb1)
+        }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Conn 2: ERR_NO_NODE (-101) preserves Jute session in Pool, then get_data("/live") reuses SAME session, then ERR_SESSION_EXPIRED (-112) evicts!
+    fd2 := accept_fd_or_neg1($&l)
+    if !zk_handshake_srv(fd2, 202) {
+        done <- 0
+        <<
+    }
+    for step in 0:3 {
+        lh := read_exact_srv(fd2, 4)
+        if lh.len != 4 {
+            done <- 0
+            <<
+        }
+        fb := read_exact_srv(fd2, zookeeper.zk_dec_i32(&lh, 0))
+        xid := zookeeper.zk_dec_i32(&fb, 0)
+        $rb := ""
+        if step == 0 {
+            rb = zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(10) + zookeeper.zk_enc_i32(zookeeper.ERR_NO_NODE)
+        } else if step == 1 {
+            $st := zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1)
+            st = st + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0)
+            st = st + zookeeper.zk_enc_i64(202) + zookeeper.zk_enc_i32(7) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+            rb = zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(11) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_str("ephemOK") + st
+        } else {
+            rb = zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(12) + zookeeper.zk_enc_i32(zookeeper.ERR_SESSION_EXPIRED)
+        }
+        if !write_all_srv(fd2, zookeeper.zk_enc_i32(rb.len) + rb) {
+            done <- 0
+            <<
+        }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_zookeeper_bounds() int {
+    if !strings.contains(&expect_zk_path_err("relative/node"), "must start with '/'") ||
+       !strings.contains(&expect_zk_path_err("/bad" + string_from_byte(0) + "node"), "NUL") ||
+       !strings.contains(&expect_zk_4lw_err("ruok\n"), "exactly 4 characters") ||
+       !strings.contains(&expect_zk_4lw_err("ru1k"), "invalid 4LW") {
+        >> errors.new("zookeeper path / 4LW validation failed")
+    }
+
+    sock := "./v139_zk.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu zk_mock_srv(ln, done)
+
+    $zp := zookeeper.open_pool("127.0.0.1:1", 4)
+    _ := zp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e_xid := expect_zk_pool_get_err(&zp, "/cfg")
+    if !strings.contains(&e_xid, "unexpected reply xid 777") || zp.idle_count() != 0 {
+        >> errors.new("zookeeper unexpected xid infinite-loop fix / eviction failed: " + e_xid)
+    }
+
+    _ := zp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e_nn := expect_zk_pool_get_err(&zp, "/missing")
+    if !strings.contains(&e_nn, "no node") || zp.idle_count() != 1 {
+        >> errors.new("zookeeper ERR_NO_NODE should preserve pooled Jute session: " + e_nn)
+    }
+    nd := zp.get_data("/live") >>>
+    if nd.data != "ephemOK" || nd.stat.ephemeral_owner != 202 || zp.idle_count() != 1 {
+        >> errors.new("zookeeper session reuse after ERR_NO_NODE failed")
+    }
+    e_exp := expect_zk_pool_get_err(&zp, "/live")
+    if !strings.contains(&e_exp, "session expired") || zp.idle_count() != 0 {
+        >> errors.new("zookeeper ERR_SESSION_EXPIRED did not evict session: " + e_exp)
+    }
+    zp.close()
+    if (<-done) != 1 { >> errors.new("zookeeper mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_dns_bounds() >>>
+    _ := verify_smtp_bounds() >>>
+    _ := verify_zookeeper_bounds() >>>
+    println("V139_PART_C_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

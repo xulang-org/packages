@@ -1,0 +1,350 @@
+@main
+#crypto/tls
+#crypto/x509
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+mongodb #"github.com/xulang-org/packages/mongodb"
+redis #"github.com/xulang-org/packages/redis"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_fcntl_int(fn_ptr c_ptr, fd c_int, cmd c_int, arg c_int) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, opt c_int, val c_ptr, len c_int) c_int = dynamic
+
+struct UnixFdPair {
+    cfd int
+    sfd int
+}
+
+fn make_unix_pair(tag string) UnixFdPair {
+    _ := tag
+    unsafe {
+        $rtld := ffi.null()
+        $nonblock := 2048
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            nonblock = 4
+        }
+        sp_name := "socketpair"
+        fc_name := "fcntl"
+        so_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        fc_fn := ffi.dlsym(rtld, &fc_name)
+        so_fn := ffi.dlsym(rtld, &so_name)
+        if ffi.is_null(sp_fn) || ffi.is_null(fc_fn) { >> errors.new("dlsym socketpair/fcntl failed") }
+        buf := ffi.calloc(8)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if xu_target_os() == 0 && !ffi.is_null(so_fn) {
+            ffi.write_u32(buf, 0, u32(1))
+            _ := c_setsockopt(so_fn, i32(fd0), i32(65535), i32(4130), buf, i32(4))
+            _ := c_setsockopt(so_fn, i32(fd1), i32(65535), i32(4130), buf, i32(4))
+            ffi.write_u32(buf, 0, u32(262144))
+            _ := c_setsockopt(so_fn, i32(fd0), i32(65535), i32(4097), buf, i32(4))
+            _ := c_setsockopt(so_fn, i32(fd1), i32(65535), i32(4097), buf, i32(4))
+            _ := c_setsockopt(so_fn, i32(fd0), i32(65535), i32(4098), buf, i32(4))
+            _ := c_setsockopt(so_fn, i32(fd1), i32(65535), i32(4098), buf, i32(4))
+        }
+        ffi.free(buf)
+        fl0 := int(c_fcntl_int(fc_fn, i32(fd0), i32(3), i32(0)))
+        fl1 := int(c_fcntl_int(fc_fn, i32(fd1), i32(3), i32(0)))
+        _ := c_fcntl_int(fc_fn, i32(fd0), i32(4), i32(fl0 | nonblock))
+        _ := c_fcntl_int(fc_fn, i32(fd1), i32(4), i32(fl1 | nonblock))
+        << UnixFdPair{cfd: fd0, sfd: fd1}
+    }
+}
+
+fn write_all_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn close_srv_fd(fd int) {
+    if fd >= 0 {
+        _ := net.conn_close(fd) >>> (_) { << }
+    }
+}
+
+fn quiet_tls_write(sconn $&tls.Conn, data &string) {
+    _ := sconn.write(data) >>> (_) { << }
+}
+
+fn quiet_tls_drain(sconn $&tls.Conn) {
+    _ := sconn.read(64) >>> (_) { << }
+}
+
+fn expect_redis_do_err(c $&redis.Client, args []string) string {
+    _ := c.do(args) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_redis_read_err(c $&redis.Client) string {
+    _ := c.read_value() >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_redis_tls_do_err(c $&redis.TlsClient, args []string) string {
+    _ := c.do(args) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn redis_crlf_flood_writer(sfd int, done chan int) {
+    $blk := ""
+    for _ in 0:1024 { blk = blk + "A" }
+    for _ in 0:72 {
+        _ := write_all_srv(sfd, blk)
+    }
+    time.sleep(5000000)
+    close_srv_fd(sfd)
+    done <- 1
+}
+
+fn redis_tls_mock_server(pc net.PipeConn, cert_pem string, key_pem string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cert_pem
+    scfg.key_pem = key_pem
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sconn.read(256) >>> (_) {
+        done <- 0
+        <<
+    }
+    resp := "$20000000\r\n"
+    quiet_tls_write($&sconn, &resp)
+    done <- 1
+}
+
+fn verify_redis_wire_bounds(cert_pem string, key_pem string, ca_pem string) int {
+    p1 := make_unix_pair("redis1") >>>
+    $rc1 := redis.Client{fd: p1.cfd, buf: "", addr: "unix"}
+    _ := write_all_srv(p1.sfd, "-ERR unknown command\r\n+PONG\r\n$3\r\nabcXX+STALE\r\n")
+    v_err := rc1.read_value() >>>
+    if !v_err.is_err() || rc1.is_closed() {
+        >> errors.new("redis -ERR should keep connection open")
+    }
+    v_ok := rc1.read_value() >>>
+    if (v_ok.as_string() >>>) != "PONG" || rc1.is_closed() {
+        >> errors.new("redis +PONG after -ERR failed")
+    }
+    bad_crlf := expect_redis_read_err($&rc1)
+    if !strings.contains(&bad_crlf, "bad bulk CRLF") || !rc1.is_closed() || rc1.buf.len != 0 {
+        >> errors.new("redis bad bulk CRLF did not close/clear client: " + bad_crlf)
+    }
+    post_close := expect_redis_do_err($&rc1, ["PING"])
+    if !strings.contains(&post_close, "client closed") {
+        >> errors.new("redis closed client allowed do(): " + post_close)
+    }
+    close_srv_fd(p1.sfd)
+
+    p2 := make_unix_pair("redis2") >>>
+    $blk := ""
+    for _ in 0:1024 { blk = blk + "A" }
+    for _ in 0:72 {
+        _ := write_all_srv(p2.sfd, blk)
+    }
+    $rc2 := redis.Client{fd: p2.cfd, buf: "", addr: "unix"}
+    flood_err := expect_redis_read_err($&rc2)
+    if !strings.contains(&flood_err, "response line exceeds limit") || !rc2.is_closed() || rc2.buf.len != 0 {
+        >> errors.new("redis CRLF-less flood check failed: " + flood_err)
+    }
+    close_srv_fd(p2.sfd)
+
+    p3 := make_unix_pair("redis3") >>>
+    _ := write_all_srv(p3.sfd, "%60000\r\n")
+    $rc3 := redis.Client{fd: p3.cfd, buf: "", addr: "unix"}
+    map_err := expect_redis_read_err($&rc3)
+    if !strings.contains(&map_err, "invalid aggregate count") || !rc3.is_closed() {
+        >> errors.new("redis oversized TYPE_MAP check failed: " + map_err)
+    }
+    close_srv_fd(p3.sfd)
+
+    tpipe := net.pipe()
+    tdone := chan int{cap: 1}
+    xu redis_tls_mock_server(tpipe.c2, cert_pem + "", key_pem + "", tdone)
+    $ccfg := tls.new_config("localhost")
+    _ := x509.append_certificates($&ccfg.root_cas, &ca_pem) >>>
+    tcli_raw := tls.client_pipe(tpipe.c1, &ccfg) >>>
+    tr := transport.Conn{fd: -1, tls_conn: tcli_raw, secure: true, closed: false, eof: false, buf: ""}
+    $rtc := redis.tls_from_conn(tr, "localhost", 6380)
+    terr := expect_redis_tls_do_err($&rtc, ["GET", "big"])
+    if !strings.contains(&terr, "invalid bulk length") || !rtc.is_closed() {
+        >> errors.new("redis TLS oversized bulk check failed: " + terr)
+    }
+    terr2 := expect_redis_tls_do_err($&rtc, ["PING"])
+    if !strings.contains(&terr2, "TLS client closed") {
+        >> errors.new("redis TLS post-desync guard failed: " + terr2)
+    }
+    _ := <-tdone
+    << 0
+}
+
+fn expect_mongo_decode_err(raw string) string {
+    _ := mongodb.decode_op_msg_doc(raw) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_mongo_cmd_err(c $&mongodb.Client, db string, elems string) string {
+    _ := c.run_command(db, elems) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_mongo_tls_insert_err(c $&mongodb.TlsClient, db string, col string, doc string) string {
+    _ := c.insert_one(db, col, doc) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn expect_mongo_tls_cmd_err(c $&mongodb.TlsClient, db string, elems string) string {
+    _ := c.run_command(db, elems) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn build_mongo_resp(resp_to int, opcode int, flags int, doc string) string {
+    $tail := ""
+    if (flags & 1) != 0 { tail = mongodb.encode_i32(0) }
+    total := 16 + 4 + 1 + doc.len + tail.len
+    << mongodb.encode_i32(total) + mongodb.encode_i32(99) + mongodb.encode_i32(resp_to) +
+       mongodb.encode_i32(opcode) + mongodb.encode_i32(flags) + string_from_byte(0) + doc + tail
+}
+
+fn read_mongo_req_id_tls(sconn $&tls.Conn) int {
+    $hdr := ""
+    while hdr.len < 16 {
+        part := sconn.read(16 - hdr.len) >>> (_) { << -1 }
+        if part.len == 0 { << -1 }
+        hdr = hdr + part
+    }
+    mlen := mongodb.decode_i32_signed(&hdr, 0)
+    if mlen < 21 { << -1 }
+    $rem := mlen - 16
+    while rem > 0 {
+        part := sconn.read(rem) >>> (_) { << -1 }
+        if part.len == 0 { << -1 }
+        rem -= part.len
+    }
+    << mongodb.decode_i32_signed(&hdr, 4)
+}
+
+fn mongo_tls_mock_server(pc net.PipeConn, cert_pem string, key_pem string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cert_pem
+    scfg.key_pem = key_pem
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+
+    rid1 := read_mongo_req_id_tls($&sconn)
+    if rid1 < 0 {
+        done <- 0
+        <<
+    }
+    werr_item := mongodb.build_doc(mongodb.bson_int32("index", 0) + mongodb.bson_int32("code", 11000) + mongodb.bson_string("errmsg", "E11000 duplicate key"))
+    werr_arr := mongodb.build_doc(mongodb.bson_doc("0", werr_item))
+    doc1 := mongodb.build_doc(mongodb.bson_int32("ok", 1) + mongodb.bson_array("writeErrors", werr_arr))
+    r1 := build_mongo_resp(rid1, 2013, 1, doc1)
+    quiet_tls_write($&sconn, &r1)
+
+    rid2 := read_mongo_req_id_tls($&sconn)
+    if rid2 < 0 {
+        done <- 0
+        <<
+    }
+    r2 := build_mongo_resp(rid2, 2013, 0, mongodb.build_doc(mongodb.bson_int32("ok", 1)))
+    quiet_tls_write($&sconn, &r2)
+
+    rid3 := read_mongo_req_id_tls($&sconn)
+    if rid3 < 0 {
+        done <- 0
+        <<
+    }
+    r3 := build_mongo_resp(rid3 + 777, 2013, 0, mongodb.build_doc(mongodb.bson_int32("ok", 1)))
+    quiet_tls_write($&sconn, &r3)
+    done <- 1
+}
+
+fn verify_mongodb_wire_bounds(cert_pem string, key_pem string, ca_pem string) int {
+    sample := "abcd"
+    if mongodb.decode_i32(&sample, -1) != 0 || mongodb.decode_i32_signed(&sample, -1) != 0 {
+        >> errors.new("mongodb negative offset guard failed")
+    }
+    neg_str_doc := mongodb.encode_i32(15) + string_from_byte(2) + "a" + string_from_byte(0) + mongodb.encode_i32(-5) + "1234" + string_from_byte(0) + string_from_byte(0)
+    if mongodb.valid_bson(&neg_str_doc) {
+        >> errors.new("mongodb accepted negative BSON string length")
+    }
+    neg_bin_doc := mongodb.encode_i32(12) + string_from_byte(5) + "b" + string_from_byte(0) + mongodb.encode_i32(-1) + string_from_byte(0) + string_from_byte(0)
+    if mongodb.valid_bson(&neg_bin_doc) {
+        >> errors.new("mongodb accepted negative BSON binary length")
+    }
+    bad_flag_msg := build_mongo_resp(1, 2013, 4, mongodb.build_doc(mongodb.bson_int32("ok", 1)))
+    ferr := expect_mongo_decode_err(bad_flag_msg)
+    if !strings.contains(&ferr, "unsupported OP_MSG flags") {
+        >> errors.new("mongodb unknown required OP_MSG flag check failed: " + ferr)
+    }
+
+    pm := make_unix_pair("mongo1") >>>
+    bad_hdr := mongodb.encode_i32(-10) + mongodb.encode_i32(2) + mongodb.encode_i32(1) + mongodb.encode_i32(2013)
+    _ := write_all_srv(pm.sfd, bad_hdr)
+    $mc := mongodb.Client{fd: pm.cfd, addr: "unix", next_req_id: 1}
+    merr := expect_mongo_cmd_err($&mc, "admin", mongodb.bson_int32("ping", 1))
+    if !strings.contains(&merr, "invalid message length") || !mc.is_closed() {
+        >> errors.new("mongodb negative header msg_len did not close client: " + merr)
+    }
+    close_srv_fd(pm.sfd)
+
+    tpipe := net.pipe()
+    tdone := chan int{cap: 1}
+    xu mongo_tls_mock_server(tpipe.c2, cert_pem + "", key_pem + "", tdone)
+    $ccfg := tls.new_config("localhost")
+    _ := x509.append_certificates($&ccfg.root_cas, &ca_pem) >>>
+    tcli_raw := tls.client_pipe(tpipe.c1, &ccfg) >>>
+    tr := transport.Conn{fd: -1, tls_conn: tcli_raw, secure: true, closed: false, eof: false, buf: ""}
+    $mtc := mongodb.tls_from_conn(tr, "localhost", 27017)
+
+    werr := expect_mongo_tls_insert_err($&mtc, "app", "users", mongodb.bson_string("u", "ada"))
+    if !strings.contains(&werr, "write error: E11000 duplicate key") || mtc.is_closed() {
+        >> errors.new("mongodb TLS writeErrors parity failed: " + werr)
+    }
+    if !mtc.ping() || mtc.is_closed() {
+        >> errors.new("mongodb TLS ping after synchronized writeError failed")
+    }
+    desync_err := expect_mongo_tls_cmd_err($&mtc, "admin", mongodb.bson_int32("ping", 1))
+    if !strings.contains(&desync_err, "responseTo does not match") || !mtc.is_closed() {
+        >> errors.new("mongodb TLS responseTo desync did not close conn: " + desync_err)
+    }
+    _ := <-tdone
+    << 0
+}
+
+fn run() int {
+    cert_pem := os.read("v138_srv_cert.pem") >>>
+    key_pem := os.read("v138_srv_key.pem") >>>
+    ca_pem := os.read("v138_ca_cert.pem") >>>
+    _ := verify_redis_wire_bounds(cert_pem + "", key_pem + "", ca_pem + "") >>>
+    _ := verify_mongodb_wire_bounds(cert_pem, key_pem, ca_pem) >>>
+    println("V138_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -186,4 +186,20 @@ XM_DECL(rmsnorm_backward_f32, (xu_int dx, xu_int dw, xu_int dy, xu_int x, xu_int
 XM_DECL(batch_rmsnorm_backward_f32, (xu_int batch, xu_int dx, xu_int dw, xu_int dy, xu_int x, xu_int weight, xu_int eps_bits));
 XM_DECL(swiglu_backward_f32, (xu_int dgate, xu_int dup, xu_int dy, xu_int gate, xu_int up));
 XM_DECL(batch_swiglu_backward_f32, (xu_int batch, xu_int dgate, xu_int dup, xu_int dy, xu_int gate, xu_int up));
+XM_DECL(conv1d_f32, (xu_int dst, xu_int x, xu_int weight, xu_int bias, const xu_i64_span *params));
+XM_DECL(batch_conv1d_f32, (xu_int batch, xu_int dst, xu_int x, xu_int weight, xu_int bias, const xu_i64_span *params));
+XM_DECL(conv_transpose1d_f32, (xu_int dst, xu_int x, xu_int weight, xu_int bias, const xu_i64_span *params));
+XM_DECL(batch_conv_transpose1d_f32, (xu_int batch, xu_int dst, xu_int x, xu_int weight, xu_int bias, const xu_i64_span *params));
+XM_DECL(snake_f32, (xu_int dst, xu_int x, xu_int alpha, xu_int beta));
+XM_DECL(batch_snake_f32, (xu_int batch, xu_int dst, xu_int x, xu_int alpha, xu_int beta));
+XM_DECL(leaky_relu_f32, (xu_int dst, xu_int x, xu_int slope_bits));
+XM_DECL(batch_leaky_relu_f32, (xu_int batch, xu_int dst, xu_int x, xu_int slope_bits));
+XM_DECL(tanh_f32, (xu_int dst, xu_int x));
+XM_DECL(batch_tanh_f32, (xu_int batch, xu_int dst, xu_int x));
+XM_DECL(adaln_f32, (xu_int dst, xu_int x, xu_int scale, xu_int shift, xu_int eps_bits));
+XM_DECL(batch_adaln_f32, (xu_int batch, xu_int dst, xu_int x, xu_int scale, xu_int shift, xu_int eps_bits));
+XM_DECL(bidirectional_attention_f16, (xu_int dst, xu_int q, xu_int k, xu_int v, xu_int n_heads, xu_int n_kv_heads, xu_int scale_bits));
+XM_DECL(batch_bidirectional_attention_f16, (xu_int batch, xu_int dst, xu_int q, xu_int k, xu_int v, xu_int n_heads, xu_int n_kv_heads, xu_int scale_bits));
+XM_DECL(rope_freqs_f32, (xu_int dst, xu_int x, xu_int inv_freq, xu_int pos_offset, xu_int head_dim, xu_int scale_bits));
+XM_DECL(batch_rope_freqs_f32, (xu_int batch, xu_int dst, xu_int x, xu_int inv_freq, xu_int pos_offset, xu_int head_dim, xu_int scale_bits));
 #endif

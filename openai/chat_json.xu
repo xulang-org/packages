@@ -1,0 +1,306 @@
+@"github.com/xulang-org/packages/openai"
+
+#encoding/json
+#errors
+#strconv
+#strings
+transport #github.com/xulang-org/packages/transport
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn json_int_or(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
+}
+
+fn fmt_float_or(v f64, def string) string {
+    << strconv.format_float(v, 102, 4) >>> (_) { << def }
+}
+
+fn doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn doc_at_or(doc &json.ArenaDoc, arr int, idx int) int {
+    << doc.at(arr, idx)
+}
+
+fn parse_usage(doc &json.ArenaDoc, root int) Usage {
+    $u := Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+    un := doc_get_or(doc, root, "usage")
+    if un >= 0 && doc.is_dict(un) {
+        u.prompt_tokens = json_int_or(doc, un, "prompt_tokens", 0)
+        u.completion_tokens = json_int_or(doc, un, "completion_tokens", 0)
+        u.total_tokens = json_int_or(doc, un, "total_tokens", 0)
+        pd := doc_get_or(doc, un, "prompt_tokens_details")
+        if pd >= 0 && doc.is_dict(pd) {
+            u.cached_tokens = json_int_or(doc, pd, "cached_tokens", 0)
+        }
+        cd := doc_get_or(doc, un, "completion_tokens_details")
+        if cd >= 0 && doc.is_dict(cd) {
+            u.reasoning_tokens = json_int_or(doc, cd, "reasoning_tokens", 0)
+        }
+    }
+    << u
+}
+
+fn parse_reasoning(doc &json.ArenaDoc, obj int) string {
+    r := json_str_or(doc, obj, "reasoning_content", "")
+    if r.len > 0 { << r }
+    << json_str_or(doc, obj, "reasoning", "")
+}
+
+fn parse_tool_calls(doc &json.ArenaDoc, msg_obj int) []ToolCall {
+    $out := []ToolCall{}
+    arr := doc_get_or(doc, msg_obj, "tool_calls")
+    if arr < 0 || !doc.is_list(arr) { << out }
+    cnt := doc.count(arr)
+    for i in 0:cnt {
+        tc := doc.at(arr, i)
+        if !doc.is_dict(tc) { -> }
+        id := json_str_or(doc, tc, "id", "")
+        kind := json_str_or(doc, tc, "type", "function")
+        $name := ""
+        $args := ""
+        fn_obj := doc_get_or(doc, tc, "function")
+        if fn_obj >= 0 {
+            name = json_str_or(doc, fn_obj, "name", "")
+            args = json_str_or(doc, fn_obj, "arguments", "")
+        }
+        out.push(ToolCall{id: id, kind: kind, name: name, arguments: args})
+    }
+    << out
+}
+
+fn merge_stream_tool_calls(doc &json.ArenaDoc, msg_obj int, acc $&[]ToolCall) []ToolCall {
+    $delta_out := []ToolCall{}
+    arr := doc_get_or(doc, msg_obj, "tool_calls")
+    if arr < 0 || !doc.is_list(arr) { << delta_out }
+    cnt := doc.count(arr)
+    for i in 0:cnt {
+        tc := doc.at(arr, i)
+        if !doc.is_dict(tc) { -> }
+        idx := json_int_or(doc, tc, "index", i)
+        if idx < 0 || idx >= MAX_STREAM_TOOL_CALLS {
+            >> errors.new("openai: stream tool_call index out of bounds")
+        }
+        id := json_str_or(doc, tc, "id", "")
+        raw_kind := json_str_or(doc, tc, "type", "")
+        $dkind := raw_kind + ""
+        if dkind.len == 0 { dkind = "function" }
+        $name := ""
+        $args := ""
+        fn_obj := doc_get_or(doc, tc, "function")
+        if fn_obj >= 0 {
+            name = json_str_or(doc, fn_obj, "name", "")
+            args = json_str_or(doc, fn_obj, "arguments", "")
+        }
+        while acc.len <= idx {
+            acc.push(ToolCall{id: "", kind: "function", name: "", arguments: ""})
+        }
+        if id.len > 0 { acc[idx].id = id + "" }
+        if raw_kind.len > 0 { acc[idx].kind = raw_kind + "" }
+        if name.len > 0 { acc[idx].name = name + "" }
+        if args.len > 0 {
+            if acc[idx].arguments.len + args.len > MAX_STREAM_TOOL_ARGS_BYTES {
+                >> errors.new("openai: stream tool_call arguments exceed max size")
+            }
+            acc[idx].arguments = acc[idx].arguments + args
+        }
+        delta_out.push(ToolCall{id: id, kind: dkind, name: name, arguments: args})
+    }
+    << delta_out
+}
+
+fn append_extra_json_fields(s $&string, raw &string) int {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { << 0 }
+    obj := transport.validate_json_object_or_default(&trimmed, "{}", "extra_body_json") >>>
+    if obj.len > 2 {
+        inner := strings.trim_space(&obj[1:obj.len - 1])
+        if inner.len > 0 {
+            s.push_str("," + inner)
+        }
+    }
+    << 0
+}
+
+fn encode_chat_body(req &ChatRequest, stream bool) string {
+    $s := "{\"model\":" + json.quote(&req.model) + ",\"messages\":["
+    for i in 0:req.messages.len {
+        if i > 0 { s = s + "," }
+        m := &req.messages[i]
+        s = s + "{\"role\":" + json.quote(&m.role)
+        if m.parts.len > 0 {
+            s = s + ",\"content\":["
+            for pi in 0:m.parts.len {
+                if pi > 0 { s = s + "," }
+                p := &m.parts[pi]
+                _ := validate_multimodal_part(p) >>>
+                if p.kind == "image_url" {
+                    s = s + "{\"type\":\"image_url\",\"image_url\":{\"url\":" + json.quote(&p.image_url)
+                    if p.detail.len > 0 {
+                        s = s + ",\"detail\":" + json.quote(&p.detail)
+                    }
+                    s = s + "}}"
+                } else if p.kind == "input_audio" {
+                    fmt := strings.to_lower(&p.detail)
+                    s = s + "{\"type\":\"input_audio\",\"input_audio\":{\"data\":" + json.quote(&p.text) +
+                        ",\"format\":" + json.quote(&fmt) + "}}"
+                } else {
+                    s = s + "{\"type\":\"text\",\"text\":" + json.quote(&p.text) + "}"
+                }
+            }
+            s = s + "]"
+        } else {
+            s = s + ",\"content\":" + json.quote(&m.content)
+        }
+        if m.tool_call_id.len > 0 {
+            s = s + ",\"tool_call_id\":" + json.quote(&m.tool_call_id)
+        }
+        if m.tool_calls.len > 0 {
+            s = s + ",\"tool_calls\":["
+            for j in 0:m.tool_calls.len {
+                if j > 0 { s = s + "," }
+                tc := &m.tool_calls[j]
+                s = s + "{\"id\":" + json.quote(&tc.id) + ",\"type\":\"function\",\"function\":{\"name\":" +
+                    json.quote(&tc.name) + ",\"arguments\":" + json.quote(&tc.arguments) + "}}"
+            }
+            s = s + "]"
+        }
+        s = s + "}"
+    }
+    s = s + "]"
+    if req.tools.len > 0 {
+        s = s + ",\"tools\":["
+        for i in 0:req.tools.len {
+            if i > 0 { s = s + "," }
+            td := &req.tools[i]
+            params := transport.validate_json_object_or_default(&td.parameters_json, "{\"type\":\"object\"}", "tool parameters") >>>
+            s = s + "{\"type\":\"function\",\"function\":{\"name\":" + json.quote(&td.name) +
+                ",\"description\":" + json.quote(&td.description) + ",\"parameters\":" + params + "}}"
+        }
+        s = s + "]"
+    }
+    if req.tool_choice.len > 0 {
+        tc_trim := strings.trim_space(&req.tool_choice)
+        if tc_trim.len > 0 && (tc_trim[0] & 255) == 123 {
+            tc_obj := transport.validate_json_object_or_default(&tc_trim, "{}", "tool_choice") >>>
+            s = s + ",\"tool_choice\":" + tc_obj
+        } else {
+            s = s + ",\"tool_choice\":" + json.quote(&req.tool_choice)
+        }
+    }
+    if req.has_temperature {
+        tf := transport.format_finite_json_f64(req.temperature, "temperature") >>>
+        s = s + ",\"temperature\":" + tf
+    }
+    if req.has_top_p {
+        pf := transport.format_finite_json_f64(req.top_p, "top_p") >>>
+        s = s + ",\"top_p\":" + pf
+    }
+    if req.has_presence_penalty {
+        pp := transport.format_finite_json_f64(req.presence_penalty, "presence_penalty") >>>
+        s = s + ",\"presence_penalty\":" + pp
+    }
+    if req.has_frequency_penalty {
+        fp := transport.format_finite_json_f64(req.frequency_penalty, "frequency_penalty") >>>
+        s = s + ",\"frequency_penalty\":" + fp
+    }
+    if req.max_tokens > 0 {
+        s = s + ",\"max_tokens\":" + str(req.max_tokens)
+    }
+    if req.max_completion_tokens > 0 {
+        s = s + ",\"max_completion_tokens\":" + str(req.max_completion_tokens)
+    }
+    if req.has_seed {
+        s = s + ",\"seed\":" + str(req.seed)
+    }
+    if req.stop.len > 0 {
+        s = s + ",\"stop\":["
+        for i in 0:req.stop.len {
+            if i > 0 { s = s + "," }
+            s = s + json.quote(&req.stop[i])
+        }
+        s = s + "]"
+    }
+    if req.response_format_json.len > 0 {
+        rf_obj := transport.validate_json_object_or_default(&req.response_format_json, "{}", "response_format_json") >>>
+        s = s + ",\"response_format\":" + rf_obj
+    }
+    if req.extra_body_json.len > 0 {
+        _ := append_extra_json_fields($&s, &req.extra_body_json) >>>
+    }
+    if stream {
+        s = s + ",\"stream\":true"
+        if req.include_usage {
+            s = s + ",\"stream_options\":{\"include_usage\":true}"
+        }
+    }
+    s = s + "}"
+    if s.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("openai: chat request body exceeds max size")
+    }
+    << s
+}
+
+pub fn (c &Client) list_models() []ModelInfo {
+    empty_body := ""
+    resp := request_raw_retry(c, "GET", "/v1/models", &empty_body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $out := []ModelInfo{}
+    arr := doc_get_or(&doc, root, "data")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            if doc.is_dict(item) {
+                out.push(ModelInfo{
+                    id: json_str_or(&doc, item, "id", ""),
+                    object: json_str_or(&doc, item, "object", "model")
+                })
+            }
+        }
+    }
+    << out
+}
+
+pub fn (c &Client) chat(req &ChatRequest) ChatResponse {
+    body := encode_chat_body(req, false) >>>
+    if c.local_mode() == 2 {
+        << local_typed_chat(c, req) >>>
+    }
+    resp := request_raw_retry(c, "POST", "/v1/chat/completions", &body) >>>
+    _ := check_http_error(resp.status_code, &resp.body) >>>
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("openai: invalid JSON response")
+    }
+    root := doc.root()
+    $out := ChatResponse{
+        id: json_str_or(&doc, root, "id", ""),
+        model: json_str_or(&doc, root, "model", req.model),
+        content: "",
+        reasoning_content: "",
+        finish_reason: "",
+        tool_calls: []ToolCall{},
+        usage: parse_usage(&doc, root)
+    }
+    choices := doc_get_or(&doc, root, "choices")
+    if choices >= 0 && doc.is_list(choices) && doc.count(choices) > 0 {
+        ch0 := doc.at(choices, 0)
+        out.finish_reason = json_str_or(&doc, ch0, "finish_reason", "")
+        msg_obj := doc_get_or(&doc, ch0, "message")
+        if msg_obj >= 0 {
+            out.content = json_str_or(&doc, msg_obj, "content", "")
+            out.reasoning_content = parse_reasoning(&doc, msg_obj)
+            out.tool_calls = parse_tool_calls(&doc, msg_obj)
+        }
+    }
+    << out
+}

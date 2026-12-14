@@ -1,0 +1,272 @@
+@"github.com/xulang-org/packages/agent"
+
+#database/sql/driver
+#encoding/json
+#errors
+#os
+#strings
+#time
+openai #github.com/xulang-org/packages/openai
+sqlite #github.com/xulang-org/packages/sqlite
+transport #github.com/xulang-org/packages/transport
+
+fn ck_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    if obj < 0 || !doc.is_dict(obj) { << def }
+    n := doc.get(obj, &key)
+    if n >= 0 && doc.is_string(n) {
+        << doc.as_string(n) >>> (_) { << def }
+    }
+    << def
+}
+
+fn session_to_checkpoint_json(s &Session) string {
+    if s.messages.len > MAX_CHECKPOINT_MESSAGES {
+        >> errors.new("agent: session message count exceeds checkpoint limit")
+    }
+    $out := "{\"version\":1,\"messages\":["
+    for i in 0:s.messages.len {
+        if i > 0 { out.push_byte(44) }
+        m := &s.messages[i]
+        out.push_str("{\"role\":" + json.quote(&m.role) +
+              ",\"content\":" + json.quote(&m.content) +
+              ",\"tool_call_id\":" + json.quote(&m.tool_call_id) +
+              ",\"tool_calls\":[")
+        for j in 0:m.tool_calls.len {
+            if j > 0 { out.push_byte(44) }
+            tc := &m.tool_calls[j]
+            out.push_str("{\"id\":" + json.quote(&tc.id) +
+                  ",\"kind\":" + json.quote(&tc.kind) +
+                  ",\"name\":" + json.quote(&tc.name) +
+                  ",\"arguments\":" + json.quote(&tc.arguments) + "}")
+        }
+        out.push_str("]}")
+        if out.len > MAX_CHECKPOINT_BYTES {
+            >> errors.new("agent: session checkpoint exceeds max size")
+        }
+    }
+    out.push_str("]}")
+    << out
+}
+
+fn parse_session_messages_str(raw &string) []openai.Message {
+    if raw.len > MAX_CHECKPOINT_BYTES {
+        >> errors.new("agent: session checkpoint exceeds max size")
+    }
+    doc := json.parse_arena(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("agent: invalid session checkpoint JSON")
+    }
+    root := doc.root()
+    k_messages := "messages"
+    k_tool_calls := "tool_calls"
+    if !doc.has(root, &k_messages) {
+        >> errors.new("agent: session checkpoint missing messages")
+    }
+    arr := doc.get(root, &k_messages)
+    if !doc.is_list(arr) {
+        >> errors.new("agent: session checkpoint messages is not a list")
+    }
+    cnt := doc.count(arr)
+    if cnt > MAX_CHECKPOINT_MESSAGES {
+        >> errors.new("agent: session checkpoint message count exceeds limit")
+    }
+    $msgs := []openai.Message{}
+    for i in 0:cnt {
+        mnode := doc.at(arr, i)
+        if !doc.is_dict(mnode) {
+            >> errors.new("agent: malformed message entry in session checkpoint")
+        }
+        role := ck_str_or(&doc, mnode, "role", "user")
+        content := ck_str_or(&doc, mnode, "content", "")
+        if content.len > MAX_AGENT_INPUT_BYTES {
+            >> errors.new("agent: checkpoint message content exceeds max size")
+        }
+        tc_id := ck_str_or(&doc, mnode, "tool_call_id", "")
+        $tcs := []openai.ToolCall{}
+        if doc.has(mnode, &k_tool_calls) {
+            tarr := doc.get(mnode, &k_tool_calls)
+            if !doc.is_list(tarr) {
+                >> errors.new("agent: checkpoint tool_calls must be a list")
+            }
+            tcnt := doc.count(tarr)
+            if tcnt > MAX_TOOL_CALLS_PER_TURN {
+                >> errors.new("agent: checkpoint tool_calls count exceeds limit")
+            }
+            for j in 0:tcnt {
+                tn := doc.at(tarr, j)
+                if doc.is_dict(tn) {
+                    args_s := ck_str_or(&doc, tn, "arguments", "{}")
+                    if args_s.len > MAX_TOOL_ARGS_BYTES {
+                        >> errors.new("agent: checkpoint tool arguments exceed max size")
+                    }
+                    tcs.push(openai.ToolCall{
+                        id: ck_str_or(&doc, tn, "id", ""),
+                        kind: ck_str_or(&doc, tn, "kind", "function"),
+                        name: ck_str_or(&doc, tn, "name", ""),
+                        arguments: args_s
+                    })
+                }
+            }
+        }
+        msgs.push(openai.Message{
+            role: role,
+            content: content,
+            parts: []openai.ContentPart{},
+            tool_call_id: tc_id,
+            tool_calls: ~tcs
+        })
+    }
+    << msgs
+}
+
+fn parse_session_checkpoint_str(agent Agent, raw &string) Session {
+    msgs := parse_session_messages_str(raw) >>>
+    << Session{agent: agent, messages: ~msgs, closed: false}
+}
+
+pub fn (s &Session) save_checkpoint_json(path string) int {
+    if s.is_closed() { >> errors.new("agent: session is closed") }
+    out := session_to_checkpoint_json(s) >>>
+    _ := transport.atomic_write_file(path + "", &out, MAX_CHECKPOINT_BYTES) >>>
+    << s.messages.len
+}
+
+pub fn load_session_checkpoint(agent Agent, path string) Session {
+    raw := os.read(path) >>>
+    << parse_session_checkpoint_str(agent, &raw) >>>
+}
+
+fn try_load_sess_msgs_cand(cand string, ok_out $&bool) []openai.Message {
+    *ok_out = false
+    raw := os.read(cand + "") >>> (_) { << []openai.Message{} }
+    msgs := parse_session_messages_str(&raw) >>> (_) { << []openai.Message{} }
+    *ok_out = true
+    << msgs
+}
+
+pub fn load_session_checkpoint_recoverable(agent Agent, path string) Session {
+    _ := transport.validate_persist_path(&path) >>>
+    $ok := false
+    primary := try_load_sess_msgs_cand(path + "", $&ok)
+    if ok {
+        transport.cleanup_stale_persist_tmp(path + "")
+        << Session{agent: agent, messages: ~primary, closed: false}
+    }
+    tmp_m := try_load_sess_msgs_cand(path + ".tmp", $&ok)
+    if ok {
+        sess := Session{agent: agent, messages: ~tmp_m, closed: false}
+        _ := sess.save_checkpoint_json(path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << sess
+    }
+    bak_m := try_load_sess_msgs_cand(path + ".bak", $&ok)
+    if ok {
+        sess := Session{agent: agent, messages: ~bak_m, closed: false}
+        _ := sess.save_checkpoint_json(path + "") >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << sess
+    }
+    >> errors.new("agent: unable to recover corrupted or missing session checkpoint: " + path)
+}
+
+pub fn (s &Session) save_checkpoint_sqlite(path string, session_id string) int {
+    if s.is_closed() { >> errors.new("agent: session is closed") }
+    $sid := session_id + ""
+    if sid.len == 0 { sid = "default" }
+    out := session_to_checkpoint_json(s) >>>
+    conn := ag_open_sqlite_wal(&path)
+    r1 := conn.exec("CREATE TABLE IF NOT EXISTS agent_sessions (session_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL)", []driver.NamedValue{})
+    if r1.err.len > 0 {
+        _ := conn.close()
+        >> errors.new("agent: session sqlite init failed: " + r1.err)
+    }
+    tx := conn.begin()
+    if tx.last_error().len > 0 {
+        _ := conn.close()
+        >> errors.new("agent: session sqlite begin failed: " + tx.last_error())
+    }
+    args := [driver.NamedValue{name: "", ordinal: 1, value: sid}, driver.NamedValue{name: "", ordinal: 2, value: out}, driver.NamedValue{name: "", ordinal: 3, value: time.now()}]
+    ri := conn.exec("INSERT OR REPLACE INTO agent_sessions (session_id, payload_json, updated_at) VALUES (?, ?, ?)", args)
+    if ri.err.len > 0 {
+        _ := tx.rollback()
+        _ := conn.close()
+        >> errors.new("agent: session sqlite save failed: " + ri.err)
+    }
+    ce := tx.commit()
+    _ := conn.close()
+    if ce.len > 0 { >> errors.new("agent: session sqlite commit failed: " + ce) }
+    << s.messages.len
+}
+
+pub fn prune_checkpoints_sqlite(path string, keep_latest int) int {
+    if keep_latest < 0 {
+        >> errors.new("agent: keep_latest must be non-negative")
+    }
+    conn := ag_open_sqlite_wal(&path)
+    r1 := conn.exec("CREATE TABLE IF NOT EXISTS agent_sessions (session_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at INTEGER NOT NULL)", []driver.NamedValue{})
+    if r1.err.len > 0 {
+        _ := conn.close()
+        >> errors.new("agent: session sqlite init failed: " + r1.err)
+    }
+    if keep_latest == 0 {
+        res := conn.exec("DELETE FROM agent_sessions", []driver.NamedValue{})
+        _ := conn.close()
+        if res.err.len > 0 { >> errors.new("agent: session sqlite prune failed: " + res.err) }
+        << res.rows_affected
+    }
+    sql_txt := "DELETE FROM agent_sessions WHERE session_id NOT IN (SELECT session_id FROM agent_sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?)"
+    res := conn.exec(sql_txt, [driver.NamedValue{name: "", ordinal: 1, value: keep_latest}])
+    _ := conn.close()
+    if res.err.len > 0 { >> errors.new("agent: session sqlite prune failed: " + res.err) }
+    << res.rows_affected
+}
+
+pub fn load_session_checkpoint_sqlite(agent Agent, path string, session_id string) Session {
+    $sid := session_id + ""
+    if sid.len == 0 { sid = "default" }
+    conn := ag_open_sqlite_wal(&path)
+    _ := sqlite.quick_check_conn(conn.dup()) >>> (err) {
+        _ := conn.close()
+        >> err
+    }
+    rows := conn.query("SELECT payload_json FROM agent_sessions WHERE session_id = ?", [driver.NamedValue{name: "", ordinal: 1, value: sid + ""}])
+    _ := conn.close()
+    if rows.err.len > 0 { >> errors.new("agent: session sqlite load failed: " + rows.err) }
+    if rows.cells.len == 0 { >> errors.new("agent: session checkpoint not found in sqlite: " + sid) }
+    raw := ag_strip_cell(&rows.cells[0])
+    << parse_session_checkpoint_str(agent, &raw) >>>
+}
+
+pub fn summarize_messages_local(summarizer fn(&string) string,
+                                messages &[]openai.Message, keep_recent int) []openai.Message {
+    $kr := keep_recent
+    if kr < 1 { kr = 1 }
+    if messages.len == 0 { << []openai.Message{} }
+    $start_mid := 0
+    has_sys := messages[0].role == "system"
+    if has_sys { start_mid = 1 }
+    tail_start := messages.len - kr
+    if tail_start <= start_mid {
+        << copy_messages(messages)
+    }
+    $transcript := ""
+    for i in start_mid:tail_start {
+        m := &messages[i]
+        if transcript.len > 0 { transcript.push_byte(10) }
+        transcript.push_str(m.role + ": " + m.content)
+    }
+    if transcript.len > MAX_AGENT_INPUT_BYTES {
+        transcript = utf8_truncate_suffix(&transcript, MAX_AGENT_INPUT_BYTES)
+    }
+    raw_sum := summarizer(&transcript)
+    summary := strings.trim_space(&raw_sum)
+    $out := []openai.Message{}
+    if has_sys {
+        out.push(copy_message(&messages[0]))
+    }
+    out.push(openai.message("system", "Conversation summary:\n" + summary))
+    for i in tail_start:messages.len {
+        out.push(copy_message(&messages[i]))
+    }
+    << out
+}

@@ -3,11 +3,15 @@
 #net
 #net/http
 #crypto/tls
+#crypto/x509
 #encoding/json
 #errors
-#strconv
+#os
 #strings
+#time
 transport #github.com/xulang-org/packages/transport
+
+pub const MAX_REQUEST_BODY_BYTES = 16777216
 
 pub struct Response {
     pub status_code int
@@ -23,6 +27,14 @@ pub struct Client {
     pub database string
     pub api_version string
     pub auth_token string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
 }
 
 pub struct CollectionInfo {
@@ -39,29 +51,125 @@ pub struct QueryResult {
 }
 
 fn parse_int_def(s string, def int) int {
-    if s.len == 0 {
-        << def
-    }
-    n := parse_int(s) >>> (err) {
-        << def
-    }
+    if s.len == 0 { << def }
+    n := parse_int(s) >>> (err) { << def }
     << n
 }
 
 fn safe_close(fd int) {
     if fd >= 0 {
-        net.conn_close(fd) >>> (e) {
-            <<
+        net.conn_close(fd) >>> (e) { << }
+    }
+}
+
+fn chroma_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
         }
     }
+}
+
+fn chroma_require_json_dict(raw &string, reusable $&bool, label string) int {
+    d := json.parse_arena(raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("chroma: invalid " + label + " JSON object")
+    }
+    << 0
+}
+
+fn chroma_base_client(host string, port int, secure bool, max_idle int) Client {
+    << Client{
+        host: host,
+        port: port,
+        secure: secure,
+        tenant: "default_tenant",
+        database: "default_database",
+        api_version: "v1",
+        auth_token: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        tenant: strings.clone(&c.tenant),
+        database: strings.clone(&c.database),
+        api_version: strings.clone(&c.api_version),
+        auth_token: strings.clone(&c.auth_token),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn chroma_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("chroma: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + chroma_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
 }
 
 pub fn new_client(endpoint string) Client {
     if strings.has_prefix(&endpoint, "https://") {
         ep := transport.parse_endpoint(endpoint, 8000) >>> (err) {
-            << Client{host: "127.0.0.1", port: 8000, secure: true, tenant: "default_tenant", database: "default_database", api_version: "v1", auth_token: ""}
+            << chroma_base_client("127.0.0.1", 8000, true, 8)
         }
-        << Client{host: ep.host, port: ep.port, secure: true, tenant: "default_tenant", database: "default_database", api_version: "v1", auth_token: ""}
+        << chroma_base_client(ep.host, ep.port, true, 8)
     }
     $ep := endpoint
     prefix_http := "http://"
@@ -83,20 +191,10 @@ pub fn new_client(endpoint string) Client {
         host = ep[0:colon]
         p_str := ep[(colon + 1):ep.len]
         port = parse_int_def(p_str, 8000)
-    } else {
-        if ep.len > 0 {
-            host = ep
-        }
+    } else if ep.len > 0 {
+        host = ep
     }
-    << Client{
-        host: host,
-        port: port,
-        secure: false,
-        tenant: "default_tenant",
-        database: "default_database",
-        api_version: "v1",
-        auth_token: ""
-    }
+    << chroma_base_client(host, port, false, 8)
 }
 
 pub fn new_client_v2(endpoint string, tenant string, database string, auth_token string) Client {
@@ -110,70 +208,133 @@ pub fn new_client_v2(endpoint string, tenant string, database string, auth_token
 
 fn (c &Client) api_base() string {
     if c.api_version == "v2" {
+        _ := transport.validate_url_path_segment(&c.tenant, "chroma tenant") >>>
+        _ := transport.validate_url_path_segment(&c.database, "chroma database") >>>
         << "/api/v2/tenants/" + c.tenant + "/databases/" + c.database
     }
     << "/api/v1"
 }
 
+fn chroma_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn chroma_try_tls_once(c &Client, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_REQUEST_BODY_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn chroma_try_plain_once(c &Client, addr &string, method &string, path &string, body &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "chroma: dial failed: " + err.msg()
+        << Response{status_code: 0, headers: "", body: ""}
+    }
+    chroma_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd(fd, (*method) + "", (*path) + "", (*body) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, headers: "", body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
 pub fn (c Client) request(method string, path string, body string) Response {
+    if c.is_closed() { >> errors.new("chroma: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("chroma: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.auth_token, "X-Chroma-Token") >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
     if c.secure {
-        $req := method + " " + path + " HTTP/1.1\r\n"
+        $req := method + " " + p + " HTTP/1.1\r\n"
         req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
         if c.auth_token.len > 0 {
             req = req + "Authorization: Bearer " + c.auth_token + "\r\n"
             req = req + "X-Chroma-Token: " + c.auth_token + "\r\n"
         }
         req = req + "Content-Type: application/json\r\n"
         req = req + "Content-Length: " + str(body.len) + "\r\n"
-        req = req + "Connection: close\r\n\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
         if body.len > 0 { req = req + body }
-        ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
-        cfg := tls.new_config(c.host + "")
-        resp := transport.request_raw(ep, cfg, req, method + "") >>>
-        << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := chroma_try_tls_once(&c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+            }
+            if attempt < max_r && chroma_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+        }
     }
     addr := c.host + ":" + str(c.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) { >> err }
-    $reusable := false
-    result := c.request_on_fd(fd, method, path, body, $&reusable) >>> (err) {
-        safe_close(fd)
-        >> err
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := chroma_try_plain_once(&c, &addr, &method, &p, &body, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && chroma_should_retry_resp(&err_msg, res.status_code) {
+            time.sleep(transport.retry_backoff_ns(attempt, &res.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
     }
-    safe_close(fd)
-    << result
+    << Response{status_code: 0, headers: "", body: ""}
 }
 
 fn (c Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
-    $req := method + " " + path + " HTTP/1.1\r\n"
+    *reusable = false
+    if c.is_closed() { >> errors.new("chroma: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("chroma: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.auth_token, "X-Chroma-Token") >>>
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    $req := method + " " + p + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
     if c.auth_token.len > 0 {
         req = req + "Authorization: Bearer " + c.auth_token + "\r\n"
         req = req + "X-Chroma-Token: " + c.auth_token + "\r\n"
     }
-    req = req + "Content-Type: application/json\r\n"
-    req = req + "Content-Length: " + str(body.len) + "\r\n"
+    if body.len > 0 || (method != "HEAD" && method != "GET") {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+    }
     req = req + "Connection: keep-alive\r\n\r\n"
-    if body.len > 0 {
-        req = req + body
-    }
-
-    $off := 0
-    while off < req.len {
-        part := req[off:req.len]
-        n := net.conn_write(fd, &part) >>> (err) {
-            >> errors.new("chroma write failed: " + err.msg())
-        }
-        if n <= 0 {
-            >> errors.new("chroma: connection closed during write") }
-        off = off + n
-    }
-
-    resp := http.read_response(fd, method + "") >>> (err) {
-        >> err
-    }
-    *reusable = resp.reusable(method) && resp.status_code >= 200 && resp.status_code < 300
+    if body.len > 0 { req = req + body }
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
     << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
-
 }
 
 fn (c Client) request_at(fd int, method string, path string, body string, reusable $&bool) Response {
@@ -198,16 +359,12 @@ fn (c Client) heartbeat_at(fd int, reusable $&bool) bool {
     << resp.status_code == 200
 }
 
-fn parse_collection_info_node(d &json.Doc, node int) CollectionInfo {
-    $cid := ""
-    idn := d.get(node, "id")
-    if idn >= 0 && d.is_string(idn) { cid = d.as_string(idn) >>> (_) { << CollectionInfo{id: "", name: "", metadata_json: ""} } }
-    $cnm := ""
-    nmn := d.get(node, "name")
-    if nmn >= 0 && d.is_string(nmn) { cnm = d.as_string(nmn) >>> (_) { << CollectionInfo{id: cid, name: "", metadata_json: ""} } }
+fn parse_collection_info_node(d &json.ArenaDoc, node int) CollectionInfo {
+    cid := transport.arena_str_or(d, node, "id", "")
+    cnm := transport.arena_str_or(d, node, "name", "")
     $meta := ""
-    mn := d.get(node, "metadata")
-    if mn >= 0 && !d.is_null(mn) { meta = d.encode(mn) >>> (_) { << CollectionInfo{id: cid, name: cnm, metadata_json: ""} } }
+    mn := transport.arena_get(d, node, "metadata")
+    if mn >= 0 && !d.is_null(mn) { meta = transport.encode_arena_or(d, mn, "") }
     << CollectionInfo{id: cid, name: cnm, metadata_json: meta}
 }
 
@@ -217,18 +374,30 @@ pub fn (c Client) create_collection(name string) string {
 }
 
 fn (c Client) create_collection_at(fd int, name string, reusable $&bool) string {
+    _ := transport.validate_url_path_segment(&name, "collection name") >>>
+    base := c.api_base() >>>
     body := "{\"name\":" + json.quote(&name) + "}"
-    resp := c.request_at(fd, "POST", c.api_base() + "/collections", body, reusable) >>>
+    resp := c.request_at(fd, "POST", base + "/collections", body, reusable) >>>
     if resp.status_code != 200 && resp.status_code != 201 {
         >> errors.new("chroma: create_collection failed (" + str(resp.status_code) + "): " + resp.body)
     }
     raw := resp.body
-    d := json.parse(&raw)
-    if d.ok() && d.is_dict(d.root()) {
-        idn := d.get(d.root(), "id")
-        if idn >= 0 && d.is_string(idn) { << d.as_string(idn) >>> }
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("chroma: invalid create_collection JSON")
     }
-    << resp.body
+    idn := transport.arena_get(&d, d.root(), "id")
+    if idn < 0 || !d.is_string(idn) {
+        *reusable = false
+        >> errors.new("chroma: missing collection id in response")
+    }
+    cid := d.as_string(idn) >>>
+    if cid.len == 0 {
+        *reusable = false
+        >> errors.new("chroma: empty collection id in response")
+    }
+    << cid
 }
 
 pub fn (c Client) add(col_id string, ids_json string, embeddings_json string, documents_json string) bool {
@@ -238,12 +407,17 @@ pub fn (c Client) add(col_id string, ids_json string, embeddings_json string, do
 }
 
 fn (c Client) add_at(fd int, col_id string, ids_json string, embeddings_json string, documents_json string, reusable $&bool) bool {
-    $body := "{\"ids\":" + ids_json + ",\"embeddings\":" + embeddings_json
+    _ := transport.validate_url_path_segment(&col_id, "col_id") >>>
+    base := c.api_base() >>>
+    ids_a := validate_chroma_json_array(&ids_json, "ids_json") >>>
+    emb_a := validate_chroma_json_array(&embeddings_json, "embeddings_json") >>>
+    $body := "{\"ids\":" + ids_a + ",\"embeddings\":" + emb_a
     if documents_json.len > 0 {
-        body = body + ",\"documents\":" + documents_json
+        doc_a := validate_chroma_json_array(&documents_json, "documents_json") >>>
+        body = body + ",\"documents\":" + doc_a
     }
     body = body + "}"
-    path := c.api_base() + "/collections/" + col_id + "/add"
+    path := base + "/collections/" + col_id + "/add"
     resp := c.request_at(fd, "POST", path, body, reusable) >>>
     << resp.status_code == 200 || resp.status_code == 201
 }
@@ -254,12 +428,17 @@ pub fn (c Client) query(col_id string, query_embeddings_json string, n_results i
 }
 
 fn (c Client) query_at(fd int, col_id string, query_embeddings_json string, n_results int, reusable $&bool) string {
-    body := "{\"query_embeddings\":" + query_embeddings_json + ",\"n_results\":" + str(n_results) + "}"
-    path := c.api_base() + "/collections/" + col_id + "/query"
+    if n_results <= 0 { >> errors.new("chroma: n_results must be positive") }
+    _ := transport.validate_url_path_segment(&col_id, "col_id") >>>
+    base := c.api_base() >>>
+    qemb_a := validate_chroma_json_array(&query_embeddings_json, "query_embeddings_json") >>>
+    body := "{\"query_embeddings\":" + qemb_a + ",\"n_results\":" + str(n_results) + "}"
+    path := base + "/collections/" + col_id + "/query"
     resp := c.request_at(fd, "POST", path, body, reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("chroma: query failed (" + str(resp.status_code) + "): " + resp.body)
     }
+    _ := chroma_require_json_dict(&resp.body, reusable, "query") >>>
     << resp.body
 }
 
@@ -270,7 +449,9 @@ pub fn (c Client) delete_collection(name string) bool {
 }
 
 fn (c Client) delete_collection_at(fd int, name string, reusable $&bool) bool {
-    path := c.api_base() + "/collections/" + name
+    _ := transport.validate_url_path_segment(&name, "collection name") >>>
+    base := c.api_base() >>>
+    path := base + "/collections/" + name
     resp := c.request_at(fd, "DELETE", path, "", reusable) >>>
     << resp.status_code == 200
 }
@@ -281,168 +462,25 @@ pub fn (c Client) list_collections() []CollectionInfo {
 }
 
 fn (c Client) list_collections_at(fd int, reusable $&bool) []CollectionInfo {
-    resp := c.request_at(fd, "GET", c.api_base() + "/collections", "", reusable) >>>
+    base := c.api_base() >>>
+    resp := c.request_at(fd, "GET", base + "/collections", "", reusable) >>>
     if resp.status_code != 200 {
         >> errors.new("chroma: list_collections failed (" + str(resp.status_code) + "): " + resp.body)
     }
     raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() || !d.is_list(d.root()) { >> errors.new("chroma: invalid collections list JSON") }
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_list(d.root()) {
+        *reusable = false
+        >> errors.new("chroma: invalid collections list JSON")
+    }
     $out := []CollectionInfo{}
     for i in 0:d.count(d.root()) {
         item := d.at(d.root(), i)
-        if d.is_dict(item) { out.push(parse_collection_info_node(&d, item)) }
-    }
-    << out
-}
-
-pub fn (c Client) get_collection(name string) CollectionInfo {
-    resp := c.request("GET", c.api_base() + "/collections/" + name, "") >>>
-    if resp.status_code != 200 {
-        >> errors.new("chroma: get_collection failed (" + str(resp.status_code) + "): " + resp.body)
-    }
-    raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() || !d.is_dict(d.root()) { >> errors.new("chroma: invalid collection JSON") }
-    << parse_collection_info_node(&d, d.root())
-}
-
-pub fn (c Client) count(col_id string) int {
-    $reusable := false
-    << c.count_at(-1, col_id, $&reusable) >>>
-}
-
-fn (c Client) count_at(fd int, col_id string, reusable $&bool) int {
-    resp := c.request_at(fd, "GET", c.api_base() + "/collections/" + col_id + "/count", "", reusable) >>>
-    if resp.status_code != 200 {
-        >> errors.new("chroma: count failed (" + str(resp.status_code) + "): " + resp.body)
-    }
-    trimmed := strings.trim_space(&resp.body)
-    << strconv.atoi(&trimmed) >>>
-}
-
-fn build_chroma_write_body(ids_json string, embeddings_json string, documents_json string, metadatas_json string) string {
-    $body := "{\"ids\":" + ids_json
-    if embeddings_json.len > 0 { body = body + ",\"embeddings\":" + embeddings_json }
-    if documents_json.len > 0 { body = body + ",\"documents\":" + documents_json }
-    if metadatas_json.len > 0 { body = body + ",\"metadatas\":" + metadatas_json }
-    << body + "}"
-}
-
-pub fn (c Client) upsert(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
-    $reusable := false
-    << c.upsert_at(-1, col_id, ids_json, embeddings_json, documents_json, metadatas_json, $&reusable) >>>
-}
-
-fn (c Client) upsert_at(fd int, col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string, reusable $&bool) bool {
-    body := build_chroma_write_body(ids_json, embeddings_json, documents_json, metadatas_json)
-    resp := c.request_at(fd, "POST", c.api_base() + "/collections/" + col_id + "/upsert", body, reusable) >>>
-    << resp.status_code == 200 || resp.status_code == 201
-}
-
-pub fn (c Client) update(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
-    body := build_chroma_write_body(ids_json, embeddings_json, documents_json, metadatas_json)
-    resp := c.request("POST", c.api_base() + "/collections/" + col_id + "/update", body) >>> (err) { << false }
-    << resp.status_code == 200
-}
-
-pub fn (c Client) get_items(col_id string, ids_json string, where_json string, where_document_json string, limit int, offset int) string {
-    $body := "{"
-    $need_comma := false
-    if ids_json.len > 0 {
-        body = body + "\"ids\":" + ids_json
-        need_comma = true
-    }
-    if where_json.len > 0 {
-        if need_comma { body = body + "," }
-        body = body + "\"where\":" + where_json
-        need_comma = true
-    }
-    if where_document_json.len > 0 {
-        if need_comma { body = body + "," }
-        body = body + "\"where_document\":" + where_document_json
-        need_comma = true
-    }
-    if limit > 0 {
-        if need_comma { body = body + "," }
-        body = body + "\"limit\":" + str(limit)
-        need_comma = true
-    }
-    if offset > 0 {
-        if need_comma { body = body + "," }
-        body = body + "\"offset\":" + str(offset)
-    }
-    body = body + "}"
-    resp := c.request("POST", c.api_base() + "/collections/" + col_id + "/get", body) >>>
-    if resp.status_code != 200 {
-        >> errors.new("chroma: get_items failed (" + str(resp.status_code) + "): " + resp.body)
-    }
-    << resp.body
-}
-
-pub fn (c Client) delete_items(col_id string, ids_json string, where_json string) bool {
-    $reusable := false
-    << c.delete_items_at(-1, col_id, ids_json, where_json, $&reusable) >>>
-}
-
-fn (c Client) delete_items_at(fd int, col_id string, ids_json string, where_json string, reusable $&bool) bool {
-    $body := "{"
-    $need_comma := false
-    if ids_json.len > 0 {
-        body = body + "\"ids\":" + ids_json
-        need_comma = true
-    }
-    if where_json.len > 0 {
-        if need_comma { body = body + "," }
-        body = body + "\"where\":" + where_json
-    }
-    body = body + "}"
-    resp := c.request_at(fd, "POST", c.api_base() + "/collections/" + col_id + "/delete", body, reusable) >>>
-    << resp.status_code == 200
-}
-
-fn parse_nested_str_grid(d &json.Doc, node int) [][]string {
-    $out := [][]string{}
-    if node < 0 || !d.is_list(node) { << out }
-    for i in 0:d.count(node) {
-        row_node := d.at(node, i)
-        $row := []string{}
-        if d.is_list(row_node) {
-            for j in 0:d.count(row_node) {
-                cell := d.at(row_node, j)
-                if d.is_null(cell) { row.push("") }
-                else if d.is_string(cell) { row.push(d.as_string(cell) >>> (_) { << out }) }
-                else { row.push(d.text(cell)) }
-            }
+        if !d.is_dict(item) {
+            *reusable = false
+            >> errors.new("chroma: invalid collection entry")
         }
-        out.push(row)
+        out.push(parse_collection_info_node(&d, item))
     }
     << out
-}
-
-pub fn (c Client) query_filtered(col_id string, query_embeddings_json string, n_results int, where_json string, where_document_json string, include_json string) QueryResult {
-    $reusable := false
-    << c.query_filtered_at(-1, col_id, query_embeddings_json, n_results, where_json, where_document_json, include_json, $&reusable) >>>
-}
-
-fn (c Client) query_filtered_at(fd int, col_id string, query_embeddings_json string, n_results int, where_json string, where_document_json string, include_json string, reusable $&bool) QueryResult {
-    $n := n_results
-    if n <= 0 { n = 10 }
-    $body := "{\"query_embeddings\":" + query_embeddings_json + ",\"n_results\":" + str(n)
-    if where_json.len > 0 { body = body + ",\"where\":" + where_json }
-    if where_document_json.len > 0 { body = body + ",\"where_document\":" + where_document_json }
-    if include_json.len > 0 { body = body + ",\"include\":" + include_json }
-    body = body + "}"
-    path := c.api_base() + "/collections/" + col_id + "/query"
-    resp := c.request_at(fd, "POST", path, body, reusable) >>>
-    if resp.status_code != 200 {
-        >> errors.new("chroma: query_filtered failed (" + str(resp.status_code) + "): " + resp.body)
-    }
-    raw := resp.body
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("chroma: invalid query JSON: " + d.error()) }
-    ids := parse_nested_str_grid(&d, d.get(d.root(), "ids"))
-    distances := parse_nested_str_grid(&d, d.get(d.root(), "distances"))
-    documents := parse_nested_str_grid(&d, d.get(d.root(), "documents"))
-    << QueryResult{ids: ids, distances: distances, documents: documents, raw_json: raw}
 }

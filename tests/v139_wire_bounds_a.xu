@@ -1,0 +1,486 @@
+@main
+#crypto/tls
+#crypto/x509
+#errors
+#net
+#os
+#strings
+#time
+cassandra #"github.com/xulang-org/packages/cassandra"
+grpc #"github.com/xulang-org/packages/grpc"
+kafka #"github.com/xulang-org/packages/kafka"
+
+fn read_exact_srv(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn accept_fd_or_neg1(ln $&net.Listener) int {
+    c := ln.accept() >>> (_) { << -1 }
+    << c.descriptor() >>> (_) { << -1 }
+}
+
+fn dial_unix_fd(sock &string) int {
+    c := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", (*sock) + "") >>>) >>>
+    << c.descriptor() >>>
+}
+
+fn expect_kafka_str_err(s &string) string {
+    _ := kafka.validate_kafka_str(s, "topic") >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_kafka_meta_err(raw string) string {
+    _ := kafka.parse_metadata_response(raw) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_kafka_fetch_err(raw string) string {
+    _ := kafka.parse_fetch_records(raw) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_kafka_pool_prod_err(p &kafka.Pool, topic string, msg string) string {
+    _ := p.produce(topic, 0, msg) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn build_fetch_resp_with_batches(batches string) string {
+    << kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i32(1) + kafka.encode_string("ev") +
+       kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0) +
+       kafka.encode_i64(10) + kafka.encode_i64(10) + kafka.encode_i32(0) +
+       kafka.encode_i32(batches.len) + batches
+}
+
+fn kafka_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: negative frame length (-5)
+    fd1 := accept_fd_or_neg1($&l)
+    lh1 := read_exact_srv(fd1, 4)
+    if lh1.len == 4 {
+        _ := read_exact_srv(fd1, kafka.decode_i32(&lh1, 0))
+        _ := write_all_srv(fd1, kafka.encode_i32(-5))
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Conn 2: correlation_id mismatch
+    fd2 := accept_fd_or_neg1($&l)
+    lh2 := read_exact_srv(fd2, 4)
+    if lh2.len == 4 {
+        b2 := read_exact_srv(fd2, kafka.decode_i32(&lh2, 0))
+        bad_corr := kafka.decode_i32(&b2, 4) + 99
+        rb := kafka.encode_i32(bad_corr) + kafka.encode_i32(1)
+        _ := write_all_srv(fd2, kafka.encode_i32(rb.len) + rb)
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+
+    // Conn 3: broker error code 3 keeps conn synchronized in Pool, then valid produce succeeds on SAME socket
+    fd3 := accept_fd_or_neg1($&l)
+    for step in 0:2 {
+        lh := read_exact_srv(fd3, 4)
+        if lh.len != 4 {
+            done <- 0
+            <<
+        }
+        req := read_exact_srv(fd3, kafka.decode_i32(&lh, 0))
+        corr := req[4:8] + ""
+        $err_code := 3
+        $base_off := -1
+        if step == 1 {
+            err_code = 0
+            base_off = 139
+        }
+        rb := corr + kafka.encode_i32(1) + kafka.encode_string("ev") +
+              kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(err_code) +
+              kafka.encode_i64(base_off) + kafka.encode_i64(0)
+        if !write_all_srv(fd3, kafka.encode_i32(rb.len) + rb) {
+            done <- 0
+            <<
+        }
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd3) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_kafka_bounds() int {
+    $long_s := ""
+    for _ in 0:1025 { long_s = long_s + "0123456789abcdef0123456789abcdef" }
+    if !strings.contains(&expect_kafka_str_err(&long_s), "exceeds INT16 max length") {
+        >> errors.new("kafka outbound string cap failed")
+    }
+
+    trunc_meta := kafka.encode_i32(1) + kafka.encode_i32(1000000) + kafka.encode_i32(0)
+    if !strings.contains(&expect_kafka_meta_err(trunc_meta), "truncated") {
+        >> errors.new("kafka truncated metadata broker count DoS check failed")
+    }
+
+    good_batch := kafka.build_record_batch("k", "v")
+    // Corrupt magic byte (offset 16 -> 1 instead of 2)
+    bad_magic := good_batch[0:16] + string_from_byte(1) + good_batch[17:good_batch.len]
+    if !strings.contains(&expect_kafka_fetch_err(build_fetch_resp_with_batches(bad_magic)), "unsupported record batch magic") {
+        >> errors.new("kafka RecordBatch magic != 2 check failed")
+    }
+    // Corrupt CRC byte (offset 20 flipped)
+    bad_crc_byte := (good_batch[20] & 255) ^ 255
+    bad_crc := good_batch[0:20] + string_from_byte(bad_crc_byte) + good_batch[21:good_batch.len]
+    if !strings.contains(&expect_kafka_fetch_err(build_fetch_resp_with_batches(bad_crc)), "CRC32C mismatch") {
+        >> errors.new("kafka RecordBatch CRC32C mismatch check failed")
+    }
+    // Multi-batch cumulative gzip decompression bomb: 5 x 16 MiB = 80 MiB > 64 MiB
+    $chunk1m := "0123456789abcdef"
+    for _ in 0:16 { chunk1m = chunk1m + chunk1m }
+    $chunk16m := ""
+    for _ in 0:16 { chunk16m = chunk16m + chunk1m }
+    b16 := kafka.build_record_batch_compressed("k", chunk16m, kafka.COMPRESSION_GZIP) >>>
+    $five_batches := ""
+    for _ in 0:5 { five_batches = five_batches + b16 }
+    if !strings.contains(&expect_kafka_fetch_err(build_fetch_resp_with_batches(five_batches)), "total decompressed fetch records exceed limit") {
+        >> errors.new("kafka multi-batch cumulative 64MiB cap failed")
+    }
+
+    sock := "./v139_kafka.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu kafka_mock_srv(ln, done)
+
+    $kp := kafka.open_pool("127.0.0.1:1", "xu-v139", 4)
+    _ := kp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e1 := expect_kafka_pool_prod_err(&kp, "ev", "m1")
+    if !strings.contains(&e1, "frame length out of bounds") || kp.idle_count() != 0 {
+        >> errors.new("kafka negative frame len did not evict conn: " + e1)
+    }
+
+    _ := kp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e2 := expect_kafka_pool_prod_err(&kp, "ev", "m2")
+    if !strings.contains(&e2, "correlation_id mismatch") || kp.idle_count() != 0 {
+        >> errors.new("kafka correlation_id mismatch did not evict conn: " + e2)
+    }
+
+    _ := kp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e3 := expect_kafka_pool_prod_err(&kp, "ev", "m3")
+    if !strings.contains(&e3, "produce error code 3") || kp.idle_count() != 1 {
+        >> errors.new("kafka broker app error should keep synchronized conn in pool: " + e3)
+    }
+    if kp.produce("ev", 0, "m4") >>> != 139 || kp.idle_count() != 1 {
+        >> errors.new("kafka reuse after synchronized broker error failed")
+    }
+    kp.close()
+    if (<-done) != 1 { >> errors.new("kafka mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn expect_cass_hdr_err(hdr &string, stream int) string {
+    _ := cassandra.validate_cql_resp_header(hdr, stream) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_cass_rows_err(body &string) string {
+    _ := cassandra.decode_rows_result(body) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_cass_pool_exec_err(p &cassandra.Pool, cql string) string {
+    _ := p.execute(cql) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn cass_resp_frame(ver int, flags int, stream int, opcode int, body string) string {
+    << string_from_byte(ver & 255) + string_from_byte(flags & 255) + cassandra.encode_u16(stream) +
+       string_from_byte(opcode & 255) + cassandra.encode_u32(body.len) + body
+}
+
+fn cass_read_req(fd int) int {
+    hdr := read_exact_srv(fd, 9)
+    if hdr.len != 9 { << -1 }
+    blen := cassandra.decode_i32_at(&hdr, 5)
+    if blen > 0 && read_exact_srv(fd, blen).len != blen { << -1 }
+    << cassandra.decode_i16_at(&hdr, 2)
+}
+
+fn cass_mock_srv(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: stream mismatch (reply stream 9 instead of 1)
+    fd1 := accept_fd_or_neg1($&l)
+    if cass_read_req(fd1) >= 0 {
+        _ := write_all_srv(fd1, cass_resp_frame(132, 0, 9, cassandra.OPCODE_RESULT, cassandra.encode_u32(cassandra.RESULT_KIND_VOID)))
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Conn 2: OPCODE_ERROR preserves conn in Pool, then VOID succeeds on SAME socket
+    fd2 := accept_fd_or_neg1($&l)
+    st1 := cass_read_req(fd2)
+    err_msg := "syntax error near BAD"
+    err_body := cassandra.encode_u32(8704) + cassandra.encode_u16(err_msg.len) + err_msg
+    if st1 < 0 || !write_all_srv(fd2, cass_resp_frame(132, 0, st1, cassandra.OPCODE_ERROR, err_body)) {
+        done <- 0
+        <<
+    }
+    st2 := cass_read_req(fd2)
+    if st2 < 0 || !write_all_srv(fd2, cass_resp_frame(132, 0, st2, cassandra.OPCODE_RESULT, cassandra.encode_u32(cassandra.RESULT_KIND_VOID))) {
+        done <- 0
+        <<
+    }
+    time.sleep(3000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_cassandra_bounds() int {
+    h_bad_ver := string_from_byte(4) + string_from_byte(0) + cassandra.encode_u16(1) + string_from_byte(8) + cassandra.encode_u32(0)
+    if !strings.contains(&expect_cass_hdr_err(&h_bad_ver, 1), "invalid response protocol version") {
+        >> errors.new("cassandra client-bit version header check failed")
+    }
+    h_comp := string_from_byte(132) + string_from_byte(1) + cassandra.encode_u16(1) + string_from_byte(8) + cassandra.encode_u32(0)
+    if !strings.contains(&expect_cass_hdr_err(&h_comp, 1), "compressed frame flag") {
+        >> errors.new("cassandra unnegotiated compression flag check failed")
+    }
+    h_neg := string_from_byte(132) + string_from_byte(0) + cassandra.encode_u16(1) + string_from_byte(8) + cassandra.encode_u32(4294967290)
+    if !strings.contains(&expect_cass_hdr_err(&h_neg, 1), "body length out of bounds") {
+        >> errors.new("cassandra negative signed body_len check failed")
+    }
+
+    // Rows body with 1 col (global_tables_spec=1), 1 row, cell length = -3 (0xFFFFFFFD)
+    rows_bad_cell := cassandra.encode_u32(cassandra.RESULT_KIND_ROWS) + cassandra.encode_u32(1) + cassandra.encode_u32(1) +
+                     cassandra.encode_u16(2) + "ks" + cassandra.encode_u16(1) + "t" +
+                     cassandra.encode_u16(1) + "c" + cassandra.encode_u16(cassandra.TYPE_VARCHAR) +
+                     cassandra.encode_u32(1) + cassandra.encode_u32(4294967293)
+    if !strings.contains(&expect_cass_rows_err(&rows_bad_cell), "invalid negative cell length") {
+        >> errors.new("cassandra cell length < -2 check failed")
+    }
+
+    sock := "./v139_cass.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu cass_mock_srv(ln, done)
+
+    $cp := cassandra.open_pool("127.0.0.1:1", "", 4)
+    _ := cp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e1 := expect_cass_pool_exec_err(&cp, "SELECT 1;")
+    if !strings.contains(&e1, "unexpected frame stream id") || cp.idle_count() != 0 {
+        >> errors.new("cassandra stream desync did not evict conn: " + e1)
+    }
+
+    _ := cp.seed_fd(dial_unix_fd(&sock) >>>) >>>
+    e2 := expect_cass_pool_exec_err(&cp, "SELEC BAD;")
+    if !strings.contains(&e2, "cql error") || cp.idle_count() != 1 {
+        >> errors.new("cassandra OPCODE_ERROR should keep synchronized conn in pool: " + e2)
+    }
+    if cp.execute("INSERT INTO t (k) VALUES ('ok');") >>> != "VOID" || cp.idle_count() != 1 {
+        >> errors.new("cassandra reuse after OPCODE_ERROR failed")
+    }
+    cp.close()
+    if (<-done) != 1 { >> errors.new("cassandra mock server failed") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn expect_grpc_hdr_build_err(path string, meta &map[string]string) string {
+    _ := grpc.build_grpc_headers_full_ex(path, "localhost", "http", meta, 0, false) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_h2_frame_err(ft int, flags int, sid int, payload string, target_sid int, got_hdrs bool) string {
+    f := grpc.H2Frame{length: payload.len, frame_type: ft, flags: flags, stream_id: sid, payload: payload}
+    _ := grpc.validate_h2_inbound_frame(&f, target_sid, got_hdrs) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn expect_grpc_unary_err(p &grpc.Pool, path string, req string) string {
+    _ := p.call_unary(path, req) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn hpack_lit(name string, val string) string {
+    << string_from_byte(0) + string_from_byte(name.len & 127) + name + string_from_byte(val.len & 127) + val
+}
+
+fn read_exact_tls(sconn $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        c := sconn.read(need - out.len) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        out = out + c
+    }
+    << out
+}
+
+fn read_h2_tls(sconn $&tls.Conn) grpc.H2Frame {
+    hdr := read_exact_tls(sconn, 9)
+    if hdr.len != 9 { << grpc.H2Frame{length: -1, frame_type: -1, flags: 0, stream_id: 0, payload: ""} }
+    fl := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    ft := hdr[3] & 255
+    fg := hdr[4] & 255
+    sid := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $pay := ""
+    if fl > 0 { pay = read_exact_tls(sconn, fl) }
+    << grpc.H2Frame{length: fl, frame_type: ft, flags: fg, stream_id: sid, payload: pay}
+}
+
+fn grpc_tls_bounds_srv(pc net.PipeConn, cert_pem string, key_pem string, flood bool, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = cert_pem
+    scfg.key_pem = key_pem
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_exact_tls($&sconn, grpc.H2_CLIENT_PREFACE.len) != grpc.H2_CLIENT_PREFACE {
+        done <- 0
+        <<
+    }
+    _ := read_h2_tls($&sconn)
+    sf := grpc.build_settings_frame(false)
+    _ := sconn.write(&sf) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := read_h2_tls($&sconn)
+
+    if flood {
+        for {
+            f := read_h2_tls($&sconn)
+            if f.length < 0 {
+                done <- 0
+                <<
+            }
+            if f.frame_type == grpc.FRAME_DATA && (f.flags & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+        wu := grpc.encode_h2_header(4, grpc.FRAME_WINDOW_UPDATE, 0, 0) +
+              string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(1)
+        $burst := ""
+        for _ in 0:520 { burst = burst + wu }
+        _ := sconn.write(&burst) >>> (_) { << }
+        done <- 1
+        <<
+    }
+
+    // Stream 1 returns grpc-status: 5 (NOT_FOUND); Stream 3 reuses SAME HTTP/2 conn and returns status 0!
+    for idx in 0:2 {
+        $sid := 1
+        if idx == 1 { sid = 3 }
+        for {
+            f := read_h2_tls($&sconn)
+            if f.length < 0 {
+                done <- 0
+                <<
+            }
+            if f.frame_type == grpc.FRAME_DATA && (f.flags & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+        if idx == 0 {
+            hb := string_from_byte(136) + hpack_lit("content-type", "application/grpc") +
+                  hpack_lit("grpc-status", "5") + hpack_lit("grpc-message", "not found")
+            hf := grpc.encode_h2_header(hb.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + hb
+            _ := sconn.write(&hf) >>> (_) {
+                done <- 0
+                <<
+            }
+        } else {
+            hb := string_from_byte(136) + hpack_lit("content-type", "application/grpc")
+            hf := grpc.encode_h2_header(hb.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + hb
+            df := grpc.build_data_frame(sid, grpc.build_grpc_message(grpc.encode_string_field(1, "reuse-ok")), false)
+            tb := hpack_lit("grpc-status", "0")
+            tf := grpc.encode_h2_header(tb.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + tb
+            all := hf + df + tf
+            _ := sconn.write(&all) >>> (_) {
+                done <- 0
+                <<
+            }
+        }
+    }
+    done <- 1
+}
+
+fn verify_grpc_bounds(cert_pem string, key_pem string, ca_pem string) int {
+    empty_m := map[string]string{}
+    if !strings.contains(&expect_grpc_hdr_build_err("bad/path", &empty_m), "invalid request path") {
+        >> errors.new("grpc missing leading slash check failed")
+    }
+    if !strings.contains(&expect_grpc_hdr_build_err("/svc/M\r\nx:1", &empty_m), "control or space") {
+        >> errors.new("grpc path CRLF check failed")
+    }
+    $bad_m := map[string]string{}
+    bad_m["x-tok"] = "ok\r\ninjected: 1"
+    if !strings.contains(&expect_grpc_hdr_build_err("/svc/M", &bad_m), "invalid control character") {
+        >> errors.new("grpc metadata value CRLF check failed")
+    }
+
+    if !strings.contains(&expect_h2_frame_err(grpc.FRAME_DATA, 0, 0, "x", 1, true), "DATA on stream 0") ||
+       !strings.contains(&expect_h2_frame_err(grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0, "123456", 1, false), "SETTINGS ACK") ||
+       !strings.contains(&expect_h2_frame_err(grpc.FRAME_WINDOW_UPDATE, 0, 0, cassandra.encode_u32(0), 1, false), "zero WINDOW_UPDATE") ||
+       !strings.contains(&expect_h2_frame_err(grpc.FRAME_CONTINUATION, 4, 1, "x", 1, false), "unexpected CONTINUATION") ||
+       !strings.contains(&expect_h2_frame_err(grpc.FRAME_DATA, 0, 1, "x", 1, false), "DATA before headers") ||
+       !strings.contains(&expect_h2_frame_err(grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, 1, "x", 1, true), "trailers missing END_STREAM") {
+        >> errors.new("grpc RFC 7540 HTTP/2 frame state validation failed")
+    }
+
+    $ccfg := tls.new_config("localhost")
+    _ := x509.append_certificates($&ccfg.root_cas, &ca_pem) >>>
+
+    $gp := grpc.open_pool("grpcs://localhost:9000", 4)
+    p1 := net.pipe()
+    d1 := chan int{cap: 1}
+    xu grpc_tls_bounds_srv(p1.c2, cert_pem + "", key_pem + "", false, d1)
+    _ := gp.seed_tls_conn(tls.client_pipe(p1.c1, &ccfg) >>>) >>>
+    r_nf := gp.call_unary("/demo.Svc/Get", grpc.encode_string_field(1, "missing")) >>>
+    if r_nf.status != 5 || gp.idle_count() != 1 {
+        >> errors.new("grpc non-zero status should preserve HTTP/2 conn in pool")
+    }
+    r_ok := gp.call_unary("/demo.Svc/Get", grpc.encode_string_field(1, "present")) >>>
+    if r_ok.status != 0 || grpc.get_string_field(r_ok.payload, 1) != "reuse-ok" || gp.idle_count() != 1 || (<-d1) != 1 {
+        >> errors.new("grpc stream 3 reuse after non-zero status failed")
+    }
+    gp.close()
+
+    $gp2 := grpc.open_pool("grpcs://localhost:9000", 4)
+    p2 := net.pipe()
+    d2 := chan int{cap: 1}
+    xu grpc_tls_bounds_srv(p2.c2, cert_pem + "", key_pem + "", true, d2)
+    _ := gp2.seed_tls_conn(tls.client_pipe(p2.c1, &ccfg) >>>) >>>
+    fe := expect_grpc_unary_err(&gp2, "/demo.Svc/Flood", grpc.encode_string_field(1, "x"))
+    if !strings.contains(&fe, "too many HTTP/2 control frames") || gp2.idle_count() != 0 || (<-d2) != 1 {
+        >> errors.new("grpc HTTP/2 control frame flood did not evict conn: " + fe)
+    }
+    gp2.close()
+    << 0
+}
+
+fn run() int {
+    cert_pem := os.read("v139_srv_cert.pem") >>>
+    key_pem := os.read("v139_srv_key.pem") >>>
+    ca_pem := os.read("v139_ca_cert.pem") >>>
+    _ := verify_kafka_bounds() >>>
+    _ := verify_cassandra_bounds() >>>
+    _ := verify_grpc_bounds(cert_pem, key_pem, ca_pem) >>>
+    println("V139_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -1,0 +1,418 @@
+@"github.com/xulang-org/packages/rag"
+
+#database/sql/driver
+#errors
+#strconv
+postgres #github.com/xulang-org/packages/postgres
+sqlite #github.com/xulang-org/packages/sqlite
+
+struct SqliteStoreState {
+    closed bool
+    conn driver.Conn
+    cache MemoryStore
+}
+
+pub struct SqliteVectorStore {
+    pub table string
+    pub dim int
+    state_ch chan SqliteStoreState
+    pub closed bool
+}
+
+fn sqlite_load_rows_from_conn(conn driver.Conn, table &string, dim int, filter_doc_id string) MemoryStore {
+    $sql_txt := "SELECT id, doc_id, text, source, metadata, embedding FROM " + (*table)
+    $args := []driver.NamedValue{}
+    if filter_doc_id.len > 0 {
+        sql_txt = sql_txt + " WHERE doc_id = ?"
+        args = [driver.NamedValue{name: "", ordinal: 1, value: filter_doc_id + ""}]
+    }
+    rows := conn.query(sql_txt, args)
+    if rows.err.len > 0 { >> errors.new("rag sqlite load failed: " + rows.err) }
+    $ms := new_store(dim)
+    rcols := rows.ncols
+    if rcols <= 0 || rcols < 6 { << ms }
+    n_rows := rows.cells.len / rcols
+    if n_rows > MAX_RAG_CHUNKS {
+        >> errors.new("rag: sqlite stored chunk count exceeds limit")
+    }
+    for ri in 0:n_rows {
+        base := ri * rcols
+        i1 := base + 1
+        i2 := base + 2
+        i3 := base + 3
+        i4 := base + 4
+        i5 := base + 5
+        cid := strip_driver_cell(&rows.cells[base])
+        did := strip_driver_cell(&rows.cells[i1])
+        txt := strip_driver_cell(&rows.cells[i2])
+        src := strip_driver_cell(&rows.cells[i3])
+        $meta := strip_driver_cell(&rows.cells[i4])
+        if meta.len == 0 { meta = "{}" }
+        vec_lit := strip_driver_cell(&rows.cells[i5])
+        vec_f32 := postgres.vector_decode(&vec_lit) >>>
+        if vec_f32.len != dim {
+            >> errors.new("rag: sqlite stored vector dimension mismatch")
+        }
+        if !rag_is_finite_f32_vec(&vec_f32) {
+            >> errors.new("rag: sqlite stored vector contains non-finite element")
+        }
+        vec_f64 := f32_to_f64_vec(&vec_f32)
+        _ := ms.add_chunk(cid, did, txt, src, meta, &vec_f64) >>>
+    }
+    if ms.dim > 0 && ms.len() > 0 {
+        _ := ms.compact_vectors()
+    }
+    << ms
+}
+
+pub fn new_sqlite_store(conn driver.Conn, table string, dim int) SqliteVectorStore {
+    if !rag_valid_pg_ident(&table) {
+        >> errors.new("rag: invalid SQLite table identifier: " + table)
+    }
+    if dim <= 0 || dim > MAX_RAG_DIM {
+        >> errors.new("rag: sqlite store dimension out of valid range")
+    }
+    _ := conn.exec("PRAGMA busy_timeout=5000", []driver.NamedValue{})
+    _ := conn.exec("PRAGMA journal_mode=WAL", []driver.NamedValue{})
+    _ := conn.exec("PRAGMA synchronous=NORMAL", []driver.NamedValue{})
+    _ := sqlite.quick_check_conn(conn.dup()) >>>
+    ddl := "CREATE TABLE IF NOT EXISTS " + table +
+           " (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, metadata TEXT NOT NULL, embedding TEXT NOT NULL)"
+    res := conn.exec(ddl, []driver.NamedValue{})
+    if res.err.len > 0 {
+        >> errors.new("rag sqlite init failed: " + res.err)
+    }
+    cache := sqlite_load_rows_from_conn(conn.dup(), &table, dim, "") >>>
+    ch := chan SqliteStoreState{cap: 1}
+    ch <- SqliteStoreState{closed: false, conn: conn, cache: ~cache}
+    << SqliteVectorStore{table: table, dim: dim, state_ch: ch, closed: false}
+}
+
+pub fn open_sqlite_store(path string, table string, dim int) SqliteVectorStore {
+    if !rag_valid_pg_ident(&table) {
+        >> errors.new("rag: invalid SQLite table identifier: " + table)
+    }
+    if dim <= 0 || dim > MAX_RAG_DIM {
+        >> errors.new("rag: sqlite store dimension out of valid range")
+    }
+    conn := sqlite.open(path + "")
+    conn_err := conn.dup()
+    st := new_sqlite_store(conn, table, dim) >>> (err) {
+        _ := conn_err.close()
+        >> err
+    }
+    << st
+}
+
+pub fn (s &SqliteVectorStore) dup() SqliteVectorStore {
+    << SqliteVectorStore{
+        table: s.table + "",
+        dim: s.dim,
+        state_ch: s.state_ch,
+        closed: s.closed
+    }
+}
+
+pub fn (s &SqliteVectorStore) is_closed() bool {
+    if s.closed { << true }
+    st := <-s.state_ch
+    closed := st.closed
+    s.state_ch <- st
+    << closed
+}
+
+pub fn (s $&SqliteVectorStore) upsert_chunk(c &Chunk) int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    if c.embedding.len != s.dim {
+        >> errors.new("rag: sqlite chunk embedding dimension mismatch")
+    }
+    if !rag_is_finite_f32_vec(&c.embedding) {
+        >> errors.new("rag: non-finite sqlite chunk embedding")
+    }
+    if c.text.len > MAX_RAG_TEXT_BYTES || c.metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: sqlite chunk text or metadata exceeds max size")
+    }
+    vec_lit := postgres.vector_encode_checked(&c.embedding) >>>
+    $meta := c.metadata_json + ""
+    if meta.len == 0 { meta = "{}" }
+    sql_txt := "INSERT OR REPLACE INTO " + s.table + " (id, doc_id, text, source, metadata, embedding) VALUES (?, ?, ?, ?, ?, ?)"
+    args := [driver.NamedValue{name: "", ordinal: 1, value: c.id + ""}, driver.NamedValue{name: "", ordinal: 2, value: c.doc_id + ""}, driver.NamedValue{name: "", ordinal: 3, value: c.text + ""}, driver.NamedValue{name: "", ordinal: 4, value: c.source + ""}, driver.NamedValue{name: "", ordinal: 5, value: meta + ""}, driver.NamedValue{name: "", ordinal: 6, value: vec_lit}]
+    $st := <-s.state_ch
+    if st.closed {
+        s.closed = true
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    res := st.conn.exec(sql_txt, args)
+    if res.err.len > 0 {
+        s.state_ch <- st
+        >> errors.new("rag sqlite upsert failed: " + res.err)
+    }
+    vec_f64 := f32_to_f64_vec(&c.embedding)
+    mc := $&st.cache
+    _ := mc.upsert_chunk(c.id + "", c.doc_id + "", c.text + "", c.source + "", meta + "", &vec_f64) >>> (err) {
+        s.state_ch <- st
+        >> err
+    }
+    s.state_ch <- st
+    << res.rows_affected
+}
+
+pub fn (s $&SqliteVectorStore) upsert_batch(chunks &[]Chunk) int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    if chunks.len == 0 { << 0 }
+    if chunks.len > MAX_RAG_CHUNKS {
+        >> errors.new("rag: sqlite batch size exceeds limit")
+    }
+    for i in 0:chunks.len {
+        if chunks[i].embedding.len != s.dim {
+            >> errors.new("rag: sqlite chunk embedding dimension mismatch at index " + str(i))
+        }
+        if !rag_is_finite_f32_vec(&chunks[i].embedding) {
+            >> errors.new("rag: non-finite sqlite chunk embedding at index " + str(i))
+        }
+        if chunks[i].text.len > MAX_RAG_TEXT_BYTES || chunks[i].metadata_json.len > MAX_RAG_TEXT_BYTES {
+            >> errors.new("rag: sqlite chunk text or metadata exceeds max size at index " + str(i))
+        }
+    }
+    sql_txt := "INSERT OR REPLACE INTO " + s.table + " (id, doc_id, text, source, metadata, embedding) VALUES (?, ?, ?, ?, ?, ?)"
+    $st := <-s.state_ch
+    if st.closed {
+        s.closed = true
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    beg := st.conn.exec("BEGIN IMMEDIATE", []driver.NamedValue{})
+    if beg.err.len > 0 {
+        s.state_ch <- st
+        >> errors.new("rag sqlite begin failed: " + beg.err)
+    }
+    $total := 0
+    for i in 0:chunks.len {
+        c := &chunks[i]
+        vec_lit := postgres.vector_encode(&c.embedding)
+        $meta := c.metadata_json + ""
+        if meta.len == 0 { meta = "{}" }
+        args := [driver.NamedValue{name: "", ordinal: 1, value: c.id + ""}, driver.NamedValue{name: "", ordinal: 2, value: c.doc_id + ""}, driver.NamedValue{name: "", ordinal: 3, value: c.text + ""}, driver.NamedValue{name: "", ordinal: 4, value: c.source + ""}, driver.NamedValue{name: "", ordinal: 5, value: meta + ""}, driver.NamedValue{name: "", ordinal: 6, value: vec_lit}]
+        res := st.conn.exec(sql_txt, args)
+        if res.err.len > 0 {
+            _ := st.conn.exec("ROLLBACK", []driver.NamedValue{})
+            s.state_ch <- st
+            >> errors.new("rag sqlite batch upsert failed: " + res.err)
+        }
+        total += res.rows_affected
+    }
+    cm := st.conn.exec("COMMIT", []driver.NamedValue{})
+    if cm.err.len > 0 {
+        _ := st.conn.exec("ROLLBACK", []driver.NamedValue{})
+        s.state_ch <- st
+        >> errors.new("rag sqlite commit failed: " + cm.err)
+    }
+    mc := $&st.cache
+    for i in 0:chunks.len {
+        c := &chunks[i]
+        $meta := c.metadata_json + ""
+        if meta.len == 0 { meta = "{}" }
+        vec_f64 := f32_to_f64_vec(&c.embedding)
+        _ := mc.upsert_chunk(c.id + "", c.doc_id + "", c.text + "", c.source + "", meta + "", &vec_f64) >>> (err) {
+            s.state_ch <- st
+            >> err
+        }
+    }
+    s.state_ch <- st
+    << total
+}
+
+pub fn (s $&SqliteVectorStore) add_chunk(id string, doc_id string, text string, source string,
+                                         metadata_json string, embedding &[]f64) int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    if embedding.len != s.dim {
+        >> errors.new("rag: sqlite embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(embedding) {
+        >> errors.new("rag: non-finite sqlite embedding")
+    }
+    $vec := []f32{}
+    vec.reserve(s.dim)
+    for i in 0:s.dim {
+        fv := f32(embedding[i])
+        x := f64(fv)
+        if !(x == x && x - x == 0.0) { >> errors.new("rag: sqlite embedding overflows float32") }
+        vec.push(fv)
+    }
+    ch := Chunk{
+        id: id + "",
+        doc_id: doc_id + "",
+        text: text + "",
+        source: source + "",
+        metadata_json: metadata_json + "",
+        embedding: ~vec
+    }
+    << s.upsert_chunk(&ch) >>>
+}
+
+pub fn (s $&SqliteVectorStore) delete_doc(doc_id string) int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    sql_txt := "DELETE FROM " + s.table + " WHERE doc_id = ?"
+    args := [driver.NamedValue{name: "", ordinal: 1, value: doc_id + ""}]
+    $st := <-s.state_ch
+    if st.closed {
+        s.closed = true
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    res := st.conn.exec(sql_txt, args)
+    if res.err.len > 0 {
+        s.state_ch <- st
+        >> errors.new("rag sqlite delete failed: " + res.err)
+    }
+    mc := $&st.cache
+    _ := mc.delete_doc(doc_id + "")
+    s.state_ch <- st
+    << res.rows_affected
+}
+
+pub fn (s &SqliteVectorStore) cached_len() int {
+    if s.closed { << 0 }
+    st := <-s.state_ch
+    if st.closed {
+        s.state_ch <- st
+        << 0
+    }
+    n := st.cache.len()
+    s.state_ch <- st
+    << n
+}
+
+pub fn (s $&SqliteVectorStore) refresh_cache() int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    $st := <-s.state_ch
+    if st.closed {
+        s.closed = true
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    old_max := st.cache.max_chunks()
+    $fresh := sqlite_load_rows_from_conn(st.conn.dup(), &s.table, s.dim, "") >>> (err) {
+        s.state_ch <- st
+        >> err
+    }
+    if old_max > 0 {
+        _ := fresh.set_max_chunks(old_max) >>> (err) {
+            s.state_ch <- st
+            >> err
+        }
+    }
+    st.cache = ~fresh
+    n := st.cache.len()
+    s.state_ch <- st
+    << n
+}
+
+pub fn (s &SqliteVectorStore) count() int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    st := <-s.state_ch
+    if st.closed {
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    sql_txt := "SELECT COUNT(*) FROM " + s.table
+    rows := st.conn.query(sql_txt, []driver.NamedValue{})
+    s.state_ch <- st
+    if rows.err.len > 0 { >> errors.new("rag sqlite count failed: " + rows.err) }
+    if rows.cells.len == 0 { << 0 }
+    raw := strip_driver_cell(&rows.cells[0])
+    << strconv.atoi(&raw) >>> (_) { << 0 }
+}
+
+pub fn (s &SqliteVectorStore) load_memory_store(filter_doc_id string) MemoryStore {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    st := <-s.state_ch
+    if st.closed {
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    ms := sqlite_load_rows_from_conn(st.conn.dup(), &s.table, s.dim, filter_doc_id) >>> (err) {
+        s.state_ch <- st
+        >> err
+    }
+    s.state_ch <- st
+    << ms
+}
+
+pub fn (s &SqliteVectorStore) search(query_emb &[]f64, top_k int, filter_doc_id string) []SearchHit {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    st := <-s.state_ch
+    if st.closed {
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    hits := st.cache.search(query_emb, top_k, filter_doc_id) >>> (err) {
+        s.state_ch <- st
+        >> err
+    }
+    s.state_ch <- st
+    << hits
+}
+
+pub fn (s &SqliteVectorStore) search_hybrid(query string, query_emb &[]f64, top_k int, rrf_k int,
+                                            filter_doc_id string) []SearchHit {
+    if s.closed { << []SearchHit{} }
+    st := <-s.state_ch
+    if st.closed {
+        s.state_ch <- st
+        << []SearchHit{}
+    }
+    hits := st.cache.search_hybrid_filtered(query, query_emb, top_k, rrf_k, filter_doc_id)
+    s.state_ch <- st
+    << hits
+}
+
+pub fn (s &SqliteVectorStore) verify_integrity() int {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    st := <-s.state_ch
+    if st.closed {
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    rc := sqlite.quick_check_conn(st.conn.dup()) >>> (err) {
+        s.state_ch <- st
+        >> err
+    }
+    s.state_ch <- st
+    << rc
+}
+
+pub fn (s $&SqliteVectorStore) checkpoint_wal() sqlite.WalCheckpointStats {
+    if s.closed { >> errors.new("rag: sqlite vector store is closed") }
+    st := <-s.state_ch
+    if st.closed {
+        s.closed = true
+        s.state_ch <- st
+        >> errors.new("rag: sqlite vector store is closed")
+    }
+    stats := sqlite.wal_checkpoint_truncate(st.conn.dup()) >>> (err) {
+        s.state_ch <- st
+        >> err
+    }
+    s.state_ch <- st
+    << stats
+}
+
+pub fn (s $&SqliteVectorStore) close() int {
+    $st := <-s.state_ch
+    if st.closed {
+        s.closed = true
+        s.state_ch <- st
+        << 0
+    }
+    st.closed = true
+    s.closed = true
+    mc := $&st.cache
+    _ := mc.close()
+    to_close := st.conn.dup()
+    s.state_ch <- st
+    e := to_close.close()
+    if e.len > 0 { >> errors.new("rag sqlite close failed: " + e) }
+    << 0
+}

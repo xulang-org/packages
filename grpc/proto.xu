@@ -1,7 +1,11 @@
 @"github.com/xulang-org/packages/grpc"
 
+#compress/gzip
+#compress/lz4
+pb #encoding/protobuf
 #strings
 #errors
+transport #"github.com/xulang-org/packages/transport"
 
 // Protocol Buffers Wire Types
 pub const WIRE_VARINT = 0
@@ -9,20 +13,13 @@ pub const WIRE_FIXED64 = 1
 pub const WIRE_LENGTH_DELIMITED = 2
 pub const WIRE_FIXED32 = 5
 
+pub const ENCODING_IDENTITY = "identity"
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_LZ4 = "lz4"
+pub const MAX_GRPC_MESSAGE_BYTES = 16777216
+
 pub fn encode_varint(val int) string {
-    $v := val
-    $out := ""
-    while true {
-        if (v >> 7) == 0 {
-            out = out + string_from_byte(v & 127)
-            <-
-        } else {
-            b := (v & 127) | 128
-            out = out + string_from_byte(b)
-            v = v >> 7
-        }
-    }
-    << out
+    << pb.encode_varint(val)
 }
 
 pub struct VarintResult {
@@ -31,55 +28,30 @@ pub struct VarintResult {
 }
 
 pub fn decode_varint_full(buf &string, pos int) VarintResult {
-    $res := 0
-    $shift := 0
-    $p := pos
-    while p < buf.len {
-        b := buf[p] & 255
-        p = p + 1
-        res = res | ((b & 127) << shift)
-        if (b & 128) == 0 {
-            << VarintResult{
-                value: res,
-                bytes_read: p - pos
-            }
-        }
-        shift = shift + 7
-        if shift >= 64 {
-            <-
-        }
-    }
-    << VarintResult{
-        value: res,
-        bytes_read: p - pos
-    }
+    r := pb.decode_varint_full(buf, pos)
+    << VarintResult{value: r.value, bytes_read: r.bytes_read}
 }
 
 pub fn decode_varint(buf &string, pos int) int {
-    r := decode_varint_full(buf, pos)
-    << r.value
+    << pb.decode_varint(buf, pos)
 }
 
 pub fn encode_tag(field_num int, wire_type int) string {
-    key := (field_num << 3) | (wire_type & 7)
-    << encode_varint(key)
+    << pb.encode_tag(field_num, wire_type)
 }
 
 pub fn encode_string_field(field_num int, val string) string {
-    tag := encode_tag(field_num, WIRE_LENGTH_DELIMITED)
-    len_varint := encode_varint(val.len)
-    << tag + len_varint + val
+    << pb.encode_string_field(field_num, val)
 }
 
 pub fn encode_int_field(field_num int, val int) string {
-    tag := encode_tag(field_num, WIRE_VARINT)
-    << tag + encode_varint(val)
+    << pb.encode_int_field(field_num, val)
 }
 
 // Packages Protobuf payload into a 5-byte prefixed gRPC frame:
 // [1 byte compressed flag] + [4 bytes big-endian length] + [payload]
 pub fn build_grpc_message(payload string) string {
-    b0 := string_from_byte(0) // uncompressed
+    b0 := string_from_byte(0)
     b1 := string_from_byte((payload.len >> 24) & 255)
     b2 := string_from_byte((payload.len >> 16) & 255)
     b3 := string_from_byte((payload.len >> 8) & 255)
@@ -87,295 +59,204 @@ pub fn build_grpc_message(payload string) string {
     << b0 + b1 + b2 + b3 + b4 + payload
 }
 
-// Parses gRPC message frame and extracts raw protobuf payload
-pub fn parse_grpc_message(raw string) string {
-    // Compatibility helper: malformed input is empty, never a partial message.
-    << decode_grpc_message(raw) >>> (err) { << "" }
+pub fn normalize_grpc_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc.len == 0 || enc == "identity" || enc == "none" { << "" }
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("grpc: unsupported compressed message encoding: " + raw)
 }
 
-pub fn decode_grpc_message(raw string) string {
+fn pack_compressed_grpc_wire(comp string) string {
+    if comp.len > MAX_GRPC_MESSAGE_BYTES {
+        >> errors.new("grpc: compressed message exceeds limit")
+    }
+    b0 := string_from_byte(1)
+    b1 := string_from_byte((comp.len >> 24) & 255)
+    b2 := string_from_byte((comp.len >> 16) & 255)
+    b3 := string_from_byte((comp.len >> 8) & 255)
+    b4 := string_from_byte(comp.len & 255)
+    << b0 + b1 + b2 + b3 + b4 + comp
+}
+
+pub fn build_grpc_message_gzip(payload string) string {
+    comp := gzip.compress(&payload) >>> (err) {
+        >> errors.new("grpc: gzip compress failed: " + err.msg())
+    }
+    << pack_compressed_grpc_wire(comp) >>>
+}
+
+pub fn build_grpc_message_lz4(payload string) string {
+    if payload.len > MAX_GRPC_MESSAGE_BYTES {
+        >> errors.new("grpc: request message exceeds limit")
+    }
+    << pack_compressed_grpc_wire(lz4.compress(&payload)) >>>
+}
+
+pub fn build_grpc_message_compressed(payload string, encoding string) string {
+    norm := normalize_grpc_encoding(encoding) >>>
+    if norm.len == 0 {
+        if payload.len > MAX_GRPC_MESSAGE_BYTES {
+            >> errors.new("grpc: request message exceeds limit")
+        }
+        << build_grpc_message(payload)
+    }
+    if norm == ENCODING_GZIP { << build_grpc_message_gzip(payload) >>> }
+    << build_grpc_message_lz4(payload) >>>
+}
+
+fn unpack_grpc_frame_body_limit(comp_flag int, body &string, encoding &string, max_bytes int) string {
+    $lim := max_bytes
+    if lim <= 0 || lim > MAX_GRPC_MESSAGE_BYTES { lim = MAX_GRPC_MESSAGE_BYTES }
+    if comp_flag == 0 {
+        if body.len > lim { >> errors.new("grpc: response message exceeds limit") }
+        << (*body) + ""
+    }
+    if comp_flag != 1 {
+        >> errors.new("grpc: invalid compression flag")
+    }
+    raw_enc := strings.to_lower(encoding)
+    enc := strings.trim_space(&raw_enc)
+    if enc.len == 0 || enc == "identity" {
+        >> errors.new("grpc: compressed messages are unsupported without grpc-encoding")
+    }
+    if enc == "gzip" || enc == "x-gzip" {
+        << transport.gunzip_limit(body, lim) >>> (err) {
+            >> errors.new("grpc: gzip decompress failed: " + err.msg())
+        }
+    }
+    if enc == "lz4" || enc == "x-lz4" {
+        << transport.lz4_decompress_limit(body, lim) >>> (err) {
+            >> errors.new("grpc: lz4 decompress failed: " + err.msg())
+        }
+    }
+    >> errors.new("grpc: unsupported compressed message encoding: " + enc)
+}
+
+fn unpack_grpc_frame_body(comp_flag int, body &string, encoding &string) string {
+    << unpack_grpc_frame_body_limit(comp_flag, body, encoding, MAX_GRPC_MESSAGE_BYTES) >>>
+}
+
+// Parses gRPC message frame and extracts raw protobuf payload
+pub fn parse_grpc_message(raw string) string {
+    << decode_grpc_message(raw) >>> (_) { << "" }
+}
+
+pub fn decode_grpc_message_limit(raw string, encoding string, max_bytes int) string {
+    if max_bytes < 0 { >> errors.new("grpc: negative decompression limit") }
     if raw.len < 5 {
         >> errors.new("grpc: truncated message header")
     }
-    if (raw[0] & 255) != 0 { >> errors.new("grpc: compressed messages are unsupported") }
+    $lim := max_bytes
+    if lim == 0 || lim > MAX_GRPC_MESSAGE_BYTES { lim = MAX_GRPC_MESSAGE_BYTES }
+    comp_flag := raw[0] & 255
     b1 := raw[1] & 255
     b2 := raw[2] & 255
     b3 := raw[3] & 255
     b4 := raw[4] & 255
     msg_len := (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
-    if msg_len > 16777216 { >> errors.new("grpc: response message too large") }
+    if msg_len < 0 || msg_len > MAX_GRPC_MESSAGE_BYTES { >> errors.new("grpc: response message too large") }
     if raw.len < 5 + msg_len { >> errors.new("grpc: truncated unary message") }
     if raw.len > 5 + msg_len { >> errors.new("grpc: multiple unary messages or trailing bytes") }
-    << raw[5:raw.len]
+    body := raw[5:raw.len]
+    << unpack_grpc_frame_body_limit(comp_flag, &body, &encoding, lim) >>>
 }
 
-pub fn decode_grpc_messages(raw string) []string {
+pub fn decode_grpc_message_encoding(raw string, encoding string) string {
+    << decode_grpc_message_limit(raw, encoding, MAX_GRPC_MESSAGE_BYTES) >>>
+}
+
+pub fn decode_grpc_message(raw string) string {
+    << decode_grpc_message_encoding(raw, "") >>>
+}
+
+pub fn decode_grpc_messages_encoding(raw string, encoding string) []string {
     $out := []string{}
     $off := 0
     while off < raw.len {
         if off + 5 > raw.len { >> errors.new("grpc: truncated stream message header") }
-        if (raw[off] & 255) != 0 { >> errors.new("grpc: compressed messages are unsupported") }
+        comp_flag := raw[off] & 255
         b1 := raw[off + 1] & 255
         b2 := raw[off + 2] & 255
         b3 := raw[off + 3] & 255
         b4 := raw[off + 4] & 255
         msg_len := (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
-        if msg_len < 0 || msg_len > 16777216 { >> errors.new("grpc: stream message too large") }
+        if msg_len < 0 || msg_len > MAX_GRPC_MESSAGE_BYTES { >> errors.new("grpc: stream message too large") }
         off = off + 5
         if off + msg_len > raw.len { >> errors.new("grpc: truncated stream message body") }
-        if msg_len == 0 { out.push("") }
-        else { out.push(raw[off:(off + msg_len)] + "") }
+        body := raw[off:(off + msg_len)]
+        unpacked := unpack_grpc_frame_body(comp_flag, &body, &encoding) >>>
+        out.push(unpacked)
         off = off + msg_len
     }
     << out
 }
 
+pub fn decode_grpc_messages(raw string) []string {
+    << decode_grpc_messages_encoding(raw, "") >>>
+}
+
 pub fn encode_bool_field(field_num int, val bool) string {
-    $v := 0
-    if val { v = 1 }
-    << encode_int_field(field_num, v)
+    << pb.encode_bool_field(field_num, val)
 }
 
 pub fn encode_sint_field(field_num int, val int) string {
-    z := (val << 1) ^ (val >> 63)
-    << encode_tag(field_num, WIRE_VARINT) + encode_varint(z)
+    << pb.encode_sint_field(field_num, val)
 }
 
 pub fn encode_fixed32_field(field_num int, val int) string {
-    $out := encode_tag(field_num, WIRE_FIXED32)
-    out.push_byte(val & 255)
-    out.push_byte((val >> 8) & 255)
-    out.push_byte((val >> 16) & 255)
-    out.push_byte((val >> 24) & 255)
-    << out
+    << pb.encode_fixed32_field(field_num, val)
 }
 
 pub fn encode_fixed64_field(field_num int, val int) string {
-    $out := encode_tag(field_num, WIRE_FIXED64)
-    $i := 0
-    while i < 8 {
-        out.push_byte((val >> (i * 8)) & 255)
-        i = i + 1
-    }
-    << out
+    << pb.encode_fixed64_field(field_num, val)
 }
 
 pub fn encode_bytes_field(field_num int, val string) string {
-    << encode_string_field(field_num, val)
+    << pb.encode_bytes_field(field_num, val)
 }
 
 pub fn encode_message_field(field_num int, submsg string) string {
-    << encode_string_field(field_num, submsg)
+    << pb.encode_message_field(field_num, submsg)
+}
+
+fn skip_pb_field(payload &string, p int, wire_type int) int {
+    << pb.skip_field(payload, p, wire_type)
 }
 
 pub fn get_string_field(payload string, target_field int) string {
-    $p := 0
-    while p < payload.len {
-        tag_res := decode_varint_full(&payload, p)
-        if tag_res.bytes_read <= 0 {
-            <-
-        }
-        p = p + tag_res.bytes_read
-        wire_type := tag_res.value & 7
-        field_num := tag_res.value >> 3
-        if wire_type == WIRE_LENGTH_DELIMITED {
-            len_res := decode_varint_full(&payload, p)
-            if len_res.bytes_read <= 0 {
-                <-
-            }
-            p = p + len_res.bytes_read
-            str_len := len_res.value
-            if p + str_len <= payload.len {
-                if field_num == target_field {
-                    part := payload[p:(p + str_len)]
-                    << part
-                }
-                p = p + str_len
-            } else {
-                <-
-            }
-        } else if wire_type == WIRE_VARINT {
-            v_res := decode_varint_full(&payload, p)
-            if v_res.bytes_read <= 0 {
-                <-
-            }
-            p = p + v_res.bytes_read
-        } else if wire_type == WIRE_FIXED32 {
-            p = p + 4
-        } else if wire_type == WIRE_FIXED64 {
-            p = p + 8
-        } else {
-            <-
-        }
-    }
-    << ""
+    << pb.get_string_field(&payload, target_field)
 }
 
 pub fn get_int_field(payload string, target_field int) int {
-    $p := 0
-    while p < payload.len {
-        tag_res := decode_varint_full(&payload, p)
-        if tag_res.bytes_read <= 0 {
-            <-
-        }
-        p = p + tag_res.bytes_read
-        wire_type := tag_res.value & 7
-        field_num := tag_res.value >> 3
-        if wire_type == WIRE_VARINT {
-            v_res := decode_varint_full(&payload, p)
-            if v_res.bytes_read <= 0 {
-                <-
-            }
-            p = p + v_res.bytes_read
-            if field_num == target_field {
-                << v_res.value
-            }
-        } else if wire_type == WIRE_LENGTH_DELIMITED {
-            len_res := decode_varint_full(&payload, p)
-            if len_res.bytes_read <= 0 {
-                <-
-            }
-            p = p + len_res.bytes_read + len_res.value
-        } else if wire_type == WIRE_FIXED32 {
-            p = p + 4
-        } else if wire_type == WIRE_FIXED64 {
-            p = p + 8
-        } else {
-            <-
-        }
-    }
-    << 0
+    << pb.get_int_field(&payload, target_field)
 }
 
 pub fn get_bool_field(payload string, target_field int) bool {
-    << get_int_field(payload, target_field) != 0
+    << pb.get_bool_field(&payload, target_field)
 }
 
 pub fn get_sint_field(payload string, target_field int) int {
-    u := get_int_field(payload, target_field)
-    $orig := u >> 1
-    if (u & 1) != 0 { orig = -(orig + 1) }
-    << orig
+    << pb.get_sint_field(&payload, target_field)
 }
 
 pub fn get_message_field(payload string, target_field int) string {
-    << get_string_field(payload, target_field)
+    << pb.get_message_field(&payload, target_field)
 }
 
 pub fn get_fixed32_field(payload string, target_field int) int {
-    $p := 0
-    while p < payload.len {
-        tag_res := decode_varint_full(&payload, p)
-        if tag_res.bytes_read <= 0 { <- }
-        p = p + tag_res.bytes_read
-        wire_type := tag_res.value & 7
-        field_num := tag_res.value >> 3
-        if wire_type == WIRE_FIXED32 {
-            if p + 4 > payload.len { <- }
-            v := (payload[p] & 255) | ((payload[p + 1] & 255) << 8) | ((payload[p + 2] & 255) << 16) | ((payload[p + 3] & 255) << 24)
-            if field_num == target_field { << v }
-            p = p + 4
-        } else if wire_type == WIRE_FIXED64 {
-            p = p + 8
-        } else if wire_type == WIRE_VARINT {
-            v_res := decode_varint_full(&payload, p)
-            if v_res.bytes_read <= 0 { <- }
-            p = p + v_res.bytes_read
-        } else if wire_type == WIRE_LENGTH_DELIMITED {
-            l_res := decode_varint_full(&payload, p)
-            if l_res.bytes_read <= 0 { <- }
-            p = p + l_res.bytes_read + l_res.value
-        } else { <- }
-    }
-    << 0
+    << pb.get_fixed32_field(&payload, target_field)
 }
 
 pub fn get_fixed64_field(payload string, target_field int) int {
-    $p := 0
-    while p < payload.len {
-        tag_res := decode_varint_full(&payload, p)
-        if tag_res.bytes_read <= 0 { <- }
-        p = p + tag_res.bytes_read
-        wire_type := tag_res.value & 7
-        field_num := tag_res.value >> 3
-        if wire_type == WIRE_FIXED64 {
-            if p + 8 > payload.len { <- }
-            $v := 0
-            $i := 0
-            while i < 8 {
-                v = v | ((payload[p + i] & 255) << (i * 8))
-                i = i + 1
-            }
-            if field_num == target_field { << v }
-            p = p + 8
-        } else if wire_type == WIRE_FIXED32 {
-            p = p + 4
-        } else if wire_type == WIRE_VARINT {
-            v_res := decode_varint_full(&payload, p)
-            if v_res.bytes_read <= 0 { <- }
-            p = p + v_res.bytes_read
-        } else if wire_type == WIRE_LENGTH_DELIMITED {
-            l_res := decode_varint_full(&payload, p)
-            if l_res.bytes_read <= 0 { <- }
-            p = p + l_res.bytes_read + l_res.value
-        } else { <- }
-    }
-    << 0
+    << pb.get_fixed64_field(&payload, target_field)
 }
 
 pub fn get_repeated_string_field(payload string, target_field int) []string {
-    $out := []string{}
-    $p := 0
-    while p < payload.len {
-        tag_res := decode_varint_full(&payload, p)
-        if tag_res.bytes_read <= 0 { <- }
-        p = p + tag_res.bytes_read
-        wire_type := tag_res.value & 7
-        field_num := tag_res.value >> 3
-        if wire_type == WIRE_LENGTH_DELIMITED {
-            len_res := decode_varint_full(&payload, p)
-            if len_res.bytes_read <= 0 { <- }
-            p = p + len_res.bytes_read
-            if p + len_res.value <= payload.len {
-                if field_num == target_field { out.push(payload[p:(p + len_res.value)] + "") }
-                p = p + len_res.value
-            } else { <- }
-        } else if wire_type == WIRE_VARINT {
-            v_res := decode_varint_full(&payload, p)
-            if v_res.bytes_read <= 0 { <- }
-            p = p + v_res.bytes_read
-        } else if wire_type == WIRE_FIXED32 {
-            p = p + 4
-        } else if wire_type == WIRE_FIXED64 {
-            p = p + 8
-        } else { <- }
-    }
-    << out
+    << pb.get_repeated_string_field(&payload, target_field)
 }
 
 pub fn get_repeated_int_field(payload string, target_field int) []int {
-    $out := []int{}
-    $p := 0
-    while p < payload.len {
-        tag_res := decode_varint_full(&payload, p)
-        if tag_res.bytes_read <= 0 { <- }
-        p = p + tag_res.bytes_read
-        wire_type := tag_res.value & 7
-        field_num := tag_res.value >> 3
-        if wire_type == WIRE_VARINT {
-            v_res := decode_varint_full(&payload, p)
-            if v_res.bytes_read <= 0 { <- }
-            p = p + v_res.bytes_read
-            if field_num == target_field { out.push(v_res.value) }
-        } else if wire_type == WIRE_LENGTH_DELIMITED {
-            len_res := decode_varint_full(&payload, p)
-            if len_res.bytes_read <= 0 { <- }
-            p = p + len_res.bytes_read + len_res.value
-        } else if wire_type == WIRE_FIXED32 {
-            p = p + 4
-        } else if wire_type == WIRE_FIXED64 {
-            p = p + 8
-        } else { <- }
-    }
-    << out
+    << pb.get_repeated_int_field(&payload, target_field)
 }

@@ -392,8 +392,11 @@ fn main() int {
                 sft_jsonl_path = work / "synth_sft.jsonl"
                 self.assertTrue(sft_jsonl_path.is_file())
                 llm_exe = work / "llm_v114"
+                llm_src = REPO / "examples/llm_engine/main.xu"
+                if not llm_src.is_file():
+                    llm_src = ROOT.parent / "examples/llm_engine/main.xu"
                 b_res = subprocess.run(
-                    [str(XU), "build", str(REPO / "examples/llm_engine/main.xu"), "-o", str(llm_exe)],
+                    [str(XU), "build", str(llm_src), "-o", str(llm_exe)],
                     cwd=REPO,
                     env=xu_env(work),
                     capture_output=True,

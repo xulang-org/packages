@@ -1,12 +1,12 @@
 @"github.com/xulang-org/packages/s3"
 
-#net
 #net/pool
 #errors
 #strings
+transport #github.com/xulang-org/packages/transport
 
 // Connection Pool for S3 & MinIO Compatible Object Storage.
-// Manages reusable TCP/HTTP socket connections.
+// Manages reusable TCP/HTTP and HTTPS/TLS socket connections with idle TTL eviction.
 pub struct Pool {
     pub host string
     pub port int
@@ -24,15 +24,17 @@ pub struct Pool {
     pub tls_key_pem string
     pub state chan pool.State
     pub max_idle int
+    tls_pool transport.PoolCache
+    plain_meta chan transport.HttpPlainMeta
 }
 
 pub fn new_pool(endpoint string, access_key string, secret_key string, region string, max_idle int) Pool {
     c := new_client(endpoint + "", access_key + "", secret_key + "", region + "")
     $cap_val := max_idle
-    if cap_val <= 0 {
-        cap_val = 10
-    }
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
     ch := pool.new_state()
+    pm := transport.new_http_plain_meta()
     << Pool{
         host: c.host,
         port: c.port,
@@ -49,7 +51,9 @@ pub fn new_pool(endpoint string, access_key string, secret_key string, region st
         tls_cert_pem: "",
         tls_key_pem: "",
         state: ch,
-        max_idle: cap_val
+        max_idle: cap_val,
+        tls_pool: transport.new_pool_cache(cap_val),
+        plain_meta: pm
     }
 }
 
@@ -76,6 +80,61 @@ pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem strin
     p.tls_insecure_skip_verify = insecure_skip_verify
 }
 
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.tls_pool.idle_count()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.secure { << p.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.secure, "s3", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("s3: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("s3: pool is closed")
+    }
+    c := p.get()
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_config() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := s3_tls_cache_key(&c)
+    << p.tls_pool.seed_conn(&ck, ep, cfg, c.effective_timeout_ns(), mc) >>>
+}
+
 pub fn (p &Pool) get() Client {
     << Client{
         host: p.host + "",
@@ -86,15 +145,22 @@ pub fn (p &Pool) get() Client {
         region: p.region + "",
         session_token: p.session_token + "",
         virtual_host: p.virtual_host,
+        timeout_ns: transport.sp_timeout_ns(p.plain_meta),
+        max_retries: transport.sp_max_retries(p.plain_meta),
         tls_insecure_skip_verify: p.tls_insecure_skip_verify,
         tls_server_name: p.tls_server_name + "",
         tls_root_ca_pem: p.tls_root_ca_pem + "",
         tls_cert_pem: p.tls_cert_pem + "",
-        tls_key_pem: p.tls_key_pem + ""
+        tls_key_pem: p.tls_key_pem + "",
+        tls_pool: p.tls_pool.dup()
     }
 }
 
-// Shares sockets and close state; clones configuration strings.
+fn (p &Pool) secure_client() Client {
+    if p.is_closed() { >> errors.new("s3: pool is closed") }
+    << p.get()
+}
+
 pub fn (p &Pool) dup() Pool {
     << Pool{
         host: strings.clone(&p.host), port: p.port, secure: p.secure,
@@ -106,270 +172,28 @@ pub fn (p &Pool) dup() Pool {
         tls_root_ca_pem: strings.clone(&p.tls_root_ca_pem),
         tls_cert_pem: strings.clone(&p.tls_cert_pem),
         tls_key_pem: strings.clone(&p.tls_key_pem),
-        state: p.state, max_idle: p.max_idle
-    }
-}
-
-fn sp_close_fd(fd int) {
-    if fd >= 0 { net.conn_close(fd) >>> (_) { << } }
-}
-
-fn sp_idle_has(idle &[]int, fd int) bool {
-    for i in 0:idle.len {
-        if idle[i] == fd { << true }
-    }
-    << false
-}
-
-fn sp_take(state chan pool.State) int {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        << -2
-    }
-    if st.idle.len == 0 {
-        state <- st
-        << -1
-    }
-    fd := st.idle[st.idle.len - 1]
-    $kept := []int{}
-    for i in 0:(st.idle.len - 1) {
-        kept.push(st.idle[i])
-    }
-    st.idle = kept
-    st.borrowed[fd] = true
-    state <- st
-    << fd
-}
-
-fn sp_adopt(state chan pool.State, fd int) bool {
-    if fd < 0 { << false }
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        sp_close_fd(fd)
-        << false
-    }
-    st.borrowed[fd] = true
-    state <- st
-    << true
-}
-
-fn sp_release(state chan pool.State, max_idle int, fd int, reusable bool) {
-    if fd < 0 { << }
-    $st := <-state
-    found := st.borrowed.get_or(fd, false)
-    $to_close := -1
-    if found {
-        b := $&st.borrowed
-        b.delete(fd)
-        if st.closed == 0 && reusable && st.idle.len < max_idle {
-            st.idle.push(fd)
-        } else {
-            to_close = fd
-        }
-    } else if !sp_idle_has(&st.idle, fd) {
-        to_close = fd
-    }
-    state <- st
-    if to_close >= 0 {
-        sp_close_fd(to_close)
-    }
-}
-
-fn sp_close(state chan pool.State) {
-    $st := <-state
-    if st.closed != 0 {
-        state <- st
-        <<
-    }
-    st.closed = 1
-    $idle_to_close := []int{}
-    for i in 0:st.idle.len {
-        idle_to_close.push(st.idle[i])
-    }
-    st.idle = []int{}
-    state <- st
-    for i in 0:idle_to_close.len {
-        sp_close_fd(idle_to_close[i])
+        state: p.state, max_idle: p.max_idle,
+        tls_pool: p.tls_pool.dup(),
+        plain_meta: p.plain_meta
     }
 }
 
 pub fn (p &Pool) get_conn() int {
-    if p.secure { << -1 }
-    cached := sp_take(p.state)
-    if cached == -2 { << -1 }
-    if cached >= 0 { << cached }
-    addr := p.host + ":" + str(p.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) { << -1 }
-    if !sp_adopt(p.state, fd) { << -1 }
-    << fd
+    $reused := false
+    << p.get_conn_ex($&reused)
 }
 
 pub fn (p &Pool) put_conn(fd int) {
     if p.secure { << }
-    sp_release(p.state, p.max_idle, fd, true)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
 }
 
 pub fn (p &Pool) discard_conn(fd int) {
     if p.secure { << }
-    sp_release(p.state, p.max_idle, fd, false)
-}
-
-pub fn (p &Pool) make_bucket(bucket string) int {
-    if p.secure {
-        $c := p.get()
-        << c.make_bucket(bucket) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.make_bucket_at(fd, bucket, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) bucket_exists(bucket string) bool {
-    if p.secure {
-        $c := p.get()
-        result := c.bucket_exists(bucket) >>> (err) { << false }
-        << result
-    }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    $c := p.get()
-    result := c.bucket_exists_at(fd, bucket, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) remove_bucket(bucket string) int {
-    if p.secure {
-        $c := p.get()
-        << c.remove_bucket(bucket) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.remove_bucket_at(fd, bucket, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) put_object(bucket string, key string, data string, content_type string) int {
-    if p.secure {
-        $c := p.get()
-        << c.put_object(bucket, key, data, content_type) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.put_object_at(fd, bucket, key, data, content_type, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) get_object(bucket string, key string) string {
-    if p.secure {
-        $c := p.get()
-        << c.get_object(bucket, key) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.get_object_at(fd, bucket, key, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) remove_object(bucket string, key string) int {
-    if p.secure {
-        $c := p.get()
-        << c.remove_object(bucket, key) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.remove_object_at(fd, bucket, key, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) object_exists(bucket string, key string) bool {
-    if p.secure {
-        $c := p.get()
-        result := c.object_exists(bucket, key) >>> (err) { << false }
-        << result
-    }
-    fd := p.get_conn()
-    if fd < 0 { << false }
-    $reusable := false
-    $c := p.get()
-    result := c.object_exists_at(fd, bucket, key, $&reusable)
-    if reusable && result { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) list_objects_v2(bucket string, prefix string, delimiter string, continuation_token string, max_keys int) ListObjectsResult {
-    if p.secure {
-        $c := p.get()
-        << c.list_objects_v2(bucket, prefix, delimiter, continuation_token, max_keys) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.list_objects_v2_at(fd, bucket, prefix, delimiter, continuation_token, max_keys, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) head_object(bucket string, key string) ObjectInfo {
-    if p.secure {
-        $c := p.get()
-        << c.head_object(bucket, key) >>>
-    }
-    fd := p.get_conn()
-    if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
-    $reusable := false
-    $c := p.get()
-    result := c.head_object_at(fd, bucket, key, $&reusable) >>> (err) {
-        p.discard_conn(fd)
-        >> err
-    }
-    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
-    << result
-}
-
-pub fn (p &Pool) presign_get_url(bucket string, key string, expires_sec int) string {
-    $c := p.get()
-    << c.presign_get_url(bucket, key, expires_sec)
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
 }
 
 pub fn (p &Pool) close() {
-    sp_close(p.state)
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.tls_pool.close()
 }

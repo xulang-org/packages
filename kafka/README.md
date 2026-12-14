@@ -1,15 +1,12 @@
 # Apache Kafka Driver for Xu
 
-`kafka` 是专为 Xu 语言设计的原生 Apache Kafka 分布式流处理与消息队列客户端。通过纯 Xu 语言实现 Kafka 二进制协议，无须借助 C 库（如 librdkafka）或 JNI 包装。
+`packages/kafka` 是专为 Xu 语言设计的原生 Apache Kafka 分布式流处理与消息队列客户端，纯 Xu 实现 Kafka 二进制协议，无需 C 库（如 librdkafka）或 JNI 包装。
 
 ## 特性
 
-- **纯原生实现**：基于 TCP Socket 与 Kafka 官方二进制协议（Big-Endian 编码），开箱即用。
-- **CRC32 校验**：无缝对接 Xu 语言标准库 `#hash/crc32` 校验引擎。
-- **生产与消费**：支持单分区/多分区消息发布（`produce`、`produce_key_value`）以及偏移量消息拉取（`fetch`）。
-- **探活与元数据**：内置 `ping()`（基于 ApiVersions 协议）与 `metadata(topic)` 探活及 Topic 自动发现。
-- **连接池支持**：基于标量套接字通道的轻量级连接池（`open_pool_client` / `new_pool`）。
-- **兼容性边界**：实现上述操作的固定版本协议报文；部署前须核对 broker 接受的 API 版本。本仓库回归不代表对 Kafka 各版本或部署模式的完整验证。
+- **纯原生实现、帧边界与畸形批次防护**：基于 TCP/TLS Socket、Big-Endian 二进制协议、`#hash/crc32` Castagnoli CRC32C 强校验与有界 Gzip/Zstd 多批次累计解压上限（`MAX_KAFKA_FRAME_BYTES = 67108864`、`MAX_KAFKA_DECOMPRESSED_BYTES = 67108864`、`MAX_KAFKA_STR_BYTES = 32767`），严格校验 `round_trip` 响应 `correlation_id`、RecordBatch v2 `magic == 2`、非零 CRC32C 及 Metadata/Admin/SASL 数组计数剩余字节边界，并在帧失步或 I/O 异常时立即关闭连接。
+- **生产、消费与 SASL 认证**：支持单条/批量消息生产（`produce`、`produce_key_value`、`produce_batch`）、偏移量拉取（`fetch`、`fetch_records`）、Consumer Group 协调、SASL/PLAIN 认证以及探活/元数据发现（`ping`、`metadata`），明文 `Client` 与 `TlsClient` 均提供 `is_closed()`。
+- **双模无锁连接池与业务错误隔离**：明文 `kafka.Pool`（`open_pool` / `new_pool` / `new_pool_sasl_plain`）与加密 `kafka.TlsPool`（`new_tls_pool` / `new_tls_pool_sasl_plain`）统一提供空闲 TTL 驱逐（`set_idle_ttl_ns` / `idle_ttl_ns` / `evict_expired`）、借出 `ApiVersions` 探活（`set_ping_on_borrow` / `ping_on_borrow` / `ping`）、`is_closed()`、`idle_count()`、`dup()`、`close()`（支持 `seed_fd` / `seed_conn`），精确区分帧失步淘汰与 Broker 业务错误码（连接仍同步可安全归还池复用），所有套接字关闭严格在锁外执行。
 
 ## 快速上手
 
@@ -17,58 +14,26 @@
 kafka #github.com/xulang-org/packages/kafka
 
 fn main() {
-    $client := kafka.open("127.0.0.1:9092") >>> (err) {
-        println("Connect failed: " + err.msg())
-        <<
-    }
-
-    // 1. 探活检测
-    if client.ping() {
-        println("Kafka broker is healthy!")
-    }
-
-    // 2. 生产消息
-    topic := "xu-events"
-    offset := client.produce(topic, 0, "Hello Kafka from Xu!") >>> (err) {
-        println("Produce failed: " + err.msg())
-        client.close()
-        <<
-    }
-    println("Message produced at offset: " + str(offset))
-
-    // 3. 拉取消费消息
-    messages := client.fetch(topic, 0, offset)
-    for msg in messages {
-        println("Consumed: " + msg)
-    }
-
-    client.close()
-}
-```
-
-## 连接池使用
-
-```xu
-kafka #github.com/xulang-org/packages/kafka
-
-fn main() {
-    pool := kafka.open_pool_client("127.0.0.1:9092", "my-app", 5)
-
-    // 从连接池获取客户端实例
+    pool := kafka.open_pool("127.0.0.1:9092", "my-app", 5)
     $client := pool.get() >>> (err) {
-        println("Pool get failed: " + err.msg())
+        pool.close()
         <<
     }
-
-    client.ping()
-
-    // 归还至连接池
+    _ := client.ping()
     pool.put(client)
     pool.close()
 }
 ```
 
+## TLS 与双向 mTLS 连接池
 
-## TLS
+支持 `tls_connect`、`tls_connect_config`、`tls_connect_pem` 单连接握手，以及无锁并发 `new_tls_pool` / `new_tls_pool_sasl_plain`（配合 `set_tls_pem` 配置自定义根证书与客户端双向 mTLS 证书）持久化复用 TLS 会话，证书或 SASL 校验失败直接报错，不会回退到明文。
 
-使用 `tls_connect(endpoint, default_port)` 建立带系统根证书验证和 SNI 的 TLS 连接；需要自定义 CA 时使用 `tls_connect_config(endpoint, default_port, cfg)`；返回的 `TlsClient` 提供 `read_exact`、`write_all` 和 `close`，协议帧可在同一会话上收发。TLS 握手、证书错误和超时都会直接返回错误，不会回退到明文。
+## `v1.49.0` 压缩批次预算与弱网重拨加固
+
+- 新增 `MAX_KAFKA_BATCH_RECORDS = 262144`、`MAX_KAFKA_RECORD_HEADERS = 1024`、`decompress_records_payload_limit`、`parse_fetch_records_limit` 与严格校验截断/尾随残余的 `parse_fetch_records_strict`，对多批次 Gzip/Zstd 载荷按剩余内存预算 `rem_budget` 实时限流防解压炸弹。
+- 为 `TlsClient` 与 `TlsPool` 补齐 `produce_compressed`，为 `Client`、`TlsClient`、`Pool`、`TlsPool` 四端统一提供受限内存预算拉取 `fetch_records_limit`，并在 `Pool` 与 `TlsPool` 全量操作上支持陈旧空闲套接字弱网闪断自动淘汰与单次重拨。
+
+## `v1.54.0`（面向 Xu `0.18.2`）RecordBatch v2 LZ4 压缩支持
+
+- 新增 `COMPRESSION_LZ4 = 3`，在 `build_record_batch_compressed`、`build_record_batch_multi_compressed`、`produce_compressed`、`produce_batch_compressed` 与 `decompress_records_payload_limit` / `fetch_records_limit` 全链路接入 Xu `0.18.2` `#compress/lz4` 与 `transport.lz4_decompress_limit` 有界解压，并共享原生 ARM64/SSE4.2 Castagnoli CRC32C 硬件加速。

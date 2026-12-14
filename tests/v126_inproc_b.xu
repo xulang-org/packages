@@ -1,0 +1,505 @@
+@main
+#errors
+#net
+#os
+#strings
+dns #"github.com/xulang-org/packages/dns"
+mqtt #"github.com/xulang-org/packages/mqtt"
+nats #"github.com/xulang-org/packages/nats"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+smtp #"github.com/xulang-org/packages/smtp"
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn read_crlf_fd(fd int, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn read_bytes_fd(fd int, buf $&string, n int) string {
+    while (*buf).len < n {
+        chunk := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    out := (*buf)[0:n] + ""
+    if n < (*buf).len {
+        *buf = (*buf)[n:(*buf).len] + ""
+    } else {
+        *buf = ""
+    }
+    << out
+}
+
+// 1. nats.Pool
+fn nats_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "INFO {\"server_id\":\"xu-nats\",\"headers\":true}\r\n") {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    cl := read_crlf_fd(sfd, $&buf)
+    if !strings.has_prefix(&cl, "CONNECT ") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "PING" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "PONG\r\n") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "PUB events.v126 5" {
+        done <- 0
+        <<
+    }
+    if read_bytes_fd(sfd, $&buf, 7) != "hello\r\n" {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "PING" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "PONG\r\n") {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn expect_nats_get_closed(p &nats.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_nats_pool() int {
+    sp := "v126_n.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu nats_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := nats.new_pool("nats.local:4222", 4)
+    _ := pool.seed_fd(cfd) >>>
+    _ := pool.publish("events.v126", "hello") >>>
+    if !pool.dup().ping() || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("nats.Pool reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_nats_get_closed(&pool) {
+        >> errors.new("nats.Pool close failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 2. rabbitmq.Pool
+fn rmq_read_fd(fd int) rabbitmq.Frame {
+    h := read_exact_fd(fd, 7)
+    if h.len != 7 { << rabbitmq.Frame{frame_type: -1, channel: 0, payload: ""} }
+    ft := h[0] & 255
+    ch := ((h[1] & 255) << 8) | (h[2] & 255)
+    sz := ((h[3] & 255) << 24) | ((h[4] & 255) << 16) | ((h[5] & 255) << 8) | (h[6] & 255)
+    $p := ""
+    if sz > 0 { p = read_exact_fd(fd, sz) }
+    eb := read_exact_fd(fd, 1)
+    if eb.len != 1 || (eb[0] & 255) != rabbitmq.FRAME_END { << rabbitmq.Frame{frame_type: -1, channel: 0, payload: ""} }
+    << rabbitmq.Frame{frame_type: ft, channel: ch, payload: p}
+}
+
+fn rmq_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if read_exact_fd(sfd, 8)[0:4] != "AMQP" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 10, string_from_byte(0) + string_from_byte(9)))) {
+        done <- 0
+        <<
+    }
+    _ := rmq_read_fd(sfd)
+    targs := rabbitmq.encode_i16(16) + rabbitmq.encode_i32(131072) + rabbitmq.encode_i16(60)
+    if !write_all_fd(sfd, rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 30, targs))) {
+        done <- 0
+        <<
+    }
+    _ := rmq_read_fd(sfd)
+    _ := rmq_read_fd(sfd)
+    if !write_all_fd(sfd, rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 0, rabbitmq.build_method_payload(rabbitmq.CLASS_CONNECTION, 41, string_from_byte(0)))) {
+        done <- 0
+        <<
+    }
+    fch := rmq_read_fd(sfd)
+    if fch.channel != 1 {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 11, rabbitmq.encode_i32(0)))) {
+        done <- 0
+        <<
+    }
+    fqd := rmq_read_fd(sfd)
+    if !strings.contains(&fqd.payload, "jobs") {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_QUEUE, 11, string_from_byte(4) + "jobs" + rabbitmq.encode_i32(0) + rabbitmq.encode_i32(0)))) {
+        done <- 0
+        <<
+    }
+    _ := rmq_read_fd(sfd)
+    _ := rmq_read_fd(sfd)
+    fpb := rmq_read_fd(sfd)
+    if fpb.payload != "job-126" {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_rabbitmq_pool() int {
+    sp := "v126_q.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu rmq_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := rabbitmq.new_pool("rmq.local", 5672, "ru126", "rs126", "/", 4)
+    _ := pool.seed_fd(cfd) >>>
+    _ := pool.declare_queue("jobs", true) >>>
+    _ := pool.dup().publish("", "jobs", "job-126") >>>
+    if pool.idle_count() != 1 || (<-done) != 1 { >> errors.new("rabbitmq.Pool reuse failed") }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || pool.get_conn() != -1 {
+        >> errors.new("rabbitmq.Pool close failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 3. mqtt.Pool (new_pool_auth + persistent next_pid + DISCONNECT on close)
+fn mqtt_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    ch := read_exact_fd(sfd, 2)
+    if ch.len != 2 || (ch[0] & 255) != 16 {
+        done <- 0
+        <<
+    }
+    cb := read_exact_fd(sfd, ch[1] & 127)
+    if !strings.contains(&cb, "mqu126") || !strings.contains(&cb, "mqs126") {
+        done <- 0
+        <<
+    }
+    $ack := ""
+    ack.push_byte(32)
+    ack.push_byte(2)
+    ack.push_byte(0)
+    ack.push_byte(0)
+    if !write_all_fd(sfd, ack) {
+        done <- 0
+        <<
+    }
+    pp := read_exact_fd(sfd, 2)
+    if pp.len != 2 || (pp[0] & 255) != 192 {
+        done <- 0
+        <<
+    }
+    $pr := ""
+    pr.push_byte(208)
+    pr.push_byte(0)
+    if !write_all_fd(sfd, pr) {
+        done <- 0
+        <<
+    }
+    for idx in 0:2 {
+        ph := read_exact_fd(sfd, 2)
+        if ph.len != 2 || ((ph[0] & 255) >> 4) != 3 {
+        done <- 0
+        <<
+    }
+        pb := read_exact_fd(sfd, ph[1] & 127)
+        tl := ((pb[0] & 255) << 8) | (pb[1] & 255)
+        pid := ((pb[2 + tl] & 255) << 8) | (pb[3 + tl] & 255)
+        if pid != idx + 2 {
+        done <- 0
+        <<
+    }
+        $pa := ""
+        pa.push_byte(64)
+    pa.push_byte(2)
+    pa.push_byte((pid >> 8) & 255)
+    pa.push_byte(pid & 255)
+        if !write_all_fd(sfd, pa) {
+        done <- 0
+        <<
+    }
+    }
+    dc := read_exact_fd(sfd, 2)
+    if dc.len != 2 || (dc[0] & 255) != 224 {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn expect_mqtt_get_closed(p &mqtt.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_mqtt_pool() int {
+    sp := "v126_mq.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu mqtt_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := mqtt.new_pool_auth("mqtt.local:1883", "xu_m126", "mqu126", "mqs126", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if !pool.ping() { >> errors.new("mqtt.Pool ping failed") }
+    _ := pool.publish("sensors/t", "25.0", 1) >>>
+    _ := pool.dup().publish_opts("sensors/t", "26.0", 1, false) >>>
+    if pool.idle_count() != 1 { >> errors.new("mqtt.Pool idle_count != 1") }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_mqtt_get_closed(&pool) || (<-done) != 1 {
+        >> errors.new("mqtt.Pool persistent next_pid / DISCONNECT failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 4. smtp.SmtpPool
+fn smtp_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "220 mail.xu.local\r\n") {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    eh := read_crlf_fd(sfd, $&buf)
+    if !strings.has_prefix(&eh, "EHLO ") {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "250 mail.xu.local\r\n") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "NOOP" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "250 OK\r\n") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "NOOP" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "250 OK\r\n") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "QUIT" {
+        done <- 0
+        <<
+    }
+    _ := write_all_fd(sfd, "221 Bye\r\n")
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_smtp_pool() int {
+    sp := "v126_s.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu smtp_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := smtp.new_pool("mail.local:587", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if !pool.noop() { >> errors.new("smtp.SmtpPool noop failed") }
+    if !pool.dup().ping() || pool.idle_count() != 1 {
+        >> errors.new("smtp.SmtpPool ping reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || pool.get_conn() != -1 || (<-done) != 1 {
+        >> errors.new("smtp.SmtpPool QUIT close failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 5. dns.DnsPool
+fn build_dns_txt_resp(req &string, txt string) string {
+    $r := (*req)[0:2] + ""
+    r.push_byte(129)
+    r.push_byte(128)
+    r.push_byte(0)
+    r.push_byte(1)
+    r.push_byte(0)
+    r.push_byte(1)
+    r.push_byte(0)
+    r.push_byte(0)
+    r.push_byte(0)
+    r.push_byte(0)
+    r = r + (*req)[12:req.len]
+    r.push_byte(192)
+    r.push_byte(12)
+    r.push_byte(0)
+    r.push_byte(16)
+    r.push_byte(0)
+    r.push_byte(1)
+    r.push_byte(0)
+    r.push_byte(0)
+    r.push_byte(0)
+    r.push_byte(60)
+    rl := txt.len + 1
+    r.push_byte((rl >> 8) & 255)
+    r.push_byte(rl & 255)
+    r.push_byte(txt.len & 255)
+    << r + txt
+}
+
+fn dns_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    for step in 0:2 {
+        lh := read_exact_fd(sfd, 2)
+        if lh.len != 2 {
+        done <- 0
+        <<
+    }
+        ql := ((lh[0] & 255) << 8) | (lh[1] & 255)
+        qp := read_exact_fd(sfd, ql)
+        rp := build_dns_txt_resp(&qp, "v=xu-dns-" + str(step))
+        $w := ""
+        w.push_byte((rp.len >> 8) & 255)
+    w.push_byte(rp.len & 255)
+        if !write_all_fd(sfd, w + rp) {
+        done <- 0
+        <<
+    }
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_dns_pool() int {
+    sp := "v126_d.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu dns_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := dns.new_pool("dns.local:53", 4)
+    _ := pool.seed_fd(cfd) >>>
+    t0 := pool.resolve_txt("api.xu.local") >>>
+    t1 := pool.dup().resolve_txt("api.xu.local") >>>
+    if t0.len != 1 || t0[0] != "v=xu-dns-0" || t1.len != 1 || t1[0] != "v=xu-dns-1" || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("dns.DnsPool reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || pool.get_conn() != -1 {
+        >> errors.new("dns.DnsPool post-close guard failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_nats_pool() >>>
+    _ := verify_rabbitmq_pool() >>>
+    _ := verify_mqtt_pool() >>>
+    _ := verify_smtp_pool() >>>
+    _ := verify_dns_pool() >>>
+    println("V126_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

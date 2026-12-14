@@ -1,0 +1,361 @@
+@"github.com/xulang-org/packages/anthropic"
+
+#encoding/json
+#errors
+#net/http
+#strings
+#time
+#crypto/tls
+transport #github.com/xulang-org/packages/transport
+fn anth_has_ctl_or_space(s &string) bool {
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b <= 32 || b == 127 { << true }
+    }
+    << false
+}
+
+fn anth_valid_mime(mime &string) bool {
+    if mime.len < 3 || mime.len > 128 || anth_has_ctl_or_space(mime) { << false }
+    slash := strings.index_byte(mime, 47)
+    if slash <= 0 || slash >= mime.len - 1 { << false }
+    for i in 0:mime.len {
+        b := (*mime)[i] & 255
+        if b == 59 || b == 34 || b == 92 { << false }
+    }
+    << true
+}
+
+fn validate_anthropic_block(b &ContentBlock) int {
+    if b.kind == "image_base64" || b.kind == "document_base64" {
+        if !anth_valid_mime(&b.media_type) {
+            >> errors.new("anthropic: invalid media_type in multimodal block")
+        }
+        if b.data.len == 0 {
+            >> errors.new("anthropic: empty base64 data in multimodal block")
+        }
+        if b.data.len > MAX_MULTIMODAL_PART_BYTES {
+            >> errors.new("anthropic: multimodal base64 block exceeds max size")
+        }
+        if anth_has_ctl_or_space(&b.data) {
+            >> errors.new("anthropic: invalid control or whitespace byte in base64 block")
+        }
+        << 0
+    }
+    if b.kind == "image_url" {
+        if b.text.len == 0 || b.text.len > 8192 {
+            >> errors.new("anthropic: invalid image_url length")
+        }
+        if (!strings.has_prefix(&b.text, "https://") && !strings.has_prefix(&b.text, "http://")) || anth_has_ctl_or_space(&b.text) {
+            >> errors.new("anthropic: image_url must be a valid http/https URL without control chars")
+        }
+        << 0
+    }
+    if b.text.len > MAX_MULTIMODAL_PART_BYTES {
+        >> errors.new("anthropic: text block exceeds max size")
+    }
+    << 0
+}
+
+fn append_cache_control(s $&string, cc &string) {
+    if cc.len > 0 {
+        *s = *s + ",\"cache_control\":{\"type\":" + json.quote(cc) + "}"
+    }
+}
+
+fn encode_messages_body(req &MessagesRequest, stream bool) string {
+    $mt := req.max_tokens
+    if mt <= 0 { mt = 1024 }
+    $s := "{\"model\":" + json.quote(&req.model) + ",\"max_tokens\":" + str(mt)
+    if req.system.len > 0 {
+        if req.cache_system {
+            s = s + ",\"system\":[{\"type\":\"text\",\"text\":" + json.quote(&req.system) +
+                ",\"cache_control\":{\"type\":\"ephemeral\"}}]"
+        } else {
+            s = s + ",\"system\":" + json.quote(&req.system)
+        }
+    }
+    s = s + ",\"messages\":["
+    for i in 0:req.messages.len {
+        if i > 0 { s = s + "," }
+        m := &req.messages[i]
+        s = s + "{\"role\":" + json.quote(&m.role)
+        if m.blocks.len > 0 {
+            if m.blocks.len > MAX_CONTENT_BLOCKS {
+                >> errors.new("anthropic: message blocks count exceeds max limit")
+            }
+            s = s + ",\"content\":["
+            for bi in 0:m.blocks.len {
+                if bi > 0 { s = s + "," }
+                b := &m.blocks[bi]
+                _ := validate_anthropic_block(b) >>>
+                if b.kind == "tool_result" {
+                    $ie := "false"
+                    if b.input_json == "true" { ie = "true" }
+                    s = s + "{\"type\":\"tool_result\",\"tool_use_id\":" + json.quote(&b.id) +
+                        ",\"content\":" + json.quote(&b.text) + ",\"is_error\":" + ie
+                    append_cache_control($&s, &b.cache_control)
+                    s = s + "}"
+                } else if b.kind == "tool_use" {
+                    inp := transport.validate_json_object_or_default(&b.input_json, "{}", "tool_use input") >>>
+                    s = s + "{\"type\":\"tool_use\",\"id\":" + json.quote(&b.id) +
+                        ",\"name\":" + json.quote(&b.name) + ",\"input\":" + inp + "}"
+                } else if b.kind == "thinking" {
+                    s = s + "{\"type\":\"thinking\",\"thinking\":" + json.quote(&b.thinking)
+                    if b.signature.len > 0 {
+                        s = s + ",\"signature\":" + json.quote(&b.signature)
+                    }
+                    s = s + "}"
+                } else if b.kind == "redacted_thinking" {
+                    s = s + "{\"type\":\"redacted_thinking\",\"data\":" + json.quote(&b.data) + "}"
+                } else if b.kind == "image_base64" {
+                    s = s + "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":" +
+                        json.quote(&b.media_type) + ",\"data\":" + json.quote(&b.data) + "}"
+                    append_cache_control($&s, &b.cache_control)
+                    s = s + "}"
+                } else if b.kind == "document_base64" {
+                    s = s + "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":" +
+                        json.quote(&b.media_type) + ",\"data\":" + json.quote(&b.data) + "}"
+                    append_cache_control($&s, &b.cache_control)
+                    s = s + "}"
+                } else if b.kind == "image_url" {
+                    s = s + "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":" +
+                        json.quote(&b.text) + "}"
+                    append_cache_control($&s, &b.cache_control)
+                    s = s + "}"
+                } else {
+                    s = s + "{\"type\":\"text\",\"text\":" + json.quote(&b.text)
+                    append_cache_control($&s, &b.cache_control)
+                    s = s + "}"
+                }
+            }
+            s = s + "]"
+        } else {
+            s = s + ",\"content\":" + json.quote(&m.content)
+        }
+        s = s + "}"
+    }
+    s = s + "]"
+    if req.tools.len > 0 {
+        s = s + ",\"tools\":["
+        for i in 0:req.tools.len {
+            if i > 0 { s = s + "," }
+            t := &req.tools[i]
+            sch := transport.validate_json_object_or_default(&t.input_schema_json, "{\"type\":\"object\"}", "input_schema") >>>
+            s = s + "{\"name\":" + json.quote(&t.name) + ",\"description\":" + json.quote(&t.description) +
+                ",\"input_schema\":" + sch + "}"
+        }
+        s = s + "]"
+    }
+    if req.tool_choice_json.len > 0 {
+        tc_obj := transport.validate_json_object_or_default(&req.tool_choice_json, "{}", "tool_choice_json") >>>
+        s = s + ",\"tool_choice\":" + tc_obj
+    }
+    if req.has_temperature {
+        tf := transport.format_finite_json_f64(req.temperature, "temperature") >>>
+        s = s + ",\"temperature\":" + tf
+    }
+    if req.has_top_p {
+        pf := transport.format_finite_json_f64(req.top_p, "top_p") >>>
+        s = s + ",\"top_p\":" + pf
+    }
+    if req.stop_sequences.len > 0 {
+        s = s + ",\"stop_sequences\":["
+        for i in 0:req.stop_sequences.len {
+            if i > 0 { s = s + "," }
+            s = s + json.quote(&req.stop_sequences[i])
+        }
+        s = s + "]"
+    }
+    if req.thinking_budget_tokens > 0 {
+        s = s + ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":" + str(req.thinking_budget_tokens) + "}"
+    }
+    if stream {
+        s = s + ",\"stream\":true"
+    }
+    if req.extra_body_json.len > 0 {
+        eb := transport.validate_json_object_or_default(&req.extra_body_json, "{}", "extra_body_json") >>>
+        if eb.len > 2 {
+            inner := strings.trim_space(&eb[1:(eb.len - 1)])
+            if inner.len > 0 { s = s + "," + inner }
+        }
+    }
+    s = s + "}"
+    if s.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("anthropic: request body exceeds max size")
+    }
+    << s
+}
+
+fn is_retriable_status(sc int) bool {
+    << sc == 429 || sc == 529 || sc >= 500
+}
+
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn json_int_or(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
+}
+
+fn json_encode_or(doc &json.ArenaDoc, node int, def string) string {
+    << transport.encode_arena_or(doc, node, def)
+}
+
+fn doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn extract_error_msg(status int, body &string) string {
+    $msg := "anthropic: HTTP " + str(status)
+    doc := json.parse_arena(body)
+    if doc.ok() && doc.is_dict(doc.root()) {
+        en := doc_get_or(&doc, doc.root(), "error")
+        if en >= 0 {
+            emsg := json_str_or(&doc, en, "message", "")
+            if emsg.len > 0 { msg = emsg + " (HTTP " + str(status) + ")" }
+        }
+    }
+    << msg
+}
+
+fn parse_usage(doc &json.ArenaDoc, obj int) Usage {
+    $u := Usage{input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0}
+    un := doc_get_or(doc, obj, "usage")
+    if un >= 0 && doc.is_dict(un) {
+        u.input_tokens = json_int_or(doc, un, "input_tokens", 0)
+        u.output_tokens = json_int_or(doc, un, "output_tokens", 0)
+        u.cache_creation_input_tokens = json_int_or(doc, un, "cache_creation_input_tokens", 0)
+        u.cache_read_input_tokens = json_int_or(doc, un, "cache_read_input_tokens", 0)
+    }
+    << u
+}
+
+fn (c &Client) build_tls_cfg(host &string) tls.Config {
+    << transport.build_tls_config_pem(*host + "", c.tls_server_name + "", c.tls_root_ca_pem + "", c.tls_cert_pem + "", c.tls_key_pem + "", c.tls_insecure_skip_verify) >>>
+}
+
+fn (c &Client) pool_cache_key(ep &transport.Endpoint) string {
+    $sk := "0"
+    if c.tls_insecure_skip_verify { sk = "1" }
+    << ep.scheme + "://" + ep.host + ":" + str(ep.port) + "|" + sk + "|" + c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn try_request_pooled(c &Client, cache_key &string, ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    resp := c.pool.request_timeout(cache_key, ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << resp
+}
+
+fn request_retry(c &Client, body &string) http.Response {
+    if c.is_closed() {
+        >> errors.new("anthropic: client is closed")
+    }
+    if c.is_local() {
+        << local_request_raw(c, body) >>>
+    }
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_http_req_mode(&ep, c, body, true) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := try_request_pooled(c, &cache_key, &ep, &raw_req, c.effective_timeout_ns(), $&err_msg)
+        if err_msg.len > 0 {
+            if attempt < max_r {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if is_retriable_status(resp.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+pub fn (c &Client) messages(req &MessagesRequest) MessagesResponse {
+    body := encode_messages_body(req, false) >>>
+    if c.local_mode() == 2 {
+        << local_typed_messages(c, req) >>>
+    }
+    resp := request_retry(c, &body) >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.code(resp.status_code, extract_error_msg(resp.status_code, &resp.body))
+    }
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("anthropic: invalid JSON response")
+    }
+    root := doc.root()
+    $out := MessagesResponse{
+        id: json_str_or(&doc, root, "id", ""),
+        model: json_str_or(&doc, root, "model", req.model),
+        role: json_str_or(&doc, root, "role", "assistant"),
+        stop_reason: json_str_or(&doc, root, "stop_reason", ""),
+        content: "",
+        thinking: "",
+        thinking_signature: "",
+        tool_uses: []ToolUse{},
+        blocks: []ContentBlock{},
+        usage: parse_usage(&doc, root)
+    }
+    arr := doc_get_or(&doc, root, "content")
+    if arr >= 0 && doc.is_list(arr) {
+        cnt := doc.count(arr)
+        for i in 0:cnt {
+            item := doc.at(arr, i)
+            btype := json_str_or(&doc, item, "type", "")
+            if btype == "text" {
+                txt := json_str_or(&doc, item, "text", "")
+                out.content = out.content + txt
+                out.blocks.push(ContentBlock{kind: "text", text: txt, thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+            } else if btype == "thinking" {
+                th := json_str_or(&doc, item, "thinking", "")
+                sig := json_str_or(&doc, item, "signature", "")
+                out.thinking = out.thinking + th
+                if sig.len > 0 { out.thinking_signature = sig }
+                out.blocks.push(ContentBlock{kind: "thinking", text: "", thinking: th, signature: sig, id: "", name: "", input_json: "", media_type: "", data: "", cache_control: ""})
+            } else if btype == "redacted_thinking" {
+                rdata := json_str_or(&doc, item, "data", "")
+                out.blocks.push(ContentBlock{kind: "redacted_thinking", text: "", thinking: "", signature: "", id: "", name: "", input_json: "", media_type: "", data: rdata, cache_control: ""})
+            } else if btype == "tool_use" {
+                tid := json_str_or(&doc, item, "id", "")
+                tname := json_str_or(&doc, item, "name", "")
+                $tin := "{}"
+                innode := doc_get_or(&doc, item, "input")
+                if innode >= 0 {
+                    tin = json_encode_or(&doc, innode, "{}")
+                }
+                out.tool_uses.push(ToolUse{id: tid + "", name: tname + "", input_json: tin + ""})
+                out.blocks.push(ContentBlock{kind: "tool_use", text: "", thinking: "", signature: "", id: tid, name: tname, input_json: tin, media_type: "", data: "", cache_control: ""})
+            }
+        }
+    }
+    << out
+}

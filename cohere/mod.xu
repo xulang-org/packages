@@ -8,9 +8,15 @@
 #strings
 #time
 transport #github.com/xulang-org/packages/transport
-
 pub const DEFAULT_TIMEOUT_NS = 60000000000
 pub const DEFAULT_BASE_URL = "https://api.cohere.com"
+pub const MAX_REQUEST_BODY_BYTES = 16777216
+pub const MAX_EMBED_TEXTS = 2048
+pub const MAX_RERANK_DOCS = 2048
+pub const MAX_STREAM_ACCUM_BYTES = 33554432
+pub const MAX_STREAM_TOOL_ARGS_BYTES = 4194304
+pub const MAX_STREAM_TOOL_CALLS = 1024
+pub const MAX_STREAM_EVENTS = 65536
 
 pub struct Client {
     pub base_url string
@@ -18,6 +24,13 @@ pub struct Client {
     pub timeout_ns int
     pub max_retries int
     pub extra_headers []string
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    local chan CohereLocalHook
+    pool transport.PoolCache
 }
 
 pub struct ChatMessage {
@@ -91,7 +104,14 @@ pub fn new_client_with_base(base_url string, api_key string) Client {
         api_key: api_key,
         timeout_ns: DEFAULT_TIMEOUT_NS,
         max_retries: 0,
-        extra_headers: []string{}
+        extra_headers: []string{},
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        local: new_empty_cohere_local(),
+        pool: transport.new_pool_cache(8)
     }
 }
 
@@ -107,6 +127,17 @@ pub fn (c $&Client) add_header(name string, value string) {
     c.extra_headers.push(name + ": " + value)
 }
 
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
 pub fn (c &Client) clone_client() Client {
     $hdrs := []string{}
     for i in 0:c.extra_headers.len {
@@ -117,8 +148,23 @@ pub fn (c &Client) clone_client() Client {
         api_key: c.api_key + "",
         timeout_ns: c.timeout_ns,
         max_retries: c.max_retries,
-        extra_headers: ~hdrs
+        extra_headers: ~hdrs,
+        tls_server_name: c.tls_server_name + "",
+        tls_root_ca_pem: c.tls_root_ca_pem + "",
+        tls_cert_pem: c.tls_cert_pem + "",
+        tls_key_pem: c.tls_key_pem + "",
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        local: c.local,
+        pool: c.pool.dup()
     }
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.pool.close()
 }
 
 pub fn message(role string, content string) ChatMessage {
@@ -153,11 +199,21 @@ fn join_path(base_path string, suffix string) string {
     << base_path + suffix
 }
 
-fn build_http_req(ep &transport.Endpoint, c &Client, suffix string, body &string) string {
+fn validate_cohere_headers(c &Client) int {
+    _ := transport.validate_http_header_value(&c.api_key, "api_key") >>>
+    _ := transport.validate_header_lines(&c.extra_headers) >>>
+    << 0
+}
+
+fn build_http_req_mode(ep &transport.Endpoint, c &Client, suffix string, body &string, keep_alive bool) string {
+    _ := validate_cohere_headers(c) >>>
     full_path := join_path(ep.path, suffix)
     $raw := "POST " + full_path + " HTTP/1.1\r\n"
     raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
     raw = raw + "Accept: application/json\r\n"
+    if keep_alive && !transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
     raw = raw + "Content-Type: application/json\r\n"
     if c.api_key.len > 0 {
         raw = raw + "Authorization: Bearer " + c.api_key + "\r\n"
@@ -165,15 +221,38 @@ fn build_http_req(ep &transport.Endpoint, c &Client, suffix string, body &string
     for hi in 0:c.extra_headers.len {
         raw = raw + c.extra_headers[hi] + "\r\n"
     }
-    raw = raw + "Content-Length: " + str(body.len) + "\r\nConnection: close\r\n\r\n" + *body
-    << raw
+    raw = raw + "Content-Length: " + str(body.len) + "\r\n"
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        if keep_alive {
+            raw = raw + "Connection: keep-alive\r\n\r\n"
+        } else {
+            raw = raw + "Connection: close\r\n\r\n"
+        }
+    } else {
+        raw = raw + "\r\n"
+    }
+    << raw + *body
+}
+
+fn build_http_req(ep &transport.Endpoint, c &Client, suffix string, body &string) string {
+    << build_http_req_mode(ep, c, suffix, body, false) >>>
 }
 
 fn is_retriable_status(sc int) bool {
     << sc == 429 || sc >= 500
 }
 
-fn try_request_raw(ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
+fn (c &Client) build_tls_cfg(host &string) tls.Config {
+    << transport.build_tls_config_pem(*host + "", c.tls_server_name + "", c.tls_root_ca_pem + "", c.tls_cert_pem + "", c.tls_key_pem + "", c.tls_insecure_skip_verify) >>>
+}
+
+fn (c &Client) pool_cache_key(ep &transport.Endpoint) string {
+    $sk := "0"
+    if c.tls_insecure_skip_verify { sk = "1" }
+    << ep.scheme + "://" + ep.host + ":" + str(ep.port) + "|" + sk + "|" + c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn try_request_pooled(c &Client, cache_key &string, ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
     *err_out = ""
     ep_copy := transport.Endpoint{
         scheme: ep.scheme + "",
@@ -182,8 +261,11 @@ fn try_request_raw(ep &transport.Endpoint, raw_req &string, timeout_ns int, err_
         path: ep.path + "",
         secure: ep.secure
     }
-    cfg := tls.new_config(ep_copy.host + "")
-    resp := transport.request_raw_timeout(ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    resp := c.pool.request_timeout(cache_key, ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
         *err_out = err.msg()
         << http.new_response()
     }
@@ -191,18 +273,25 @@ fn try_request_raw(ep &transport.Endpoint, raw_req &string, timeout_ns int, err_
 }
 
 fn request_retry(c &Client, suffix string, body &string) http.Response {
+    if c.is_closed() {
+        >> errors.new("cohere: client is closed")
+    }
+    if c.is_local() {
+        << local_request_raw(c, &suffix, body) >>>
+    }
     bu := c.base_url + ""
     def_port := default_port_for(&bu)
     ep := transport.parse_endpoint(bu + "", def_port) >>>
-    raw_req := build_http_req(&ep, c, suffix, body)
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_http_req_mode(&ep, c, suffix, body, true) >>>
     $max_r := c.max_retries
     if max_r < 0 { max_r = 0 }
     $attempt := 0
     for {
         $err_msg := ""
-        resp := try_request_raw(&ep, &raw_req, c.timeout_ns, $&err_msg)
+        resp := try_request_pooled(c, &cache_key, &ep, &raw_req, c.effective_timeout_ns(), $&err_msg)
         if err_msg.len > 0 {
-            if attempt < max_r {
+            if attempt < max_r && transport.is_retriable_http_client_err(&err_msg) {
                 empty_h := ""
                 time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
                 attempt += 1
@@ -220,53 +309,34 @@ fn request_retry(c &Client, suffix string, body &string) http.Response {
     << http.new_response()
 }
 
-fn json_str_or(doc &json.Doc, obj int, key string, def string) string {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_string(n) {
-        << doc.as_string(n) >>> (_) { << def }
-    }
-    << def
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
 }
 
-fn json_int_or(doc &json.Doc, obj int, key string, def int) int {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_number(n) {
-        << doc.as_int(n) >>> (_) { << def }
-    }
-    << def
+fn json_int_or(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
 }
 
-fn json_f64_or(doc &json.Doc, obj int, key string, def f64) f64 {
-    if !doc.is_dict(obj) || !doc.has(obj, key) { << def }
-    n := doc.get(obj, key) >>> (_) { << def }
-    if doc.is_number(n) {
-        << doc.as_f64(n) >>> (_) { << def }
-    }
-    << def
+fn json_f64_or(doc &json.ArenaDoc, obj int, key string, def f64) f64 {
+    << transport.arena_f64_or(doc, obj, key, def)
 }
 
-fn doc_get_or(doc &json.Doc, obj int, key string) int {
-    << doc.get(obj, key) >>> (_) { << -1 }
+fn doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
 }
 
-fn fmt_f64_or(v f64, def string) string {
-    << strconv.format_float(v, 102, 4) >>> (_) { << def }
-}
-
-fn doc_as_str_or(doc &json.Doc, node int, def string) string {
+fn doc_as_str_or(doc &json.ArenaDoc, node int, def string) string {
     << doc.as_string(node) >>> (_) { << def }
 }
 
-fn doc_as_f64_or(doc &json.Doc, node int, def f64) f64 {
+fn doc_as_f64_or(doc &json.ArenaDoc, node int, def f64) f64 {
     << doc.as_f64(node) >>> (_) { << def }
 }
 
 fn check_http_error(status int, body &string) int {
     if status >= 200 && status < 300 { << 0 }
     $msg := "cohere: HTTP " + str(status)
-    doc := json.parse(body)
+    doc := json.parse_arena(body)
     if doc.ok() && doc.is_dict(doc.root()) {
         emsg := json_str_or(&doc, doc.root(), "message", "")
         if emsg.len > 0 { msg = emsg }
@@ -277,54 +347,54 @@ fn check_http_error(status int, body &string) int {
 fn encode_chat_body(req &ChatRequest, stream bool) string {
     $body := "{\"model\":" + json.quote(&req.model) + ",\"messages\":["
     for i in 0:req.messages.len {
-        if i > 0 { body = body + "," }
+        if i > 0 { body.push_byte(44) }
         m := &req.messages[i]
-        body = body + "{\"role\":" + json.quote(&m.role) + ",\"content\":" + json.quote(&m.content) + "}"
+        body.push_str("{\"role\":" + json.quote(&m.role) + ",\"content\":" + json.quote(&m.content) + "}")
     }
-    body = body + "]"
+    body.push_str("]")
     if req.tools.len > 0 {
-        body = body + ",\"tools\":["
+        body.push_str(",\"tools\":[")
         for i in 0:req.tools.len {
-            if i > 0 { body = body + "," }
+            if i > 0 { body.push_byte(44) }
             t := &req.tools[i]
-            $sch := t.parameters_json + ""
-            if sch.len == 0 { sch = "{\"type\":\"object\"}" }
-            body = body + "{\"type\":\"function\",\"function\":{\"name\":" + json.quote(&t.name) +
-                   ",\"description\":" + json.quote(&t.description) + ",\"parameters\":" + sch + "}}"
+            sch := transport.validate_json_object_or_default(&t.parameters_json, "{\"type\":\"object\"}", "tool parameters") >>>
+            body.push_str("{\"type\":\"function\",\"function\":{\"name\":" + json.quote(&t.name) +
+                   ",\"description\":" + json.quote(&t.description) + ",\"parameters\":" + sch + "}}")
         }
-        body = body + "]"
+        body.push_str("]")
     }
     if req.max_tokens > 0 {
-        body = body + ",\"max_tokens\":" + str(req.max_tokens)
+        body.push_str(",\"max_tokens\":" + str(req.max_tokens))
     }
     if req.has_temperature {
-        tf := fmt_f64_or(req.temperature, "0.0")
-        body = body + ",\"temperature\":" + tf
+        tf := transport.format_finite_json_f64(req.temperature, "temperature") >>>
+        body.push_str(",\"temperature\":" + tf)
     }
     if stream {
-        body = body + ",\"stream\":true"
+        body.push_str(",\"stream\":true")
     }
-    << body + "}"
+    body.push_str("}")
+    if body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("cohere: chat request body exceeds max size")
+    }
+    << body
 }
 
-fn parse_tool_calls(doc &json.Doc, mn int) []ToolCall {
+fn parse_tool_calls(doc &json.ArenaDoc, mn int) []ToolCall {
     $out := []ToolCall{}
-    if mn < 0 || !doc.is_dict(mn) || !doc.has(mn, "tool_calls") { << out }
     arr := doc_get_or(doc, mn, "tool_calls")
     if arr < 0 || !doc.is_list(arr) { << out }
     cnt := doc.count(arr)
     for i in 0:cnt {
-        tc := doc.at(arr, i) >>> (_) { -> }
+        tc := doc.at(arr, i)
         if !doc.is_dict(tc) { -> }
         tid := json_str_or(doc, tc, "id", "")
         $tname := ""
         $targs := "{}"
-        if doc.has(tc, "function") {
-            fn_obj := doc_get_or(doc, tc, "function")
-            if fn_obj >= 0 && doc.is_dict(fn_obj) {
-                tname = json_str_or(doc, fn_obj, "name", "")
-                targs = json_str_or(doc, fn_obj, "arguments", "{}")
-            }
+        fn_obj := doc_get_or(doc, tc, "function")
+        if fn_obj >= 0 && doc.is_dict(fn_obj) {
+            tname = json_str_or(doc, fn_obj, "name", "")
+            targs = json_str_or(doc, fn_obj, "arguments", "{}")
         }
         out.push(ToolCall{id: tid, name: tname, arguments: targs})
     }
@@ -332,54 +402,49 @@ fn parse_tool_calls(doc &json.Doc, mn int) []ToolCall {
 }
 
 pub fn (c &Client) chat_with(req &ChatRequest) ChatResponse {
-    body := encode_chat_body(req, false)
+    body := encode_chat_body(req, false) >>>
+    if c.local_mode() == 2 {
+        << local_typed_chat(c, req) >>>
+    }
     resp := request_retry(c, "/v2/chat", &body) >>>
     _ := check_http_error(resp.status_code, &resp.body) >>>
-    doc := json.parse(&resp.body)
+    doc := json.parse_arena(&resp.body)
     if !doc.ok() || !doc.is_dict(doc.root()) {
         >> errors.new("cohere: invalid JSON chat response")
     }
     root := doc.root()
     $txt := ""
     $tcs := []ToolCall{}
-    if doc.has(root, "message") {
-        mn := doc_get_or(&doc, root, "message")
-        if mn >= 0 && doc.is_dict(mn) {
-            tcs = parse_tool_calls(&doc, mn)
-            if doc.has(mn, "content") {
-                cn := doc_get_or(&doc, mn, "content")
-                if cn >= 0 && doc.is_list(cn) {
-                    cc := doc.count(cn)
-                    for i in 0:cc {
-                        blk := doc.at(cn, i) >>>
-                        if doc.is_dict(blk) {
-                            t := json_str_or(&doc, blk, "text", "")
-                            if t.len > 0 { txt = txt + t }
-                        }
-                    }
-                } else if cn >= 0 && doc.is_string(cn) {
-                    txt = doc_as_str_or(&doc, cn, "")
+    mn := doc_get_or(&doc, root, "message")
+    if mn >= 0 && doc.is_dict(mn) {
+        tcs = parse_tool_calls(&doc, mn)
+        cn := doc_get_or(&doc, mn, "content")
+        if cn >= 0 && doc.is_list(cn) {
+            cc := doc.count(cn)
+            for i in 0:cc {
+                blk := doc.at(cn, i)
+                if doc.is_dict(blk) {
+                    t := json_str_or(&doc, blk, "text", "")
+                    if t.len > 0 { txt = txt + t }
                 }
             }
+        } else if cn >= 0 && doc.is_string(cn) {
+            txt = doc_as_str_or(&doc, cn, "")
         }
     }
     $in_toks := 0
     $out_toks := 0
-    if doc.has(root, "usage") {
-        un := doc_get_or(&doc, root, "usage")
-        if un >= 0 && doc.is_dict(un) {
-            if doc.has(un, "tokens") {
-                tn := doc_get_or(&doc, un, "tokens")
-                if tn >= 0 && doc.is_dict(tn) {
-                    in_toks = json_int_or(&doc, tn, "input_tokens", 0)
-                    out_toks = json_int_or(&doc, tn, "output_tokens", 0)
-                }
-            } else if doc.has(un, "billed_units") {
-                bn := doc_get_or(&doc, un, "billed_units")
-                if bn >= 0 && doc.is_dict(bn) {
-                    in_toks = json_int_or(&doc, bn, "input_tokens", 0)
-                    out_toks = json_int_or(&doc, bn, "output_tokens", 0)
-                }
+    un := doc_get_or(&doc, root, "usage")
+    if un >= 0 && doc.is_dict(un) {
+        tn := doc_get_or(&doc, un, "tokens")
+        if tn >= 0 && doc.is_dict(tn) {
+            in_toks = json_int_or(&doc, tn, "input_tokens", 0)
+            out_toks = json_int_or(&doc, tn, "output_tokens", 0)
+        } else {
+            bn := doc_get_or(&doc, un, "billed_units")
+            if bn >= 0 && doc.is_dict(bn) {
+                in_toks = json_int_or(&doc, bn, "input_tokens", 0)
+                out_toks = json_int_or(&doc, bn, "output_tokens", 0)
             }
         }
     }
@@ -389,11 +454,19 @@ pub fn (c &Client) chat_with(req &ChatRequest) ChatResponse {
         finish_reason: json_str_or(&doc, root, "finish_reason", ""),
         tool_calls: ~tcs,
         input_tokens: in_toks,
-        output_tokens: out_toks
+        output_tokens: out_tokens_nonneg(out_toks)
     }
 }
 
+fn out_tokens_nonneg(v int) int {
+    if v < 0 { << 0 }
+    << v
+}
+
 pub fn (c &Client) chat(model string, messages &[]ChatMessage, max_tokens int, temperature f64) ChatResponse {
+    if !(temperature == temperature && temperature - temperature == 0.0) {
+        >> errors.new("cohere: non-finite temperature")
+    }
     $ms := []ChatMessage{}
     for i in 0:messages.len {
         ms.push(ChatMessage{role: messages[i].role + "", content: messages[i].content + ""})
@@ -407,329 +480,4 @@ pub fn (c &Client) chat(model string, messages &[]ChatMessage, max_tokens int, t
         has_temperature: temperature >= 0.0
     }
     << c.chat_with(&req) >>>
-}
-
-fn copy_cohere_tcs(src &[]ToolCall) []ToolCall {
-    $out := []ToolCall{}
-    for i in 0:src.len {
-        out.push(ToolCall{id: src[i].id + "", name: src[i].name + "", arguments: src[i].arguments + ""})
-    }
-    << out
-}
-
-fn open_stream_retry(c &Client, req &ChatRequest) transport.HttpStream {
-    bu := c.base_url + ""
-    def_port := default_port_for(&bu)
-    ep := transport.parse_endpoint(bu + "", def_port) >>>
-    body := encode_chat_body(req, true)
-    raw_req := build_http_req(&ep, c, "/v2/chat", &body)
-    $max_r := c.max_retries
-    if max_r < 0 { max_r = 0 }
-    $attempt := 0
-    for {
-        ep_copy := transport.Endpoint{
-            scheme: ep.scheme + "",
-            host: ep.host + "",
-            port: ep.port,
-            path: ep.path + "",
-            secure: ep.secure
-        }
-        cfg := tls.new_config(ep_copy.host + "")
-        $dial_err := ""
-        $hs := transport.open_http_stream(ep_copy, cfg, raw_req + "", c.timeout_ns) >>> (err) {
-            dial_err = err.msg()
-            << transport.HttpStream{
-                conn: transport.closed_conn(), status_code: 0, status: "", headers: "",
-                chunked: false, content_length: -1, body_read: 0, chunk_rem: 0,
-                chunk_need_crlf: false, eof: true, line_buf: "", closed: true, timeout_ns: c.timeout_ns
-            }
-        }
-        if dial_err.len > 0 {
-            if attempt < max_r {
-                empty_h := ""
-                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
-                attempt += 1
-                ->
-            }
-            >> errors.new(dial_err)
-        }
-        if hs.status_code >= 200 && hs.status_code < 300 {
-            << hs
-        }
-        err_body := hs.read_all_body_quiet()
-        _ := hs.close()
-        if is_retriable_status(hs.status_code) && attempt < max_r {
-            time.sleep(transport.retry_backoff_ns(attempt, &hs.headers))
-            attempt += 1
-            ->
-        }
-        _ := check_http_error(hs.status_code, &err_body) >>>
-    }
-    >> errors.new("cohere: stream failed")
-}
-
-fn chat_stream_impl(c &Client, req &ChatRequest, use_cb bool, on_delta fn(&string) bool,
-                    has_ch bool, ch chan ChatStreamEvent) ChatResponse {
-    $hs := open_stream_retry(c, req) >>>
-    $out := ChatResponse{
-        id: "", text: "", finish_reason: "", tool_calls: []ToolCall{},
-        input_tokens: 0, output_tokens: 0
-    }
-    $cur_tc_id := ""
-    $cur_tc_name := ""
-    $cur_tc_args := ""
-    $stopped := false
-    while !stopped {
-        sl := hs.next_line() >>> (err) {
-            _ := hs.close()
-            if has_ch {
-                ch <- ChatStreamEvent{delta: "", tool_calls: []ToolCall{}, finish_reason: "", done: true, err: err.msg()}
-            }
-            >> err
-        }
-        if !sl.ok { <- }
-        line := strings.trim_space(&sl.line)
-        if line.len == 0 || !strings.has_prefix(&line, "data:") { -> }
-        $payload := line[5:line.len]
-        payload = strings.trim_space(&payload)
-        if payload.len == 0 || payload == "[DONE]" {
-            if payload == "[DONE]" {
-                stopped = true
-                <-
-            }
-            ->
-        }
-        doc := json.parse(&payload)
-        if !doc.ok() || !doc.is_dict(doc.root()) { -> }
-        root := doc.root()
-        ev_t := json_str_or(&doc, root, "type", "")
-        if ev_t == "message-start" {
-            out.id = json_str_or(&doc, root, "id", out.id)
-        } else if ev_t == "content-delta" {
-            $dtxt := ""
-            if doc.has(root, "delta") {
-                dn := doc_get_or(&doc, root, "delta")
-                if dn >= 0 && doc.is_dict(dn) && doc.has(dn, "message") {
-                    mn := doc_get_or(&doc, dn, "message")
-                    if mn >= 0 && doc.is_dict(mn) && doc.has(mn, "content") {
-                        cn := doc_get_or(&doc, mn, "content")
-                        if cn >= 0 && doc.is_dict(cn) {
-                            dtxt = json_str_or(&doc, cn, "text", "")
-                        }
-                    }
-                }
-            }
-            if dtxt.len > 0 {
-                out.text = out.text + dtxt
-                if has_ch {
-                    ch <- ChatStreamEvent{delta: dtxt + "", tool_calls: []ToolCall{}, finish_reason: "", done: false, err: ""}
-                }
-                if use_cb {
-                    if !on_delta(&dtxt) { stopped = true }
-                }
-            }
-        } else if ev_t == "tool-call-start" {
-            if doc.has(root, "delta") {
-                dn := doc_get_or(&doc, root, "delta")
-                if dn >= 0 && doc.is_dict(dn) && doc.has(dn, "message") {
-                    mn := doc_get_or(&doc, dn, "message")
-                    if mn >= 0 && doc.is_dict(mn) && doc.has(mn, "tool_calls") {
-                        tcn := doc_get_or(&doc, mn, "tool_calls")
-                        if tcn >= 0 && doc.is_dict(tcn) {
-                            cur_tc_id = json_str_or(&doc, tcn, "id", "")
-                            if doc.has(tcn, "function") {
-                                fn_obj := doc_get_or(&doc, tcn, "function")
-                                cur_tc_name = json_str_or(&doc, fn_obj, "name", "")
-                                cur_tc_args = json_str_or(&doc, fn_obj, "arguments", "")
-                            }
-                        }
-                    }
-                }
-            }
-        } else if ev_t == "tool-call-delta" {
-            if doc.has(root, "delta") {
-                dn := doc_get_or(&doc, root, "delta")
-                if dn >= 0 && doc.is_dict(dn) && doc.has(dn, "message") {
-                    mn := doc_get_or(&doc, dn, "message")
-                    if mn >= 0 && doc.is_dict(mn) && doc.has(mn, "tool_calls") {
-                        tcn := doc_get_or(&doc, mn, "tool_calls")
-                        if tcn >= 0 && doc.is_dict(tcn) && doc.has(tcn, "function") {
-                            fn_obj := doc_get_or(&doc, tcn, "function")
-                            cur_tc_args = cur_tc_args + json_str_or(&doc, fn_obj, "arguments", "")
-                        }
-                    }
-                }
-            }
-        } else if ev_t == "tool-call-end" {
-            if cur_tc_name.len > 0 || cur_tc_id.len > 0 {
-                if cur_tc_args.len == 0 { cur_tc_args = "{}" }
-                out.tool_calls.push(ToolCall{id: cur_tc_id + "", name: cur_tc_name + "", arguments: cur_tc_args + ""})
-                if has_ch {
-                    ch <- ChatStreamEvent{
-                        delta: "",
-                        tool_calls: [ToolCall{id: cur_tc_id + "", name: cur_tc_name + "", arguments: cur_tc_args + ""}],
-                        finish_reason: "", done: false, err: ""
-                    }
-                }
-                cur_tc_id = ""
-                cur_tc_name = ""
-                cur_tc_args = ""
-            }
-        } else if ev_t == "message-end" {
-            if doc.has(root, "delta") {
-                dn := doc_get_or(&doc, root, "delta")
-                if dn >= 0 && doc.is_dict(dn) {
-                    out.finish_reason = json_str_or(&doc, dn, "finish_reason", out.finish_reason)
-                    if doc.has(dn, "usage") {
-                        un := doc_get_or(&doc, dn, "usage")
-                        if un >= 0 && doc.is_dict(un) && doc.has(un, "tokens") {
-                            tn := doc_get_or(&doc, un, "tokens")
-                            out.input_tokens = json_int_or(&doc, tn, "input_tokens", out.input_tokens)
-                            out.output_tokens = json_int_or(&doc, tn, "output_tokens", out.output_tokens)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    _ := hs.close()
-    if has_ch {
-        ch <- ChatStreamEvent{
-            delta: "", tool_calls: copy_cohere_tcs(&out.tool_calls),
-            finish_reason: out.finish_reason + "", done: true, err: ""
-        }
-    }
-    << out
-}
-
-fn ignore_cohere_delta(d &string) bool {
-    _ := d
-    << true
-}
-
-pub fn (c &Client) chat_stream(req &ChatRequest, on_delta fn(&string) bool) ChatResponse {
-    dummy_ch := chan ChatStreamEvent{cap: 1}
-    << chat_stream_impl(c, req, true, on_delta, false, dummy_ch) >>>
-}
-
-fn cohere_stream_worker(c Client, req ChatRequest, ch chan ChatStreamEvent) {
-    _ := chat_stream_impl(&c, &req, false, ignore_cohere_delta, true, ch) >>> (_) { << }
-}
-
-pub fn (c &Client) chat_stream_chan(req &ChatRequest) chan ChatStreamEvent {
-    ch := chan ChatStreamEvent{cap: 64}
-    c_copy := c.clone_client()
-    $ms := []ChatMessage{}
-    for i in 0:req.messages.len {
-        ms.push(ChatMessage{role: req.messages[i].role + "", content: req.messages[i].content + ""})
-    }
-    $ts := []Tool{}
-    for i in 0:req.tools.len {
-        ts.push(Tool{name: req.tools[i].name + "", description: req.tools[i].description + "", parameters_json: req.tools[i].parameters_json + ""})
-    }
-    req_copy := ChatRequest{
-        model: req.model + "", messages: ~ms, tools: ~ts,
-        max_tokens: req.max_tokens, temperature: req.temperature, has_temperature: req.has_temperature
-    }
-    xu cohere_stream_worker(~c_copy, ~req_copy, ch)
-    << ch
-}
-
-pub fn (c &Client) embed(model string, texts &[]string, input_type string) EmbedResponse {
-    $it := input_type + ""
-    if it.len == 0 { it = "search_document" }
-    $body := "{\"model\":" + json.quote(&model) + ",\"input_type\":" + json.quote(&it) +
-             ",\"embedding_types\":[\"float\"],\"texts\":["
-    for i in 0:texts.len {
-        if i > 0 { body = body + "," }
-        t := texts[i] + ""
-        body = body + json.quote(&t)
-    }
-    body = body + "]}"
-    resp := request_retry(c, "/v2/embed", &body) >>>
-    _ := check_http_error(resp.status_code, &resp.body) >>>
-    doc := json.parse(&resp.body)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        >> errors.new("cohere: invalid JSON embed response")
-    }
-    root := doc.root()
-    $vecs := [][]f64{}
-    if doc.has(root, "embeddings") {
-        en := doc_get_or(&doc, root, "embeddings")
-        $arr := -1
-        if en >= 0 && doc.is_dict(en) && doc.has(en, "float") {
-            arr = doc_get_or(&doc, en, "float")
-        } else if en >= 0 && doc.is_list(en) {
-            arr = en
-        }
-        if arr >= 0 && doc.is_list(arr) {
-            vc := doc.count(arr)
-            for i in 0:vc {
-                row := doc.at(arr, i) >>>
-                $vec := []f64{}
-                if doc.is_list(row) {
-                    dc := doc.count(row)
-                    vec.reserve(dc)
-                    for j in 0:dc {
-                        vn := doc.at(row, j) >>>
-                        if doc.is_number(vn) {
-                            vec.push(doc_as_f64_or(&doc, vn, 0.0))
-                        }
-                    }
-                }
-                vecs.push(~vec)
-            }
-        }
-    }
-    << EmbedResponse{id: json_str_or(&doc, root, "id", ""), embeddings: ~vecs}
-}
-
-pub fn (c &Client) rerank(model string, query string, documents &[]string, top_n int) []RerankResult {
-    $body := "{\"model\":" + json.quote(&model) + ",\"query\":" + json.quote(&query) + ",\"documents\":["
-    for i in 0:documents.len {
-        if i > 0 { body = body + "," }
-        d := documents[i] + ""
-        body = body + json.quote(&d)
-    }
-    body = body + "]"
-    if top_n > 0 {
-        body = body + ",\"top_n\":" + str(top_n)
-    }
-    body = body + "}"
-    resp := request_retry(c, "/v2/rerank", &body) >>>
-    _ := check_http_error(resp.status_code, &resp.body) >>>
-    doc := json.parse(&resp.body)
-    if !doc.ok() || !doc.is_dict(doc.root()) {
-        >> errors.new("cohere: invalid JSON rerank response")
-    }
-    root := doc.root()
-    $out := []RerankResult{}
-    if doc.has(root, "results") {
-        arr := doc_get_or(&doc, root, "results")
-        if arr >= 0 && doc.is_list(arr) {
-            rc := doc.count(arr)
-            for i in 0:rc {
-                item := doc.at(arr, i) >>>
-                if doc.is_dict(item) {
-                    idx := json_int_or(&doc, item, "index", i)
-                    $dtxt := ""
-                    if idx >= 0 && idx < documents.len { dtxt = documents[idx] + "" }
-                    if doc.has(item, "document") {
-                        dn := doc_get_or(&doc, item, "document")
-                        if dn >= 0 && doc.is_string(dn) {
-                            dtxt = doc_as_str_or(&doc, dn, dtxt)
-                        } else if dn >= 0 && doc.is_dict(dn) {
-                            dtxt = json_str_or(&doc, dn, "text", dtxt)
-                        }
-                    }
-                    out.push(RerankResult{
-                        index: idx,
-                        relevance_score: json_f64_or(&doc, item, "relevance_score", 0.0),
-                        document: dtxt
-                    })
-                }
-            }
-        }
-    }
-    << out
 }

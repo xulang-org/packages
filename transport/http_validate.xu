@@ -1,0 +1,392 @@
+@"github.com/xulang-org/packages/transport"
+
+#encoding/json
+#errors
+#net/http
+#strconv
+#strings
+
+pub const MAX_CHUNK_COUNT = 100000
+pub const MAX_SSE_EVENT_BYTES = 10485760
+pub const MAX_ERROR_DRAIN_BYTES = 1048576
+pub const MAX_URL_SEGMENT_BYTES = 512
+const MAX_CL_HEADER_VALUE = 1099511627776
+
+pub struct SseEvent {
+    pub event string
+    pub data string
+    pub id string
+    pub retry_ms int
+    pub ok bool
+}
+
+struct ParsedResponseHead {
+    status string
+    status_code int
+    content_length int
+    chunked bool
+    content_encoding string
+}
+
+pub fn closed_http_stream(timeout_ns int) HttpStream {
+    << HttpStream{
+        conn: closed_conn(),
+        status_code: 0,
+        status: "",
+        headers: "",
+        chunked: false,
+        content_length: -1,
+        body_read: 0,
+        chunk_rem: 0,
+        chunk_need_crlf: false,
+        eof: true,
+        line_buf: "",
+        closed: true,
+        timeout_ns: timeout_ns
+    }
+}
+
+// RFC 7230 Section 3.2.6 token character predicate (tchar).
+pub fn is_http_tchar(b int) bool {
+    << http.is_tchar(b)
+}
+
+pub fn is_valid_http_token(s &string) bool {
+    << http.is_valid_token(s)
+}
+
+pub fn validate_no_crlf_nul(s &string, label string) int {
+    << http.validate_no_crlf_nul(s, label) >>>
+}
+
+pub fn validate_http_header_value(val &string, label string) int {
+    << http.validate_header_value(val, label) >>>
+}
+
+pub fn validate_http_header_kv(key &string, val &string) int {
+    << http.validate_header_kv(key, val) >>>
+}
+
+pub fn validate_header_lines(lines &[]string) int {
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        _ := validate_no_crlf_nul(&ln, "header line") >>>
+        colon := strings.index_byte(&ln, 58)
+        if colon < 1 {
+            >> errors.new("transport: invalid HTTP header line")
+        }
+        hname := ln[0:colon]
+        hval := ln[colon + 1:ln.len]
+        _ := validate_http_header_kv(&hname, &hval) >>>
+    }
+    << 0
+}
+
+pub fn validate_http_target(target &string) int {
+    << http.validate_request_target(target) >>>
+}
+
+pub fn validate_http_host(host &string) int {
+    << http.validate_host(host) >>>
+}
+
+pub fn validate_outbound_http_request_head(req &string) int {
+    hend := find_header_end(req)
+    if hend < 0 {
+        >> errors.new("transport: missing HTTP request header terminator")
+    }
+    if hend > MAX_HEADER_BYTES {
+        >> errors.new("transport: outbound HTTP headers too large")
+    }
+    head := (*req)[0:hend]
+    lines := strings.split(&head, "\r\n")
+    if lines.len == 0 || lines[0].len == 0 {
+        >> errors.new("transport: empty HTTP request line")
+    }
+    req_line := lines[0] + ""
+    sp1 := strings.index_byte(&req_line, 32)
+    if sp1 < 1 {
+        >> errors.new("transport: malformed HTTP request line")
+    }
+    method := req_line[0:sp1]
+    if !is_valid_http_token(&method) {
+        >> errors.new("transport: invalid HTTP method")
+    }
+    rest := req_line[sp1 + 1:req_line.len]
+    sp2 := strings.index_byte(&rest, 32)
+    if sp2 < 1 {
+        >> errors.new("transport: malformed HTTP request target")
+    }
+    target := rest[0:sp2]
+    _ := validate_http_target(&target) >>>
+    ver := rest[sp2 + 1:rest.len]
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+        >> errors.new("transport: invalid HTTP protocol version")
+    }
+    for i in 1:lines.len {
+        line := lines[i] + ""
+        colon := strings.index_byte(&line, 58)
+        if colon < 1 {
+            >> errors.new("transport: malformed outbound HTTP header")
+        }
+        hname := line[0:colon]
+        hval := line[colon + 1:line.len]
+        _ := validate_http_header_kv(&hname, &hval) >>>
+    }
+    << 0
+}
+
+fn validate_chunk_trailers(trailer_text &string) int {
+    if trailer_text.len == 0 { << 0 }
+    trailer_lines := strings.split(trailer_text, "\r\n")
+    for ti in 0:trailer_lines.len {
+        tline := trailer_lines[ti] + ""
+        if tline.len == 0 { -> }
+        colon := strings.index_byte(&tline, 58)
+        if colon < 1 { >> errors.new("transport: invalid chunk trailer") }
+        tname := tline[0:colon]
+        tval := tline[colon + 1:tline.len]
+        if !is_valid_http_token(&tname) { >> errors.new("transport: invalid chunk trailer") }
+        _ := validate_http_header_value(&tval, "trailer") >>>
+    }
+    << 0
+}
+
+fn parse_status_code_strict(status &string) int {
+    if status.len < 12 { >> errors.new("transport: invalid HTTP status") }
+    if (*status)[0:9] != "HTTP/1.1 " && (*status)[0:9] != "HTTP/1.0 " {
+        >> errors.new("transport: invalid HTTP status")
+    }
+    if status.len > 12 {
+        sep := (*status)[12] & 255
+        if sep != 32 && sep != 9 {
+            >> errors.new("transport: invalid HTTP status")
+        }
+    }
+    _ := validate_http_header_value(status, "status") >>>
+    d0 := ((*status)[9] & 255) - 48
+    d1 := ((*status)[10] & 255) - 48
+    d2 := ((*status)[11] & 255) - 48
+    if d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 {
+        >> errors.new("transport: invalid HTTP status code")
+    }
+    << d0 * 100 + d1 * 10 + d2
+}
+
+fn parse_response_head_strict(head &string) ParsedResponseHead {
+    if head.len == 0 { >> errors.new("transport: empty HTTP response headers") }
+    lines := strings.split(head, "\r\n")
+    status := lines[0] + ""
+    code := parse_status_code_strict(&status) >>>
+    $length := -1
+    $chunked := false
+    $transfer_seen := false
+    $content_encoding := ""
+    for i in 1:lines.len {
+        line := lines[i] + ""
+        if line.len == 0 { >> errors.new("transport: invalid HTTP header") }
+        b0 := line[0] & 255
+        if b0 == 32 || b0 == 9 { >> errors.new("transport: obs-fold HTTP header is unsupported") }
+        colon := strings.index_byte(&line, 58)
+        if colon < 1 { >> errors.new("transport: invalid HTTP header") }
+        raw_name := line[0:colon]
+        if !is_valid_http_token(&raw_name) { >> errors.new("transport: invalid HTTP header name") }
+        raw_val := line[colon + 1:line.len]
+        _ := validate_http_header_value(&raw_val, "response") >>>
+        name := strings.to_lower(&raw_name)
+        value := strings.trim_space(&raw_val)
+        if name == "content-length" {
+            n := decimal_limit(value, MAX_CL_HEADER_VALUE) >>>
+            if length >= 0 && length != n { >> errors.new("transport: conflicting Content-Length") }
+            length = n
+        } else if name == "transfer-encoding" {
+            if transfer_seen { >> errors.new("transport: duplicate Transfer-Encoding") }
+            transfer_seen = true
+            low := strings.to_lower(&value)
+            if low != "chunked" { >> errors.new("transport: unsupported Transfer-Encoding") }
+            chunked = true
+        } else if name == "content-encoding" {
+            low := strings.to_lower(&value)
+            if low.len > 0 {
+                if content_encoding.len == 0 {
+                    content_encoding = low
+                } else if content_encoding != low {
+                    content_encoding = content_encoding + "," + low
+                }
+            }
+        }
+    }
+    if chunked && length >= 0 { >> errors.new("transport: ambiguous HTTP framing") }
+    << ParsedResponseHead{
+        status: status,
+        status_code: code,
+        content_length: length,
+        chunked: chunked,
+        content_encoding: content_encoding
+    }
+}
+
+fn response_allows_keepalive(resp &http.Response, c &Conn) bool {
+    if c.closed || c.eof || c.buf.len > 0 { << false }
+    if resp.status_code < 200 || resp.status_code == 101 { << false }
+    $has_keep_alive := false
+    lines := strings.split(&resp.headers, "\r\n")
+    for i in 1:lines.len {
+        line := lines[i] + ""
+        colon := strings.index_byte(&line, 58)
+        if colon < 1 { -> }
+        if strings.to_lower(&line[0:colon]) == "connection" {
+            vals := strings.split(&line[colon + 1:line.len], ",")
+            for j in 0:vals.len {
+                tok := strings.to_lower(&strings.trim_space(&vals[j]))
+                if tok == "close" { << false }
+                if tok == "keep-alive" { has_keep_alive = true }
+            }
+        }
+    }
+    if strings.has_prefix(&resp.status, "HTTP/1.0 ") {
+        << has_keep_alive
+    }
+    << true
+}
+
+fn probe_http_conn(c $&Conn, ep &Endpoint, timeout_ns int) bool {
+    if c.closed || c.eof || c.buf.len > 0 { << false }
+    set_conn_timeouts(c, timeout_ns)
+    $path := ep.path + ""
+    if path.len == 0 { path = "/" }
+    req := "HEAD " + path + " HTTP/1.1\r\nHost: " + ep.host + ":" + str(ep.port) + "\r\nConnection: keep-alive\r\n\r\n"
+    _ := c.write_all(req) >>> (_) { << false }
+    resp := read_response_limit(c, "HEAD", MAX_HEADER_BYTES) >>> (_) { << false }
+    << resp.status_code >= 200 && resp.status_code < 500 && response_allows_keepalive(&resp, c)
+}
+
+fn parse_sse_retry_ms(val &string) int {
+    if val.len == 0 { << -1 }
+    for i in 0:val.len {
+        b := (*val)[i] & 255
+        if b < 48 || b > 57 { << -1 }
+    }
+    n := strconv.atoi(val) >>> (_) { << -1 }
+    if n < 0 { << -1 }
+    << n
+}
+
+pub fn validate_url_path_segment(seg &string, label string) int {
+    << http.validate_url_path_segment(seg, label) >>>
+}
+
+pub fn validate_url_query_value(val &string, label string) int {
+    << http.validate_url_query_value(val, label) >>>
+}
+
+pub fn sanitize_multipart_token(val &string, label string) string {
+    << http.sanitize_multipart_token(val, label) >>>
+}
+
+pub fn format_finite_json_f64(v f64, label string) string {
+    if !(v == v && v - v == 0.0) {
+        >> errors.new("transport: non-finite float in " + label)
+    }
+    s := strconv.format_float(v, 102, 4) >>> (_) {
+        >> errors.new("transport: failed to format float in " + label)
+    }
+    if s == "NaN" || s == "+Inf" || s == "-Inf" || s == "Inf" {
+        >> errors.new("transport: non-finite float in " + label)
+    }
+    << s
+}
+
+pub fn validate_json_object_or_default(raw &string, def string, label string) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { << def }
+    doc := json.parse_arena(&trimmed)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("transport: invalid JSON object in " + label)
+    }
+    << trimmed
+}
+
+// is_retriable_stale_http_err reports whether an error returned on a borrowed Keep-Alive
+// connection represents a pre-response half-open / stale socket failure (safe to redial once)
+// rather than a post-response framing, oversize, protocol, or decompression violation.
+pub fn is_retriable_stale_http_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "partial response") ||
+       strings.contains(&low, "too large") ||
+       strings.contains(&low, "too short") ||
+       strings.contains(&low, "truncated") ||
+       strings.contains(&low, "mismatch") ||
+       strings.contains(&low, "exceed") ||
+       strings.contains(&low, "limit") ||
+       strings.contains(&low, "unsupported") ||
+       strings.contains(&low, "invalid") ||
+       strings.contains(&low, "malformed") ||
+       strings.contains(&low, "ambiguous") ||
+       strings.contains(&low, "conflicting") ||
+       strings.contains(&low, "duplicate") ||
+       strings.contains(&low, "obs-fold") ||
+       strings.contains(&low, "protocol upgrade") ||
+       strings.contains(&low, "too many") ||
+       strings.contains(&low, "incomplete http body") ||
+       strings.contains(&low, "incomplete chunk") ||
+       strings.contains(&low, "gzip") ||
+       strings.contains(&low, "zstd") ||
+       strings.contains(&low, "brotli") ||
+       strings.contains(&low, "lz4") ||
+       strings.contains(&low, "inflate") ||
+       strings.contains(&low, "decompress") ||
+       strings.contains(&low, "corrupt") ||
+       strings.contains(&low, "checksum") ||
+       strings.contains(&low, "certificate") ||
+       strings.contains(&low, "x509") ||
+       strings.contains(&low, "unknown authority") ||
+       strings.contains(&low, "crc") {
+        << false
+    }
+    << true
+}
+
+// is_retriable_http_client_err reports whether a client-level HTTP/stream error may be
+// retried under explicit max_retries > 0 (allowing transient socket timeouts, EOF, and
+// connection resets, while blocking post-response partial headers, framing/size/codec
+// violations, and TLS certificate errors to prevent non-idempotent request replay).
+pub fn is_retriable_http_client_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "partial response") ||
+       strings.contains(&low, "incomplete http body") ||
+       strings.contains(&low, "incomplete chunk") ||
+       strings.contains(&low, "too large") ||
+       strings.contains(&low, "too short") ||
+       strings.contains(&low, "truncated") ||
+       strings.contains(&low, "exceeds max") ||
+       strings.contains(&low, "exceeds limit") ||
+       strings.contains(&low, "overflow") ||
+       strings.contains(&low, "mismatch") ||
+       strings.contains(&low, "unsupported") ||
+       strings.contains(&low, "invalid") ||
+       strings.contains(&low, "malformed") ||
+       strings.contains(&low, "ambiguous") ||
+       strings.contains(&low, "conflicting") ||
+       strings.contains(&low, "duplicate") ||
+       strings.contains(&low, "obs-fold") ||
+       strings.contains(&low, "protocol upgrade") ||
+       strings.contains(&low, "too many") ||
+       strings.contains(&low, "certificate") ||
+       strings.contains(&low, "x509") ||
+       strings.contains(&low, "unknown authority") ||
+       strings.contains(&low, "gzip") ||
+       strings.contains(&low, "zstd") ||
+       strings.contains(&low, "brotli") ||
+       strings.contains(&low, "lz4") ||
+       strings.contains(&low, "inflate") ||
+       strings.contains(&low, "decompress") ||
+       strings.contains(&low, "corrupt") ||
+       strings.contains(&low, "checksum") ||
+       strings.contains(&low, "crc") {
+        << false
+    }
+    << true
+}

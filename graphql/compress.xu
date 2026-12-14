@@ -1,0 +1,140 @@
+@"github.com/xulang-org/packages/graphql"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#net/http
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_gql_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("graphql: unsupported content encoding: " + raw)
+}
+
+pub fn compress_graphql_payload(payload &string, encoding string) string {
+    if payload.len > MAX_GRAPHQL_QUERY_BYTES {
+        >> errors.new("graphql: request payload exceeds MAX_GRAPHQL_QUERY_BYTES")
+    }
+    norm := normalize_gql_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(payload) >>> (err) {
+            >> errors.new("graphql: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(payload) >>> (err) {
+            >> errors.new("graphql: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(payload)
+}
+
+fn gql_http_send_compressed(c &Client, full_path string, payload &string, encoding string) http.Response {
+    if c.is_closed() { >> errors.new("graphql: client is closed") }
+    if payload.len > MAX_GRAPHQL_QUERY_BYTES || full_path.len > MAX_GRAPHQL_QUERY_BYTES {
+        >> errors.new("graphql: request payload exceeds MAX_GRAPHQL_QUERY_BYTES")
+    }
+    norm := normalize_gql_encoding(encoding) >>>
+    _ := transport.validate_http_header_value(&c.bearer_token, "bearer_token") >>>
+    _ := transport.validate_header_lines(&c.headers) >>>
+    if transport.has_header_line(&c.headers, "content-encoding") ||
+       transport.has_header_line(&c.headers, "content-length") ||
+       transport.has_header_line(&c.headers, "transfer-encoding") {
+        >> errors.new("graphql: headers cannot override HTTP framing headers")
+    }
+    comp_body := compress_graphql_payload(payload, norm + "") >>>
+    def_port := gql_default_port(&c.endpoint)
+    ep := transport.parse_endpoint(c.endpoint + "", def_port) >>>
+    $req := "POST " + full_path + " HTTP/1.1\r\n"
+    req = req + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    req = req + "Accept: application/graphql-response+json, application/json\r\n"
+    if !transport.has_header_line(&c.headers, "accept-encoding") {
+        req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
+    if c.bearer_token.len > 0 {
+        req = req + "Authorization: Bearer " + c.bearer_token + "\r\n"
+    }
+    for i in 0:c.headers.len {
+        req = req + c.headers[i] + "\r\n"
+    }
+    $conn_hdr := ""
+    if !transport.has_header_line(&c.headers, "connection") {
+        conn_hdr = "Connection: keep-alive\r\n"
+    }
+    req = req + "Content-Type: application/json\r\nContent-Encoding: " + norm +
+          "\r\nContent-Length: " + str(comp_body.len) + "\r\n" + conn_hdr + "\r\n" + comp_body
+    ck := gql_cache_key(c, &ep)
+    << gql_request_pooled_retry(c, &ck, &ep, &req, "POST") >>>
+}
+
+pub fn (c &Client) execute_compressed(req &Request, encoding string) Response {
+    if c.is_closed() { >> errors.new("graphql: client is closed") }
+    norm := normalize_gql_encoding(encoding) >>>
+    payload := encode_request_json(req) >>>
+    if c.use_local {
+        raw_local := gql_call_local_raw(c, &payload)
+        << decode_single_response(200, &raw_local) >>>
+    }
+    def_port := gql_default_port(&c.endpoint)
+    ep := transport.parse_endpoint(c.endpoint + "", def_port) >>>
+    $path := ep.path + ""
+    if path.len == 0 { path = "/graphql" }
+    hresp := gql_http_send_compressed(c, path, &payload, norm) >>>
+    << decode_single_response(hresp.status_code, &hresp.body) >>>
+}
+
+pub fn (c &Client) execute_lz4(req &Request) Response {
+    << c.execute_compressed(req, ENCODING_LZ4) >>>
+}
+
+pub fn (c &Client) query_lz4(q string, variables_json string) Response {
+    req := new_request_vars(q, "", variables_json)
+    << c.execute_lz4(&req) >>>
+}
+
+pub fn (c &Client) mutate_lz4(m string, variables_json string) Response {
+    req := new_request_vars(m, "", variables_json)
+    << c.execute_lz4(&req) >>>
+}
+
+pub fn (c &Client) batch_execute_lz4(reqs &[]Request) []Response {
+    if c.is_closed() { >> errors.new("graphql: client is closed") }
+    if reqs.len == 0 { << []Response{} }
+    if reqs.len > MAX_GRAPHQL_BATCH_SIZE {
+        >> errors.new("graphql: batch size exceeds MAX_GRAPHQL_BATCH_SIZE")
+    }
+    $payload := ""
+    payload.push_byte(91)
+    for i in 0:reqs.len {
+        if i > 0 { payload.push_byte(44) }
+        item_j := encode_request_json(&reqs[i]) >>>
+        payload.push_str(item_j)
+    }
+    payload.push_byte(93)
+    if payload.len > MAX_GRAPHQL_QUERY_BYTES {
+        >> errors.new("graphql: batch payload exceeds MAX_GRAPHQL_QUERY_BYTES")
+    }
+    if c.use_local {
+        raw_local := gql_call_local_raw(c, &payload)
+        << decode_batch_response(200, &raw_local) >>>
+    }
+    def_port := gql_default_port(&c.endpoint)
+    ep := transport.parse_endpoint(c.endpoint + "", def_port) >>>
+    $path := ep.path + ""
+    if path.len == 0 { path = "/graphql" }
+    hresp := gql_http_send_compressed(c, path, &payload, ENCODING_LZ4) >>>
+    if hresp.status_code < 200 || hresp.status_code >= 300 {
+        >> errors.code(hresp.status_code, "graphql: batch HTTP " + str(hresp.status_code))
+    }
+    << decode_batch_response(hresp.status_code, &hresp.body) >>>
+}

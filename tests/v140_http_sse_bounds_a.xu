@@ -1,0 +1,337 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+transport #"github.com/xulang-org/packages/transport"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn tls_raw_reply_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string,
+                     raw_reply string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sconn.read(4096) >>> (_) { << }
+    _ := sconn.write(&raw_reply) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn try_write_fd(fd int, data &string) int {
+    << net.conn_write(fd, data) >>> (_) { << -1 }
+}
+
+fn plain_raw_eof_srv(ln net.Listener, raw_reply string, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := net.conn_read(sfd, 1024) >>> (_) { << }
+    _ := try_write_fd(sfd, &raw_reply)
+    _ := sc.close() >>> (_) { << }
+    done <- 1
+}
+
+fn plain_large_err_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := net.conn_read(sfd, 1024) >>> (_) { << }
+    $blk := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    while blk.len < 65536 { blk = blk + blk }
+    total := 65536 * 20
+    hdr := "HTTP/1.1 500 Error\r\nContent-Length: " + str(total) + "\r\nConnection: close\r\n\r\n"
+    _ := try_write_fd(sfd, &hdr)
+    for _ in 0:20 {
+        if try_write_fd(sfd, &blk) <= 0 { <- }
+    }
+    _ := sc.close() >>> (_) { << }
+    done <- 1
+}
+
+fn spawn_raw_tls_conn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string,
+                      raw_reply string, done chan int) transport.Conn {
+    pp := net.pipe()
+    xu tls_raw_reply_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", raw_reply, done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    << transport.from_tls(cc)
+}
+
+fn make_resp_msg(status_line string, hdr_lines &[]string, body string) string {
+    $raw := status_line + "\r\n"
+    for i in 0:hdr_lines.len {
+        raw = raw + hdr_lines[i] + "\r\n"
+    }
+    << raw + "\r\n" + body
+}
+
+fn try_read_limit_ok(c $&transport.Conn, max_b int) bool {
+    _ := transport.read_response_limit(c, "GET", max_b) >>> (_) { << false }
+    << true
+}
+
+fn try_stream_body_ok(s $&transport.HttpStream) bool {
+    _ := s.read_all_body() >>> (_) { << false }
+    << true
+}
+
+fn try_open_stream_ok(c transport.Conn, req string) bool {
+    $hs := transport.open_http_stream_on_conn(c, req, 2000000000) >>> (_) { << false }
+    _ := hs.close()
+    << true
+}
+
+fn expect_read_err(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string, raw_reply string) bool {
+    done := chan int{cap: 1}
+    $c := spawn_raw_tls_conn(ccfg, sc_txt, sk_txt, ca_txt, raw_reply, done) >>> (_) { << false }
+    _ := c.write_all("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") >>> (_) { << false }
+    ok := try_read_limit_ok($&c, 1024)
+    _ := <-done
+    << !ok && c.closed && c.buf.len == 0
+}
+
+fn verify_strict_status_and_header_framing(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) int {
+    cl2 := "Content-Length: 2"
+    cl4 := "Content-Length: 4"
+    te_chk := "Transfer-Encoding: chunked"
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 2000 OK", &[cl2 + ""], "hi")) {
+        >> errors.new("expected 4-digit HTTP status rejection")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 999 Invalid", &[cl2 + ""], "hi")) {
+        >> errors.new("expected out-of-range 999 status rejection")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 101 Switching", &([]string{}), "")) {
+        >> errors.new("expected 101 upgrade rejection in HTTP response reader")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &["X-Bad-Name : 2", cl2 + ""], "hi")) {
+        >> errors.new("expected whitespace-in-header-name rejection")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &[cl2 + "", cl4 + ""], "hi!!")) {
+        >> errors.new("expected mismatched duplicate length header rejection")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &[te_chk + "", cl2 + ""], "0\r\n\r\n")) {
+        >> errors.new("expected mixed framing header rejection")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &[te_chk + "", te_chk + ""], "0\r\n\r\n")) {
+        >> errors.new("expected duplicate transfer header rejection")
+    }
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &["Content-Encoding: deflate", cl2 + ""], "hi")) {
+        >> errors.new("expected unsupported Content-Encoding deflate rejection")
+    }
+    << 0
+}
+
+fn verify_chunked_empty_trailer_and_payload_budget(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) int {
+    $hdrs := []string{}
+    for i in 0:32 {
+        hdrs.push("X-Pad-" + str(i) + ": 0123456789abcdef0123456789abcdef0123456789abcdef")
+    }
+    hdrs.push("Transfer-Encoding: chunked")
+    raw_ok := make_resp_msg("HTTP/1.1 200 OK", &hdrs, "5\r\nhello\r\n6;ext=1\r\n-world\r\n0\r\n\r\n")
+    d1 := chan int{cap: 1}
+    $c1 := spawn_raw_tls_conn(ccfg, sc_txt, sk_txt, ca_txt, raw_ok + "", d1) >>>
+    _ := c1.write_all("GET /chunk HTTP/1.1\r\nHost: localhost\r\n\r\n") >>>
+    r1 := transport.read_response_limit($&c1, "GET", 11) >>>
+    _ := <-d1
+    if r1.status_code != 200 || r1.body != "hello-world" || c1.closed {
+        >> errors.new("standard terminal chunked decode or header/payload budget failed: " + r1.body)
+    }
+    c1.close()
+
+    d2 := chan int{cap: 1}
+    $c2 := spawn_raw_tls_conn(ccfg, sc_txt, sk_txt, ca_txt, raw_ok + "", d2) >>>
+    _ := c2.write_all("GET /chunk HTTP/1.1\r\nHost: localhost\r\n\r\n") >>>
+    ok2 := try_read_limit_ok($&c2, 10)
+    _ := <-d2
+    if ok2 || !c2.closed || c2.buf.len != 0 {
+        >> errors.new("chunked payload exceeding max_bytes must fail and close Conn")
+    }
+
+    raw_tr := make_resp_msg("HTTP/1.1 200 OK", &["Transfer-Encoding: chunked"], "2\r\nok\r\n0\r\nX-Trailer-A: 1\r\nX-Trailer-B: 2\r\n\r\n")
+    d3 := chan int{cap: 1}
+    $c3 := spawn_raw_tls_conn(ccfg, sc_txt, sk_txt, ca_txt, raw_tr, d3) >>>
+    _ := c3.write_all("GET /tr HTTP/1.1\r\nHost: localhost\r\n\r\n") >>>
+    r3 := transport.read_response_limit($&c3, "GET", 64) >>>
+    _ := <-d3
+    if r3.body != "ok" {
+        >> errors.new("chunked multi-line trailer decode failed")
+    }
+    c3.close()
+
+    if !expect_read_err(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &["Transfer-Encoding: chunked"], "2\r\nok\r\n0\r\nInvalid Trailer : x\r\n\r\n")) {
+        >> errors.new("expected invalid chunk trailer token rejection")
+    }
+    << 0
+}
+
+fn verify_stream_half_open_drain_and_sse(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) int {
+    req := "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+    // 1. Half-open Content-Length premature EOF over Unix socket
+    sp1 := "./v140_eof_cl.sock"
+    _ := os.remove(sp1 + "") >>> (_) { << 0 }
+    ln1 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    d1 := chan int{cap: 1}
+    xu plain_raw_eof_srv(ln1, make_resp_msg("HTTP/1.1 200 OK", &["Content-Length: 50"], "0123456789"), d1)
+    cli1 := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    $hs1 := transport.open_http_stream_on_conn(transport.from_fd(cli1.descriptor() >>>) >>>, req + "", 2000000000) >>>
+    ok_cl := try_stream_body_ok($&hs1)
+    _ := <-d1
+    _ := os.remove(sp1) >>> (_) { << 0 }
+    if ok_cl || !hs1.closed {
+        >> errors.new("HttpStream failed to detect premature EOF before Content-Length")
+    }
+
+    // 2. Half-open chunked premature EOF over Unix socket
+    sp2 := "./v140_eof_chk.sock"
+    _ := os.remove(sp2 + "") >>> (_) { << 0 }
+    ln2 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    d2 := chan int{cap: 1}
+    xu plain_raw_eof_srv(ln2, make_resp_msg("HTTP/1.1 200 OK", &["Transfer-Encoding: chunked"], "5\r\nhello\r\n"), d2)
+    cli2 := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    $hs2 := transport.open_http_stream_on_conn(transport.from_fd(cli2.descriptor() >>>) >>>, req + "", 2000000000) >>>
+    ok_chk := try_stream_body_ok($&hs2)
+    _ := <-d2
+    _ := os.remove(sp2) >>> (_) { << 0 }
+    if ok_chk || !hs2.closed {
+        >> errors.new("HttpStream failed to detect premature EOF in chunked stream")
+    }
+
+    // 3. Compressed SSE stream rejected up front
+    d3 := chan int{cap: 1}
+    c3 := spawn_raw_tls_conn(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &["Content-Encoding: gzip", "Transfer-Encoding: chunked"], "0\r\n\r\n"), d3) >>>
+    ok_ce := try_open_stream_ok(c3, req + "")
+    _ := <-d3
+    if ok_ce {
+        >> errors.new("open_http_stream_on_conn must reject compressed SSE streams")
+    }
+
+    // 4. Bounded read_all_body_quiet() caps error bodies at 1 MiB
+    sp_q := "./v140_quiet_drain.sock"
+    _ := os.remove(sp_q + "") >>> (_) { << 0 }
+    ln_q := net.listen_unix("unix", net.resolve_unix_addr("unix", sp_q + "") >>>) >>>
+    d4 := chan int{cap: 1}
+    xu plain_large_err_srv(ln_q, d4)
+    cli_q := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp_q + "") >>>) >>>
+    c4 := transport.from_fd(cli_q.descriptor() >>>) >>>
+    $hs4 := transport.open_http_stream_on_conn(c4, req + "", 3000000000) >>>
+    drained := hs4.read_all_body_quiet()
+    _ := <-d4
+    _ := os.remove(sp_q) >>> (_) { << 0 }
+    if drained.len != transport.MAX_ERROR_DRAIN_BYTES || !hs4.closed {
+        >> errors.new("read_all_body_quiet failed to cap at 1 MiB: " + str(drained.len))
+    }
+
+    // 5. next_sse_event() full WHATWG behavior over mTLS
+    bom := string_from_byte(239) + string_from_byte(187) + string_from_byte(191)
+    sse_body := bom + ": keepalive comment\n" +
+                "event: custom\n" +
+                "id: ev-42\n" +
+                "retry: 1500\n" +
+                "data: first line\n" +
+                "data: second line\n\n" +
+                "data: default-event-line\n\n" +
+                "data: trailing-without-blank"
+    d5 := chan int{cap: 1}
+    c5 := spawn_raw_tls_conn(ccfg, sc_txt, sk_txt, ca_txt, make_resp_msg("HTTP/1.1 200 OK", &["Content-Type: text/event-stream", "Content-Length: " + str(sse_body.len)], sse_body), d5) >>>
+    $hs5 := transport.open_http_stream_on_conn(c5, req, 2000000000) >>>
+    ev1 := hs5.next_sse_event() >>>
+    ev2 := hs5.next_sse_event() >>>
+    ev3 := hs5.next_sse_event() >>>
+    ev4 := hs5.next_sse_event() >>>
+    _ := <-d5
+    if !ev1.ok || ev1.event != "custom" || ev1.id != "ev-42" || ev1.retry_ms != 1500 || ev1.data != "first line\nsecond line" {
+        >> errors.new("next_sse_event ev1 mismatch: " + ev1.event + " / " + ev1.data)
+    }
+    if !ev2.ok || ev2.event != "" || ev2.data != "default-event-line" {
+        >> errors.new("next_sse_event ev2 failed to reset event type: " + ev2.event)
+    }
+    if !ev3.ok || ev3.data != "trailing-without-blank" || ev4.ok {
+        >> errors.new("next_sse_event trailing flush or EOF termination mismatch")
+    }
+    _ := hs5.close()
+    << 0
+}
+
+fn expect_host_err(raw string) bool {
+    _ := transport.validate_http_host(&raw) >>> (_) { << true }
+    << false
+}
+
+fn expect_target_err(raw string) bool {
+    _ := transport.validate_http_target(&raw) >>> (_) { << true }
+    << false
+}
+
+fn expect_head_err(raw string) bool {
+    _ := transport.validate_outbound_http_request_head(&raw) >>> (_) { << true }
+    << false
+}
+
+fn verify_outbound_validation() int {
+    bad_host_ctrl := "localhost" + string_from_byte(127)
+    if !expect_host_err(bad_host_ctrl) ||
+       !expect_host_err("bad host") ||
+       !expect_target_err("/api path") {
+        >> errors.new("validate_http_host or validate_http_target failed")
+    }
+    if !expect_head_err("GET /ok HTTP/1.1\r\nBad Header: 1\r\n\r\n") ||
+       !expect_head_err("GET /bad path HTTP/1.1\r\nHost: localhost\r\n\r\n") ||
+       !expect_head_err("BAD METHOD / HTTP/1.1\r\nHost: localhost\r\n\r\n") {
+        >> errors.new("validate_outbound_http_request_head failed to reject malformed request")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    _ := verify_strict_status_and_header_framing(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>
+    _ := verify_chunked_empty_trailer_and_payload_budget(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>
+    _ := verify_stream_half_open_drain_and_sse(&ccfg, &sc_txt, &sk_txt, &ca_txt) >>>
+    _ := verify_outbound_validation() >>>
+    println("V140_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

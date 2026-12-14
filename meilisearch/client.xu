@@ -3,11 +3,12 @@
 #net
 #net/http
 #crypto/tls
+#crypto/x509
+#os
 #strings
+#time
 #errors
 #encoding/json
-#strconv
-#time
 transport #github.com/xulang-org/packages/transport
 
 pub struct MeiliClient {
@@ -15,6 +16,14 @@ pub struct MeiliClient {
     pub port int
     pub secure bool
     pub api_key string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
 }
 
 fn safe_close(fd int) {
@@ -25,17 +34,22 @@ fn safe_close(fd int) {
     }
 }
 
-fn write_all(fd int, data string) bool {
-    $off := 0
-    while off < data.len {
-        part := data[off:data.len]
-        n := net.conn_write(fd, &part) >>> (err) {
-            >> errors.new("meili write error: " + err.msg())
+fn meili_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
         }
-        if n <= 0 { >> errors.new("meilisearch: connection closed during write") }
-        off = off + n
     }
-    << true
+}
+
+fn meili_require_json_dict(raw &string, reusable $&bool, label string) int {
+    d := json.parse_arena(raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("meilisearch: invalid " + label + " JSON object")
+    }
+    << 0
 }
 
 fn parse_int_def(s string, def int) int {
@@ -48,19 +62,135 @@ fn parse_int_def(s string, def int) int {
     << n
 }
 
+fn meili_base_client(host string, port int, secure bool, api_key string, max_idle int) MeiliClient {
+    << MeiliClient{
+        host: host,
+        port: port,
+        secure: secure,
+        api_key: api_key,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &MeiliClient) clone_client() MeiliClient {
+    << MeiliClient{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        api_key: strings.clone(&c.api_key),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &MeiliClient) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&MeiliClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&MeiliClient) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&MeiliClient) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&MeiliClient) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&MeiliClient) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &MeiliClient) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &MeiliClient) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &MeiliClient) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &MeiliClient) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &MeiliClient) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &MeiliClient) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &MeiliClient) close() int {
+    << c.tls_pool.close()
+}
+
+fn meili_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &MeiliClient) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("meilisearch: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &MeiliClient) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + meili_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
 pub fn new_client(endpoint string, api_key string) MeiliClient {
     if strings.has_prefix(&endpoint, "https://") {
         ep := transport.parse_endpoint(endpoint, 7700) >>> (err) {
-            << MeiliClient{host: "127.0.0.1", port: 7700, secure: true, api_key: api_key}
+            << meili_base_client("127.0.0.1", 7700, true, api_key, 8)
         }
-        << MeiliClient{host: ep.host, port: ep.port, secure: true, api_key: api_key}
+        << meili_base_client(ep.host, ep.port, true, api_key, 8)
     }
     $ep := endpoint
     prefix_http := "http://"
     if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
         ep = ep[prefix_http.len:ep.len]
     }
-
     $host := "127.0.0.1"
     $port := 7700
     colon := strings.index_of(&ep, ":")
@@ -73,20 +203,17 @@ pub fn new_client(endpoint string, api_key string) MeiliClient {
             host = ep
         }
     }
-
-    << MeiliClient{
-        host: host,
-        port: port,
-        secure: false,
-        api_key: api_key
-    }
+    << meili_base_client(host, port, false, api_key, 8)
 }
 
 pub fn (c MeiliClient) connect() int {
+    if c.is_closed() { >> errors.new("meilisearch: client is closed") }
+    wait := c.effective_timeout_ns()
     addr := c.host + ":" + str(c.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) {
-        >> errors.new("meili dial failed: " + err.msg())
+    fd := net.dial_ns(addr, wait) >>> (err) {
+        >> errors.new("meilisearch: dial failed: " + err.msg())
     }
+    meili_apply_fd_timeout(fd, wait)
     << fd
 }
 
@@ -95,49 +222,127 @@ pub fn (c MeiliClient) do_request_on_fd(fd int, method string, path string, body
     << c.request_on_fd(fd, method, path, body, $&reusable) >>>
 }
 
-fn (c MeiliClient) request_on_fd(fd int, method string, path string, body string, reusable $&bool) string {
-    $req := method + " " + path + " HTTP/1.1\r\n"
+fn (c &MeiliClient) raw_request_on_fd(fd int, method string, path string, body string, reusable $&bool) http.Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("meilisearch: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("meilisearch: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.api_key, "api_key") >>>
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    $req := method + " " + p + " HTTP/1.1\r\n"
     req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
-    req = req + "Content-Type: application/json\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if body.len > 0 || (method != "HEAD" && method != "GET") {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+    }
     if c.api_key.len > 0 {
         req = req + "Authorization: Bearer " + c.api_key + "\r\n"
     }
-    req = req + "Content-Length: " + str(body.len) + "\r\n"
     req = req + "Connection: keep-alive\r\n\r\n"
-    req = req + body
+    if body.len > 0 { req = req + body }
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << resp
+}
 
-    write_all(fd, req) >>>
-
-    resp := http.read_response(fd, method + "") >>>
+fn (c MeiliClient) request_on_fd(fd int, method string, path string, body string, reusable $&bool) string {
+    resp := c.raw_request_on_fd(fd, method, path, body, reusable) >>>
     if resp.status_code < 200 || resp.status_code >= 300 {
         >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body)
     }
-    *reusable = resp.reusable(method)
     << resp.body
+}
 
+fn meili_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn meili_try_tls_once(c &MeiliClient, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_REQUEST_BODY_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn meili_try_plain_once(c &MeiliClient, method &string, path &string, body &string, err_out $&string) http.Response {
+    *err_out = ""
+    fd := c.connect() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    $reusable := false
+    resp := c.raw_request_on_fd(fd, (*method) + "", (*path) + "", (*body) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    safe_close(fd)
+    << resp
 }
 
 pub fn (c MeiliClient) do_request(method string, path string, body string) string {
+    if c.is_closed() { >> errors.new("meilisearch: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("meilisearch: request body exceeds max size") }
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    _ := transport.validate_http_header_value(&c.api_key, "api_key") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
     if c.secure {
-        $req := method + " " + path + " HTTP/1.1\r\n"
+        $req := method + " " + p + " HTTP/1.1\r\n"
         req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
         req = req + "Content-Type: application/json\r\n"
         if c.api_key.len > 0 { req = req + "Authorization: Bearer " + c.api_key + "\r\n" }
         req = req + "Content-Length: " + str(body.len) + "\r\n"
-        req = req + "Connection: close\r\n\r\n" + body
-        ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
-        cfg := tls.new_config(c.host + "")
-        resp := transport.request_raw(ep, cfg, req, method + "") >>>
-        if resp.status_code < 200 || resp.status_code >= 300 { >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body) }
-        << resp.body
+        req = req + "Connection: keep-alive\r\n\r\n" + body
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := meili_try_tls_once(&c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+                << resp.body
+            }
+            if attempt < max_r && meili_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body)
+        }
     }
-    fd := c.connect() >>>
-    res := c.do_request_on_fd(fd, method, path, body) >>> (err) {
-        safe_close(fd)
-        >> err
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := meili_try_plain_once(&c, &method, &p, &body, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp.body
+        }
+        if attempt < max_r && meili_should_retry_resp(&err_msg, resp.status_code) {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body)
     }
-    safe_close(fd)
-    << res
+    << ""
 }
 
 fn (c MeiliClient) request_at(fd int, method string, path string, body string, reusable $&bool) string {
@@ -155,10 +360,37 @@ pub fn (c MeiliClient) health() bool {
     << result
 }
 
+pub fn (c MeiliClient) ping() bool {
+    << c.health()
+}
+
+fn (c MeiliClient) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.raw_request_on_fd(fd, "HEAD", "/health", "", $&reusable) >>> (_) { << false }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
+}
+
 fn (c MeiliClient) health_at(fd int, reusable $&bool) bool {
     resp := c.request_at(fd, "GET", "/health", "", reusable) >>>
-    target := "\"status\":\"available\""
-    << strings.index_of(&resp, target) >= 0
+    d := json.parse_arena(&resp)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        << false
+    }
+    << transport.arena_str_or(&d, d.root(), "status", "") == "available"
+}
+
+fn meili_has_task_uid(raw &string, reusable $&bool) bool {
+    d := json.parse_arena(raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("meilisearch: invalid task response JSON")
+    }
+    k_tuid := "taskUid"
+    k_uid := "uid"
+    $n := d.get(d.root(), &k_tuid)
+    if n < 0 { n = d.get(d.root(), &k_uid) }
+    << n >= 0 && d.is_number(n)
 }
 
 pub fn (c MeiliClient) create_index(uid string, primary_key string) bool {
@@ -167,14 +399,14 @@ pub fn (c MeiliClient) create_index(uid string, primary_key string) bool {
 }
 
 fn (c MeiliClient) create_index_at(fd int, uid string, primary_key string, reusable $&bool) bool {
+    _ := transport.validate_url_path_segment(&uid, "index uid") >>>
     $body := "{\"uid\":" + json.quote(&uid)
     if primary_key.len > 0 {
         body = body + ",\"primaryKey\":" + json.quote(&primary_key)
     }
     body = body + "}"
     resp := c.request_at(fd, "POST", "/indexes", body, reusable) >>>
-    target := "\"taskUid\""
-    << strings.index_of(&resp, target) >= 0
+    << meili_has_task_uid(&resp, reusable) >>>
 }
 
 pub fn (c MeiliClient) delete_index(uid string) bool {
@@ -183,9 +415,9 @@ pub fn (c MeiliClient) delete_index(uid string) bool {
 }
 
 fn (c MeiliClient) delete_index_at(fd int, uid string, reusable $&bool) bool {
+    _ := transport.validate_url_path_segment(&uid, "index uid") >>>
     resp := c.request_at(fd, "DELETE", "/indexes/" + uid, "", reusable) >>>
-    target := "\"taskUid\""
-    << strings.index_of(&resp, target) >= 0
+    << meili_has_task_uid(&resp, reusable) >>>
 }
 
 pub fn (c MeiliClient) add_documents(uid string, json_docs string) bool {
@@ -194,9 +426,10 @@ pub fn (c MeiliClient) add_documents(uid string, json_docs string) bool {
 }
 
 fn (c MeiliClient) add_documents_at(fd int, uid string, json_docs string, reusable $&bool) bool {
-    resp := c.request_at(fd, "POST", "/indexes/" + uid + "/documents", json_docs, reusable) >>>
-    target := "\"taskUid\""
-    << strings.index_of(&resp, target) >= 0
+    _ := transport.validate_url_path_segment(&uid, "index uid") >>>
+    valid_docs := validate_meili_docs_json(&json_docs) >>>
+    resp := c.request_at(fd, "POST", "/indexes/" + uid + "/documents", valid_docs, reusable) >>>
+    << meili_has_task_uid(&resp, reusable) >>>
 }
 
 pub fn (c MeiliClient) search(uid string, query string, limit int) SearchResult {
@@ -205,263 +438,50 @@ pub fn (c MeiliClient) search(uid string, query string, limit int) SearchResult 
 }
 
 fn (c MeiliClient) search_at(fd int, uid string, query string, limit int, reusable $&bool) SearchResult {
+    _ := transport.validate_url_path_segment(&uid, "index uid") >>>
+    if limit < 0 { >> errors.new("meilisearch: negative search limit") }
     body := "{\"q\":" + json.quote(&query) + ",\"limit\":" + str(limit) + "}"
     resp := c.request_at(fd, "POST", "/indexes/" + uid + "/search", body, reusable) >>>
 
-    d := json.parse(&resp)
-    if !d.ok() { >> errors.new("meilisearch: invalid JSON: " + d.error()) }
-    nodes := d.get(d.root(), "hits")
-    if nodes < 0 || !d.is_list(nodes) { >> errors.new("meilisearch: missing hits array") }
+    d := json.parse_arena(&resp)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("meilisearch: invalid search JSON")
+    }
+    k_hits := "hits"
+    k_id := "id"
+    k_title := "title"
+    k_th := "totalHits"
+    k_eth := "estimatedTotalHits"
+    nodes := d.get(d.root(), &k_hits)
+    if nodes < 0 || !d.is_list(nodes) {
+        *reusable = false
+        >> errors.new("meilisearch: missing hits array")
+    }
     $hits := []SearchHit{}
     for i in 0:d.count(nodes) {
         hit := d.at(nodes, i)
-        if !d.is_dict(hit) { >> errors.new("meilisearch: invalid hit") }
-        id := d.get(hit, "id")
+        if !d.is_dict(hit) {
+            *reusable = false
+            >> errors.new("meilisearch: invalid hit")
+        }
+        id := d.get(hit, &k_id)
         if id < 0 || !d.is_number(id) { >> errors.new("meilisearch: this API requires integer ids") }
-        id_text := d.text(id)
-        hid := strconv.atoi(&id_text) >>>
-        title := d.get(hit, "title")
+        hid := d.as_int(id) >>>
+        title := d.get(hit, &k_title)
         $title_text := ""
         if title >= 0 && !d.is_null(title) { title_text = d.as_string(title) >>> }
-        hits.push(SearchHit{id: hid, title: title_text, raw: d.encode(hit) >>>})
+        hits.push(SearchHit{id: hid, title: title_text, raw: transport.encode_arena_node(&d, hit) >>>})
     }
-    $total := d.get(d.root(), "totalHits")
-    if total < 0 { total = d.get(d.root(), "estimatedTotalHits") }
+    $total := d.get(d.root(), &k_th)
+    if total < 0 { total = d.get(d.root(), &k_eth) }
     $count := -1
     if total >= 0 {
-        if !d.is_number(total) { >> errors.new("meilisearch: invalid total hits") }
-        text := d.text(total)
-        count = strconv.atoi(&text) >>>
+        if !d.is_number(total) {
+            *reusable = false
+            >> errors.new("meilisearch: invalid total hits")
+        }
+        count = d.as_int(total) >>>
     }
     << SearchResult{query: query, total_hits: count, hits: hits}
-}
-
-fn parse_task_uid(resp string) int {
-    d := json.parse(&resp)
-    if !d.ok() { >> errors.new("meilisearch: invalid task JSON: " + d.error()) }
-    $n := d.get(d.root(), "taskUid")
-    if n < 0 { n = d.get(d.root(), "uid") }
-    if n < 0 || !d.is_number(n) { >> errors.new("meilisearch: missing taskUid in response") }
-    txt := d.text(n)
-    << strconv.atoi(&txt) >>>
-}
-
-fn parse_task_info(raw string) TaskInfo {
-    d := json.parse(&raw)
-    if !d.ok() { >> errors.new("meilisearch: invalid task JSON: " + d.error()) }
-    $un := d.get(d.root(), "uid")
-    if un < 0 { un = d.get(d.root(), "taskUid") }
-    $uid := -1
-    if un >= 0 && d.is_number(un) {
-        ut := d.text(un)
-        uid = strconv.atoi(&ut) >>>
-    }
-    $status := ""
-    sn := d.get(d.root(), "status")
-    if sn >= 0 && d.is_string(sn) { status = d.as_string(sn) >>> }
-    $ttyp := ""
-    tn := d.get(d.root(), "type")
-    if tn >= 0 && d.is_string(tn) { ttyp = d.as_string(tn) >>> }
-    $idx := ""
-    in_n := d.get(d.root(), "indexUid")
-    if in_n >= 0 && d.is_string(in_n) { idx = d.as_string(in_n) >>> }
-    $emsg := ""
-    en := d.get(d.root(), "error")
-    if en >= 0 && d.is_dict(en) {
-        mn := d.get(en, "message")
-        if mn >= 0 && d.is_string(mn) { emsg = d.as_string(mn) >>> }
-    }
-    << TaskInfo{uid: uid, status: status, task_type: ttyp, index_uid: idx, error_msg: emsg, raw_json: raw}
-}
-
-fn format_str_array_json(items &[]string) string {
-    $out := "["
-    for i in 0:items.len {
-        if i > 0 { out = out + "," }
-        s := items[i]
-        out = out + json.quote(&s)
-    }
-    << out + "]"
-}
-
-pub fn (c MeiliClient) create_index_task(uid string, primary_key string) int {
-    $reusable := false
-    << c.create_index_task_at(-1, uid, primary_key, $&reusable) >>>
-}
-
-fn (c MeiliClient) create_index_task_at(fd int, uid string, primary_key string, reusable $&bool) int {
-    $body := "{\"uid\":" + json.quote(&uid)
-    if primary_key.len > 0 { body = body + ",\"primaryKey\":" + json.quote(&primary_key) }
-    body = body + "}"
-    resp := c.request_at(fd, "POST", "/indexes", body, reusable) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) delete_index_task(uid string) int {
-    $reusable := false
-    << c.delete_index_task_at(-1, uid, $&reusable) >>>
-}
-
-fn (c MeiliClient) delete_index_task_at(fd int, uid string, reusable $&bool) int {
-    resp := c.request_at(fd, "DELETE", "/indexes/" + uid, "", reusable) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) add_documents_task(uid string, json_docs string) int {
-    $reusable := false
-    << c.add_documents_task_at(-1, uid, json_docs, $&reusable) >>>
-}
-
-fn (c MeiliClient) add_documents_task_at(fd int, uid string, json_docs string, reusable $&bool) int {
-    resp := c.request_at(fd, "POST", "/indexes/" + uid + "/documents", json_docs, reusable) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) update_documents_task(uid string, json_docs string) int {
-    resp := c.do_request("PUT", "/indexes/" + uid + "/documents", json_docs) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) get_task(task_uid int) TaskInfo {
-    $reusable := false
-    << c.get_task_at(-1, task_uid, $&reusable) >>>
-}
-
-fn (c MeiliClient) get_task_at(fd int, task_uid int, reusable $&bool) TaskInfo {
-    resp := c.request_at(fd, "GET", "/tasks/" + str(task_uid), "", reusable) >>>
-    << parse_task_info(resp) >>>
-}
-
-pub fn (c MeiliClient) wait_for_task(task_uid int, max_polls int, interval_ms int) TaskInfo {
-    $polls := max_polls
-    if polls <= 0 { polls = 50 }
-    for i in 0:polls {
-        info := c.get_task(task_uid) >>>
-        if info.status == "succeeded" || info.status == "failed" || info.status == "canceled" {
-            << info
-        }
-        if interval_ms > 0 { time.sleep(interval_ms * 1000000) }
-    }
-    >> errors.new("meilisearch: wait_for_task timed out for task " + str(task_uid))
-}
-
-pub fn (c MeiliClient) get_document(uid string, doc_id string) string {
-    $reusable := false
-    << c.get_document_at(-1, uid, doc_id, $&reusable) >>>
-}
-
-fn (c MeiliClient) get_document_at(fd int, uid string, doc_id string, reusable $&bool) string {
-    << c.request_at(fd, "GET", "/indexes/" + uid + "/documents/" + doc_id, "", reusable) >>>
-}
-
-pub fn (c MeiliClient) delete_document(uid string, doc_id string) int {
-    $reusable := false
-    << c.delete_document_at(-1, uid, doc_id, $&reusable) >>>
-}
-
-fn (c MeiliClient) delete_document_at(fd int, uid string, doc_id string, reusable $&bool) int {
-    resp := c.request_at(fd, "DELETE", "/indexes/" + uid + "/documents/" + doc_id, "", reusable) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) delete_documents(uid string, ids_json string) int {
-    resp := c.do_request("POST", "/indexes/" + uid + "/documents/delete-batch", ids_json) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) delete_all_documents(uid string) int {
-    resp := c.do_request("DELETE", "/indexes/" + uid + "/documents", "") >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) get_settings(uid string) string {
-    << c.do_request("GET", "/indexes/" + uid + "/settings", "") >>>
-}
-
-pub fn (c MeiliClient) update_settings(uid string, settings_json string) int {
-    $reusable := false
-    << c.update_settings_at(-1, uid, settings_json, $&reusable) >>>
-}
-
-fn (c MeiliClient) update_settings_at(fd int, uid string, settings_json string, reusable $&bool) int {
-    resp := c.request_at(fd, "PATCH", "/indexes/" + uid + "/settings", settings_json, reusable) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) update_filterable_attributes(uid string, attrs []string) int {
-    resp := c.do_request("PUT", "/indexes/" + uid + "/settings/filterable-attributes", format_str_array_json(&attrs)) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) update_sortable_attributes(uid string, attrs []string) int {
-    resp := c.do_request("PUT", "/indexes/" + uid + "/settings/sortable-attributes", format_str_array_json(&attrs)) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) update_searchable_attributes(uid string, attrs []string) int {
-    resp := c.do_request("PUT", "/indexes/" + uid + "/settings/searchable-attributes", format_str_array_json(&attrs)) >>>
-    << parse_task_uid(resp) >>>
-}
-
-pub fn (c MeiliClient) search_with_options(uid string, opts SearchOptions) RichSearchResult {
-    $reusable := false
-    << c.search_with_options_at(-1, uid, opts, $&reusable) >>>
-}
-
-fn (c MeiliClient) search_with_options_at(fd int, uid string, opts SearchOptions, reusable $&bool) RichSearchResult {
-    $body := "{\"q\":" + json.quote(&opts.query)
-    if opts.filter.len > 0 { body = body + ",\"filter\":" + json.quote(&opts.filter) }
-    if opts.sort.len > 0 { body = body + ",\"sort\":" + format_str_array_json(&opts.sort) }
-    if opts.facets.len > 0 { body = body + ",\"facets\":" + format_str_array_json(&opts.facets) }
-    if opts.attributes_to_retrieve.len > 0 { body = body + ",\"attributesToRetrieve\":" + format_str_array_json(&opts.attributes_to_retrieve) }
-    if opts.attributes_to_highlight.len > 0 { body = body + ",\"attributesToHighlight\":" + format_str_array_json(&opts.attributes_to_highlight) }
-    if opts.limit > 0 { body = body + ",\"limit\":" + str(opts.limit) }
-    if opts.offset > 0 { body = body + ",\"offset\":" + str(opts.offset) }
-    if opts.page > 0 { body = body + ",\"page\":" + str(opts.page) }
-    if opts.hits_per_page > 0 { body = body + ",\"hitsPerPage\":" + str(opts.hits_per_page) }
-    body = body + "}"
-
-    resp := c.request_at(fd, "POST", "/indexes/" + uid + "/search", body, reusable) >>>
-    d := json.parse(&resp)
-    if !d.ok() { >> errors.new("meilisearch: invalid JSON: " + d.error()) }
-    nodes := d.get(d.root(), "hits")
-    if nodes < 0 || !d.is_list(nodes) { >> errors.new("meilisearch: missing hits array") }
-    $hits_json := []string{}
-    for i in 0:d.count(nodes) {
-        hit := d.at(nodes, i)
-        hits_json.push(d.encode(hit) >>>)
-    }
-    $total := d.get(d.root(), "totalHits")
-    if total < 0 { total = d.get(d.root(), "estimatedTotalHits") }
-    $total_cnt := -1
-    if total >= 0 && d.is_number(total) {
-        tt := d.text(total)
-        total_cnt = strconv.atoi(&tt) >>>
-    }
-    $proc_ms := 0
-    pn := d.get(d.root(), "processingTimeMs")
-    if pn >= 0 && d.is_number(pn) {
-        pt := d.text(pn)
-        proc_ms = strconv.atoi(&pt) >>>
-    }
-    $facet_json := ""
-    fn_node := d.get(d.root(), "facetDistribution")
-    if fn_node >= 0 { facet_json = d.encode(fn_node) >>> }
-    << RichSearchResult{
-        query: opts.query + "",
-        total_hits: total_cnt,
-        processing_time_ms: proc_ms,
-        hits_json: hits_json,
-        facet_distribution_json: facet_json,
-        raw_json: resp
-    }
-}
-
-pub fn (c MeiliClient) multi_search(queries_json string) string {
-    $reusable := false
-    << c.multi_search_at(-1, queries_json, $&reusable) >>>
-}
-
-fn (c MeiliClient) multi_search_at(fd int, queries_json string, reusable $&bool) string {
-    << c.request_at(fd, "POST", "/multi-search", queries_json, reusable) >>>
 }

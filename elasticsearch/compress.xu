@@ -1,0 +1,192 @@
+@"github.com/xulang-org/packages/elasticsearch"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#encoding/json
+#errors
+#net
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_es_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("elasticsearch: unsupported content encoding: " + raw)
+}
+
+pub fn compress_bulk_body(ndjson_body &string, encoding string) string {
+    if strings.trim_space(ndjson_body).len == 0 {
+        >> errors.new("elasticsearch: empty bulk ndjson_body")
+    }
+    $payload := (*ndjson_body) + ""
+    if (payload[payload.len - 1] & 255) != 10 {
+        payload = payload + "\n"
+    }
+    if payload.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("elasticsearch: request body exceeds max size")
+    }
+    norm := normalize_es_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(&payload) >>> (err) {
+            >> errors.new("elasticsearch: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(&payload) >>> (err) {
+            >> errors.new("elasticsearch: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(&payload)
+}
+
+fn parse_es_bulk_resp_at(resp &Response, reusable $&bool) BulkResult {
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.new("elasticsearch: bulk failed with status " + str(resp.status_code) + ": " + resp.body)
+    }
+    raw := resp.body + ""
+    d := json.parse_arena(&raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("elasticsearch: invalid bulk JSON")
+    }
+    k_errs := "errors"
+    k_took := "took"
+    k_items := "items"
+    $has_errs := false
+    enode := d.get(d.root(), &k_errs)
+    if enode >= 0 && d.is_bool(enode) { has_errs = d.as_bool(enode) >>> }
+    $took := 0
+    tnode := d.get(d.root(), &k_took)
+    if tnode >= 0 && d.is_number(tnode) { took = d.as_int(tnode) >>> }
+    $cnt := 0
+    inode := d.get(d.root(), &k_items)
+    if inode >= 0 && d.is_list(inode) { cnt = d.count(inode) }
+    << BulkResult{errors: has_errs, took: took, items_count: cnt, raw_json: raw}
+}
+
+fn (c $&Client) request_on_fd_compressed(fd int, method string, path string, wire_body string, content_type string, norm_enc string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("elasticsearch: client is closed") }
+    if wire_body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("elasticsearch: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.auth_header, "Authorization") >>>
+    _ := transport.validate_http_header_value(&content_type, "Content-Type") >>>
+    _ := transport.validate_http_header_value(&norm_enc, "Content-Encoding") >>>
+    $ct := content_type
+    if ct.len == 0 { ct = "application/json" }
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "User-Agent: xu-elasticsearch/1.0\r\n"
+    if c.auth_header.len > 0 { req = req + "Authorization: " + c.auth_header + "\r\n" }
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    req = req + "Content-Type: " + ct + "\r\n"
+    req = req + "Content-Encoding: " + norm_enc + "\r\n"
+    req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+    req = req + "Connection: keep-alive\r\n\r\n" + wire_body
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+pub fn (c $&Client) bulk_compressed(ndjson_body string, encoding string) BulkResult {
+    if c.is_closed() { >> errors.new("elasticsearch: client is closed") }
+    norm := normalize_es_encoding(encoding) >>>
+    wire_body := compress_bulk_body(&ndjson_body, norm + "") >>>
+    _ := transport.validate_http_header_value(&c.auth_header, "Authorization") >>>
+    wait := c.effective_timeout_ns()
+    if c.secure {
+        $req := "POST /_bulk HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "User-Agent: xu-elasticsearch/1.0\r\n"
+        if c.auth_header.len > 0 { req = req + "Authorization: " + c.auth_header + "\r\n" }
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        req = req + "Content-Type: application/x-ndjson\r\n"
+        req = req + "Content-Encoding: " + norm + "\r\n"
+        req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        req = req + wire_body
+        ck := c.tls_cache_key()
+        $err_msg := ""
+        m := "POST"
+        resp := es_try_tls_once(c, &ck, &req, &m, wait, $&err_msg)
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        wrapped := Response{status_code: resp.status_code, body: resp.body}
+        $dummy_keep := false
+        << parse_es_bulk_resp_at(&wrapped, $&dummy_keep) >>>
+    }
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial_ns(addr, wait) >>> (err) {
+        >> errors.new("elasticsearch: dial failed: " + err.msg())
+    }
+    es_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd_compressed(fd, "POST", "/_bulk", wire_body, "application/x-ndjson", norm, $&reusable) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << parse_es_bulk_resp_at(&res, $&reusable) >>>
+}
+
+pub fn (c $&Client) bulk_lz4(ndjson_body string) BulkResult {
+    << c.bulk_compressed(ndjson_body, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) bulk_compressed(ndjson_body string, encoding string) BulkResult {
+    norm := normalize_es_encoding(encoding) >>>
+    wire_body := compress_bulk_body(&ndjson_body, norm + "") >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.bulk_compressed(ndjson_body, norm) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("elasticsearch: pool closed or dial failed") }
+    $reusable := false
+    $c := p.get()
+    res := c.request_on_fd_compressed(fd, "POST", "/_bulk", wire_body + "", "application/x-ndjson", norm + "", $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && es_is_prewrite_stale_err(&em) && !p.is_closed() {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            $c2 := p.get()
+            res2 := c2.request_on_fd_compressed(fd2, "POST", "/_bulk", wire_body, "application/x-ndjson", norm, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            out2 := parse_es_bulk_resp_at(&res2, $&r2_keep) >>> (err_p2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err_p2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << out2
+        }
+        >> err
+    }
+    out := parse_es_bulk_resp_at(&res, $&reusable) >>> (err_p) {
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        >> err_p
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << out
+}
+
+pub fn (p &Pool) bulk_lz4(ndjson_body string) BulkResult {
+    << p.bulk_compressed(ndjson_body, ENCODING_LZ4) >>>
+}

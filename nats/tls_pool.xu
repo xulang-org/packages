@@ -1,0 +1,434 @@
+@"github.com/xulang-org/packages/nats"
+
+#crypto/tls
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+struct NatsTlsPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    ping_on_borrow bool
+    count int
+}
+
+pub struct TlsPool {
+    pub host string
+    pub port int
+    pub addr string
+    pub opts ConnectOptions
+    pub max_idle int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    meta chan NatsTlsPoolMeta
+    idle_conns chan TlsNatsClient
+    idle_since chan int
+}
+
+fn copy_connect_opts(o &ConnectOptions) ConnectOptions {
+    << ConnectOptions{
+        name: o.name + "",
+        user: o.user + "",
+        pass: o.pass + "",
+        token: o.token + "",
+        headers: o.headers,
+        no_echo: o.no_echo
+    }
+}
+
+fn new_nats_tls_pool_base(host string, port int, opts ConnectOptions, max_idle int) TlsPool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 8 }
+    if cap_val > 4096 { cap_val = 4096 }
+    mch := chan NatsTlsPoolMeta{cap: 1}
+    mch <- NatsTlsPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: transport.DEFAULT_IDLE_TTL_NS,
+        ping_on_borrow: false,
+        count: 0
+    }
+    cch := chan TlsNatsClient{cap: cap_val}
+    sch := chan int{cap: cap_val}
+    << TlsPool{
+        host: host + "",
+        port: port,
+        addr: host + ":" + str(port),
+        opts: opts,
+        max_idle: cap_val,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: sch
+    }
+}
+
+pub fn new_tls_pool(endpoint string, max_idle int) TlsPool {
+    ep := transport.parse_endpoint(endpoint, 4222) >>> (err) {
+        << new_nats_tls_pool_base("127.0.0.1", 4222, default_connect_options(), max_idle)
+    }
+    << new_nats_tls_pool_base(ep.host, ep.port, default_connect_options(), max_idle)
+}
+
+pub fn new_tls_pool_auth(endpoint string, user string, pass string, max_idle int) TlsPool {
+    $p := new_tls_pool(endpoint, max_idle)
+    p.opts.user = user + ""
+    p.opts.pass = pass + ""
+    << p
+}
+
+pub fn new_tls_pool_token(endpoint string, token string, max_idle int) TlsPool {
+    $p := new_tls_pool(endpoint, max_idle)
+    p.opts.token = token + ""
+    << p
+}
+
+pub fn (p $&TlsPool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&TlsPool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &TlsPool) dup() TlsPool {
+    << TlsPool{
+        host: p.host + "",
+        port: p.port,
+        addr: p.addr + "",
+        opts: copy_connect_opts(&p.opts),
+        max_idle: p.max_idle,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+fn (p &TlsPool) build_tls_cfg() tls.Config {
+    << transport.build_tls_config_pem(
+        p.host + "", p.tls_server_name + "",
+        p.tls_root_ca_pem + "", p.tls_cert_pem + "", p.tls_key_pem + "",
+        p.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn quiet_close_nats_tls(c $&TlsNatsClient) {
+    _ := c.close() >>> (_) { << }
+}
+
+fn (p &TlsPool) dial_and_init() TlsNatsClient {
+    cfg := p.build_tls_cfg() >>>
+    << tls_connect_nats("tls://" + p.addr, copy_connect_opts(&p.opts), cfg) >>>
+}
+
+pub fn (p &TlsPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &TlsPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &TlsPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &TlsPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+pub fn (p &TlsPool) evict_expired() int {
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count == 0 || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    total := m.count
+    kept_c := chan TlsNatsClient{cap: total}
+    kept_s := chan int{cap: total}
+    dead_c := chan TlsNatsClient{cap: total}
+    $kept_n := 0
+    $dead_n := 0
+    for _ in 0:total {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        if cand.tls.conn.closed || cand.tls.conn.eof || cand.buf.len > 0 || (now_ns - since) > m.idle_ttl_ns {
+            dead_c <- cand
+            dead_n = dead_n + 1
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    m.count = kept_n
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    p.meta <- m
+    for _ in 0:dead_n {
+        $item := <-dead_c
+        quiet_close_nats_tls($&item)
+    }
+    << dead_n
+}
+
+fn quiet_close_nats_tconn(c $&transport.Conn) {
+    _ := c.close() >>> (_) { << }
+}
+
+pub fn (p &TlsPool) seed_conn(conn transport.Conn) int {
+    if p.is_closed() {
+        $mc := conn
+        quiet_close_nats_tconn($&mc)
+        >> errors.new("nats: TlsPool is closed")
+    }
+    nc := tls_nats_from_conn(conn, p.host + "", p.port, copy_connect_opts(&p.opts)) >>>
+    p.put(nc)
+    << 0
+}
+
+fn (p &TlsPool) get_tracked(reused_out $&bool) TlsNatsClient {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("nats: TlsPool is closed")
+        }
+        if m.count == 0 {
+            p.meta <- m
+            << p.dial_and_init() >>>
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if cand.tls.conn.closed || cand.tls.conn.eof || cand.buf.len > 0 || expired {
+            quiet_close_nats_tls($&cand)
+            ->
+        }
+        if need_probe && (!cand.ping() || cand.buf.len > 0) {
+            quiet_close_nats_tls($&cand)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
+    >> errors.new("nats: TlsPool acquire failed")
+}
+
+pub fn (p &TlsPool) get() TlsNatsClient {
+    $reused := false
+    << p.get_tracked($&reused) >>>
+}
+
+pub fn (p &TlsPool) put(c TlsNatsClient) {
+    $mc := c
+    if mc.tls.conn.closed || mc.tls.conn.eof || mc.buf.len > 0 {
+        quiet_close_nats_tls($&mc)
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        quiet_close_nats_tls($&mc)
+        <<
+    }
+    p.idle_conns <- mc
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) close() int {
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        << 0
+    }
+    rem := m.count
+    m.count = 0
+    m.closed = true
+    if rem <= 0 {
+        p.meta <- m
+        << 0
+    }
+    dead_c := chan TlsNatsClient{cap: rem}
+    for _ in 0:rem {
+        dead_c <- (<-p.idle_conns)
+        _ := <-p.idle_since
+    }
+    p.meta <- m
+    for _ in 0:rem {
+        $item := <-dead_c
+        quiet_close_nats_tls($&item)
+    }
+    << rem
+}
+
+pub fn (p &TlsPool) ping() bool {
+    $reused := false
+    $c := p.get_tracked($&reused) >>> (_) { << false }
+    if c.ping() && c.buf.len == 0 {
+        p.put(c)
+        << true
+    }
+    quiet_close_nats_tls($&c)
+    if !reused || p.is_closed() {
+        << false
+    }
+    $c2 := p.get() >>> (_) { << false }
+    if c2.ping() && c2.buf.len == 0 {
+        p.put(c2)
+        << true
+    }
+    quiet_close_nats_tls($&c2)
+    << false
+}
+
+fn (p &TlsPool) recycle_or_close_tls(c TlsNatsClient, err_msg &string) {
+    $mc := c
+    if mc.is_closed() || mc.buf.len > 0 || !is_nats_server_app_err(err_msg) {
+        quiet_close_nats_tls($&mc)
+        <<
+    }
+    p.put(mc)
+}
+
+pub fn (p &TlsPool) publish(subject string, data string) int {
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.publish(subject + "", data + "") >>> (err) {
+        m := err.msg()
+        if !(reused && c.is_closed() && !is_nats_server_app_err(&m) && !p.is_closed()) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.publish(subject + "", data + "") >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) publish_headers(subject string, reply_to string, headers map[string]string, data string) int {
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.publish_headers(subject + "", reply_to + "", ~headers, data + "") >>> (err) {
+        m := err.msg()
+        if !(reused && c.is_closed() && !is_nats_server_app_err(&m) && !p.is_closed()) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.publish_headers(subject + "", reply_to + "", headers, data + "") >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) request(subject string, data string) Message {
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    msg := c.request(subject + "", data + "") >>> (err) {
+        m := err.msg()
+        if !(reused && c.is_closed() && !is_nats_server_app_err(&m) && !p.is_closed()) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        msg2 := c2.request(subject + "", data + "") >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << msg2
+    }
+    p.put(c)
+    << msg
+}
+
+pub fn (p &TlsPool) request_headers(subject string, headers map[string]string, data string) HeaderMessage {
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    hm := c.request_headers(subject + "", ~headers, data + "") >>> (err) {
+        m := err.msg()
+        if !(reused && c.is_closed() && !is_nats_server_app_err(&m) && !p.is_closed()) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        hm2 := c2.request_headers(subject + "", headers, data + "") >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << hm2
+    }
+    p.put(c)
+    << hm
+}

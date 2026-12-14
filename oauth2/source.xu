@@ -7,6 +7,7 @@ struct TokenSourceState {
     tok Token
     skew_sec int
     mode int
+    closed bool
 }
 
 pub struct TokenSource {
@@ -32,8 +33,49 @@ fn copy_config(c &Config) Config {
         redirect_url: c.redirect_url + "",
         scopes: copy_scopes(&c.scopes),
         use_basic_auth: c.use_basic_auth,
-        timeout_ns: c.timeout_ns
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_server_name: c.tls_server_name + "",
+        tls_root_ca_pem: c.tls_root_ca_pem + "",
+        tls_cert_pem: c.tls_cert_pem + "",
+        tls_key_pem: c.tls_key_pem + "",
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        pool: c.pool.dup()
     }
+}
+
+pub fn (ts &TokenSource) dup() TokenSource {
+    << TokenSource{state: ts.state}
+}
+
+pub fn (ts &TokenSource) is_closed() bool {
+    st := <-ts.state
+    closed := st.closed || st.cfg.is_closed()
+    ts.state <- st
+    << closed
+}
+
+pub fn (ts &TokenSource) close() int {
+    $st := <-ts.state
+    st.closed = true
+    pool_copy := st.cfg.pool.dup()
+    ts.state <- st
+    _ := pool_copy.close()
+    << 0
+}
+
+pub fn (ts &TokenSource) set_insecure_skip_verify(skip bool) {
+    $st := <-ts.state
+    cfg := $&st.cfg
+    cfg.set_insecure_skip_verify(skip)
+    ts.state <- st
+}
+
+pub fn (ts &TokenSource) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    $st := <-ts.state
+    cfg := $&st.cfg
+    cfg.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    ts.state <- st
 }
 
 fn copy_token(t &Token) Token {
@@ -48,12 +90,13 @@ fn copy_token(t &Token) Token {
     }
 }
 
-fn pack_state(cfg &Config, tok &Token, skew_sec int, mode int) TokenSourceState {
+fn pack_state(cfg &Config, tok &Token, skew_sec int, mode int, closed bool) TokenSourceState {
     << TokenSourceState{
         cfg: copy_config(cfg),
         tok: copy_token(tok),
         skew_sec: skew_sec,
-        mode: mode
+        mode: mode,
+        closed: closed
     }
 }
 
@@ -61,7 +104,7 @@ pub fn new_client_credentials_source(cfg Config, skew_sec int) TokenSource {
     $sk := skew_sec
     if sk < 0 { sk = 0 }
     ch := chan TokenSourceState{cap: 1}
-    ch <- TokenSourceState{cfg: ~cfg, tok: empty_token(), skew_sec: sk, mode: 1}
+    ch <- TokenSourceState{cfg: ~cfg, tok: empty_token(), skew_sec: sk, mode: 1, closed: false}
     << TokenSource{state: ch}
 }
 
@@ -69,7 +112,7 @@ pub fn new_refresh_source(cfg Config, initial Token, skew_sec int) TokenSource {
     $sk := skew_sec
     if sk < 0 { sk = 0 }
     ch := chan TokenSourceState{cap: 1}
-    ch <- TokenSourceState{cfg: ~cfg, tok: ~initial, skew_sec: sk, mode: 2}
+    ch <- TokenSourceState{cfg: ~cfg, tok: ~initial, skew_sec: sk, mode: 2, closed: false}
     << TokenSource{state: ch}
 }
 
@@ -93,23 +136,34 @@ fn fetch_for_state(cfg &Config, cur_tok &Token, mode int, err_out $&string) Toke
 
 fn token_source_get(ts &TokenSource, force bool) Token {
     st := <-ts.state
+    if st.closed || st.cfg.is_closed() {
+        ts.state <- st
+        >> errors.new("oauth2: TokenSource is closed")
+    }
     cfg := copy_config(&st.cfg)
     cur := copy_token(&st.tok)
     skew := st.skew_sec
     mode := st.mode
     if !force && cur.is_valid(skew) {
         out := copy_token(&cur)
-        ts.state <- pack_state(&cfg, &cur, skew, mode)
+        ts.state <- pack_state(&cfg, &cur, skew, mode, false)
         << out
     }
     $err_msg := ""
-    fresh := fetch_for_state(&cfg, &cur, mode, $&err_msg)
+    $fresh := fetch_for_state(&cfg, &cur, mode, $&err_msg)
     if err_msg.len > 0 {
-        ts.state <- pack_state(&cfg, &cur, skew, mode)
+        ts.state <- pack_state(&cfg, &cur, skew, mode, false)
         >> errors.new(err_msg)
     }
+    if fresh.refresh_token.len == 0 && cur.refresh_token.len > 0 {
+        fresh.refresh_token = cur.refresh_token + ""
+    }
+    if fresh.access_token.len > MAX_ID_TOKEN_BYTES {
+        ts.state <- pack_state(&cfg, &cur, skew, mode, false)
+        >> errors.new("oauth2: refreshed access_token exceeds max size")
+    }
     out := copy_token(&fresh)
-    ts.state <- pack_state(&cfg, &fresh, skew, mode)
+    ts.state <- pack_state(&cfg, &fresh, skew, mode, false)
     << out
 }
 

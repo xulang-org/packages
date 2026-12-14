@@ -3,59 +3,8 @@
 #net
 #errors
 #strings
-
-pub const OP_NOTIFICATION = 0
-pub const OP_CREATE = 1
-pub const OP_DELETE = 2
-pub const OP_EXISTS = 3
-pub const OP_GET_DATA = 4
-pub const OP_SET_DATA = 5
-pub const OP_GET_CHILDREN = 8
-pub const OP_SYNC = 9
-pub const OP_PING = 11
-pub const OP_CLOSE = -11
-
-pub const MODE_PERSISTENT = 0
-pub const MODE_EPHEMERAL = 1
-pub const MODE_PERSISTENT_SEQUENTIAL = 2
-pub const MODE_EPHEMERAL_SEQUENTIAL = 3
-
-pub const ERR_OK = 0
-pub const ERR_NO_NODE = -101
-pub const ERR_BAD_VERSION = -103
-pub const ERR_NODE_EXISTS = -110
-pub const ERR_NOT_EMPTY = -111
-pub const ERR_SESSION_EXPIRED = -112
-
-pub const EVENT_NODE_CREATED = 1
-pub const EVENT_NODE_DELETED = 2
-pub const EVENT_NODE_DATA_CHANGED = 3
-pub const EVENT_NODE_CHILDREN_CHANGED = 4
-
-pub struct Stat {
-    pub czxid int
-    pub mzxid int
-    pub ctime int
-    pub mtime int
-    pub version int
-    pub cversion int
-    pub aversion int
-    pub ephemeral_owner int
-    pub data_length int
-    pub num_children int
-    pub pzxid int
-}
-
-pub struct NodeData {
-    pub data string
-    pub stat Stat
-}
-
-pub struct WatchEvent {
-    pub event_type int
-    pub state int
-    pub path string
-}
+#time
+transport #github.com/xulang-org/packages/transport
 
 pub struct Session {
     pub fd int
@@ -63,139 +12,74 @@ pub struct Session {
     pub port int
     pub session_id int
     pub timeout_ms int
+    pub io_timeout_ns int
     pub password string
     pub last_zxid int
     pub next_xid int
     pub events []WatchEvent
 }
 
-pub fn zk_enc_i32(v int) string {
-    $b := ""
-    b.push_byte((v >> 24) & 255)
-    b.push_byte((v >> 16) & 255)
-    b.push_byte((v >> 8) & 255)
-    b.push_byte(v & 255)
-    << b
+pub fn (s &Session) is_closed() bool {
+    << s.fd < 0
 }
 
-pub fn zk_enc_i64(v int) string {
-    $b := ""
-    $i := 7
-    while i >= 0 {
-        b.push_byte((v >> (i * 8)) & 255)
-        i = i - 1
-    }
-    << b
+pub fn (s $&Session) set_timeout_ns(ns int) {
+    if ns > 0 { s.io_timeout_ns = ns }
 }
 
-pub fn zk_enc_str(s string) string {
-    << zk_enc_i32(s.len) + s
+fn (s &Session) effective_timeout_ns() int {
+    if s.io_timeout_ns > 0 { << s.io_timeout_ns }
+    << zk_timeout_ms_to_ns(s.timeout_ms)
 }
 
-pub fn zk_enc_buf(b string) string {
-    << zk_enc_i32(b.len) + b
-}
-
-pub fn zk_dec_i32(s &string, off int) int {
-    if off + 4 > s.len { << 0 }
-    v := ((s[off] & 255) << 24) | ((s[off + 1] & 255) << 16) | ((s[off + 2] & 255) << 8) | (s[off + 3] & 255)
-    if (v & 0x80000000) != 0 { << v - 0x100000000 }
-    << v
-}
-
-pub fn zk_dec_i64(s &string, off int) int {
-    if off + 8 > s.len { << 0 }
-    $v := 0
-    for i in 0:8 {
-        v = (v << 8) | (s[off + i] & 255)
-    }
-    << v
-}
-
-struct ZkStrRes {
-    pub val string
-    pub next int
-}
-
-fn zk_dec_str(s &string, off int) ZkStrRes {
-    slen := zk_dec_i32(s, off)
-    if slen < 0 { << ZkStrRes{val: "", next: off + 4} }
-    end := off + 4 + slen
-    if end > s.len { << ZkStrRes{val: "", next: s.len} }
-    << ZkStrRes{val: s[(off + 4):end] + "", next: end}
-}
-
-pub fn zk_dec_stat(s &string, off int) Stat {
-    if off + 68 > s.len {
-        << Stat{czxid: 0, mzxid: 0, ctime: 0, mtime: 0, version: 0, cversion: 0, aversion: 0, ephemeral_owner: 0, data_length: 0, num_children: 0, pzxid: 0}
-    }
-    << Stat{
-        czxid: zk_dec_i64(s, off),
-        mzxid: zk_dec_i64(s, off + 8),
-        ctime: zk_dec_i64(s, off + 16),
-        mtime: zk_dec_i64(s, off + 24),
-        version: zk_dec_i32(s, off + 32),
-        cversion: zk_dec_i32(s, off + 36),
-        aversion: zk_dec_i32(s, off + 40),
-        ephemeral_owner: zk_dec_i64(s, off + 44),
-        data_length: zk_dec_i32(s, off + 52),
-        num_children: zk_dec_i32(s, off + 56),
-        pzxid: zk_dec_i64(s, off + 60)
+fn (s $&Session) abort_conn() {
+    if s.fd >= 0 {
+        safe_close(s.fd)
+        s.fd = -1
     }
 }
 
-fn zk_write_all(fd int, data string) int {
-    $off := 0
-    while off < data.len {
-        part := data[off:data.len]
-        n := net.conn_write(fd, &part) >>> (err) {
-            >> errors.new("zookeeper write failed: " + err.msg())
-        }
-        if n <= 0 { >> errors.new("zookeeper: connection closed during write") }
-        off = off + n
-    }
-    << 0
+fn zk_write_all_deadline(fd int, data string, timeout_ns int, deadline_ns int) int {
+    if fd < 0 { >> errors.new("zookeeper: session is closed") }
+    << transport.write_fd_deadline(fd, &data, timeout_ns, deadline_ns, "zookeeper") >>>
 }
 
-fn zk_read_exact(fd int, need int) string {
-    $buf := ""
-    while buf.len < need {
-        chunk := net.conn_read(fd, need - buf.len) >>> (err) {
-            >> errors.new("zookeeper read failed: " + err.msg())
-        }
-        if chunk.len == 0 { >> errors.new("zookeeper: connection closed during read") }
-        buf = buf + chunk
+fn zk_read_exact_deadline(fd int, need int, max_bytes int, timeout_ns int, deadline_ns int) string {
+    if fd < 0 { >> errors.new("zookeeper: session is closed") }
+    if need < 0 || need > max_bytes {
+        >> errors.new("zookeeper: read length out of bounds")
     }
-    << buf
+    << transport.read_fd_exact_deadline(fd, need, max_bytes, timeout_ns, deadline_ns, "zookeeper") >>>
 }
 
-fn zk_read_frame(fd int) string {
-    lhdr := zk_read_exact(fd, 4) >>>
+fn zk_read_frame_limit_deadline(fd int, max_frame int, timeout_ns int, deadline_ns int) string {
+    lhdr := zk_read_exact_deadline(fd, 4, 4, timeout_ns, deadline_ns) >>>
     flen := zk_dec_i32(&lhdr, 0)
-    if flen <= 0 || flen > 16777216 {
+    if flen <= 0 || flen > max_frame {
         >> errors.new("zookeeper: invalid frame length " + str(flen))
     }
-    << zk_read_exact(fd, flen) >>>
+    << zk_read_exact_deadline(fd, flen, max_frame, timeout_ns, deadline_ns) >>>
 }
 
-pub fn connect_session(endpoint string, timeout_ms int) Session {
-    cli := new_client(endpoint)
+pub fn session_from_fd(fd int, host string, port int, timeout_ms int) Session {
+    if fd < 0 {
+        >> errors.new("zookeeper: invalid fd")
+    }
+    transport.enable_fd_nosigpipe(fd)
     $tmo := timeout_ms
     if tmo <= 0 { tmo = 10000 }
-    addr := cli.host + ":" + str(cli.port)
-    fd := net.dial(strings.clone(&addr)) >>> (err) {
-        >> errors.new("zookeeper dial failed: " + err.msg())
-    }
+    wait := zk_timeout_ms_to_ns(tmo)
+    deadline_ns := time.now() + wait
     $zpass := ""
     for _i in 0:16 { zpass.push_byte(0) }
     $req := zk_enc_i32(0) + zk_enc_i64(0) + zk_enc_i32(tmo) + zk_enc_i64(0) + zk_enc_buf(zpass)
-    req.push_byte(0) // readOnly = false
+    req.push_byte(0)
     wire := zk_enc_i32(req.len) + req
-    zk_write_all(fd, wire) >>> (err) {
+    zk_write_all_deadline(fd, wire, wait, deadline_ns) >>> (err) {
         safe_close(fd)
         >> err
     }
-    resp := zk_read_frame(fd) >>> (err) {
+    resp := zk_read_frame_limit_deadline(fd, MAX_ZK_CONNECT_RESP_BYTES, wait, deadline_ns) >>> (err) {
         safe_close(fd)
         >> err
     }
@@ -206,12 +90,17 @@ pub fn connect_session(endpoint string, timeout_ms int) Session {
     neg_tmo := zk_dec_i32(&resp, 4)
     sid := zk_dec_i64(&resp, 8)
     pres := zk_dec_str(&resp, 16)
+    if !pres.ok || neg_tmo <= 0 || sid == 0 {
+        safe_close(fd)
+        >> errors.new("zookeeper: rejected or malformed ConnectResponse")
+    }
     << Session{
         fd: fd,
-        host: cli.host + "",
-        port: cli.port,
+        host: host + "",
+        port: port,
         session_id: sid,
         timeout_ms: neg_tmo,
+        io_timeout_ns: wait,
         password: pres.val,
         last_zxid: 0,
         next_xid: 1,
@@ -219,15 +108,42 @@ pub fn connect_session(endpoint string, timeout_ms int) Session {
     }
 }
 
-struct ZkReply {
-    pub err_code int
-    pub body string
+pub fn connect_session(endpoint string, timeout_ms int) Session {
+    cli := new_client_timeout(endpoint, timeout_ms)
+    addr := cli.host + ":" + str(cli.port)
+    wait := cli.effective_timeout_ns()
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("zookeeper dial failed: " + err.msg())
+    }
+    << session_from_fd(fd, cli.host + "", cli.port, timeout_ms) >>>
 }
 
-fn (s $&Session) read_reply_for(expected_xid int) ZkReply {
+fn (s $&Session) record_watch_event(ev WatchEvent) {
+    if s.events.len >= MAX_ZK_WATCH_EVENTS && s.events.len > 0 {
+        $kept := []WatchEvent{}
+        for i in 1:s.events.len {
+            kept.push(WatchEvent{
+                event_type: s.events[i].event_type,
+                state: s.events[i].state,
+                path: s.events[i].path + ""
+            })
+        }
+        s.events = ~kept
+    }
+    s.events.push(ev)
+}
+
+fn (s $&Session) read_reply_for_deadline(expected_xid int, timeout_ns int, deadline_ns int) ZkReply {
+    $watch_skipped := 0
     while true {
-        frame := zk_read_frame(s.fd) >>>
-        if frame.len < 16 { >> errors.new("zookeeper: truncated ReplyHeader") }
+        frame := zk_read_frame_limit_deadline(s.fd, MAX_ZK_FRAME_BYTES, timeout_ns, deadline_ns) >>> (err) {
+            s.abort_conn()
+            >> err
+        }
+        if frame.len < 16 {
+            s.abort_conn()
+            >> errors.new("zookeeper: truncated ReplyHeader")
+        }
         xid := zk_dec_i32(&frame, 0)
         zxid := zk_dec_i64(&frame, 4)
         err_code := zk_dec_i32(&frame, 12)
@@ -235,39 +151,74 @@ fn (s $&Session) read_reply_for(expected_xid int) ZkReply {
         $body := ""
         if frame.len > 16 { body = frame[16:frame.len] + "" }
         if xid == -1 {
-            if body.len >= 12 {
-                etype := zk_dec_i32(&body, 0)
-                st := zk_dec_i32(&body, 4)
-                pres := zk_dec_str(&body, 8)
-                s.events.push(WatchEvent{event_type: etype, state: st, path: pres.val})
+            watch_skipped += 1
+            if watch_skipped > MAX_ZK_SKIP_WATCH_FRAMES {
+                s.abort_conn()
+                >> errors.new("zookeeper: too many interleaved watch notifications")
             }
+            ev := decode_zk_watch_event(&body) >>> (err) {
+                s.abort_conn()
+                >> err
+            }
+            s.record_watch_event(ev)
             ->
         }
-        if xid == expected_xid {
-            << ZkReply{err_code: err_code, body: body}
+        if xid != expected_xid {
+            s.abort_conn()
+            >> errors.new("zookeeper: unexpected reply xid " + str(xid))
         }
+        if is_zk_fatal_session_err(err_code) {
+            s.abort_conn()
+        }
+        << ZkReply{err_code: err_code, body: body}
     }
     << ZkReply{err_code: -1, body: ""}
 }
 
 fn (s $&Session) round_trip(opcode int, body string) ZkReply {
+    if s.fd < 0 { >> errors.new("zookeeper: session is closed") }
+    if body.len + 8 > MAX_ZK_FRAME_BYTES {
+        >> errors.new("zookeeper: request frame exceeds maximum size")
+    }
+    wait := s.effective_timeout_ns()
+    deadline_ns := time.now() + wait
     xid := s.next_xid
     s.next_xid = s.next_xid + 1
     payload := zk_enc_i32(xid) + zk_enc_i32(opcode) + body
     wire := zk_enc_i32(payload.len) + payload
-    zk_write_all(s.fd, wire) >>>
-    << s.read_reply_for(xid) >>>
+    zk_write_all_deadline(s.fd, wire, wait, deadline_ns) >>> (err) {
+        s.abort_conn()
+        >> err
+    }
+    << s.read_reply_for_deadline(xid, wait, deadline_ns) >>>
 }
 
 pub fn (s $&Session) ping() bool {
+    if s.fd < 0 { << false }
+    wait := s.effective_timeout_ns()
+    deadline_ns := time.now() + wait
     payload := zk_enc_i32(-2) + zk_enc_i32(OP_PING)
     wire := zk_enc_i32(payload.len) + payload
-    zk_write_all(s.fd, wire) >>> (err) { << false }
-    r := s.read_reply_for(-2) >>> (err) { << false }
-    << r.err_code == ERR_OK
+    zk_write_all_deadline(s.fd, wire, wait, deadline_ns) >>> (_) {
+        s.abort_conn()
+        << false
+    }
+    r := s.read_reply_for_deadline(-2, wait, deadline_ns) >>> (_) {
+        s.abort_conn()
+        << false
+    }
+    if r.err_code != ERR_OK {
+        s.abort_conn()
+        << false
+    }
+    << true
 }
 
 pub fn (s $&Session) create(path string, data string, mode int) string {
+    _ := validate_zk_path(&path) >>>
+    if data.len > MAX_ZK_FRAME_BYTES - 1024 {
+        >> errors.new("zookeeper: node data exceeds maximum size")
+    }
     $body := zk_enc_str(path) + zk_enc_buf(data)
     body = body + zk_enc_i32(1) + zk_enc_i32(31) + zk_enc_str("world") + zk_enc_str("anyone")
     body = body + zk_enc_i32(mode)
@@ -276,10 +227,15 @@ pub fn (s $&Session) create(path string, data string, mode int) string {
         >> errors.new("zookeeper create failed (err=" + str(r.err_code) + ")")
     }
     pres := zk_dec_str(&r.body, 0)
+    if !pres.ok {
+        s.abort_conn()
+        >> errors.new("zookeeper: truncated create reply")
+    }
     << pres.val
 }
 
 pub fn (s $&Session) get_data(path string, watch bool) NodeData {
+    _ := validate_zk_path(&path) >>>
     $body := zk_enc_str(path)
     if watch { body.push_byte(1) } else { body.push_byte(0) }
     r := s.round_trip(OP_GET_DATA, body) >>>
@@ -287,20 +243,33 @@ pub fn (s $&Session) get_data(path string, watch bool) NodeData {
         >> errors.new("zookeeper get_data failed (err=" + str(r.err_code) + ")")
     }
     dres := zk_dec_str(&r.body, 0)
+    if !dres.ok || dres.next + 68 > r.body.len {
+        s.abort_conn()
+        >> errors.new("zookeeper: truncated get_data reply")
+    }
     st := zk_dec_stat(&r.body, dres.next)
     << NodeData{data: dres.val, stat: st}
 }
 
 pub fn (s $&Session) set_data(path string, data string, version int) Stat {
+    _ := validate_zk_path(&path) >>>
+    if data.len > MAX_ZK_FRAME_BYTES - 1024 {
+        >> errors.new("zookeeper: node data exceeds maximum size")
+    }
     body := zk_enc_str(path) + zk_enc_buf(data) + zk_enc_i32(version)
     r := s.round_trip(OP_SET_DATA, body) >>>
     if r.err_code != ERR_OK {
         >> errors.new("zookeeper set_data failed (err=" + str(r.err_code) + ")")
     }
+    if r.body.len < 68 {
+        s.abort_conn()
+        >> errors.new("zookeeper: truncated set_data Stat reply")
+    }
     << zk_dec_stat(&r.body, 0)
 }
 
 pub fn (s $&Session) exists(path string, watch bool) bool {
+    _ := validate_zk_path(&path) >>>
     $body := zk_enc_str(path)
     if watch { body.push_byte(1) } else { body.push_byte(0) }
     r := s.round_trip(OP_EXISTS, body) >>>
@@ -312,16 +281,22 @@ pub fn (s $&Session) exists(path string, watch bool) bool {
 }
 
 pub fn (s $&Session) exists_stat(path string, watch bool) Stat {
+    _ := validate_zk_path(&path) >>>
     $body := zk_enc_str(path)
     if watch { body.push_byte(1) } else { body.push_byte(0) }
     r := s.round_trip(OP_EXISTS, body) >>>
     if r.err_code != ERR_OK {
         >> errors.new("zookeeper exists_stat failed (err=" + str(r.err_code) + ")")
     }
+    if r.body.len < 68 {
+        s.abort_conn()
+        >> errors.new("zookeeper: truncated exists Stat reply")
+    }
     << zk_dec_stat(&r.body, 0)
 }
 
 pub fn (s $&Session) delete(path string, version int) bool {
+    _ := validate_zk_path(&path) >>>
     body := zk_enc_str(path) + zk_enc_i32(version)
     r := s.round_trip(OP_DELETE, body) >>>
     if r.err_code != ERR_OK {
@@ -331,31 +306,30 @@ pub fn (s $&Session) delete(path string, version int) bool {
 }
 
 pub fn (s $&Session) get_children(path string, watch bool) []string {
+    _ := validate_zk_path(&path) >>>
     $body := zk_enc_str(path)
     if watch { body.push_byte(1) } else { body.push_byte(0) }
     r := s.round_trip(OP_GET_CHILDREN, body) >>>
     if r.err_code != ERR_OK {
         >> errors.new("zookeeper get_children failed (err=" + str(r.err_code) + ")")
     }
-    $out := []string{}
-    if r.body.len < 4 { << out }
-    cnt := zk_dec_i32(&r.body, 0)
-    $pos := 4
-    for _i in 0:cnt {
-        if pos >= r.body.len { <- }
-        cres := zk_dec_str(&r.body, pos)
-        out.push(cres.val)
-        pos = cres.next
+    << decode_zk_children_body(&r.body) >>> (err) {
+        s.abort_conn()
+        >> err
     }
-    << out
 }
 
 pub fn (s $&Session) sync(path string) string {
+    _ := validate_zk_path(&path) >>>
     r := s.round_trip(OP_SYNC, zk_enc_str(path)) >>>
     if r.err_code != ERR_OK {
         >> errors.new("zookeeper sync failed (err=" + str(r.err_code) + ")")
     }
     pres := zk_dec_str(&r.body, 0)
+    if !pres.ok {
+        s.abort_conn()
+        >> errors.new("zookeeper: truncated sync reply")
+    }
     << pres.val
 }
 
@@ -390,20 +364,34 @@ pub fn (s $&Session) wait_event() WatchEvent {
         s.events = rest
         << ev
     }
-    while true {
-        frame := zk_read_frame(s.fd) >>>
-        if frame.len < 16 { >> errors.new("zookeeper: truncated watch notification frame") }
-        xid := zk_dec_i32(&frame, 0)
-        $body := ""
-        if frame.len > 16 { body = frame[16:frame.len] + "" }
-        if xid == -1 && body.len >= 12 {
-            etype := zk_dec_i32(&body, 0)
-            st := zk_dec_i32(&body, 4)
-            pres := zk_dec_str(&body, 8)
-            << WatchEvent{event_type: etype, state: st, path: pres.val}
-        }
+    if s.fd < 0 { >> errors.new("zookeeper: session is closed") }
+    wait := s.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    frame := zk_read_frame_limit_deadline(s.fd, MAX_ZK_FRAME_BYTES, wait, deadline_ns) >>> (err) {
+        s.abort_conn()
+        >> err
     }
-    << WatchEvent{event_type: 0, state: 0, path: ""}
+    if frame.len < 16 {
+        s.abort_conn()
+        >> errors.new("zookeeper: truncated watch notification frame")
+    }
+    xid := zk_dec_i32(&frame, 0)
+    if xid != -1 {
+        s.abort_conn()
+        >> errors.new("zookeeper: expected watch notification xid -1, got " + str(xid))
+    }
+    $body := ""
+    if frame.len > 16 { body = frame[16:frame.len] + "" }
+    << decode_zk_watch_event(&body) >>> (err) {
+        s.abort_conn()
+        >> err
+    }
+}
+
+fn zk_try_send_close(fd int, wire string, wait_ns int) {
+    $w := wait_ns
+    if w <= 0 || w > CLOSE_ZK_IO_TIMEOUT_NS { w = CLOSE_ZK_IO_TIMEOUT_NS }
+    _ := zk_write_all_deadline(fd, wire, w, time.now() + w) >>> (_) { << }
 }
 
 pub fn (s $&Session) close() int {
@@ -411,7 +399,7 @@ pub fn (s $&Session) close() int {
         payload := zk_enc_i32(s.next_xid) + zk_enc_i32(OP_CLOSE)
         s.next_xid = s.next_xid + 1
         wire := zk_enc_i32(payload.len) + payload
-        _ := zk_write_all(s.fd, wire) >>> (_) { << 0 }
+        zk_try_send_close(s.fd, wire, s.effective_timeout_ns())
         safe_close(s.fd)
         s.fd = -1
     }

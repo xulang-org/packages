@@ -1,0 +1,378 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+
+pub const MAX_RING_FRAMES = 65536
+
+// AudioRingBuffer provides a fixed-capacity, steady-state zero-reallocation circular
+// PCM buffer for high-frequency real-time audio streaming across embedded DMA, mobile
+// CoreAudio/AAudio, desktop audio callbacks, and server RTP/WebSocket sinks.
+pub struct AudioRingBuffer {
+    pub fmt AudioStreamFormat
+    buf []f32
+    cap_samples int
+    frame_total int
+    head int
+    size int
+    dropped int
+    total_written int
+    total_read int
+    closed bool
+}
+
+fn sanitize_pcm_sample(v f32) f32 {
+    $fv := f64(v)
+    if !is_finite_f64(fv) { << f32(0.0) }
+    if fv > 1.0 { fv = 1.0 }
+    if fv < -1.0 { fv = -1.0 }
+    << f32(fv)
+}
+
+pub fn new_audio_ring_buffer(fmt AudioStreamFormat, max_frames int) AudioRingBuffer {
+    _ := validate_audio_stream_format(&fmt) >>>
+    if max_frames <= 0 || max_frames > MAX_RING_FRAMES {
+        >> errors.new("voice_tts.ring: max_frames out of range [1, 65536]")
+    }
+    frame_total := fmt.frame_samples * fmt.channels
+    if frame_total <= 0 || max_frames > MAX_AUDIO_SAMPLES / frame_total {
+        >> errors.new("voice_tts.ring: ring capacity exceeds MAX_AUDIO_SAMPLES")
+    }
+    cap_n := max_frames * frame_total
+    $storage := []f32{}
+    storage.resize_zero(cap_n)
+    << AudioRingBuffer{
+        fmt: AudioStreamFormat{
+            platform: fmt.platform + "",
+            sample_rate: fmt.sample_rate,
+            channels: fmt.channels,
+            frame_samples: fmt.frame_samples,
+            pcm_format: fmt.pcm_format + ""
+        },
+        buf: storage,
+        cap_samples: cap_n,
+        frame_total: frame_total,
+        head: 0,
+        size: 0,
+        dropped: 0,
+        total_written: 0,
+        total_read: 0,
+        closed: false
+    }
+}
+
+pub fn (r &AudioRingBuffer) is_closed() bool { << r.closed }
+pub fn (r &AudioRingBuffer) capacity_samples() int {
+    if r.closed { << 0 }
+    << r.cap_samples
+}
+pub fn (r &AudioRingBuffer) frame_sample_count() int {
+    if r.closed { << 0 }
+    << r.frame_total
+}
+pub fn (r &AudioRingBuffer) available_samples() int {
+    if r.closed { << 0 }
+    << r.size
+}
+pub fn (r &AudioRingBuffer) available_frames() int {
+    ft := r.frame_total
+    if r.closed || ft <= 0 { << 0 }
+    << r.size / ft
+}
+pub fn (r &AudioRingBuffer) free_samples() int {
+    if r.closed { << 0 }
+    << r.cap_samples - r.size
+}
+pub fn (r &AudioRingBuffer) dropped_samples() int { << r.dropped }
+pub fn (r &AudioRingBuffer) total_written_samples() int { << r.total_written }
+pub fn (r &AudioRingBuffer) total_read_samples() int { << r.total_read }
+
+pub fn (r $&AudioRingBuffer) reset() int {
+    if r.closed { >> errors.new("voice_tts.ring: ring buffer closed") }
+    r.head = 0
+    r.size = 0
+    << 0
+}
+
+pub fn (r $&AudioRingBuffer) close() int {
+    if r.closed { << 0 }
+    r.closed = true
+    r.buf = []f32{}
+    r.head = 0
+    r.size = 0
+    r.cap_samples = 0
+    << 0
+}
+
+fn (r $&AudioRingBuffer) drop() {
+    _ := r.close() >>> (_) { << }
+}
+
+fn ring_push_one(r $&AudioRingBuffer, s f32) {
+    cap_n := r.cap_samples
+    if cap_n <= 0 { << }
+    if r.size < cap_n {
+        tail := (r.head + r.size) % cap_n
+        r.buf[tail] = s
+        r.size += 1
+    } else {
+        r.buf[r.head] = s
+        r.head = (r.head + 1) % cap_n
+        r.dropped += 1
+    }
+    r.total_written += 1
+}
+
+pub fn (r $&AudioRingBuffer) write_f32(samples &[]f32) int {
+    if r.closed { >> errors.new("voice_tts.ring: ring buffer closed") }
+    n := samples.len
+    if n <= 0 { << 0 }
+    if n > MAX_AUDIO_SAMPLES {
+        >> errors.new("voice_tts.ring: write exceeds MAX_AUDIO_SAMPLES")
+    }
+    cap_n := r.cap_samples
+    if cap_n <= 0 { << 0 }
+    free_n := cap_n - r.size
+    if n <= free_n {
+        tail := (r.head + r.size) % cap_n
+        $first := cap_n - tail
+        if first > n { first = n }
+        for i in 0:first {
+            r.buf[tail + i] = sanitize_pcm_sample(samples[i])
+        }
+        second := n - first
+        for i in 0:second {
+            r.buf[i] = sanitize_pcm_sample(samples[first + i])
+        }
+        r.size += n
+        r.total_written += n
+        << n
+    }
+    for i in 0:n {
+        ring_push_one(r, sanitize_pcm_sample(samples[i]))
+    }
+    << n
+}
+
+pub fn (r $&AudioRingBuffer) write_s16le(raw &string) int {
+    if r.closed { >> errors.new("voice_tts.ring: ring buffer closed") }
+    if raw.len <= 0 { << 0 }
+    if (raw.len & 1) != 0 {
+        >> errors.new("voice_tts.ring: odd s16le byte length")
+    }
+    n_samples := raw.len / 2
+    if n_samples > MAX_AUDIO_SAMPLES {
+        >> errors.new("voice_tts.ring: s16le write exceeds MAX_AUDIO_SAMPLES")
+    }
+    inv := 1.0 / 32767.0
+    for i in 0:n_samples {
+        u := ((*raw)[i * 2] & 255) | (((*raw)[i * 2 + 1] & 255) << 8)
+        $sv := u
+        if sv >= 32768 { sv = sv - 65536 }
+        $fv := f64(sv) * inv
+        if fv < -1.0 { fv = -1.0 }
+        if fv > 1.0 { fv = 1.0 }
+        ring_push_one(r, f32(fv))
+    }
+    << n_samples
+}
+
+// read_into_f32 drains up to min(max_samples, dst.len, available_samples) samples
+// directly into a caller-reused destination slice with zero heap allocations.
+pub fn (r $&AudioRingBuffer) read_into_f32(dst $&[]f32, max_samples int) int {
+    if r.closed { >> errors.new("voice_tts.ring: ring buffer closed") }
+    cap_n := r.cap_samples
+    if max_samples <= 0 || dst.len <= 0 || r.size <= 0 || cap_n <= 0 { << 0 }
+    $take := max_samples
+    if take > dst.len { take = dst.len }
+    if take > r.size { take = r.size }
+    $first := cap_n - r.head
+    if first > take { first = take }
+    for i in 0:first {
+        dst[i] = r.buf[r.head + i]
+    }
+    second := take - first
+    for i in 0:second {
+        dst[first + i] = r.buf[i]
+    }
+    r.head = (r.head + take) % cap_n
+    r.size -= take
+    r.total_read += take
+    << take
+}
+
+pub fn (r $&AudioRingBuffer) read_samples_f32(max_samples int) []f32 {
+    if r.closed { >> errors.new("voice_tts.ring: ring buffer closed") }
+    cap_n := r.cap_samples
+    if max_samples <= 0 || r.size <= 0 || cap_n <= 0 { << []f32{} }
+    $take := max_samples
+    if take > r.size { take = r.size }
+    $out := []f32{}
+    out.resize_zero(take)
+    _ := r.read_into_f32($&out, take) >>>
+    << out
+}
+
+pub fn (r $&AudioRingBuffer) read_frame_f32(pad_partial bool) []f32 {
+    if r.closed { >> errors.new("voice_tts.ring: ring buffer closed") }
+    cap_n := r.cap_samples
+    if r.frame_total <= 0 || r.size <= 0 || cap_n <= 0 { << []f32{} }
+    if r.size < r.frame_total && !pad_partial {
+        << []f32{}
+    }
+    $out := []f32{}
+    out.resize_zero(r.frame_total)
+    _ := r.read_into_f32($&out, r.frame_total) >>>
+    << out
+}
+
+pub fn (r $&AudioRingBuffer) read_frame_s16le(pad_partial bool) string {
+    frame := r.read_frame_f32(pad_partial) >>>
+    if frame.len == 0 { << "" }
+    << pcm_f32_to_s16le(&frame) >>>
+}
+
+// SharedAudioRingBuffer provides a thread-safe, channel-serialized circular PCM
+// queue for concurrent multi-goroutine synthesis producers and real-time audio HAL consumers.
+pub struct SharedAudioRingBuffer {
+    pub fmt AudioStreamFormat
+    state_ch chan AudioRingBuffer
+}
+
+pub fn new_shared_audio_ring_buffer(fmt AudioStreamFormat, max_frames int) SharedAudioRingBuffer {
+    ring := new_audio_ring_buffer(fmt, max_frames) >>>
+    rf := AudioStreamFormat{
+        platform: ring.fmt.platform + "",
+        sample_rate: ring.fmt.sample_rate,
+        channels: ring.fmt.channels,
+        frame_samples: ring.fmt.frame_samples,
+        pcm_format: ring.fmt.pcm_format + ""
+    }
+    ch := chan AudioRingBuffer{cap: 1}
+    ch <- ring
+    << SharedAudioRingBuffer{fmt: rf, state_ch: ch}
+}
+
+pub fn (s &SharedAudioRingBuffer) dup() SharedAudioRingBuffer {
+    << SharedAudioRingBuffer{
+        fmt: AudioStreamFormat{
+            platform: s.fmt.platform + "",
+            sample_rate: s.fmt.sample_rate,
+            channels: s.fmt.channels,
+            frame_samples: s.fmt.frame_samples,
+            pcm_format: s.fmt.pcm_format + ""
+        },
+        state_ch: s.state_ch
+    }
+}
+
+pub fn (s &SharedAudioRingBuffer) is_closed() bool {
+    r := <-s.state_ch
+    cl := r.is_closed()
+    s.state_ch <- r
+    << cl
+}
+
+pub fn (s &SharedAudioRingBuffer) available_samples() int {
+    r := <-s.state_ch
+    n := r.available_samples()
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) available_frames() int {
+    r := <-s.state_ch
+    n := r.available_frames()
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) free_samples() int {
+    r := <-s.state_ch
+    n := r.free_samples()
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) dropped_samples() int {
+    r := <-s.state_ch
+    n := r.dropped_samples()
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) write_f32(samples &[]f32) int {
+    $r := <-s.state_ch
+    n := r.write_f32(samples) >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) write_s16le(raw &string) int {
+    $r := <-s.state_ch
+    n := r.write_s16le(raw) >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) read_into_f32(dst $&[]f32, max_samples int) int {
+    $r := <-s.state_ch
+    n := r.read_into_f32(dst, max_samples) >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << n
+}
+
+pub fn (s &SharedAudioRingBuffer) read_samples_f32(max_samples int) []f32 {
+    $r := <-s.state_ch
+    out := r.read_samples_f32(max_samples) >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << out
+}
+
+pub fn (s &SharedAudioRingBuffer) read_frame_f32(pad_partial bool) []f32 {
+    $r := <-s.state_ch
+    out := r.read_frame_f32(pad_partial) >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << out
+}
+
+pub fn (s &SharedAudioRingBuffer) read_frame_s16le(pad_partial bool) string {
+    $r := <-s.state_ch
+    out := r.read_frame_s16le(pad_partial) >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << out
+}
+
+pub fn (s &SharedAudioRingBuffer) reset() int {
+    $r := <-s.state_ch
+    rc := r.reset() >>> (err) {
+        s.state_ch <- r
+        >> err
+    }
+    s.state_ch <- r
+    << rc
+}
+
+pub fn (s &SharedAudioRingBuffer) close() int {
+    $r := <-s.state_ch
+    rc := r.close()
+    s.state_ch <- r
+    << rc
+}

@@ -1,22 +1,10 @@
 @"github.com/xulang-org/packages/mysql"
 
+#context
 #database/sql/driver
-
-// MySQL/MariaDB database/sql driver.
-//
-// This driver is intentionally protocol-native: it does not require
-// libmysqlclient, CGO, or a platform-specific runtime helper.  It supports
-// the text protocol, transactions, Prepare-shaped statements, and the
-// mysql_native_password authentication plugin.  `?` parameters are escaped
-// by the driver before COM_QUERY is sent; placeholders inside SQL strings and
-// comments are left untouched. TLS is negotiated with CLIENT_SSL after the
-// server greeting; caching_sha2_password remains explicitly rejected until
-// its RSA exchange is implemented.
-//
-// DSNs accepted by parse_dsn/open:
-//   user:password@tcp(127.0.0.1:3306)/database?tls=false
-//   mysql://user:password@127.0.0.1:3306/database
-// Defaults are host=127.0.0.1, port=3306, database=user.
+#net
+#strings
+transport #github.com/xulang-org/packages/transport
 
 pub fn driver() driver.Driver {
     << driver.Driver(MysqlDriver{tag: 0, dsn: ""})
@@ -25,4 +13,133 @@ pub fn driver() driver.Driver {
 pub fn open(dsn string) driver.Conn {
     d := MysqlDriver{tag: 0, dsn: dsn + ""}
     << d.open(dsn)
+}
+
+pub fn conn_from_fd_timeout(fd int, io_timeout_ns int) driver.Conn {
+    if fd < 0 { << failed_conn("mysql: invalid fd") }
+    transport.enable_fd_nosigpipe(fd)
+    apply_mysql_fd_timeout(fd, io_timeout_ns)
+    ch := chan MysqlState{cap: 1}
+    ch <- MysqlState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0, io_timeout_ns: io_timeout_ns, deadline_ns: 0}
+    << driver.Conn(MysqlConn{st: ch})
+}
+
+pub fn conn_from_fd(fd int) driver.Conn {
+    << conn_from_fd_timeout(fd, 0)
+}
+
+pub fn conn_from_tls(conn transport.Conn, io_timeout_ns int) driver.Conn {
+    if conn.closed { << failed_conn("mysql: TLS connection is closed") }
+    ch := chan MysqlState{cap: 1}
+    ch <- MysqlState{fd: -1, secure: 1, tc_chan: make_tls_chan(conn), closed: 0, open_err: "", tx: 0, io_timeout_ns: io_timeout_ns, deadline_ns: 0}
+    << driver.Conn(MysqlConn{st: ch})
+}
+
+fn is_mysql_conn_err(msg &string) bool {
+    if strings.has_prefix(msg, "mysql: Error ") || *msg == "mysql: server error" { << false }
+    low := strings.to_lower(msg)
+    << strings.contains(msg, "mysql: connection") ||
+       strings.contains(msg, "mysql: write failed") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "reset by peer") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor") ||
+       strings.contains(&low, "timeout") ||
+       strings.contains(&low, "timed out") ||
+       strings.contains(&low, "deadline exceeded") ||
+       strings.contains(msg, "EOF")
+}
+
+fn is_mysql_clean_err(msg &string) bool {
+    if strings.has_prefix(msg, "mysql: Error ") || *msg == "mysql: server error" { << true }
+    if *msg == "mysql: parameter count mismatch" || *msg == "mysql: prepared parameter count mismatch" { << true }
+    if *msg == "mysql: packet payload exceeds 16MiB-1 limit" || *msg == "mysql: unsupported isolation level" { << true }
+    if *msg == "mysql: SQL contains NUL byte" || *msg == "mysql: prepared SQL contains NUL byte" { << true }
+    << false
+}
+
+fn is_mysql_desync_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    if is_mysql_clean_err(msg) { << false }
+    << true
+}
+
+fn abort_mysql_state(s $&MysqlState) {
+    fd := s.fd
+    s.fd = -1
+    s.closed = 1
+    s.tx = 0
+    if s.secure != 0 {
+        $tc := <-s.tc_chan
+        if !tc.closed {
+            close_tls_quiet($&tc)
+        }
+        s.tc_chan <- transport.closed_conn()
+    } else if fd >= 0 {
+        close_fd(fd)
+    }
+}
+
+fn close_fd(fd int) {
+    net.conn_close(fd) >>> (err) { << }
+    <<
+}
+
+fn close_tls_quiet(tc $&transport.Conn) int {
+    tc.close() >>> (err) { << 0 }
+    << 0
+}
+
+fn failed_conn(msg string) driver.Conn {
+    ch := chan MysqlState{cap: 1}
+    ch <- MysqlState{fd: -1, secure: 0, tc_chan: closed_tc_chan(), closed: 1, open_err: msg, tx: 0, io_timeout_ns: 0, deadline_ns: 0}
+    << driver.Conn(MysqlConn{st: ch})
+}
+
+fn mysql_ctx_err(ctx &context.Context) string {
+    _ := context.err(ctx) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn is_mysql_unix_host(h &string) bool {
+    << strings.has_prefix(h, "/") || strings.has_prefix(h, "./") || strings.has_suffix(h, ".sock")
+}
+
+fn dial_mysql_plain_fd(cfg &Config) int {
+    if is_mysql_unix_host(&cfg.host) {
+        cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", cfg.host + "") >>>) >>>
+        fd_u := cc.descriptor() >>>
+        transport.enable_fd_nosigpipe(fd_u)
+        apply_mysql_fd_timeout(fd_u, cfg.io_timeout_ns)
+        << fd_u
+    }
+    addr := cfg.host + ":" + str(cfg.port)
+    $wait := cfg.connect_timeout_ns
+    if wait <= 0 { wait = cfg.io_timeout_ns }
+    $fd := -1
+    if wait > 0 {
+        fd = net.dial_ns(addr, wait) >>>
+    } else {
+        fd = net.dial(addr) >>>
+    }
+    transport.enable_fd_nosigpipe(fd)
+    apply_mysql_fd_timeout(fd, cfg.io_timeout_ns)
+    << fd
+}
+
+fn new_conn(cfg Config) driver.Conn {
+    if cfg.tls_mode != "false" && cfg.tls_mode != "0" && cfg.tls_mode != "disabled" {
+        << new_conn_tls(cfg)
+    }
+    fd := dial_mysql_plain_fd(&cfg) >>> (err) {
+        << failed_conn(err.msg())
+    }
+    err := handshake(fd, &cfg)
+    if err.len > 0 {
+        close_fd(fd)
+        << failed_conn(err)
+    }
+    ch := chan MysqlState{cap: 1}
+    ch <- MysqlState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0, io_timeout_ns: cfg.io_timeout_ns, deadline_ns: 0}
+    << driver.Conn(MysqlConn{st: ch})
 }
