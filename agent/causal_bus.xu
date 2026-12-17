@@ -1,0 +1,1057 @@
+@"github.com/xulang-org/packages/agent"
+// Hybrid Memory & HLC Causal Event Bus (`packages/agent/causal_bus.xu`).
+//
+// Extends single-node `skills.wal` into a multi-agent concurrent memory substrate:
+//   1. 64-bit Hybrid Logical Clock (`HlcClock`): 48-bit physical ms + 16-bit
+//      logical counter guaranteeing strict causal monotonicity (`A -> B => HLC(A) < HLC(B)`).
+//   2. 64-byte aligned binary append-only WAL/SHM event log (`XUCWAL01` magic +
+//      dual-lane FNV64 checksum) with zero-copy byte-slice event views.
+//   3. Zero-copy Int8 quantized vector arena + MVCC symbolic triple knowledge graph
+//      (`(subject, predicate, object)` with `hlc_born` / `hlc_retired` / `branch_id`)
+//      and Reciprocal Rank Fusion (RRF) hybrid semantic + multi-hop symbolic search.
+//   4. O(1) MVCC branch `fork_branch` and 3-way causal `merge_branch` with
+//      deterministic HLC Last-Writer-Wins or strict conflict-fail arbitration.
+
+#errors
+#math
+#os
+mmap #os/mmap
+
+pub const CAUSAL_WAL_MAGIC = "XUCWAL01"
+pub const CAUSAL_HEADER_BYTES = 64
+
+pub const CEV_UPSERT_VECTOR = 1
+pub const CEV_ASSERT_TRIPLE = 2
+pub const CEV_RETRACT_TRIPLE = 3
+pub const CEV_FORK_BRANCH = 4
+pub const CEV_MERGE_BRANCH = 5
+
+pub const MERGE_LWW_HLC = 0
+pub const MERGE_PREFER_DST = 1
+pub const MERGE_PREFER_SRC = 2
+pub const MERGE_FAIL_ON_CONFLICT = 3
+
+pub struct HlcClock {
+    pub node_id int
+    pub last_ts int
+}
+
+pub struct CausalEventView {
+    pub kind int
+    pub agent_id int
+    pub branch_id int
+    pub parent_branch_id int
+    pub hlc_ts int
+    pub causal_parent_hlc int
+    pub payload_off int
+    pub payload_len int
+    pub dim_or_flags int
+    pub entity_hash int
+    pub checksum int
+}
+
+pub struct SymbolicTriple {
+    pub id int
+    pub subject string
+    pub predicate string
+    pub object string
+    pub confidence f64
+    pub branch_id int
+    pub agent_id int
+    pub hlc_born int
+    pub hlc_retired int
+}
+
+pub struct HybridMemoryEntry {
+    pub key string
+    pub text string
+    pub entity string
+    pub branch_id int
+    pub agent_id int
+    pub hlc_born int
+    pub hlc_retired int
+    pub arena_off int
+    pub scale f64
+    pub norm_q f64
+}
+
+pub struct HybridSearchHit {
+    pub key string
+    pub text string
+    pub entity string
+    pub vector_score f64
+    pub graph_score f64
+    pub rrf_score f64
+    pub matched_triples []string
+    pub hlc_ts int
+}
+
+pub struct MergeConflict {
+    pub subject string
+    pub predicate string
+    pub dst_object string
+    pub src_object string
+    pub dst_hlc int
+    pub src_hlc int
+    pub resolved_object string
+}
+
+pub struct MergeReport {
+    pub ok bool
+    pub merge_hlc int
+    pub merged_vectors int
+    pub merged_triples int
+    pub conflicts []MergeConflict
+}
+
+struct BranchMeta {
+    id int
+    parent_id int
+    fork_hlc int
+    head_hlc int
+}
+
+pub struct HybridCausalStore {
+    pub dim int
+    pub clock HlcClock
+    branches []BranchMeta
+    vec_arena []int
+    entries []HybridMemoryEntry
+    triples []SymbolicTriple
+    wal_bytes []u8
+    last_branch_hlc []int
+}
+
+// ===== 64-bit Hybrid Logical Clock (48-bit physical ms | 16-bit logical) =====
+
+pub fn hlc_pack(phys_ms int, logical int) int {
+    p := phys_ms & 0x7fffffffffff
+    l := logical & 0xffff
+    << (p << 16) | l
+}
+
+pub fn hlc_phys_ms(ts int) int {
+    << (ts >> 16) & 0x7fffffffffff
+}
+
+pub fn hlc_logical(ts int) int {
+    << ts & 0xffff
+}
+
+pub fn hlc_new(node_id int, init_ms int) HlcClock {
+    $ms := init_ms
+    if ms < 0 { ms = 0 }
+    << HlcClock{node_id: node_id, last_ts: hlc_pack(ms, 0)}
+}
+
+pub fn (clk $&HlcClock) tick(now_ms int) int {
+    l_phys := hlc_phys_ms(clk.last_ts)
+    l_log := hlc_logical(clk.last_ts)
+    if now_ms > l_phys {
+        clk.last_ts = hlc_pack(now_ms, 0)
+    } else {
+        clk.last_ts = hlc_pack(l_phys, l_log + 1)
+    }
+    << clk.last_ts
+}
+
+pub fn (clk $&HlcClock) observe(remote_ts int, now_ms int) int {
+    l_phys := hlc_phys_ms(clk.last_ts)
+    l_log := hlc_logical(clk.last_ts)
+    r_phys := hlc_phys_ms(remote_ts)
+    r_log := hlc_logical(remote_ts)
+
+    $max_p := now_ms
+    if l_phys > max_p { max_p = l_phys }
+    if r_phys > max_p { max_p = r_phys }
+
+    $next_log := 0
+    if max_p == l_phys && max_p == r_phys {
+        $ml := l_log
+        if r_log > ml { ml = r_log }
+        next_log = ml + 1
+    } else if max_p == l_phys {
+        next_log = l_log + 1
+    } else if max_p == r_phys {
+        next_log = r_log + 1
+    } else {
+        next_log = 0
+    }
+    clk.last_ts = hlc_pack(max_p, next_log)
+    << clk.last_ts
+}
+
+// ===== 32-bit Dual-Lane Deterministic FNV Hash & Binary Packing =====
+
+fn cb_mix32(h int, v int, prime int) int {
+    << ((h ^ (v & 0xffffffff)) * prime) & 0xffffffff
+}
+
+pub fn causal_hash_str(s &string) int {
+    $h0 := 0x811c9dc5
+    $h1 := 0x9e3779b1
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        h0 = cb_mix32(h0, b, 16777619)
+        h1 = cb_mix32(h1, b ^ (i & 255), 16777633)
+    }
+    << ((h0 & 0x7fffffff) << 32) | (h1 & 0xffffffff)
+}
+
+fn cb_checksum_bytes(buf &[]u8, hdr_off int, payload_off int, payload_len int) int {
+    $h0 := 0x243f6a88
+    $h1 := 0x85a308d3
+    for i in 0:56 {
+        b := int(buf[hdr_off + i]) & 255
+        h0 = cb_mix32(h0, b, 16777619)
+        h1 = cb_mix32(h1, b + i, 16777633)
+    }
+    for j in 0:payload_len {
+        b := int(buf[payload_off + j]) & 255
+        h0 = cb_mix32(h0, b, 16777619)
+        h1 = cb_mix32(h1, b ^ (j & 255), 16777633)
+    }
+    << ((h0 & 0x7fffffff) << 32) | (h1 & 0xffffffff)
+}
+
+fn cb_put_u32_le(dst $&[]u8, v int) {
+    dst.push(u8(v & 255))
+    dst.push(u8((v >> 8) & 255))
+    dst.push(u8((v >> 16) & 255))
+    dst.push(u8((v >> 24) & 255))
+}
+
+fn cb_put_u64_le(dst $&[]u8, v int) {
+    cb_put_u32_le(dst, v & 0xffffffff)
+    cb_put_u32_le(dst, (v >> 32) & 0xffffffff)
+}
+
+fn cb_set_u64_le_at(dst $&[]u8, off int, v int) {
+    for k in 0:8 {
+        dst[off + k] = u8((v >> (k * 8)) & 255)
+    }
+}
+
+fn cb_rd_u32_le(buf &[]u8, off int) int {
+    b0 := int(buf[off]) & 255
+    b1 := int(buf[off + 1]) & 255
+    b2 := int(buf[off + 2]) & 255
+    b3 := int(buf[off + 3]) & 255
+    << b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn cb_rd_u64_le(buf &[]u8, off int) int {
+    lo := cb_rd_u32_le(buf, off) & 0xffffffff
+    hi := cb_rd_u32_le(buf, off + 4) & 0xffffffff
+    << (hi << 32) | lo
+}
+
+fn cb_push_lp_str(dst $&[]u8, s &string) {
+    cb_put_u32_le(dst, s.len)
+    for i in 0:s.len {
+        dst.push(u8((*s)[i] & 255))
+    }
+}
+
+fn cb_read_lp_str(buf &[]u8, cursor $&int, end_off int) string {
+    pos := *cursor
+    if pos + 4 > end_off {
+        >> errors.new("causal_bus: truncated length-prefixed string in WAL frame")
+    }
+    slen := cb_rd_u32_le(buf, pos)
+    if slen < 0 || pos + 4 + slen > end_off {
+        >> errors.new("causal_bus: string length exceeds WAL frame boundary")
+    }
+    $out := ""
+    for i in 0:slen {
+        out.push_byte(int(buf[pos + 4 + i]) & 255)
+    }
+    *cursor = pos + 4 + slen
+    << out
+}
+
+// ===== Store Construction & Branch Visibility =====
+
+pub fn new_hybrid_causal_store(dim int, node_id int, init_ms int) HybridCausalStore {
+    $d := dim
+    if d <= 0 { d = 8 }
+    $brs := []BranchMeta{}
+    init_ts := hlc_pack(init_ms, 0)
+    brs.push(BranchMeta{id: 0, parent_id: -1, fork_hlc: 0, head_hlc: init_ts})
+    $heads := []int{}
+    heads.push(init_ts)
+    << HybridCausalStore{
+        dim: d,
+        clock: hlc_new(node_id, init_ms),
+        branches: brs,
+        vec_arena: []int{},
+        entries: []HybridMemoryEntry{},
+        triples: []SymbolicTriple{},
+        wal_bytes: []u8{},
+        last_branch_hlc: heads
+    }
+}
+
+fn (st &HybridCausalStore) valid_branch(branch_id int) bool {
+    << branch_id >= 0 && branch_id < st.branches.len
+}
+
+// Checks whether an item born at `(item_branch, hlc_born)` and retired at `hlc_retired`
+// is causally visible on `query_branch` at `snapshot_hlc` (`snapshot_hlc <= 0` means latest).
+fn (st &HybridCausalStore) is_visible_on(
+    item_branch int,
+    hlc_born int,
+    hlc_retired int,
+    query_branch int,
+    snapshot_hlc int
+) bool {
+    if snapshot_hlc > 0 && hlc_born > snapshot_hlc {
+        << false
+    }
+    if hlc_retired > 0 {
+        if snapshot_hlc <= 0 || hlc_retired <= snapshot_hlc {
+            << false
+        }
+    }
+    if item_branch == query_branch {
+        << true
+    }
+    // Walk `query_branch` ancestry up to root (bounded by `st.branches.len`).
+    $cur := query_branch
+    $ceil_hlc := snapshot_hlc
+    $guard := 0
+    while cur >= 0 && cur < st.branches.len && guard <= st.branches.len {
+        bm := &st.branches[cur]
+        if bm.parent_id < 0 { <- }
+        if ceil_hlc <= 0 || bm.fork_hlc < ceil_hlc {
+            ceil_hlc = bm.fork_hlc
+        }
+        p := bm.parent_id
+        if p == item_branch {
+            << hlc_born <= ceil_hlc
+        }
+        cur = p
+        guard += 1
+    }
+    << false
+}
+
+fn (st $&HybridCausalStore) append_wal_frame(
+    kind int,
+    agent_id int,
+    branch_id int,
+    parent_branch_id int,
+    hlc_ts int,
+    dim_or_flags int,
+    entity_hash int,
+    payload &[]u8
+) {
+    $parent_hlc := 0
+    if branch_id >= 0 && branch_id < st.last_branch_hlc.len {
+        parent_hlc = st.last_branch_hlc[branch_id]
+        st.last_branch_hlc[branch_id] = hlc_ts
+        st.branches[branch_id].head_hlc = hlc_ts
+    }
+    hdr_off := st.wal_bytes.len
+    magic := CAUSAL_WAL_MAGIC
+    for i in 0:8 {
+        st.wal_bytes.push(u8(magic[i] & 255))
+    }
+    cb_put_u32_le($&st.wal_bytes, kind)
+    cb_put_u32_le($&st.wal_bytes, agent_id)
+    cb_put_u32_le($&st.wal_bytes, branch_id)
+    cb_put_u32_le($&st.wal_bytes, parent_branch_id)
+    cb_put_u64_le($&st.wal_bytes, hlc_ts)
+    cb_put_u64_le($&st.wal_bytes, parent_hlc)
+    cb_put_u32_le($&st.wal_bytes, payload.len)
+    cb_put_u32_le($&st.wal_bytes, dim_or_flags)
+    cb_put_u64_le($&st.wal_bytes, entity_hash)
+    cb_put_u64_le($&st.wal_bytes, 0) // checksum placeholder at +56..64
+
+    payload_off := st.wal_bytes.len
+    for i in 0:payload.len {
+        st.wal_bytes.push(payload[i])
+    }
+    csum := cb_checksum_bytes(&st.wal_bytes, hdr_off, payload_off, payload.len)
+    cb_set_u64_le_at($&st.wal_bytes, hdr_off + 56, csum)
+}
+
+// ===== Int8 Quantized Zero-Copy Vector Arena & MVCC Symbolic Graph Ops =====
+
+fn quantize_into_arena(arena $&[]int, emb &[]f64, out_scale $&f64, out_norm $&f64) int {
+    off := arena.len
+    $max_abs := 0.0
+    for i in 0:emb.len {
+        a := math.abs(emb[i])
+        if a > max_abs { max_abs = a }
+    }
+    $scale := 1.0
+    if max_abs > 1e-12 {
+        scale = max_abs / 127.0
+    }
+    $sq := 0.0
+    for i in 0:emb.len {
+        $q := int(math.round(emb[i] / scale))
+        if q > 127 { q = 127 }
+        if q < -127 { q = -127 }
+        arena.push(q)
+        fq := f64(q)
+        sq += fq * fq
+    }
+    *out_scale = scale
+    if sq > 0.0 {
+        *out_norm = math.sqrt(sq)
+    } else {
+        *out_norm = 1.0
+    }
+    << off
+}
+
+pub fn (st $&HybridCausalStore) upsert_vector_on(
+    branch_id int,
+    agent_id int,
+    now_ms int,
+    key string,
+    text string,
+    entity string,
+    embedding &[]f64
+) int {
+    if !st.valid_branch(branch_id) {
+        >> errors.new("causal_bus: unknown branch_id " + str(branch_id))
+    }
+    if embedding.len != st.dim {
+        >> errors.new("causal_bus: embedding dimension mismatch")
+    }
+    ts := st.clock.tick(now_ms)
+
+    // Retire previous active version of `key` on `branch_id` (MVCC).
+    for i in 0:st.entries.len {
+        if st.entries[i].branch_id == branch_id && st.entries[i].hlc_retired == 0 && st.entries[i].key == key {
+            st.entries[i].hlc_retired = ts
+        }
+    }
+
+    $sc := 1.0
+    $nq := 1.0
+    aoff := quantize_into_arena($&st.vec_arena, embedding, $&sc, $&nq)
+    st.entries.push(HybridMemoryEntry{
+        key: key + "",
+        text: text + "",
+        entity: entity + "",
+        branch_id: branch_id,
+        agent_id: agent_id,
+        hlc_born: ts,
+        hlc_retired: 0,
+        arena_off: aoff,
+        scale: sc,
+        norm_q: nq
+    })
+
+    $pl := []u8{}
+    cb_push_lp_str($&pl, &key)
+    cb_push_lp_str($&pl, &text)
+    cb_push_lp_str($&pl, &entity)
+    for i in 0:st.dim {
+        q := st.vec_arena[aoff + i]
+        pl.push(u8(q & 255))
+    }
+    eh := causal_hash_str(&entity)
+    st.append_wal_frame(CEV_UPSERT_VECTOR, agent_id, branch_id, branch_id, ts, st.dim, eh, &pl)
+    << ts
+}
+
+pub fn (st $&HybridCausalStore) assert_triple_on(
+    branch_id int,
+    agent_id int,
+    now_ms int,
+    subject string,
+    predicate string,
+    object string,
+    confidence f64
+) int {
+    if !st.valid_branch(branch_id) {
+        >> errors.new("causal_bus: unknown branch_id " + str(branch_id))
+    }
+    ts := st.clock.tick(now_ms)
+
+    // Functional `(subject, predicate)` update within the same branch retires superseded local triple.
+    for i in 0:st.triples.len {
+        if st.triples[i].branch_id == branch_id && st.triples[i].hlc_retired == 0 &&
+           st.triples[i].subject == subject && st.triples[i].predicate == predicate {
+            st.triples[i].hlc_retired = ts
+        }
+    }
+
+    tid := st.triples.len
+    st.triples.push(SymbolicTriple{
+        id: tid,
+        subject: subject + "",
+        predicate: predicate + "",
+        object: object + "",
+        confidence: confidence,
+        branch_id: branch_id,
+        agent_id: agent_id,
+        hlc_born: ts,
+        hlc_retired: 0
+    })
+
+    $pl := []u8{}
+    cb_push_lp_str($&pl, &subject)
+    cb_push_lp_str($&pl, &predicate)
+    cb_push_lp_str($&pl, &object)
+    conf_milli := int(math.round(confidence * 1000.0))
+    cb_put_u32_le($&pl, conf_milli)
+    eh := causal_hash_str(&subject)
+    st.append_wal_frame(CEV_ASSERT_TRIPLE, agent_id, branch_id, branch_id, ts, conf_milli, eh, &pl)
+    << ts
+}
+
+// ===== O(1) MVCC Branch Fork & 3-Way Causal Merge =====
+
+pub fn (st $&HybridCausalStore) fork_branch(parent_branch int, agent_id int, now_ms int) int {
+    if !st.valid_branch(parent_branch) {
+        >> errors.new("causal_bus: invalid parent branch " + str(parent_branch))
+    }
+    ts := st.clock.tick(now_ms)
+    new_id := st.branches.len
+    st.branches.push(BranchMeta{
+        id: new_id,
+        parent_id: parent_branch,
+        fork_hlc: ts,
+        head_hlc: ts
+    })
+    st.last_branch_hlc.push(ts)
+    empty_pl := []u8{}
+    st.append_wal_frame(CEV_FORK_BRANCH, agent_id, new_id, parent_branch, ts, 0, new_id, &empty_pl)
+    << new_id
+}
+
+fn (st &HybridCausalStore) latest_branch_triple(branch_id int, since_hlc int, subj &string, pred &string) int {
+    $best := -1
+    $best_hlc := -1
+    for i in 0:st.triples.len {
+        tr := &st.triples[i]
+        if tr.branch_id == branch_id && tr.hlc_retired == 0 && tr.hlc_born > since_hlc &&
+           tr.subject == *subj && tr.predicate == *pred {
+            if tr.hlc_born > best_hlc {
+                best_hlc = tr.hlc_born
+                best = i
+            }
+        }
+    }
+    << best
+}
+
+pub fn (st $&HybridCausalStore) merge_branch(
+    src_branch int,
+    dst_branch int,
+    agent_id int,
+    now_ms int,
+    policy int
+) MergeReport {
+    if !st.valid_branch(src_branch) || !st.valid_branch(dst_branch) {
+        >> errors.new("causal_bus: invalid branch in merge_branch")
+    }
+    fork_hlc := st.branches[src_branch].fork_hlc
+    // Observe source branch causal head into local HLC before generating merge event!
+    _ := st.clock.observe(st.branches[src_branch].head_hlc, now_ms)
+    merge_ts := st.clock.tick(now_ms)
+
+    $conflicts := []MergeConflict{}
+    $src_triple_indices := []int{}
+    $src_wins := []bool{}
+
+    for i in 0:st.triples.len {
+        if st.triples[i].branch_id == src_branch && st.triples[i].hlc_retired == 0 && st.triples[i].hlc_born > fork_hlc {
+            src_triple_indices.push(i)
+            subj := st.triples[i].subject + ""
+            pred := st.triples[i].predicate + ""
+            src_obj := st.triples[i].object + ""
+            src_hlc := st.triples[i].hlc_born
+            src_ag := st.triples[i].agent_id
+
+            dst_idx := st.latest_branch_triple(dst_branch, fork_hlc, &subj, &pred)
+            if dst_idx < 0 || st.triples[dst_idx].object == src_obj {
+                src_wins.push(dst_idx < 0)
+            } else {
+                dst_obj := st.triples[dst_idx].object + ""
+                dst_hlc := st.triples[dst_idx].hlc_born
+                dst_ag := st.triples[dst_idx].agent_id
+                $take_src := false
+                if policy == MERGE_PREFER_SRC {
+                    take_src = true
+                } else if policy == MERGE_PREFER_DST {
+                    take_src = false
+                } else {
+                    // Deterministic HLC Last-Writer-Wins tie-broken by agent_id
+                    if src_hlc > dst_hlc || (src_hlc == dst_hlc && src_ag >= dst_ag) {
+                        take_src = true
+                    }
+                }
+                $winner_obj := dst_obj + ""
+                if take_src { winner_obj = src_obj + "" }
+                conflicts.push(MergeConflict{
+                    subject: subj,
+                    predicate: pred,
+                    dst_object: dst_obj,
+                    src_object: src_obj,
+                    dst_hlc: dst_hlc,
+                    src_hlc: src_hlc,
+                    resolved_object: winner_obj
+                })
+                src_wins.push(take_src)
+            }
+        }
+    }
+
+    if policy == MERGE_FAIL_ON_CONFLICT && conflicts.len > 0 {
+        << MergeReport{
+            ok: false,
+            merge_hlc: merge_ts,
+            merged_vectors: 0,
+            merged_triples: 0,
+            conflicts: conflicts
+        }
+    }
+
+    // Apply winning triples onto `dst_branch` at `merge_ts`.
+    $merged_t := 0
+    for k in 0:src_triple_indices.len {
+        if !src_wins[k] { -> }
+        si := src_triple_indices[k]
+        subj := st.triples[si].subject + ""
+        pred := st.triples[si].predicate + ""
+        obj := st.triples[si].object + ""
+        conf := st.triples[si].confidence
+        s_ag := st.triples[si].agent_id
+
+        for di in 0:st.triples.len {
+            if st.triples[di].branch_id == dst_branch && st.triples[di].hlc_retired == 0 &&
+               st.triples[di].subject == subj && st.triples[di].predicate == pred {
+                st.triples[di].hlc_retired = merge_ts
+            }
+        }
+        ntid := st.triples.len
+        st.triples.push(SymbolicTriple{
+            id: ntid,
+            subject: subj,
+            predicate: pred,
+            object: obj,
+            confidence: conf,
+            branch_id: dst_branch,
+            agent_id: s_ag,
+            hlc_born: merge_ts,
+            hlc_retired: 0
+        })
+        merged_t += 1
+    }
+
+    // Merge vector entries born on `src_branch` after `fork_hlc` (zero-copy arena reuse: shares `arena_off`!).
+    $merged_v := 0
+    orig_entries_len := st.entries.len
+    for ei in 0:orig_entries_len {
+        if st.entries[ei].branch_id == src_branch && st.entries[ei].hlc_retired == 0 && st.entries[ei].hlc_born > fork_hlc {
+            ekey := st.entries[ei].key + ""
+            etext := st.entries[ei].text + ""
+            eent := st.entries[ei].entity + ""
+            eoff := st.entries[ei].arena_off
+            esc := st.entries[ei].scale
+            enq := st.entries[ei].norm_q
+            eag := st.entries[ei].agent_id
+
+            $dup_newer := false
+            for di in 0:orig_entries_len {
+                if st.entries[di].branch_id == dst_branch && st.entries[di].hlc_retired == 0 &&
+                   st.entries[di].key == ekey {
+                    if policy == MERGE_PREFER_DST || (policy == MERGE_LWW_HLC && st.entries[di].hlc_born > st.entries[ei].hlc_born) {
+                        dup_newer = true
+                    } else {
+                        st.entries[di].hlc_retired = merge_ts
+                    }
+                }
+            }
+            if !dup_newer {
+                st.entries.push(HybridMemoryEntry{
+                    key: ekey,
+                    text: etext,
+                    entity: eent,
+                    branch_id: dst_branch,
+                    agent_id: eag,
+                    hlc_born: merge_ts,
+                    hlc_retired: 0,
+                    arena_off: eoff,
+                    scale: esc,
+                    norm_q: enq
+                })
+                merged_v += 1
+            }
+        }
+    }
+
+    $mpl := []u8{}
+    cb_put_u32_le($&mpl, merged_v)
+    cb_put_u32_le($&mpl, merged_t)
+    cb_put_u32_le($&mpl, conflicts.len)
+    st.append_wal_frame(CEV_MERGE_BRANCH, agent_id, dst_branch, src_branch, merge_ts, policy, conflicts.len, &mpl)
+
+    << MergeReport{
+        ok: true,
+        merge_hlc: merge_ts,
+        merged_vectors: merged_v,
+        merged_triples: merged_t,
+        conflicts: conflicts
+    }
+}
+
+// ===== RRF Hybrid Retrieval (Int8 Arena Cosine + Multi-Hop Symbolic Graph) =====
+
+pub fn (st &HybridCausalStore) query_triples_on(branch_id int, snapshot_hlc int, entity string) []SymbolicTriple {
+    $out := []SymbolicTriple{}
+    for i in 0:st.triples.len {
+        tr := &st.triples[i]
+        if !st.is_visible_on(tr.branch_id, tr.hlc_born, tr.hlc_retired, branch_id, snapshot_hlc) {
+            ->
+        }
+        // Check if an overriding child-branch triple retired `(subject, predicate)` on `branch_id`.
+        if tr.branch_id != branch_id {
+            $shadowed := false
+            for j in 0:st.triples.len {
+                tj := &st.triples[j]
+                if tj.branch_id == branch_id && tj.hlc_born > tr.hlc_born &&
+                   (snapshot_hlc <= 0 || tj.hlc_born <= snapshot_hlc) &&
+                   (tj.hlc_retired == 0 || (snapshot_hlc > 0 && tj.hlc_retired > snapshot_hlc)) &&
+                   tj.subject == tr.subject && tj.predicate == tr.predicate {
+                    shadowed = true
+                    <-
+                }
+            }
+            if shadowed { -> }
+        }
+        if entity.len == 0 || tr.subject == entity || tr.object == entity {
+            out.push(SymbolicTriple{
+                id: tr.id,
+                subject: tr.subject + "",
+                predicate: tr.predicate + "",
+                object: tr.object + "",
+                confidence: tr.confidence,
+                branch_id: tr.branch_id,
+                agent_id: tr.agent_id,
+                hlc_born: tr.hlc_born,
+                hlc_retired: tr.hlc_retired
+            })
+        }
+    }
+    << out
+}
+
+pub fn (st &HybridCausalStore) query_hybrid(
+    branch_id int,
+    snapshot_hlc int,
+    seed_entity string,
+    query_emb &[]f64,
+    top_k int
+) []HybridSearchHit {
+    if query_emb.len != st.dim || top_k <= 0 {
+        << []HybridSearchHit{}
+    }
+    // Quantize query vector once on stack-backed slice.
+    $q_arena := []int{}
+    $q_sc := 1.0
+    $q_norm := 1.0
+    _ := quantize_into_arena($&q_arena, query_emb, $&q_sc, $&q_norm)
+
+    // Collect 1-hop & 2-hop symbolic neighborhood around `seed_entity`.
+    vis_triples := st.query_triples_on(branch_id, snapshot_hlc, "")
+    $hop1_ents := []string{}
+    if seed_entity.len > 0 {
+        hop1_ents.push(seed_entity + "")
+        for i in 0:vis_triples.len {
+            if vis_triples[i].subject == seed_entity {
+                hop1_ents.push(vis_triples[i].object + "")
+            } else if vis_triples[i].object == seed_entity {
+                hop1_ents.push(vis_triples[i].subject + "")
+            }
+        }
+    }
+
+    $cand_idx := []int{}
+    $vec_scores := []f64{}
+    $sym_scores := []f64{}
+
+    for ei in 0:st.entries.len {
+        en := &st.entries[ei]
+        if !st.is_visible_on(en.branch_id, en.hlc_born, en.hlc_retired, branch_id, snapshot_hlc) {
+            ->
+        }
+        // Check if overridden by newer entry with same `key` on `branch_id`.
+        if en.branch_id != branch_id {
+            $overridden := false
+            for ej in 0:st.entries.len {
+                if st.entries[ej].branch_id == branch_id && st.entries[ej].key == en.key &&
+                   st.entries[ej].hlc_born > en.hlc_born &&
+                   (snapshot_hlc <= 0 || st.entries[ej].hlc_born <= snapshot_hlc) &&
+                   st.entries[ej].hlc_retired == 0 {
+                    overridden = true
+                    <-
+                }
+            }
+            if overridden { -> }
+        }
+
+        // Fast Int8 dot product directly against `st.vec_arena[en.arena_off .. +dim]`.
+        $dot_i := 0
+        base := en.arena_off
+        for d in 0:st.dim {
+            dot_i += q_arena[d] * st.vec_arena[base + d]
+        }
+        v_cos := f64(dot_i) / (q_norm * en.norm_q)
+
+        $g_sc := 0.0
+        if seed_entity.len > 0 {
+            if en.entity == seed_entity {
+                g_sc = 1.0
+            } else {
+                for hi in 0:hop1_ents.len {
+                    if en.entity == hop1_ents[hi] {
+                        if g_sc < 0.65 { g_sc = 0.65 }
+                    } else {
+                        // 2-hop check
+                        for ti in 0:vis_triples.len {
+                            if (vis_triples[ti].subject == hop1_ents[hi] && vis_triples[ti].object == en.entity) ||
+                               (vis_triples[ti].object == hop1_ents[hi] && vis_triples[ti].subject == en.entity) {
+                                if g_sc < 0.35 * vis_triples[ti].confidence {
+                                    g_sc = 0.35 * vis_triples[ti].confidence
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cand_idx.push(ei)
+        vec_scores.push(v_cos)
+        sym_scores.push(g_sc)
+    }
+
+    nc := cand_idx.len
+    if nc == 0 { << []HybridSearchHit{} }
+
+    // Compute vector rank & graph rank for RRF (`k = 60`).
+    $rrf := []f64{}
+    for i in 0:nc {
+        $v_rank := 1
+        $g_rank := 1
+        for j in 0:nc {
+            if vec_scores[j] > vec_scores[i] { v_rank += 1 }
+            if sym_scores[j] > sym_scores[i] { g_rank += 1 }
+        }
+        $score := 1.0 / f64(60 + v_rank)
+        if sym_scores[i] > 0.0 {
+            score += 1.25 / f64(60 + g_rank)
+        }
+        rrf.push(score)
+    }
+
+    $used := []bool{}
+    for _ in 0:nc { used.push(false) }
+    $limit := top_k
+    if limit > nc { limit = nc }
+    $hits := []HybridSearchHit{}
+
+    for _ in 0:limit {
+        $best := -1
+        $best_s := -1.0
+        for i in 0:nc {
+            if !used[i] && rrf[i] > best_s {
+                best_s = rrf[i]
+                best = i
+            }
+        }
+        if best < 0 { <- }
+        used[best] = true
+        eidx := cand_idx[best]
+        en := &st.entries[eidx]
+        $mt := []string{}
+        for ti in 0:vis_triples.len {
+            if vis_triples[ti].subject == en.entity || vis_triples[ti].object == en.entity {
+                mt.push(vis_triples[ti].subject + " -[" + vis_triples[ti].predicate + "]-> " + vis_triples[ti].object)
+            }
+        }
+        hits.push(HybridSearchHit{
+            key: en.key + "",
+            text: en.text + "",
+            entity: en.entity + "",
+            vector_score: vec_scores[best],
+            graph_score: sym_scores[best],
+            rrf_score: rrf[best],
+            matched_triples: mt,
+            hlc_ts: en.hlc_born
+        })
+    }
+    << hits
+}
+
+// ===== Zero-Copy WAL Inspection & File Persistence =====
+
+pub fn (st &HybridCausalStore) wal_len_bytes() int {
+    << st.wal_bytes.len
+}
+
+pub fn (st &HybridCausalStore) export_wal_bytes() []u8 {
+    $out := []u8{}
+    out.reserve(st.wal_bytes.len)
+    for i in 0:st.wal_bytes.len { out.push(st.wal_bytes[i]) }
+    << out
+}
+
+pub fn decode_causal_wal_frames(buf &[]u8) []CausalEventView {
+    $out := []CausalEventView{}
+    $off := 0
+    magic := CAUSAL_WAL_MAGIC
+    while off < buf.len {
+        if off + CAUSAL_HEADER_BYTES > buf.len {
+            >> errors.new("causal_bus: truncated 64-byte WAL header at offset " + str(off))
+        }
+        for m in 0:8 {
+            if int(buf[off + m]) != (magic[m] & 255) {
+                >> errors.new("causal_bus: invalid XUCWAL01 magic at offset " + str(off))
+            }
+        }
+        kind := cb_rd_u32_le(buf, off + 8)
+        ag_id := cb_rd_u32_le(buf, off + 12)
+        br_id := cb_rd_u32_le(buf, off + 16)
+        p_br := cb_rd_u32_le(buf, off + 20)
+        hts := cb_rd_u64_le(buf, off + 24)
+        p_hts := cb_rd_u64_le(buf, off + 32)
+        plen := cb_rd_u32_le(buf, off + 40)
+        dflags := cb_rd_u32_le(buf, off + 44)
+        ehash := cb_rd_u64_le(buf, off + 48)
+        csum := cb_rd_u64_le(buf, off + 56)
+
+        poff := off + CAUSAL_HEADER_BYTES
+        if plen < 0 || poff + plen > buf.len {
+            >> errors.new("causal_bus: payload length exceeds WAL buffer at offset " + str(off))
+        }
+        exp_csum := cb_checksum_bytes(buf, off, poff, plen)
+        if exp_csum != csum {
+            >> errors.new("causal_bus: WAL frame checksum mismatch at offset " + str(off))
+        }
+        out.push(CausalEventView{
+            kind: kind,
+            agent_id: ag_id,
+            branch_id: br_id,
+            parent_branch_id: p_br,
+            hlc_ts: hts,
+            causal_parent_hlc: p_hts,
+            payload_off: poff,
+            payload_len: plen,
+            dim_or_flags: dflags,
+            entity_hash: ehash,
+            checksum: csum
+        })
+        off = poff + plen
+    }
+    << out
+}
+
+pub fn (st &HybridCausalStore) save_wal(path string) int {
+    $raw := ""
+    for i in 0:st.wal_bytes.len {
+        raw.push_byte(int(st.wal_bytes[i]) & 255)
+    }
+    _ := os.write(path, raw) >>>
+    << st.wal_bytes.len
+}
+
+pub fn load_causal_wal_mmap(path string, dim int, node_id int) HybridCausalStore {
+    $m := mmap.open(path) >>>
+    bytes := m.read_bytes(0, m.len()) >>>
+    << replay_causal_wal_bytes(&bytes, dim, node_id) >>>
+}
+
+pub fn replay_causal_wal_bytes(buf &[]u8, dim int, node_id int) HybridCausalStore {
+    frames := decode_causal_wal_frames(buf) >>>
+    $st := new_hybrid_causal_store(dim, node_id, 0)
+    for fi in 0:frames.len {
+        fr := &frames[fi]
+        _ := st.clock.observe(fr.hlc_ts, hlc_phys_ms(fr.hlc_ts))
+        while st.branches.len <= fr.branch_id {
+            bid := st.branches.len
+            st.branches.push(BranchMeta{id: bid, parent_id: 0, fork_hlc: fr.hlc_ts, head_hlc: fr.hlc_ts})
+            st.last_branch_hlc.push(fr.hlc_ts)
+        }
+        end_off := fr.payload_off + fr.payload_len
+        $cur := fr.payload_off
+        if fr.kind == CEV_FORK_BRANCH {
+            st.branches[fr.branch_id] = BranchMeta{
+                id: fr.branch_id,
+                parent_id: fr.parent_branch_id,
+                fork_hlc: fr.hlc_ts,
+                head_hlc: fr.hlc_ts
+            }
+        } else if fr.kind == CEV_UPSERT_VECTOR {
+            key := cb_read_lp_str(buf, $&cur, end_off) >>>
+            txt := cb_read_lp_str(buf, $&cur, end_off) >>>
+            ent := cb_read_lp_str(buf, $&cur, end_off) >>>
+            d := fr.dim_or_flags
+            if cur + d > end_off {
+                >> errors.new("causal_bus: truncated Int8 vector payload in WAL")
+            }
+            for ei in 0:st.entries.len {
+                if st.entries[ei].branch_id == fr.branch_id && st.entries[ei].hlc_retired == 0 && st.entries[ei].key == key {
+                    st.entries[ei].hlc_retired = fr.hlc_ts
+                }
+            }
+            aoff := st.vec_arena.len
+            $sq := 0.0
+            for k in 0:d {
+                $qb := int(buf[cur + k]) & 255
+                if qb >= 128 { qb -= 256 }
+                st.vec_arena.push(qb)
+                fq := f64(qb)
+                sq += fq * fq
+            }
+            $nq := 1.0
+            if sq > 0.0 { nq = math.sqrt(sq) }
+            st.entries.push(HybridMemoryEntry{
+                key: key,
+                text: txt,
+                entity: ent,
+                branch_id: fr.branch_id,
+                agent_id: fr.agent_id,
+                hlc_born: fr.hlc_ts,
+                hlc_retired: 0,
+                arena_off: aoff,
+                scale: 1.0 / 127.0,
+                norm_q: nq
+            })
+        } else if fr.kind == CEV_ASSERT_TRIPLE {
+            subj := cb_read_lp_str(buf, $&cur, end_off) >>>
+            pred := cb_read_lp_str(buf, $&cur, end_off) >>>
+            obj := cb_read_lp_str(buf, $&cur, end_off) >>>
+            conf := f64(fr.dim_or_flags) / 1000.0
+            for ti in 0:st.triples.len {
+                if st.triples[ti].branch_id == fr.branch_id && st.triples[ti].hlc_retired == 0 &&
+                   st.triples[ti].subject == subj && st.triples[ti].predicate == pred {
+                    st.triples[ti].hlc_retired = fr.hlc_ts
+                }
+            }
+            tid := st.triples.len
+            st.triples.push(SymbolicTriple{
+                id: tid,
+                subject: subj,
+                predicate: pred,
+                object: obj,
+                confidence: conf,
+                branch_id: fr.branch_id,
+                agent_id: fr.agent_id,
+                hlc_born: fr.hlc_ts,
+                hlc_retired: 0
+            })
+        }
+        st.branches[fr.branch_id].head_hlc = fr.hlc_ts
+        st.last_branch_hlc[fr.branch_id] = fr.hlc_ts
+    }
+    for i in 0:buf.len { st.wal_bytes.push(buf[i]) }
+    << st
+}
