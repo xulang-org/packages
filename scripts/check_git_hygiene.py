@@ -21,7 +21,7 @@ CACHE_DIRS = {"target", "node_modules", "__pycache__", ".pytest_cache", ".mypy_c
 OUTPUT_SUFFIXES = {
     ".log", ".tmp", ".temp", ".partial", ".stdout", ".stderr", ".bak", ".orig",
     ".rej", ".swp", ".swo", ".pyc", ".pyo", ".o", ".a", ".so", ".dylib",
-    ".dll", ".exe", ".xin", ".xuobj", ".vsix", ".xulib",
+    ".dll", ".exe", ".xuobj", ".vsix", ".xulib",
 }
 MACHO_MAGIC = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
