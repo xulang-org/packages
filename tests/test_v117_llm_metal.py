@@ -465,7 +465,10 @@ fn main() int {
                 XU_TENSOR_FAST_MATH="1",
                 XU_TASK_POLL="0",
             )
-            cpu_src = REPO / "examples" / "llm_engine" / "main.xu"
+            xllm_env = os.environ.get("XU_XLLM_ROOT")
+            cpu_src = Path(xllm_env).expanduser().resolve() / "main.xu" if xllm_env else ROOT.parent / "xllm" / "main.xu"
+            if not cpu_src.is_file():
+                cpu_src = REPO.parent / "xllm" / "main.xu"
             if not cpu_src.is_file():
                 cpu_src = ROOT.parent / "examples" / "llm_engine" / "main.xu"
             bres = subprocess.run(

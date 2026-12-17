@@ -428,7 +428,10 @@ fn main() int {{
             work = Path(td)
             env = xu_env(work)
             llm_exe = work / "llm_engine"
-            llm_src = REPO / "examples/llm_engine/main.xu"
+            xllm_env = os.environ.get("XU_XLLM_ROOT")
+            llm_src = Path(xllm_env).expanduser().resolve() / "main.xu" if xllm_env else PACKAGES.parent / "xllm/main.xu"
+            if not llm_src.is_file():
+                llm_src = REPO.parent / "xllm/main.xu"
             if not llm_src.is_file():
                 llm_src = PACKAGES.parent / "examples/llm_engine/main.xu"
             res = subprocess.run(
