@@ -330,7 +330,10 @@ fn main() int {
         sys.path.insert(0, str(REPO / "scripts"))
         import test_llm_engine as tle
 
-        llm_src = REPO / "examples/llm_engine/main.xu"
+        xllm_env = os.environ.get("XU_XLLM_ROOT")
+        llm_src = Path(xllm_env).expanduser().resolve() / "main.xu" if xllm_env else ROOT.parent / "xllm/main.xu"
+        if not llm_src.is_file():
+            llm_src = REPO.parent / "xllm/main.xu"
         if not llm_src.is_file():
             llm_src = ROOT.parent / "examples/llm_engine/main.xu"
         with tempfile.TemporaryDirectory() as td:
