@@ -1,0 +1,254 @@
+@"github.com/xulang-org/packages/grpc"
+
+#strings
+#errors
+
+pub const H2_CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const MAX_H2_FRAME_BYTES = 16384
+pub const MAX_H2_CONTROL_FRAMES = 512
+pub const MAX_H2_CONTINUATION_FRAMES = 32
+
+// HTTP/2 Frame Types
+pub const FRAME_DATA = 0
+pub const FRAME_HEADERS = 1
+pub const FRAME_PRIORITY = 2
+pub const FRAME_RST_STREAM = 3
+pub const FRAME_SETTINGS = 4
+pub const FRAME_PUSH_PROMISE = 5
+pub const FRAME_PING = 6
+pub const FRAME_GOAWAY = 7
+pub const FRAME_WINDOW_UPDATE = 8
+pub const FRAME_CONTINUATION = 9
+
+// HTTP/2 Flags
+pub const FLAG_ACK = 1
+pub const FLAG_END_STREAM = 1
+pub const FLAG_END_HEADERS = 4
+pub const FLAG_PADDED = 8
+pub const FLAG_PRIORITY = 32
+
+pub struct H2Frame {
+    pub length int
+    pub frame_type int
+    pub flags int
+    pub stream_id int
+    pub payload string
+}
+
+pub fn validate_grpc_path(path &string) int {
+    if path.len == 0 || (path[0] & 255) != 47 {
+        >> errors.new("grpc: invalid request path")
+    }
+    for i in 0:path.len {
+        b := path[i] & 255
+        if b <= 32 || b == 127 {
+            >> errors.new("grpc: control or space character in request path")
+        }
+    }
+    << 0
+}
+
+fn validate_hpack_header_name(lk &string) bool {
+    if lk.len == 0 { << false }
+    for i in 0:lk.len {
+        b := lk[i] & 255
+        ok := (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok { << false }
+    }
+    << true
+}
+
+fn validate_hpack_header_val(v &string) bool {
+    for i in 0:v.len {
+        b := v[i] & 255
+        if b == 13 || b == 10 || b == 0 { << false }
+    }
+    << true
+}
+
+pub fn validate_h2_inbound_frame(frame &H2Frame, target_sid int, got_headers bool) int {
+    ft := frame.frame_type
+    sid := frame.stream_id
+    flen := frame.length
+    if ft == FRAME_SETTINGS {
+        if sid != 0 || flen % 6 != 0 { >> errors.new("grpc: malformed SETTINGS") }
+        if (frame.flags & FLAG_ACK) != 0 {
+            if flen != 0 { >> errors.new("grpc: malformed SETTINGS ACK") }
+            << 0
+        }
+        _ := validate_h2_settings_payload(&frame.payload, flen, false) >>>
+        << 0
+    }
+    if ft == FRAME_PING {
+        if sid != 0 || flen != 8 { >> errors.new("grpc: malformed PING") }
+        << 0
+    }
+    if ft == FRAME_WINDOW_UPDATE {
+        if flen != 4 { >> errors.new("grpc: malformed WINDOW_UPDATE") }
+        inc := ((frame.payload[0] & 127) << 24) | ((frame.payload[1] & 255) << 16) | ((frame.payload[2] & 255) << 8) | (frame.payload[3] & 255)
+        if inc <= 0 { >> errors.new("grpc: zero WINDOW_UPDATE increment") }
+        << 0
+    }
+    if ft == FRAME_PRIORITY {
+        if sid == 0 || flen != 5 { >> errors.new("grpc: malformed PRIORITY") }
+        << 0
+    }
+    if ft == FRAME_RST_STREAM {
+        if sid == 0 || flen != 4 { >> errors.new("grpc: malformed RST_STREAM") }
+        if sid == target_sid {
+            code := ((frame.payload[0] & 255) << 24) | ((frame.payload[1] & 255) << 16) | ((frame.payload[2] & 255) << 8) | (frame.payload[3] & 255)
+            >> errors.new("grpc: rst_stream received (code=" + str(code) + ")")
+        }
+        << 0
+    }
+    if ft == FRAME_GOAWAY {
+        if sid != 0 || flen < 8 { >> errors.new("grpc: malformed GOAWAY") }
+        code := ((frame.payload[4] & 255) << 24) | ((frame.payload[5] & 255) << 16) | ((frame.payload[6] & 255) << 8) | (frame.payload[7] & 255)
+        >> errors.new("grpc: goaway received (code=" + str(code) + ")")
+    }
+    if ft == FRAME_CONTINUATION {
+        >> errors.new("grpc: unexpected CONTINUATION")
+    }
+    if ft == FRAME_PUSH_PROMISE {
+        >> errors.new("grpc: PUSH_PROMISE is unsupported")
+    }
+    if ft == FRAME_DATA {
+        if sid == 0 { >> errors.new("grpc: DATA on stream 0") }
+        if sid == target_sid && !got_headers { >> errors.new("grpc: DATA before headers") }
+        << 0
+    }
+    if ft == FRAME_HEADERS {
+        if sid == 0 { >> errors.new("grpc: HEADERS on stream 0") }
+        if sid == target_sid && got_headers && (frame.flags & FLAG_END_STREAM) == 0 {
+            >> errors.new("grpc: trailers missing END_STREAM")
+        }
+        << 0
+    }
+    << 0
+}
+
+pub fn encode_h2_header(len int, frame_type int, flags int, stream_id int) string {
+    b0 := string_from_byte((len >> 16) & 255)
+    b1 := string_from_byte((len >> 8) & 255)
+    b2 := string_from_byte(len & 255)
+    b3 := string_from_byte(frame_type & 255)
+    b4 := string_from_byte(flags & 255)
+    s0 := string_from_byte((stream_id >> 24) & 127)
+    s1 := string_from_byte((stream_id >> 16) & 255)
+    s2 := string_from_byte((stream_id >> 8) & 255)
+    s3 := string_from_byte(stream_id & 255)
+    << b0 + b1 + b2 + b3 + b4 + s0 + s1 + s2 + s3
+}
+
+pub fn build_settings_frame(ack bool) string {
+    $flags := 0
+    if ack {
+        flags = FLAG_ACK
+    }
+    $body := ""
+    if !ack {
+        body = string_from_byte(0) + string_from_byte(1) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)
+        body = body + string_from_byte(0) + string_from_byte(2) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)
+    }
+    hdr := encode_h2_header(body.len, FRAME_SETTINGS, flags, 0)
+    << hdr + body
+}
+
+pub fn build_data_frame(stream_id int, data string, end_stream bool) string {
+    $flags := 0
+    if end_stream {
+        flags = FLAG_END_STREAM
+    }
+    hdr := encode_h2_header(data.len, FRAME_DATA, flags, stream_id)
+    << hdr + data
+}
+
+fn encode_hpack_literal(name string, val string) string {
+    $out := string_from_byte(0)
+    out = out + encode_hpack_length(name.len) + name
+    out = out + encode_hpack_length(val.len) + val
+    << out
+}
+
+fn encode_hpack_length(n int) string {
+    if n < 127 { << string_from_byte(n) }
+    $out := string_from_byte(127)
+    $rest := n - 127
+    while rest >= 128 { out.push_byte((rest & 127) | 128)
+        rest = rest >> 7 }
+    out.push_byte(rest)
+    << out
+}
+
+pub fn build_grpc_hpack_headers(path string) string {
+    << build_grpc_headers_for_host(path, "")
+}
+
+fn build_grpc_headers_for_host(path string, authority string) string {
+    << build_grpc_headers_for_host_scheme(path, authority, "http")
+}
+
+pub fn build_grpc_headers_for_host_scheme(path string, authority string, scheme string) string {
+    $block := ""
+    block = block + string_from_byte(131)
+    if scheme == "https" { block = block + string_from_byte(135) }
+    else { block = block + string_from_byte(134) }
+    block = block + encode_hpack_literal(":path", path)
+    if authority.len > 0 { block = block + encode_hpack_literal(":authority", authority) }
+    block = block + encode_hpack_literal("content-type", "application/grpc")
+    block = block + encode_hpack_literal("te", "trailers")
+    << block
+}
+
+pub fn build_grpc_headers_full(path string, authority string, scheme string, metadata &map[string]string, timeout_ms int) string {
+    << build_grpc_headers_full_ex(path, authority, scheme, metadata, timeout_ms, false) >>>
+}
+
+pub fn build_grpc_headers_full_enc(path string, authority string, scheme string, metadata &map[string]string, timeout_ms int, encoding string) string {
+    _ := validate_grpc_path(&path) >>>
+    if !validate_hpack_header_val(&authority) {
+        >> errors.new("grpc: invalid authority header value")
+    }
+    norm_enc := normalize_grpc_encoding(encoding) >>>
+    $block := build_grpc_headers_for_host_scheme(path, authority, scheme)
+    block = block + encode_hpack_literal("grpc-accept-encoding", "gzip, lz4")
+    if norm_enc.len > 0 {
+        block = block + encode_hpack_literal("grpc-encoding", norm_enc)
+    }
+    if timeout_ms > 0 {
+        block = block + encode_hpack_literal("grpc-timeout", str(timeout_ms) + "m")
+    }
+    for k, v in metadata {
+        lk := strings.to_lower(&k)
+        if !validate_hpack_header_name(&lk) {
+            >> errors.new("grpc: invalid metadata header name: " + k)
+        }
+        if !validate_hpack_header_val(&v) {
+            >> errors.new("grpc: invalid control character in metadata header value")
+        }
+        if lk == "content-type" || lk == "te" || lk == "grpc-timeout" {
+            >> errors.new("grpc: reserved metadata header: " + k)
+        }
+        if norm_enc.len > 0 && lk == "grpc-encoding" {
+            >> errors.new("grpc: reserved metadata header: " + k)
+        }
+        block = block + encode_hpack_literal(lk, v)
+    }
+    << block
+}
+
+pub fn build_grpc_headers_full_ex(path string, authority string, scheme string, metadata &map[string]string, timeout_ms int, compress_gzip bool) string {
+    $enc := ""
+    if compress_gzip { enc = ENCODING_GZIP }
+    << build_grpc_headers_full_enc(path, authority, scheme, metadata, timeout_ms, enc) >>>
+}
+
+pub fn build_headers_frame(stream_id int, path string, end_stream bool) string {
+    block := build_grpc_hpack_headers(path)
+    $flags := FLAG_END_HEADERS
+    if end_stream {
+        flags = flags | FLAG_END_STREAM
+    }
+    hdr := encode_h2_header(block.len, FRAME_HEADERS, flags, stream_id)
+    << hdr + block
+}

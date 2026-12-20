@@ -1,0 +1,415 @@
+@"github.com/xulang-org/packages/otel"
+
+#crypto/tls
+#errors
+#net/http
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub const MAX_EXPORT_PAYLOAD_BYTES = 10485760
+pub const MAX_OTEL_QUEUE_CAP = 65536
+pub const MAX_OTEL_HEADERS = 64
+
+fn noop_otel_local_sink(signal_kind &string, payload &string) int {
+    _ := signal_kind
+    _ := payload
+    << 200
+}
+
+fn otel_new_closed_ch() chan bool {
+    ch := chan bool{cap: 1}
+    ch <- false
+    << ch
+}
+
+pub struct OtlpExporter {
+    pub backend string
+    pub endpoint string
+    pub headers []string
+    pub timeout_ns int
+    pub max_retries int
+    pub compression string
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    pool transport.PoolCache
+    local_sink fn(&string, &string) int
+    closed_ch chan bool
+}
+
+pub fn new_exporter(endpoint string) OtlpExporter {
+    $ep := endpoint + ""
+    if ep.len > 0 && ep[ep.len - 1] == 47 { ep = ep[0:(ep.len - 1)] }
+    << OtlpExporter{
+        backend: "http",
+        endpoint: ep,
+        headers: []string{},
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 2,
+        compression: "",
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        pool: transport.new_pool_cache(8),
+        local_sink: noop_otel_local_sink,
+        closed_ch: otel_new_closed_ch()
+    }
+}
+
+pub fn new_local_exporter(sink fn(&string, &string) int) OtlpExporter {
+    << OtlpExporter{
+        backend: "local",
+        endpoint: "local://memory",
+        headers: []string{},
+        timeout_ns: 0,
+        max_retries: 0,
+        compression: "",
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        pool: transport.new_pool_cache(1),
+        local_sink: sink,
+        closed_ch: otel_new_closed_ch()
+    }
+}
+
+pub fn (e &OtlpExporter) dup() OtlpExporter {
+    $hdrs := []string{}
+    hdrs.reserve(e.headers.len)
+    for i in 0:e.headers.len { hdrs.push(e.headers[i] + "") }
+    << OtlpExporter{
+        backend: e.backend + "",
+        endpoint: e.endpoint + "",
+        headers: ~hdrs,
+        timeout_ns: e.timeout_ns,
+        max_retries: e.max_retries,
+        compression: e.compression + "",
+        tls_server_name: e.tls_server_name + "",
+        tls_root_ca_pem: e.tls_root_ca_pem + "",
+        tls_cert_pem: e.tls_cert_pem + "",
+        tls_key_pem: e.tls_key_pem + "",
+        tls_insecure_skip_verify: e.tls_insecure_skip_verify,
+        pool: e.pool.dup(),
+        local_sink: e.local_sink,
+        closed_ch: e.closed_ch
+    }
+}
+
+pub fn (e &OtlpExporter) is_closed() bool {
+    v := <-e.closed_ch
+    e.closed_ch <- v
+    if v { << true }
+    if e.backend == "local" { << false }
+    << e.pool.is_closed()
+}
+
+fn (e &OtlpExporter) effective_timeout_ns() int {
+    if e.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << e.timeout_ns
+}
+
+pub fn (e $&OtlpExporter) set_tls_server_name(name string) {
+    e.tls_server_name = name + ""
+}
+
+pub fn (e $&OtlpExporter) set_insecure_skip_verify(skip bool) {
+    e.tls_insecure_skip_verify = skip
+}
+
+pub fn (e $&OtlpExporter) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    e.tls_root_ca_pem = root_ca_pem + ""
+    e.tls_cert_pem = cert_pem + ""
+    e.tls_key_pem = key_pem + ""
+    e.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+fn (e &OtlpExporter) build_tls_cfg(host &string) tls.Config {
+    << transport.build_tls_config_pem(
+        *host + "", e.tls_server_name + "",
+        e.tls_root_ca_pem + "", e.tls_cert_pem + "", e.tls_key_pem + "",
+        e.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn (e &OtlpExporter) build_cache_key(ep &transport.Endpoint) string {
+    $sk := "0"
+    if e.tls_insecure_skip_verify { sk = "1" }
+    << ep.scheme + "://" + ep.host + ":" + str(ep.port) + "|" + sk + "|" + e.tls_server_name + "|" + e.tls_root_ca_pem + "|" + e.tls_cert_pem
+}
+
+fn otel_default_port(raw &string) int {
+    if strings.has_prefix(raw, "https://") { << 443 }
+    << 80
+}
+
+pub fn (e &OtlpExporter) set_idle_ttl_ns(ttl_ns int) {
+    if e.backend == "local" { << }
+    e.pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (e &OtlpExporter) idle_ttl_ns() int {
+    if e.backend == "local" { << 0 }
+    << e.pool.idle_ttl_ns()
+}
+
+pub fn (e &OtlpExporter) evict_expired() int {
+    if e.backend == "local" { << 0 }
+    << e.pool.evict_expired()
+}
+
+pub fn (e &OtlpExporter) set_ping_on_borrow(enable bool) {
+    if e.backend == "local" { << }
+    e.pool.set_ping_on_borrow(enable)
+}
+
+pub fn (e &OtlpExporter) ping_on_borrow() bool {
+    if e.backend == "local" { << false }
+    << e.pool.ping_on_borrow()
+}
+
+pub fn (e &OtlpExporter) seed_conn(conn transport.Conn) int {
+    if e.is_closed() || e.backend == "local" {
+        $cc := conn
+        _ := cc.close()
+        if e.is_closed() { >> errors.new("otel: exporter is closed") }
+        >> errors.new("otel: local exporter does not use network connections")
+    }
+    raw := e.endpoint + ""
+    ep := transport.parse_endpoint(raw + "", otel_default_port(&raw)) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    ck := e.build_cache_key(&ep)
+    tcfg := e.build_tls_cfg(&ep.host) >>> (err) {
+        $cc := conn
+        _ := cc.close()
+        >> err
+    }
+    << e.pool.seed_conn(&ck, ep, tcfg, e.effective_timeout_ns(), conn) >>>
+}
+
+pub fn (e &OtlpExporter) probe_http() bool {
+    if e.is_closed() { << false }
+    if e.backend == "local" { << true }
+    raw := e.endpoint + ""
+    ep := transport.parse_endpoint(raw + "", otel_default_port(&raw)) >>> (_) { << false }
+    ck := e.build_cache_key(&ep)
+    tcfg := e.build_tls_cfg(&ep.host) >>> (_) { << false }
+    << e.pool.probe_http(&ck, ep, tcfg, e.effective_timeout_ns())
+}
+
+pub fn (e &OtlpExporter) ping() bool {
+    << e.probe_http()
+}
+
+pub fn (e &OtlpExporter) idle_connections() int {
+    if e.backend == "local" { << 0 }
+    << e.pool.idle_count()
+}
+
+pub fn (e &OtlpExporter) close() int {
+    _ := <-e.closed_ch
+    e.closed_ch <- true
+    << e.pool.close()
+}
+
+fn otel_is_reserved_framing_hdr(name &string) bool {
+    low := strings.to_lower(name)
+    << low == "host" || low == "content-length" || low == "transfer-encoding" || low == "content-type"
+}
+
+pub fn (e $&OtlpExporter) add_header(name string, value string) {
+    if name.len == 0 || name.len > 256 || value.len > 8192 || e.headers.len >= MAX_OTEL_HEADERS { << }
+    if !transport.is_valid_http_token(&name) || otel_is_reserved_framing_hdr(&name) { << }
+    _ := transport.validate_http_header_value(&value, "otel") >>> (_) { << }
+    e.headers.push(name + ": " + value)
+}
+
+pub fn (e $&OtlpExporter) set_timeout_ns(ns int) {
+    if ns > 0 { e.timeout_ns = ns }
+}
+
+pub fn (e $&OtlpExporter) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    e.max_retries = v
+}
+
+fn otel_join_path(base_path string, suffix string) string {
+    if strings.has_suffix(&base_path, suffix + "") { << base_path }
+    if base_path.len == 0 || base_path == "/" { << suffix }
+    if base_path[base_path.len - 1] == 47 {
+        << base_path[0:(base_path.len - 1)] + suffix
+    }
+    << base_path + suffix
+}
+
+fn otel_try_post(e &OtlpExporter, cache_key &string, ep &transport.Endpoint,
+                 raw &string, timeout_ns int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    tcfg := e.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << e.pool.request_timeout(cache_key, ep_copy, tcfg, *raw + "", "POST", timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn otel_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn otel_is_transient_export_err(err_msg &string) bool {
+    if strings.contains(err_msg, "OTLP HTTP 429") || strings.contains(err_msg, "OTLP HTTP 5") ||
+       strings.contains(err_msg, "code 429") || strings.contains(err_msg, "code 5") {
+        << true
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn otel_dispatch_signal(e &OtlpExporter, signal_kind string, suffix string, payload &string) int {
+    << otel_dispatch_signal_enc(e, signal_kind, suffix, payload, e.compression + "") >>>
+}
+
+fn otel_dispatch_signal_enc(e &OtlpExporter, signal_kind string, suffix string, payload &string, encoding string) int {
+    if e.is_closed() {
+        >> errors.new("otel: exporter is closed")
+    }
+    if payload.len > MAX_EXPORT_PAYLOAD_BYTES {
+        >> errors.new("otel: export payload exceeds max size")
+    }
+    norm_enc := normalize_otel_encoding(encoding) >>>
+    if e.backend == "local" {
+        sk := signal_kind + ""
+        fn_sink := e.local_sink
+        code := fn_sink(&sk, payload)
+        if code >= 200 && code < 300 { << code }
+        >> errors.code(code, "otel: local sink rejected " + sk + " with code " + str(code))
+    }
+    _ := transport.validate_header_lines(&e.headers) >>>
+    if transport.has_header_line(&e.headers, "host") ||
+       transport.has_header_line(&e.headers, "content-length") ||
+       transport.has_header_line(&e.headers, "transfer-encoding") ||
+       transport.has_header_line(&e.headers, "content-type") ||
+       transport.has_header_line(&e.headers, "content-encoding") {
+        >> errors.new("otel: exporter headers cannot override HTTP framing headers")
+    }
+    wire_body := compress_otlp_payload(payload, norm_enc + "") >>>
+    raw_ep := e.endpoint + ""
+    ep := transport.parse_endpoint(raw_ep + "", otel_default_port(&raw_ep)) >>>
+    cache_key := e.build_cache_key(&ep)
+    full_path := otel_join_path(ep.path, suffix)
+    $raw := "POST " + full_path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    raw = raw + "Accept: application/json\r\n"
+    if !transport.has_header_line(&e.headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
+    raw = raw + "Content-Type: application/json\r\n"
+    if norm_enc.len > 0 {
+        raw = raw + "Content-Encoding: " + norm_enc + "\r\n"
+    }
+    for i in 0:e.headers.len {
+        raw = raw + e.headers[i] + "\r\n"
+    }
+    raw = raw + "Content-Length: " + str(wire_body.len) + "\r\n"
+    if !transport.has_header_line(&e.headers, "connection") {
+        raw = raw + "Connection: keep-alive\r\n\r\n"
+    } else {
+        raw = raw + "\r\n"
+    }
+    raw = raw + wire_body
+    wait := e.effective_timeout_ns()
+    $max_r := e.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := otel_try_post(e, &cache_key, &ep, &raw, wait, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp.status_code
+        }
+        if attempt < max_r && otel_should_retry_resp(&err_msg, resp.status_code) {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 {
+            >> errors.new(err_msg)
+        }
+        >> errors.code(resp.status_code, "otel: OTLP HTTP " + str(resp.status_code))
+    }
+    >> errors.new("otel: export failed")
+}
+
+pub fn (e &OtlpExporter) export_traces(t $&Tracer) int {
+    if e.is_closed() { >> errors.new("otel: exporter is closed") }
+    spans := t.drain_spans()
+    if spans.len == 0 { << 200 }
+    payload := t.encode_traces_json(&spans)
+    << otel_dispatch_signal(e, "traces", "/v1/traces", &payload) >>> (err) {
+        em := err.msg()
+        if otel_is_transient_export_err(&em) {
+            t.requeue_spans_front(&spans)
+        } else {
+            t.add_dropped(spans.len)
+        }
+        >> err
+    }
+}
+
+pub fn (e &OtlpExporter) export_metrics(m $&Meter) int {
+    if e.is_closed() { >> errors.new("otel: exporter is closed") }
+    batch := m.drain_metrics_batch()
+    if batch.payload.len == 0 { << 200 }
+    << otel_dispatch_signal(e, "metrics", "/v1/metrics", &batch.payload) >>> (err) {
+        em := err.msg()
+        if otel_is_transient_export_err(&em) {
+            m.requeue_metrics_front(&batch.samples, &batch.histograms)
+        } else {
+            m.add_dropped(batch.samples.len + batch.histograms.len)
+        }
+        >> err
+    }
+}
+
+pub fn (e &OtlpExporter) export_logs(l $&Logger) int {
+    if e.is_closed() { >> errors.new("otel: exporter is closed") }
+    batch := l.drain_logs_batch()
+    if batch.payload.len == 0 { << 200 }
+    << otel_dispatch_signal(e, "logs", "/v1/logs", &batch.payload) >>> (err) {
+        em := err.msg()
+        if otel_is_transient_export_err(&em) {
+            l.requeue_logs_front(&batch.records)
+        } else {
+            l.add_dropped(batch.records.len)
+        }
+        >> err
+    }
+}
+
+pub fn (e &OtlpExporter) export_raw_traces_json(payload string) int {
+    if e.is_closed() { >> errors.new("otel: exporter is closed") }
+    if payload.len == 0 { << 200 }
+    << otel_dispatch_signal(e, "traces", "/v1/traces", &payload) >>>
+}

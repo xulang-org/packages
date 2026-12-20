@@ -1,0 +1,233 @@
+@"github.com/xulang-org/packages/cuda_native"
+
+#ffi
+#errors
+
+pub const MAX_CUDA_ALLOC_BYTES = 2147483648
+pub const MAX_CUDA_F32_ELEMENTS = 536870912
+pub const MAX_CUDA_MATRIX_DIM = 262144
+
+fn is_finite_cuda(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+pub fn check_f32_elements(n int) int {
+    if n < 0 { >> errors.new("cuda_native: negative element count") }
+    if n > MAX_CUDA_F32_ELEMENTS { >> errors.new("cuda_native: element count exceeds MAX_CUDA_F32_ELEMENTS") }
+    << n * 4
+}
+
+pub fn check_matrix_bytes(rows int, cols int) int {
+    if rows < 0 || cols < 0 { >> errors.new("cuda_native: negative matrix dimensions") }
+    if rows > MAX_CUDA_MATRIX_DIM || cols > MAX_CUDA_MATRIX_DIM {
+        >> errors.new("cuda_native: matrix dimension exceeds MAX_CUDA_MATRIX_DIM")
+    }
+    if rows > 0 && cols > MAX_CUDA_F32_ELEMENTS / rows {
+        >> errors.new("cuda_native: matrix element count exceeds MAX_CUDA_F32_ELEMENTS")
+    }
+    << rows * cols * 4
+}
+
+fn ensure_buf_live(b &CudaBuffer) int {
+    if b.closed { >> errors.new("cuda_native: buffer closed") }
+    if !ctx_token_alive(b.ctx_token) { >> errors.new("cuda_native: parent device closed") }
+    unsafe {
+        rc := int(xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), b.ctx))
+        if rc != 0 { _ := cu_err("cuCtxSetCurrent", rc) >>> }
+    }
+    << 0
+}
+
+pub fn (b &CudaBuffer) is_closed() bool {
+    << b.closed
+}
+
+pub fn (b &CudaBuffer) is_device_alive() bool {
+    << !b.closed && ctx_token_alive(b.ctx_token)
+}
+
+pub fn (d &CudaDevice) alloc_bytes(byte_len int) CudaBuffer {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    if byte_len < 0 || byte_len > MAX_CUDA_ALLOC_BYTES {
+        >> errors.new("cuda_native: allocation size out of bounds")
+    }
+    unsafe {
+        d.make_current() >>>
+        $sz := byte_len
+        if sz == 0 { sz = 16 }
+        out := ffi.calloc(8)
+        if ffi.is_null(out) { >> errors.new("cuda_native: host alloc failed") }
+        rc := int(xc_cu_mem_alloc(sym(SYM_CU_MEM_ALLOC), out, u64(sz)))
+        dptr := ffi.read_u64(out, 0)
+        ffi.free(out)
+        if rc != 0 { _ := cu_err("cuMemAlloc_v2", rc) >>> }
+        retain_ctx_token(d.ctx_token)
+        inc_live_handle()
+        << CudaBuffer{dptr: dptr, byte_len: byte_len, ctx: d.ctx, ctx_token: d.ctx_token, closed: false}
+    }
+}
+
+pub fn (d &CudaDevice) alloc_f32(elements int) CudaBuffer {
+    bytes := check_f32_elements(elements) >>>
+    << d.alloc_bytes(bytes) >>>
+}
+
+pub fn (b $&CudaBuffer) write_bytes(data &string) int {
+    ensure_buf_live(b) >>>
+    if data.len != b.byte_len {
+        >> errors.new("cuda_native: write_bytes length mismatch")
+    }
+    if data.len == 0 { << 0 }
+    unsafe {
+        rc := int(xc_cu_memcpy_htod(sym(SYM_CU_MEMCPY_HTOD), b.dptr, ffi.str_ptr(data), u64(data.len)))
+        if rc != 0 { _ := cu_err("cuMemcpyHtoD_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b $&CudaBuffer) write_u8(data &[]u8) int {
+    ensure_buf_live(b) >>>
+    if data.len != b.byte_len {
+        >> errors.new("cuda_native: write_u8 length mismatch")
+    }
+    if data.len == 0 { << 0 }
+    unsafe {
+        rc := int(xc_cu_memcpy_htod(sym(SYM_CU_MEMCPY_HTOD), b.dptr, ffi.bytes_ptr(data), u64(data.len)))
+        if rc != 0 { _ := cu_err("cuMemcpyHtoD_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b $&CudaBuffer) write_f32(values &[]f32) int {
+    ensure_buf_live(b) >>>
+    if values.len * 4 != b.byte_len {
+        >> errors.new("cuda_native: write_f32 length mismatch")
+    }
+    if values.len == 0 { << 0 }
+    unsafe {
+        rc := int(xc_cu_memcpy_htod(sym(SYM_CU_MEMCPY_HTOD), b.dptr, ffi.f32_ptr(values), u64(values.len * 4)))
+        if rc != 0 { _ := cu_err("cuMemcpyHtoD_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b $&CudaBuffer) write_f32_bits(bits &[]int) int {
+    ensure_buf_live(b) >>>
+    n := bits.len
+    if n * 4 != b.byte_len {
+        >> errors.new("cuda_native: write_f32_bits length mismatch")
+    }
+    if n == 0 { << 0 }
+    unsafe {
+        tmp := ffi.calloc(n * 4)
+        if ffi.is_null(tmp) { >> errors.new("cuda_native: host alloc failed") }
+        for i in 0:n {
+            ffi.write_u32(tmp, i * 4, u32(bits[i]))
+        }
+        rc := int(xc_cu_memcpy_htod(sym(SYM_CU_MEMCPY_HTOD), b.dptr, tmp, u64(n * 4)))
+        ffi.free(tmp)
+        if rc != 0 { _ := cu_err("cuMemcpyHtoD_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b &CudaBuffer) copy_f32(out $&[]f32) int {
+    ensure_buf_live(b) >>>
+    n := b.byte_len / 4
+    if out.len != n {
+        >> errors.new("cuda_native: copy_f32 length mismatch")
+    }
+    if n == 0 { << 0 }
+    unsafe {
+        rc := int(xc_cu_memcpy_dtoh(sym(SYM_CU_MEMCPY_DTOH), ffi.f32_mut_ptr(out), b.dptr, u64(b.byte_len)))
+        if rc != 0 { _ := cu_err("cuMemcpyDtoH_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b &CudaBuffer) to_f32() []f32 {
+    ensure_buf_live(b) >>>
+    n := b.byte_len / 4
+    $out := []f32{}
+    out.resize_zero(n)
+    b.copy_f32($&out) >>>
+    << out
+}
+
+pub fn (b &CudaBuffer) copy_f32_bits(out $&[]int) int {
+    ensure_buf_live(b) >>>
+    n := b.byte_len / 4
+    if out.len != n {
+        >> errors.new("cuda_native: copy_f32_bits length mismatch")
+    }
+    if n == 0 { << 0 }
+    unsafe {
+        tmp := ffi.calloc(b.byte_len)
+        if ffi.is_null(tmp) { >> errors.new("cuda_native: host alloc failed") }
+        rc := int(xc_cu_memcpy_dtoh(sym(SYM_CU_MEMCPY_DTOH), tmp, b.dptr, u64(b.byte_len)))
+        if rc != 0 {
+            ffi.free(tmp)
+            _ := cu_err("cuMemcpyDtoH_v2", rc) >>>
+        }
+        for i in 0:n {
+            out[i] = int(ffi.read_u32(tmp, i * 4))
+        }
+        ffi.free(tmp)
+        << 0
+    }
+}
+
+pub fn (b &CudaBuffer) read_f32_bits() []int {
+    ensure_buf_live(b) >>>
+    n := b.byte_len / 4
+    $out := []int{}
+    out.reserve(n)
+    for _ in 0:n { out.push(0) }
+    b.copy_f32_bits($&out) >>>
+    << out
+}
+
+pub fn (b $&CudaBuffer) copy_from(src &CudaBuffer) int {
+    ensure_buf_live(b) >>>
+    ensure_buf_live(src) >>>
+    unsafe {
+        if b.ctx != src.ctx { >> errors.new("cuda_native: cross-context copy_from unsupported") }
+    }
+    if b.byte_len != src.byte_len { >> errors.new("cuda_native: copy_from size mismatch") }
+    if b.byte_len == 0 { << 0 }
+    unsafe {
+        rc := int(xc_cu_memcpy_dtod(sym(SYM_CU_MEMCPY_DTOD), b.dptr, src.dptr, u64(b.byte_len)))
+        if rc != 0 { _ := cu_err("cuMemcpyDtoD_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b $&CudaBuffer) zero() int {
+    ensure_buf_live(b) >>>
+    if b.byte_len == 0 { << 0 }
+    unsafe {
+        rc := int(xc_cu_memset_d8(sym(SYM_CU_MEMSET_D8), b.dptr, u8(0), u64(b.byte_len)))
+        if rc != 0 { _ := cu_err("cuMemsetD8_v2", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (b $&CudaBuffer) close() int {
+    if b.closed { << 0 }
+    b.closed = true
+    unsafe {
+        had_tok := !ffi.is_null(b.ctx_token)
+        if int(b.dptr) != 0 && ctx_token_alive(b.ctx_token) {
+            _ := xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), b.ctx)
+            _ := xc_cu_mem_free(sym(SYM_CU_MEM_FREE), b.dptr)
+        }
+        b.dptr = u64(0)
+        b.ctx = ffi.null()
+        if had_tok {
+            release_ctx_token(b.ctx_token)
+            b.ctx_token = ffi.null()
+            dec_live_handle()
+        }
+    }
+    << 0
+}

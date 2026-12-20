@@ -1,0 +1,378 @@
+@main
+#database/sql/driver
+#errors
+#net
+#os
+#strings
+#time
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+
+fn read_exact_srv(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_srv(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn my_pkt(seq int, payload string) string {
+    n := payload.len
+    $h := ""
+    h.push_byte(n & 255)
+    h.push_byte((n >> 8) & 255)
+    h.push_byte((n >> 16) & 255)
+    h.push_byte(seq & 255)
+    << h + payload
+}
+
+fn my_lenstr(s string) string {
+    << string_from_byte(s.len & 255) + s
+}
+
+fn my_coldef(name string, kind int) string {
+    $b := my_lenstr("def") + my_lenstr("db") + my_lenstr("t") + my_lenstr("t") + my_lenstr(name + "") + my_lenstr(name)
+    b.push_byte(12)
+    b.push_byte(33)
+    b.push_byte(0)
+    b.push_byte(64)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(kind & 255)
+    for _ in 0:5 { b.push_byte(0) }
+    << b
+}
+
+fn my_eof(seq int) string {
+    $p := ""
+    p.push_byte(254)
+    p.push_byte(0)
+    p.push_byte(0)
+    p.push_byte(2)
+    p.push_byte(0)
+    << my_pkt(seq, p)
+}
+
+fn my_handshake_srv(fd int) bool {
+    $g := ""
+    g.push_byte(10)
+    g = g + "8.0.36" + string_from_byte(0)
+    g = g + string_from_byte(1) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)
+    g = g + "12345678" + string_from_byte(0)
+    g.push_byte(9)
+    g.push_byte(130)
+    g.push_byte(45)
+    g.push_byte(2)
+    g.push_byte(0)
+    g.push_byte(10)
+    g.push_byte(0)
+    g.push_byte(21)
+    for _ in 0:10 { g.push_byte(0) }
+    g = g + "abcdefghijkl" + string_from_byte(0)
+    g = g + "mysql_native_password" + string_from_byte(0)
+    if !write_all_srv(fd, my_pkt(0, g)) { << false }
+    hdr := read_exact_srv(fd, 4)
+    if hdr.len != 4 { << false }
+    n := (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16)
+    body := read_exact_srv(fd, n)
+    if body.len != n { << false }
+    $ok := ""
+    for _ in 0:3 { ok.push_byte(0) }
+    ok.push_byte(2)
+    for _ in 0:3 { ok.push_byte(0) }
+    << write_all_srv(fd, my_pkt(2, ok))
+}
+
+fn my_read_cmd(fd int) string {
+    hdr := read_exact_srv(fd, 4)
+    if hdr.len != 4 { << "" }
+    n := (hdr[0] & 255) | ((hdr[1] & 255) << 8) | ((hdr[2] & 255) << 16)
+    << read_exact_srv(fd, n)
+}
+
+fn accept_fd_or_neg1(ln $&net.Listener) int {
+    c := ln.accept() >>> (_) { << -1 }
+    << c.descriptor() >>> (_) { << -1 }
+}
+
+fn mysql_bounds_mock_server(ln net.Listener, done chan int) {
+    $l := ln
+    // Mode 1: 64-bit negative length-encoded integer (0xFE + 0xFF*8) in row cell
+    fd1 := accept_fd_or_neg1($&l)
+    if fd1 < 0 || !my_handshake_srv(fd1) || my_read_cmd(fd1).len == 0 {
+        done <- 0
+        <<
+    }
+    $bad_row := ""
+    bad_row.push_byte(254)
+    for _ in 0:8 { bad_row.push_byte(255) }
+    _ := write_all_srv(fd1, my_pkt(1, string_from_byte(1)) + my_pkt(2, my_coldef("v", 253)) + my_eof(3) + my_pkt(4, bad_row) + my_eof(5))
+    time.sleep(5000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Mode 2: missing intermediate EOF after column definitions
+    fd2 := accept_fd_or_neg1($&l)
+    if fd2 < 0 || !my_handshake_srv(fd2) || my_read_cmd(fd2).len == 0 {
+        done <- 0
+        <<
+    }
+    not_eof := string_from_byte(2) + "ok"
+    _ := write_all_srv(fd2, my_pkt(1, string_from_byte(1)) + my_pkt(2, my_coldef("v", 253)) + my_pkt(3, not_eof))
+    time.sleep(5000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+
+    // Mode 3: trailing garbage bytes in row packet
+    fd3 := accept_fd_or_neg1($&l)
+    if fd3 < 0 || !my_handshake_srv(fd3) || my_read_cmd(fd3).len == 0 {
+        done <- 0
+        <<
+    }
+    trail_row := my_lenstr("hi") + "EXTRA"
+    _ := write_all_srv(fd3, my_pkt(1, string_from_byte(1)) + my_pkt(2, my_coldef("v", 253)) + my_eof(3) + my_pkt(4, trail_row) + my_eof(5))
+    time.sleep(5000000)
+    _ := net.conn_close(fd3) >>> (_) { << }
+
+    // Mode 4: clean ERR_Packet (0xFF) keeps connection synchronized, then valid SELECT succeeds on SAME socket
+    fd4 := accept_fd_or_neg1($&l)
+    if fd4 < 0 || !my_handshake_srv(fd4) || my_read_cmd(fd4).len == 0 {
+        done <- 0
+        <<
+    }
+    $err_body := ""
+    err_body.push_byte(255)
+    err_body.push_byte(40)
+    err_body.push_byte(4)
+    err_body = err_body + "#42000syntax error near mock"
+    if !write_all_srv(fd4, my_pkt(1, err_body)) || my_read_cmd(fd4).len == 0 {
+        done <- 0
+        <<
+    }
+    good_row := my_lenstr("42")
+    if !write_all_srv(fd4, my_pkt(1, string_from_byte(1)) + my_pkt(2, my_coldef("n", 3)) + my_eof(3) + my_pkt(4, good_row) + my_eof(5)) {
+        done <- 0
+        <<
+    }
+    _ := my_read_cmd(fd4)
+    _ := net.conn_close(fd4) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_mysql_wire_bounds() int {
+    sock := "./v138_mysql.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu mysql_bounds_mock_server(ln, done)
+
+    dsn := "root@unix(" + sock + ")/testdb"
+    $pool := mysql.new_wire_pool(dsn, 4)
+
+    r1 := pool.query_sql("SELECT v FROM t")
+    if !strings.contains(&r1.err, "length-encoded integer overflow") || pool.idle_count() != 0 {
+        >> errors.new("mysql negative 64-bit lenenc check failed: " + r1.err + " idle=" + str(pool.idle_count()))
+    }
+
+    r2 := pool.query_sql("SELECT v FROM t")
+    if !strings.contains(&r2.err, "expected EOF packet") || pool.idle_count() != 0 {
+        >> errors.new("mysql missing EOF check failed: " + r2.err + " idle=" + str(pool.idle_count()))
+    }
+
+    r3 := pool.query_sql("SELECT v FROM t")
+    if !strings.contains(&r3.err, "trailing row bytes") || pool.idle_count() != 0 {
+        >> errors.new("mysql trailing row bytes check failed: " + r3.err + " idle=" + str(pool.idle_count()))
+    }
+
+    r4_err := pool.query_sql("SELECT BAD")
+    if !strings.contains(&r4_err.err, "Error 1064 (42000)") || pool.idle_count() != 1 {
+        >> errors.new("mysql clean ERR_Packet should keep synchronized conn in pool: " + r4_err.err + " idle=" + str(pool.idle_count()))
+    }
+    r4_ok := pool.query_sql("SELECT 42")
+    if r4_ok.err.len != 0 || r4_ok.cells.len != 1 || r4_ok.cells[0] != "i:42" || pool.idle_count() != 1 {
+        >> errors.new("mysql reuse after clean ERR_Packet failed: " + r4_ok.err)
+    }
+    pool.close()
+    if (<-done) != 1 { >> errors.new("mysql mock server did not finish cleanly") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn pg_be16(v int) string {
+    << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+
+fn pg_be32(v int) string {
+    << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+
+fn pg_frame(typ int, body string) string {
+    << string_from_byte(typ & 255) + pg_be32(body.len + 4) + body
+}
+
+fn pg_startup_srv(fd int) bool {
+    lh := read_exact_srv(fd, 4)
+    if lh.len != 4 { << false }
+    n := ((lh[0] & 255) << 24) | ((lh[1] & 255) << 16) | ((lh[2] & 255) << 8) | (lh[3] & 255)
+    if n < 8 || read_exact_srv(fd, n - 4).len != n - 4 { << false }
+    << write_all_srv(fd, pg_frame(82, pg_be32(0)) + pg_frame(90, "I"))
+}
+
+fn pg_read_msg(fd int) string {
+    h := read_exact_srv(fd, 5)
+    if h.len != 5 { << "" }
+    n := ((h[1] & 255) << 24) | ((h[2] & 255) << 16) | ((h[3] & 255) << 8) | (h[4] & 255)
+    if n < 4 { << "" }
+    << read_exact_srv(fd, n - 4)
+}
+
+fn pg_row_desc_1col(name string, oid int) string {
+    $b := pg_be16(1) + name + string_from_byte(0)
+    b = b + pg_be32(0) + pg_be16(0) + pg_be32(oid) + pg_be16(4) + pg_be32(-1) + pg_be16(0)
+    << pg_frame(84, b)
+}
+
+fn pg_bounds_mock_server(ln net.Listener, done chan int) {
+    $l := ln
+    // Conn 1: negative signed Int32 packet length (-2 -> 0xFFFFFFFE)
+    fd1 := accept_fd_or_neg1($&l)
+    if fd1 < 0 || !pg_startup_srv(fd1) || pg_read_msg(fd1).len == 0 {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd1, "T" + pg_be32(-2))
+    time.sleep(5000000)
+    _ := net.conn_close(fd1) >>> (_) { << }
+
+    // Conn 2: DataRow with trailing garbage bytes before ReadyForQuery
+    fd2 := accept_fd_or_neg1($&l)
+    if fd2 < 0 || !pg_startup_srv(fd2) || pg_read_msg(fd2).len == 0 {
+        done <- 0
+        <<
+    }
+    bad_dr := pg_frame(68, pg_be16(1) + pg_be32(2) + "ok" + "JUNK")
+    _ := write_all_srv(fd2, pg_row_desc_1col("v", 25) + bad_dr + pg_frame(90, "I"))
+    time.sleep(5000000)
+    _ := net.conn_close(fd2) >>> (_) { << }
+
+    // Conn 3: Clean SQL ERROR + ReadyForQuery keeps conn in WirePool, SELECT 77 reuses it, FATAL evicts it
+    fd3 := accept_fd_or_neg1($&l)
+    if fd3 < 0 || !pg_startup_srv(fd3) || pg_read_msg(fd3).len == 0 {
+        done <- 0
+        <<
+    }
+    err1 := "SERROR" + string_from_byte(0) + "C42601" + string_from_byte(0) + "Mbad sql" + string_from_byte(0) + string_from_byte(0)
+    if !write_all_srv(fd3, pg_frame(69, err1) + pg_frame(90, "I")) || pg_read_msg(fd3).len == 0 {
+        done <- 0
+        <<
+    }
+    good_dr := pg_frame(68, pg_be16(1) + pg_be32(2) + "77")
+    cmd_ok := pg_frame(67, "SELECT 1" + string_from_byte(0))
+    if !write_all_srv(fd3, pg_row_desc_1col("n", 23) + good_dr + cmd_ok + pg_frame(90, "I")) || pg_read_msg(fd3).len == 0 {
+        done <- 0
+        <<
+    }
+    fatal_e := "SFATAL" + string_from_byte(0) + "C57P01" + string_from_byte(0) + "Mterminating" + string_from_byte(0) + string_from_byte(0)
+    _ := write_all_srv(fd3, pg_frame(69, fatal_e) + pg_frame(90, "I"))
+    time.sleep(5000000)
+    _ := net.conn_close(fd3) >>> (_) { << }
+
+    // Conn 4: PgConn flooded with 1030 NotificationResponse ('A') -> bounded to 1024 FIFO + malformed RowDescription invalidates PgConn
+    fd4 := accept_fd_or_neg1($&l)
+    if fd4 < 0 || !pg_startup_srv(fd4) || pg_read_msg(fd4).len == 0 {
+        done <- 0
+        <<
+    }
+    $burst := ""
+    for k in 1:1031 {
+        nb := pg_be32(k) + "events" + string_from_byte(0) + "p" + str(k) + string_from_byte(0)
+        burst = burst + pg_frame(65, nb)
+    }
+    burst = burst + pg_frame(67, "LISTEN" + string_from_byte(0)) + pg_frame(90, "I")
+    if !write_all_srv(fd4, burst) || pg_read_msg(fd4).len == 0 {
+        done <- 0
+        <<
+    }
+    _ := write_all_srv(fd4, pg_frame(84, string_from_byte(0)))
+    time.sleep(5000000)
+    _ := net.conn_close(fd4) >>> (_) { << }
+    done <- 1
+}
+
+fn verify_postgres_wire_bounds() int {
+    sock := "./v138_pg.sock"
+    _ := os.remove(sock + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sock + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu pg_bounds_mock_server(ln, done)
+
+    dsn := "postgres://postgres@localhost:5432/testdb?sslmode=disable&host=" + sock
+    $pool := postgres.new_wire_pool(dsn + "", 4)
+
+    r1 := pool.query_sql("SELECT 1")
+    if !strings.contains(&r1.err, "invalid packet length") || pool.idle_count() != 0 {
+        >> errors.new("postgres negative packet length check failed: " + r1.err)
+    }
+
+    r2 := pool.query_sql("SELECT v FROM t")
+    if !strings.contains(&r2.err, "trailing DataRow bytes") || pool.idle_count() != 0 {
+        >> errors.new("postgres trailing DataRow bytes check failed: " + r2.err + " idle=" + str(pool.idle_count()))
+    }
+
+    r3_err := pool.query_sql("SELEC BAD")
+    if !strings.contains(&r3_err.err, "SQLSTATE 42601") || pool.idle_count() != 1 {
+        >> errors.new("postgres clean ERROR should preserve WirePool conn: " + r3_err.err)
+    }
+    r3_ok := pool.query_sql("SELECT 77")
+    if r3_ok.err.len != 0 || r3_ok.cells.len != 1 || r3_ok.cells[0] != "i:77" || pool.idle_count() != 1 {
+        >> errors.new("postgres reuse after clean ERROR failed: " + r3_ok.err)
+    }
+    r3_fatal := pool.query_sql("SELECT 1")
+    if !strings.contains(&r3_fatal.err, "57P01") || pool.idle_count() != 0 {
+        >> errors.new("postgres FATAL error did not evict conn: " + r3_fatal.err + " idle=" + str(pool.idle_count()))
+    }
+    pool.close()
+
+    $pgc := postgres.open_conn(dsn)
+    lres := pgc.exec("LISTEN events", []driver.NamedValue{})
+    if lres.err.len != 0 { >> errors.new("postgres LISTEN failed: " + lres.err) }
+    notes := pgc.drain_notifications()
+    if notes.len != 1024 || notes[0].pid != 7 || notes[1023].pid != 1030 {
+        >> errors.new("postgres notification FIFO cap mismatch: len=" + str(notes.len))
+    }
+    qbad := pgc.query("SELECT broken", []driver.NamedValue{})
+    if !strings.contains(&qbad.err, "malformed RowDescription") || pgc.is_valid() {
+        >> errors.new("postgres malformed RowDescription did not invalidate PgConn: " + qbad.err)
+    }
+    _ := pgc.close()
+
+    if (<-done) != 1 { >> errors.new("postgres mock server did not finish cleanly") }
+    _ := os.remove(sock) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_mysql_wire_bounds() >>>
+    _ := verify_postgres_wire_bounds() >>>
+    println("V138_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

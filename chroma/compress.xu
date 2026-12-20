@@ -1,0 +1,228 @@
+@"github.com/xulang-org/packages/chroma"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#net
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_chroma_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("chroma: unsupported content encoding: " + raw)
+}
+
+fn chroma_is_prewrite_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe")
+}
+
+pub fn compress_items_payload(ids_json string, embeddings_json string, documents_json string, metadatas_json string, encoding string) string {
+    raw_body := build_chroma_write_body(ids_json, embeddings_json, documents_json, metadatas_json) >>>
+    if raw_body.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("chroma: request body exceeds max size")
+    }
+    norm := normalize_chroma_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(&raw_body) >>> (err) {
+            >> errors.new("chroma: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(&raw_body) >>> (err) {
+            >> errors.new("chroma: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(&raw_body)
+}
+
+fn (c Client) request_on_fd_compressed(fd int, method string, path string, wire_body string, norm_enc string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("chroma: client is closed") }
+    if wire_body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("chroma: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.auth_token, "X-Chroma-Token") >>>
+    _ := transport.validate_http_header_value(&norm_enc, "Content-Encoding") >>>
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if c.auth_token.len > 0 {
+        req = req + "Authorization: Bearer " + c.auth_token + "\r\n"
+        req = req + "X-Chroma-Token: " + c.auth_token + "\r\n"
+    }
+    req = req + "Content-Type: application/json\r\n"
+    req = req + "Content-Encoding: " + norm_enc + "\r\n"
+    req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+    req = req + "Connection: keep-alive\r\n\r\n" + wire_body
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+}
+
+fn (c Client) post_items_wire_at(fd int, path string, wire_body string, norm_enc string, reusable $&bool) bool {
+    wait := c.effective_timeout_ns()
+    if c.secure {
+        *reusable = false
+        if c.is_closed() { >> errors.new("chroma: client is closed") }
+        _ := transport.validate_http_header_value(&c.auth_token, "X-Chroma-Token") >>>
+        _ := transport.validate_http_target(&path) >>>
+        $req := "POST " + path + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        if c.auth_token.len > 0 {
+            req = req + "Authorization: Bearer " + c.auth_token + "\r\n"
+            req = req + "X-Chroma-Token: " + c.auth_token + "\r\n"
+        }
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Encoding: " + norm_enc + "\r\n"
+        req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        req = req + wire_body
+        ck := c.tls_cache_key()
+        $err_msg := ""
+        m := "POST"
+        resp := chroma_try_tls_once(&c, &ck, &req, &m, wait, $&err_msg)
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << resp.status_code == 200 || resp.status_code == 201
+    }
+    if fd < 0 {
+        addr := c.host + ":" + str(c.port)
+        dial_fd := net.dial_ns(addr, wait) >>> (err) {
+            >> errors.new("chroma: dial failed: " + err.msg())
+        }
+        chroma_apply_fd_timeout(dial_fd, wait)
+        $tmp_keep := false
+        res := c.request_on_fd_compressed(dial_fd, "POST", path, wire_body, norm_enc, $&tmp_keep) >>> (err) {
+            safe_close(dial_fd)
+            >> err
+        }
+        safe_close(dial_fd)
+        << res.status_code == 200 || res.status_code == 201
+    }
+    res := c.request_on_fd_compressed(fd, "POST", path, wire_body, norm_enc, reusable) >>>
+    << res.status_code == 200 || res.status_code == 201
+}
+
+pub fn (c Client) add_items_compressed(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string, encoding string) bool {
+    _ := transport.validate_url_path_segment(&col_id, "col_id") >>>
+    base := c.api_base() >>>
+    norm := normalize_chroma_encoding(encoding) >>>
+    wire_body := compress_items_payload(ids_json, embeddings_json, documents_json, metadatas_json, norm + "") >>>
+    $reusable := false
+    << c.post_items_wire_at(-1, base + "/collections/" + col_id + "/add", wire_body, norm, $&reusable) >>>
+}
+
+pub fn (c Client) add_items_lz4(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
+    << c.add_items_compressed(col_id, ids_json, embeddings_json, documents_json, metadatas_json, ENCODING_LZ4) >>>
+}
+
+pub fn (c Client) upsert_compressed(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string, encoding string) bool {
+    _ := transport.validate_url_path_segment(&col_id, "col_id") >>>
+    base := c.api_base() >>>
+    norm := normalize_chroma_encoding(encoding) >>>
+    wire_body := compress_items_payload(ids_json, embeddings_json, documents_json, metadatas_json, norm + "") >>>
+    $reusable := false
+    << c.post_items_wire_at(-1, base + "/collections/" + col_id + "/upsert", wire_body, norm, $&reusable) >>>
+}
+
+pub fn (c Client) upsert_lz4(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
+    << c.upsert_compressed(col_id, ids_json, embeddings_json, documents_json, metadatas_json, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) add_items_compressed(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string, encoding string) bool {
+    _ := transport.validate_url_path_segment(&col_id, "col_id") >>>
+    base := p.client.api_base() >>>
+    norm := normalize_chroma_encoding(encoding) >>>
+    wire_body := compress_items_payload(ids_json + "", embeddings_json + "", documents_json + "", metadatas_json + "", norm + "") >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.add_items_compressed(col_id, ids_json, embeddings_json, documents_json, metadatas_json, norm) >>>
+    }
+    path := base + "/collections/" + col_id + "/add"
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("chroma: pool closed or dial failed") }
+    $reusable := false
+    c := p.get()
+    res := c.post_items_wire_at(fd, path + "", wire_body + "", norm + "", $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && chroma_is_prewrite_stale_err(&em) && !p.is_closed() {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            c2 := p.get()
+            res2 := c2.post_items_wire_at(fd2, path, wire_body, norm, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) add_items_lz4(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
+    << p.add_items_compressed(col_id, ids_json, embeddings_json, documents_json, metadatas_json, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) upsert_compressed(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string, encoding string) bool {
+    _ := transport.validate_url_path_segment(&col_id, "col_id") >>>
+    base := p.client.api_base() >>>
+    norm := normalize_chroma_encoding(encoding) >>>
+    wire_body := compress_items_payload(ids_json + "", embeddings_json + "", documents_json + "", metadatas_json + "", norm + "") >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.upsert_compressed(col_id, ids_json, embeddings_json, documents_json, metadatas_json, norm) >>>
+    }
+    path := base + "/collections/" + col_id + "/upsert"
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("chroma: pool closed or dial failed") }
+    $reusable := false
+    c := p.get()
+    res := c.post_items_wire_at(fd, path + "", wire_body + "", norm + "", $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) && !p.is_closed() {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            c2 := p.get()
+            res2 := c2.post_items_wire_at(fd2, path, wire_body, norm, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) upsert_lz4(col_id string, ids_json string, embeddings_json string, documents_json string, metadatas_json string) bool {
+    << p.upsert_compressed(col_id, ids_json, embeddings_json, documents_json, metadatas_json, ENCODING_LZ4) >>>
+}

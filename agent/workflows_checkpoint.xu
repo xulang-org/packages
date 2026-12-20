@@ -1,0 +1,419 @@
+@"github.com/xulang-org/packages/agent"
+
+#encoding/json
+#errors
+#os
+#sort
+#strings
+guardrails #github.com/xulang-org/packages/guardrails
+prompt #github.com/xulang-org/packages/prompt
+
+pub const MAX_WORKFLOW_AGENTS = 64
+
+pub fn run_sequential_workflow(agents &[]Agent, names &[]string, initial_prompt string) []WorkflowStepResult {
+    if agents.len > MAX_WORKFLOW_AGENTS {
+        >> errors.new("agent: sequential workflow agent count exceeds limit")
+    }
+    if initial_prompt.len > MAX_AGENT_INPUT_BYTES {
+        >> errors.new("agent: workflow initial prompt exceeds max size")
+    }
+    for i in 0:agents.len {
+        if agents[i].is_closed() {
+            >> errors.new("agent: sequential workflow agent is closed")
+        }
+    }
+    $out := []WorkflowStepResult{}
+    $cur_inp := initial_prompt + ""
+    for i in 0:agents.len {
+        if cur_inp.len > MAX_AGENT_INPUT_BYTES {
+            >> errors.new("agent: workflow intermediate prompt exceeds max size")
+        }
+        res := agents[i].run(cur_inp + "") >>>
+        $aname := "step_" + str(i)
+        if i < names.len && names[i].len > 0 { aname = names[i] + "" }
+        cur_inp = res.content + ""
+        out.push(WorkflowStepResult{agent_name: aname, result: ~res})
+    }
+    << out
+}
+
+pub fn run_router_workflow(router &Agent, specialists &[]Agent, specialist_names &[]string,
+                           user_prompt string) WorkflowStepResult {
+    if specialists.len == 0 || specialists.len > MAX_WORKFLOW_AGENTS {
+        >> errors.new("agent: router workflow specialist count out of range")
+    }
+    if router.is_closed() {
+        >> errors.new("agent: router agent is closed")
+    }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES {
+        >> errors.new("agent: router workflow prompt exceeds max size")
+    }
+    $route_prompt := "Route this request to exactly one specialist name ("
+    for i in 0:specialist_names.len {
+        if i > 0 { route_prompt.push_str(", ") }
+        route_prompt.push_str(specialist_names[i])
+    }
+    route_prompt.push_str("):\n" + user_prompt)
+    if route_prompt.len > MAX_AGENT_INPUT_BYTES {
+        route_prompt = utf8_truncate_prefix(&route_prompt, MAX_AGENT_INPUT_BYTES)
+    }
+    decision := router.run(route_prompt) >>>
+    ldec := agent_ascii_lower(&decision.content)
+    $picked := 0
+    for i in 0:specialist_names.len {
+        if i < specialists.len {
+            ln := agent_ascii_lower(&specialist_names[i])
+            if ln.len > 0 && strings.contains(&ldec, ln) {
+                picked = i
+                <-
+            }
+        }
+    }
+    if specialists[picked].is_closed() {
+        >> errors.new("agent: selected specialist agent is closed")
+    }
+    res := specialists[picked].run(user_prompt + "") >>>
+    $pname := "specialist_" + str(picked)
+    if picked < specialist_names.len && specialist_names[picked].len > 0 {
+        pname = specialist_names[picked] + ""
+    }
+    << WorkflowStepResult{agent_name: pname, result: ~res}
+}
+
+fn clone_agent_for_worker(src &Agent) Agent {
+    $tools := []LocalTool{}
+    for i in 0:src.local_tools.len {
+        lt := &src.local_tools[i]
+        tools.push(LocalTool{
+            name: lt.name + "",
+            description: lt.description + "",
+            parameters_json: lt.parameters_json + "",
+            handler: lt.handler
+        })
+    }
+    $skills := []Skill{}
+    for i in 0:src.skills.len {
+        sk := &src.skills[i]
+        skills.push(Skill{
+            name: sk.name + "",
+            description: sk.description + "",
+            body: sk.body + "",
+            path: sk.path + ""
+        })
+    }
+    $terms := []string{}
+    for i in 0:src.guard_policy.blocked_terms.len {
+        terms.push(src.guard_policy.blocked_terms[i] + "")
+    }
+    pol := guardrails.Policy{
+        block_injection: src.guard_policy.block_injection,
+        block_secrets: src.guard_policy.block_secrets,
+        redact_pii: src.guard_policy.redact_pii,
+        blocked_terms: ~terms,
+        strict_mode: src.guard_policy.strict_mode
+    }
+    << Agent{
+        client: clone_openai_client(&src.client),
+        model: src.model + "",
+        system_prompt: src.system_prompt + "",
+        max_turns: src.max_turns,
+        temperature: src.temperature,
+        has_temperature: src.has_temperature,
+        max_tokens: src.max_tokens,
+        max_total_tokens: src.max_total_tokens,
+        tool_choice: src.tool_choice + "",
+        response_format_json: src.response_format_json + "",
+        parallel_tools: src.parallel_tools,
+        context_max_tokens: src.context_max_tokens,
+        max_tool_output_chars: src.max_tool_output_chars,
+        progressive_skills: src.progressive_skills,
+        local_tools: tools,
+        skills: skills,
+        tool_hook: src.tool_hook,
+        guard_policy: pol,
+        has_guardrails: src.has_guardrails,
+        trace_hook: src.trace_hook,
+        has_trace_hook: src.has_trace_hook,
+        approval_hook: src.approval_hook,
+        has_approval_hook: src.has_approval_hook,
+        token_counter: src.token_counter,
+        has_local_chat: src.has_local_chat,
+        local_chat_fn: src.local_chat_fn,
+        closed_ch: src.closed_ch
+    }
+}
+
+struct ParallelOutcome {
+    idx int
+    name string
+    result RunResult
+    err_msg string
+}
+
+fn empty_run_result() RunResult {
+    << RunResult{
+        content: "",
+        reasoning_content: "",
+        steps: []Step{},
+        turns: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+        finish_reason: "error"
+    }
+}
+
+fn run_parallel_worker(idx int, name string, ag Agent, prompt_text string, ch chan ParallelOutcome) {
+    res := ag.run(prompt_text) >>> (err) {
+        ch <- ParallelOutcome{idx: idx, name: name, result: empty_run_result(), err_msg: err.msg()}
+        <<
+    }
+    ch <- ParallelOutcome{idx: idx, name: name, result: ~res, err_msg: ""}
+}
+
+pub fn run_parallel_workflow(agents &[]Agent, names &[]string, prompts &[]string) []WorkflowStepResult {
+    n := agents.len
+    if n == 0 { << []WorkflowStepResult{} }
+    if n > MAX_WORKFLOW_AGENTS {
+        >> errors.new("agent: parallel workflow agent count exceeds limit")
+    }
+    for i in 0:n {
+        if agents[i].is_closed() {
+            >> errors.new("agent: parallel workflow agent is closed")
+        }
+        if i < prompts.len && prompts[i].len > MAX_AGENT_INPUT_BYTES {
+            >> errors.new("agent: parallel workflow prompt exceeds max size")
+        }
+    }
+    if prompts.len > 0 && prompts[0].len > MAX_AGENT_INPUT_BYTES {
+        >> errors.new("agent: parallel workflow prompt exceeds max size")
+    }
+    ch := chan ParallelOutcome{cap: n}
+    $out := []WorkflowStepResult{}
+    for i in 0:n {
+        $aname := "worker_" + str(i)
+        if i < names.len && names[i].len > 0 { aname = names[i] + "" }
+        $pr := ""
+        if i < prompts.len {
+            pr = prompts[i] + ""
+        } else if prompts.len > 0 {
+            pr = prompts[0] + ""
+        }
+        out.push(WorkflowStepResult{agent_name: aname + "", result: empty_run_result()})
+        ag_copy := clone_agent_for_worker(&agents[i])
+        xu run_parallel_worker(i, aname, ag_copy, pr, ch)
+    }
+    $first_err := ""
+    for _ in 0:n {
+        item := <-ch
+        if item.err_msg.len > 0 && first_err.len == 0 {
+            first_err = item.err_msg
+        }
+        if item.idx >= 0 && item.idx < out.len {
+            out[item.idx] = WorkflowStepResult{agent_name: item.name, result: ~item.result}
+        }
+    }
+    if first_err.len > 0 {
+        >> errors.new(first_err)
+    }
+    << out
+}
+
+pub struct EvalOptResult {
+    pub content string
+    pub passed bool
+    pub rounds int
+    pub last_feedback string
+    pub history []WorkflowStepResult
+}
+
+pub fn run_evaluator_optimizer(generator &Agent, evaluator &Agent, task string,
+                                   max_rounds int, pass_marker string) EvalOptResult {
+    if generator.is_closed() || evaluator.is_closed() {
+        >> errors.new("agent: evaluator workflow agent is closed")
+    }
+    if task.len > MAX_AGENT_INPUT_BYTES {
+        >> errors.new("agent: evaluator task exceeds max size")
+    }
+    $limit := max_rounds
+    if limit <= 0 { limit = 3 }
+    if limit > MAX_AGENT_TURNS {
+        >> errors.new("agent: evaluator max_rounds exceeds limit")
+    }
+    $marker := pass_marker + ""
+    if marker.len == 0 { marker = "PASS" }
+    low_marker := agent_ascii_lower(&marker)
+
+    $hist := []WorkflowStepResult{}
+    $cur_task := task + ""
+    $best := ""
+    $last_fb := ""
+    $passed := false
+    $rounds := 0
+
+    for r in 0:limit {
+        rounds = r + 1
+        gres := generator.run(cur_task + "") >>>
+        best = gres.content + ""
+        hist.push(WorkflowStepResult{agent_name: "generator", result: ~gres})
+
+        $ep := "Task:\n" + task + "\n\nCandidate Output:\n" + best +
+               "\n\nIf completely satisfactory, include '" + marker + "'; otherwise provide specific improvements."
+        if ep.len > MAX_AGENT_INPUT_BYTES {
+            ep = utf8_truncate_prefix(&ep, MAX_AGENT_INPUT_BYTES)
+        }
+        eres := evaluator.run(ep) >>>
+        last_fb = eres.content + ""
+        low_fb := agent_ascii_lower(&last_fb)
+        hist.push(WorkflowStepResult{agent_name: "evaluator", result: ~eres})
+
+        if strings.contains(&low_fb, low_marker) {
+            passed = true
+            <-
+        }
+        cur_task = task + "\n\nPrevious Draft:\n" + best + "\n\nReviewer Feedback:\n" + last_fb +
+                   "\n\nRevise the draft to address every point."
+        if cur_task.len > MAX_AGENT_INPUT_BYTES {
+            cur_task = utf8_truncate_prefix(&cur_task, MAX_AGENT_INPUT_BYTES)
+        }
+    }
+
+    << EvalOptResult{
+        content: best,
+        passed: passed,
+        rounds: rounds,
+        last_feedback: last_fb,
+        history: ~hist
+    }
+}
+
+fn safe_extract_json(s &string) string {
+    << prompt.extract_json_block(s) >>> (_) { << (*s) + "" }
+}
+
+pub fn (a &Agent) run_json_checked(user_prompt string, required_keys &[]string, max_retries int) RunResult {
+    if a.is_closed() { >> errors.new("agent: agent is closed") }
+    if user_prompt.len > MAX_AGENT_INPUT_BYTES { >> errors.new("agent: input exceeds max size") }
+    if required_keys.len > 256 { >> errors.new("agent: required_keys exceeds max limit") }
+    for ki in 0:required_keys.len {
+        if required_keys[ki].len == 0 {
+            >> errors.new("agent: empty required key in run_json_checked")
+        }
+    }
+    $retries := max_retries
+    if retries < 0 { retries = 0 }
+    if retries > 16 { retries = 16 }
+    $cur_prompt := user_prompt + ""
+    $last_err := "invalid JSON"
+    $doc := json.new_arena_doc(2048)
+
+    for _attempt in 0:(retries + 1) {
+        $res := a.run(cur_prompt + "") >>>
+        raw_json := safe_extract_json(&res.content)
+        json.parse_arena_into($&doc, &raw_json)
+        $valid := doc.ok() && doc.is_dict(doc.root())
+        $missing := ""
+        if valid {
+            root := doc.root()
+            for ki in 0:required_keys.len {
+                k := required_keys[ki] + ""
+                if !doc.has(root, &k) {
+                    valid = false
+                    if missing.len > 0 { missing.push_str(", ") }
+                    missing.push_str(k)
+                }
+            }
+            if valid {
+                res.content = raw_json + ""
+                << res
+            } else {
+                last_err = "missing required keys: " + missing
+            }
+        } else {
+            last_err = "output is not a valid JSON object"
+        }
+        suffix := "\n\nPrevious output failed schema check (" + last_err +
+                  "). Return ONLY a valid JSON object containing all required keys."
+        if user_prompt.len + suffix.len > MAX_AGENT_INPUT_BYTES {
+            $budget := MAX_AGENT_INPUT_BYTES - suffix.len
+            if budget < 0 { budget = 0 }
+            cur_prompt = utf8_truncate_prefix(&user_prompt, budget) + suffix
+        } else {
+            cur_prompt = user_prompt + suffix
+        }
+        if cur_prompt.len > MAX_AGENT_INPUT_BYTES {
+            cur_prompt = utf8_truncate_prefix(&cur_prompt, MAX_AGENT_INPUT_BYTES)
+        }
+    }
+    >> errors.new("agent: run_json_checked failed (" + last_err + ")")
+}
+
+fn split_nl_entries(raw &string) []string {
+    $out := []string{}
+    $start := 0
+    for i in 0:(raw.len + 1) {
+        $is_end := i == raw.len
+        if !is_end {
+            ch := (*raw)[i] & 255
+            is_end = ch == 10 || ch == 13
+        }
+        if is_end {
+            if i > start {
+                raw_item := (*raw)[start:i]
+                item := strings.trim_space(&raw_item)
+                if item.len > 0 && item != "." && item != ".." {
+                    out.push(item)
+                }
+            }
+            start = i + 1
+        }
+    }
+    << out
+}
+
+fn try_load_skill_or_empty(path string) Skill {
+    raw := os.read(path + "") >>> (_) {
+        << Skill{name: "", description: "", body: "", path: ""}
+    }
+    if raw.len > MAX_SKILL_FILE_BYTES {
+        << Skill{name: "", description: "", body: "", path: ""}
+    }
+    << parse_skill_markdown(&raw, path + "")
+}
+
+pub fn discover_skills_dir(dir_path string) []Skill {
+    $base := dir_path + ""
+    while base.len > 1 && (base[base.len - 1] & 255) == 47 {
+        base = base[0:base.len - 1]
+    }
+    listing := os.read_dir(base + "") >>>
+    $entries := split_nl_entries(&listing)
+    sort.strings($&entries)
+    $out := []Skill{}
+    for i in 0:entries.len {
+        ent := entries[i] + ""
+        child := base + "/" + ent
+        if os.is_dir(child + "") {
+            sk := try_load_skill_or_empty(child + "/SKILL.md")
+            if sk.name.len > 0 { out.push(~sk) }
+        } else if ent == "SKILL.md" || strings.has_suffix(&ent, ".md") {
+            sk := load_skill_file(child + "") >>>
+            out.push(~sk)
+        }
+    }
+    << out
+}
+
+pub fn (a $&Agent) load_skills_dir(dir_path string) int {
+    found := discover_skills_dir(dir_path) >>>
+    for i in 0:found.len {
+        s := &found[i]
+        a.skills.push(Skill{
+            name: s.name + "",
+            description: s.description + "",
+            body: s.body + "",
+            path: s.path + ""
+        })
+    }
+    << found.len
+}

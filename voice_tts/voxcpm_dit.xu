@@ -1,0 +1,229 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+pub struct LinearF16 {
+    pub w metal.F16Matrix
+    pub b metal.F32Matrix
+    pub has_bias bool
+    pub in_dim int
+    pub out_dim int
+    pub closed bool
+}
+
+pub fn load_linear_f16(dev &metal.Device, st &StReader, prefix string, in_dim int, out_dim int, has_bias bool) LinearF16 {
+    if in_dim <= 0 || out_dim <= 0 { >> errors.new("voice_tts.voxcpm_dit: invalid linear dimensions") }
+    $w := st.upload_f16(dev, prefix + ".weight", out_dim, in_dim) >>>
+    $hb := false
+    $b := dev.matrix_f32(1, 1) >>> (err) { qclose_f16($&w)
+        >> err }
+    if has_bias {
+        qclose_f32($&b)
+        b = st.upload_opt_bias(dev, prefix + ".bias", out_dim, $&hb) >>> (err) { qclose_f16($&w)
+            >> err }
+    }
+    << LinearF16{w: w, b: b, has_bias: hb, in_dim: in_dim, out_dim: out_dim, closed: false}
+}
+
+pub fn (l $&LinearF16) close() {
+    if l.closed { << }
+    l.closed = true
+    qclose_f16($&l.w)
+    qclose_f32($&l.b)
+}
+
+pub fn close_linear_f16(l $&LinearF16) { l.close() }
+
+pub struct LinearWorkspace {
+    xm metal.F32Matrix
+    x16 metal.F16Matrix
+    y16 metal.F16Matrix
+    y32 metal.F32Matrix
+    dst metal.F32Matrix
+    pub closed bool
+}
+
+pub fn (l &LinearF16) alloc_workspace(dev &metal.Device, rows int) LinearWorkspace {
+    if rows <= 0 || l.in_dim <= 0 || l.out_dim <= 0 { >> errors.new("voice_tts.voxcpm_dit: invalid linear workspace shape") }
+    $xm := dev.matrix_f32(rows, l.in_dim) >>>
+    $x16 := dev.matrix_f16(rows, l.in_dim) >>> (err) {
+        qclose_f32($&xm)
+        >> err
+    }
+    $y16 := dev.matrix_f16(rows, l.out_dim) >>> (err) {
+        qclose_f16($&x16)
+        qclose_f32($&xm)
+        >> err
+    }
+    $y32 := dev.matrix_f32(rows, l.out_dim) >>> (err) {
+        qclose_f16_2($&x16, $&y16)
+        qclose_f32($&xm)
+        >> err
+    }
+    dst := dev.matrix_f32(rows, l.out_dim) >>> (err) {
+        qclose_f32_2($&xm, $&y32)
+        qclose_f16_2($&x16, $&y16)
+        >> err
+    }
+    << LinearWorkspace{
+        xm: xm,
+        x16: x16,
+        y16: y16,
+        y32: y32,
+        dst: dst,
+        closed: false
+    }
+}
+
+pub fn close_linear_workspace(ws $&LinearWorkspace) {
+    if ws.closed { << }
+    ws.closed = true
+    qclose_f32($&ws.xm)
+    qclose_f16($&ws.x16)
+    qclose_f16($&ws.y16)
+    qclose_f32($&ws.y32)
+    qclose_f32($&ws.dst)
+}
+
+fn write_mat_f32(m $&metal.F32Matrix, vals &[]f32) int {
+    _ := m.write_f32(vals) >>>
+    << 0
+}
+
+fn (l &LinearF16) record_ws_ops(bat $&metal.Batch, ws $&LinearWorkspace) int {
+    _ := bat.f32_to_f16($&ws.x16, &ws.xm) >>>
+    _ := bat.gemm_f16_nt($&ws.y16, &ws.x16, &l.w) >>>
+    _ := bat.f16_to_f32($&ws.y32, &ws.y16) >>>
+    if l.has_bias { _ := bat.add_f32($&ws.dst, &ws.y32, &l.b) >>> } else { _ := bat.scale_f32($&ws.dst, &ws.y32, 1.0) >>> }
+    << 0
+}
+
+pub fn (l &LinearF16) forward_vals_ws(dev &metal.Device, ws $&LinearWorkspace, vals &[]f32) []f32 {
+    if l.closed || ws.closed { >> errors.new("voice_tts.voxcpm_dit: closed") }
+    _ := write_mat_f32($&ws.xm, vals) >>>
+    $bat := dev.begin_batch() >>>
+    _ := l.record_ws_ops($&bat, ws) >>> (err) { qclose_batch($&bat)
+        >> err }
+    $f := bat.commit() >>> (err) { qclose_batch($&bat)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    << mat_to_f32(&ws.dst) >>>
+}
+
+pub fn (l &LinearF16) forward_vals(dev &metal.Device, vals &[]f32, rows int) []f32 {
+    if l.closed { >> errors.new("voice_tts.voxcpm_dit: linear closed") }
+    $ws := l.alloc_workspace(dev, rows) >>>
+    out := l.forward_vals_ws(dev, $&ws, vals) >>> (err) { close_linear_workspace($&ws)
+        >> err }
+    close_linear_workspace($&ws)
+    << out
+}
+
+pub fn (l &LinearF16) forward_mat(dev &metal.Device, x &metal.F32Matrix) metal.F32Matrix {
+    if l.closed { >> errors.new("voice_tts.voxcpm_dit: linear closed") }
+    rows := x.rows() >>>
+    vals := mat_to_f32(x) >>>
+    out_v := l.forward_vals(dev, &vals, rows) >>>
+    $dst := dev.matrix_f32(rows, l.out_dim) >>>
+    _ := dst.write_f32(&out_v) >>> (err) { qclose_f32($&dst)
+        >> err }
+    << dst
+}
+
+pub struct FsqLayer {
+    in_proj LinearF16
+    out_proj LinearF16
+    scale f64
+    latent_dim int
+    pub closed bool
+}
+
+pub fn load_fsq_layer(dev &metal.Device, st &StReader, scale f64, in_dim int, latent_dim int, out_dim int) FsqLayer {
+    if !is_finite_f64(scale) || scale <= 0.0 || latent_dim <= 0 {
+        >> errors.new("voice_tts.voxcpm_dit: invalid FSQ scale or latent_dim")
+    }
+    $ip := load_linear_f16(dev, st, "fsq_layer.in_proj", in_dim, latent_dim, true) >>>
+    op := load_linear_f16(dev, st, "fsq_layer.out_proj", latent_dim, out_dim, true) >>> (err) { close_linear_f16($&ip)
+        >> err }
+    << FsqLayer{in_proj: ip, out_proj: op, scale: scale, latent_dim: latent_dim, closed: false}
+}
+
+pub fn (q $&FsqLayer) close() {
+    if q.closed { << }
+    q.closed = true
+    close_linear_f16($&q.in_proj)
+    close_linear_f16($&q.out_proj)
+}
+
+pub fn close_fsq_layer(q $&FsqLayer) { q.close() }
+
+pub fn (q &FsqLayer) forward_rows(dev &metal.Device, vals &[]f32, rows int) []f32 {
+    if q.closed { >> errors.new("voice_tts.voxcpm_dit: fsq closed") }
+    sc := q.scale
+    if !is_finite_f64(sc) || sc <= 0.0 { >> errors.new("voice_tts.voxcpm_dit: invalid fsq scale") }
+    proj := q.in_proj.forward_vals(dev, vals, rows) >>>
+    $tvals := []f32{}
+    tvals.resize_zero(proj.len)
+    inv_sc := 1.0 / sc
+    for i in 0:proj.len {
+        tv := math.tanh(f64(proj[i]))
+        tvals[i] = f32(math.round(tv * sc) * inv_sc)
+    }
+    << q.out_proj.forward_vals(dev, &tvals, rows) >>>
+}
+
+pub struct VoxCpmLocEnc {
+    in_proj LinearF16
+    special_token []f32
+    encoder MiniCpmStack
+    hidden int
+    feat_dim int
+    pub closed bool
+}
+
+pub fn load_voxcpm_loc_enc(dev &metal.Device, st &StReader, n_layers int, hidden int, inter int,
+                            n_heads int, n_kv_heads int, feat_dim int, rms_eps f64, inv_freq &[]f32) VoxCpmLocEnc {
+    $ip := load_linear_f16(dev, st, "feat_encoder.in_proj", feat_dim, hidden, true) >>>
+    spec := st.read_f32_flat("feat_encoder.special_token", hidden) >>> (err) { close_linear_f16($&ip)
+        >> err }
+    enc := load_minicpm_stack(dev, st, "feat_encoder.encoder.layers.", "feat_encoder.encoder.norm.weight",
+                              n_layers, hidden, inter, n_heads, n_kv_heads, rms_eps, inv_freq) >>> (err) { close_linear_f16($&ip)
+        >> err }
+    << VoxCpmLocEnc{in_proj: ip, special_token: ~spec, encoder: enc, hidden: hidden, feat_dim: feat_dim, closed: false}
+}
+
+pub fn (e $&VoxCpmLocEnc) close() {
+    if e.closed { << }
+    e.closed = true
+    close_linear_f16($&e.in_proj)
+    close_minicpm_stack($&e.encoder)
+}
+
+pub fn close_voxcpm_loc_enc(e $&VoxCpmLocEnc) { e.close() }
+
+pub fn (e &VoxCpmLocEnc) encode_patch(dev &metal.Device, patch_vals &[]f32, patch_size int) []f32 {
+    if e.closed { >> errors.new("voice_tts.voxcpm_dit: feat_encoder closed") }
+    if patch_size <= 0 || patch_vals.len != patch_size * e.feat_dim { >> errors.new("voice_tts.voxcpm_dit: invalid patch shape") }
+    p_emb := e.in_proj.forward_vals(dev, patch_vals, patch_size) >>>
+    $cat := []f32{}
+    cat.reserve((patch_size + 1) * e.hidden)
+    for i in 0:e.hidden { cat.push(e.special_token[i]) }
+    for i in 0:p_emb.len { cat.push(p_emb[i]) }
+    $xm := dev.matrix_f32(patch_size + 1, e.hidden) >>>
+    _ := xm.write_f32(&cat) >>> (err) { qclose_f32($&xm)
+        >> err }
+    $ym := e.encoder.forward_bidir(dev, &xm) >>> (err) { qclose_f32($&xm)
+        >> err }
+    yvals := mat_to_f32(&ym) >>> (err) { qclose_f32($&ym)
+        qclose_f32($&xm)
+        >> err }
+    qclose_f32($&xm)
+    qclose_f32($&ym)
+    << yvals[0:e.hidden]
+}

@@ -1,0 +1,634 @@
+@main
+#crypto/tls
+#crypto/x509
+#database/sql
+#encoding/json
+#errors
+#net
+#os
+#strings
+#time
+anthropic #"github.com/xulang-org/packages/anthropic"
+gateway #"github.com/xulang-org/packages/gateway"
+gemini #"github.com/xulang-org/packages/gemini"
+mysql #"github.com/xulang-org/packages/mysql"
+openai #"github.com/xulang-org/packages/openai"
+postgres #"github.com/xulang-org/packages/postgres"
+redis #"github.com/xulang-org/packages/redis"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn quiet_close_pipe(pc $&net.PipeConn) {
+    _ := pc.close() >>> (_) { << }
+}
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+// 1. PostgreSQL DSN timeout + sql.DB & WirePool mid-query read timeout single-reconnect
+fn pg_be16(v int) string { << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn pg_be32(v int) string {
+    << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+fn pg_be32_at(s &string, off int) int {
+    << (((*s)[off] & 255) << 24) | (((*s)[off + 1] & 255) << 16) | (((*s)[off + 2] & 255) << 8) | ((*s)[off + 3] & 255)
+}
+fn pg_pkt(typ int, body string) string { << string_from_byte(typ & 255) + pg_be32(body.len + 4) + body }
+
+fn pg_accept_startup(sfd int) bool {
+    lh := read_exact_fd(sfd, 4)
+    if lh.len != 4 { << false }
+    slen := pg_be32_at(&lh, 0)
+    if slen < 8 { << false }
+    _ := read_exact_fd(sfd, slen - 4)
+    << write_all_fd(sfd, pg_pkt(82, pg_be32(0)) + pg_pkt(90, "I"))
+}
+
+fn pg_single_text_reply(val string) string {
+    col_meta := "v" + string_from_byte(0) + pg_be32(0) + pg_be16(0) + pg_be32(25) + pg_be16(65535) + pg_be32(-1) + pg_be16(0)
+    << pg_pkt(84, pg_be16(1) + col_meta) + pg_pkt(68, pg_be16(1) + pg_be32(val.len) + val) +
+       pg_pkt(67, "SELECT 1" + string_from_byte(0)) + pg_pkt(90, "I")
+}
+
+fn pg_timeout_srv(ln net.Listener, done chan int) {
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd1) {
+        done <- 0
+        <<
+    }
+    h1 := read_exact_fd(sfd1, 5)
+    if h1.len != 5 || (h1[0] & 255) != 81 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_fd(sfd1, pg_be32_at(&h1, 1) - 4)
+    if !write_all_fd(sfd1, pg_single_text_reply("pg-warm")) {
+        done <- 0
+        <<
+    }
+    // Second query on pooled Conn 1: read request then stall >70ms to trigger read timeout
+    h_stall := read_exact_fd(sfd1, 5)
+    if h_stall.len == 5 {
+        _ := read_exact_fd(sfd1, pg_be32_at(&h_stall, 1) - 4)
+    }
+    time.sleep(160000000)
+    _ := sc1.close() >>> (_) { << }
+
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd2) {
+        done <- 0
+        <<
+    }
+    h2 := read_exact_fd(sfd2, 5)
+    if h2.len != 5 || (h2[0] & 255) != 81 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_fd(sfd2, pg_be32_at(&h2, 1) - 4)
+    if !write_all_fd(sfd2, pg_single_text_reply("pg-recovered-131")) {
+        done <- 0
+        <<
+    }
+    hx := read_exact_fd(sfd2, 5)
+    if hx.len == 5 && (hx[0] & 255) == 88 { done <- 1 } else { done <- 0 }
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_postgres_timeouts() int {
+    cfg := postgres.parse_dsn("host=/tmp/pg.sock user=u1 dbname=d1 connect_timeout=2 timeout=150ms") >>>
+    if cfg.connect_timeout_ns != 2000000000 || cfg.io_timeout_ns != 150000000 {
+        >> errors.new("postgres DSN timeout parsing mismatch")
+    }
+    sp1 := "./v131_pg_db.sock"
+    _ := os.remove(sp1 + "") >>> (_) { << 0 }
+    $ln1 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    d1 := chan int{cap: 1}
+    xu pg_timeout_srv(ln1, d1)
+    $db := postgres.open_pool_with_ttl("host=" + sp1 + " user=u1 dbname=d1 sslmode=disable timeout=70ms", 4, 2, 60000000000, 120000000000)
+    $r1 := db.query("SELECT 'pg-warm'") >>>
+    if !r1.next() { >> errors.new("pg db warm query empty") }
+    _ := r1.take() >>>
+    r1.close()
+    $r2 := db.query("SELECT 'pg-recovered-131'") >>>
+    if !r2.next() { >> errors.new("pg db timeout retry empty") }
+    c2 := r2.take() >>>
+    v2 := c2[0] as string
+    r2.close()
+    if v2 != "pg-recovered-131" || db.stats().open_connections != 1 {
+        >> errors.new("pg sql.DB timeout bad-conn retry failed: " + v2)
+    }
+    _ := db.close() >>>
+    if (<-d1) != 1 { >> errors.new("pg sql.DB server did not receive Terminate") }
+    _ := os.remove(sp1) >>> (_) { << 0 }
+
+    sp2 := "./v131_pg_wp.sock"
+    _ := os.remove(sp2 + "") >>> (_) { << 0 }
+    $ln2 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    d2 := chan int{cap: 1}
+    xu pg_timeout_srv(ln2, d2)
+    $wp := postgres.new_wire_pool("host=" + sp2 + " user=u1 dbname=d1 sslmode=disable timeout=150ms", 4)
+    if wp.ping_on_borrow() || wp.timeout_ns() != 150000000 {
+        >> errors.new("postgres.WirePool initial getter mismatch")
+    }
+    wp.set_ping_on_borrow(true)
+    wp.set_timeout_ns(70000000)
+    if !wp.ping_on_borrow() || wp.timeout_ns() != 70000000 {
+        >> errors.new("postgres.WirePool setter/getter mismatch")
+    }
+    wp.set_ping_on_borrow(false)
+    w1 := wp.query_sql("SELECT 'pg-warm'")
+    w2 := wp.dup().query_sql("SELECT 'pg-recovered-131'")
+    if w1.err.len > 0 || w2.err.len > 0 || w2.cells[0] != "s:pg-recovered-131" || wp.idle_count() != 1 {
+        >> errors.new("postgres.WirePool timeout redial failed: " + w2.err)
+    }
+    wp.close()
+    if (<-d2) != 1 { >> errors.new("postgres.WirePool server did not receive Terminate") }
+    _ := os.remove(sp2) >>> (_) { << 0 }
+    << 0
+}
+
+// 2. MySQL DSN timeout + sql.DB & WirePool mid-query read timeout single-reconnect
+fn my_le16(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) }
+fn my_le24(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) }
+fn my_le32(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 24) & 255) }
+fn my_pkt(seq int, payload string) string { << my_le24(payload.len) + string_from_byte(seq & 255) + payload }
+
+fn my_read_pkt(sfd int) string {
+    h := read_exact_fd(sfd, 4)
+    if h.len != 4 { << "" }
+    n := (h[0] & 255) | ((h[1] & 255) << 8) | ((h[2] & 255) << 16)
+    if n == 0 { << "" }
+    << read_exact_fd(sfd, n)
+}
+
+fn my_ok_pkt(seq int, affected int) string {
+    $b := ""
+    b.push_byte(0)
+    b.push_byte(affected & 255)
+    b.push_byte(0)
+    b.push_byte(2)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    << my_pkt(seq, b)
+}
+
+fn my_accept_handshake(sfd int) bool {
+    $g := ""
+    g.push_byte(10)
+    g = g + "8.0.36-xu" + string_from_byte(0) + my_le32(1) + "12345678" + string_from_byte(0)
+    g = g + my_le16(63487)
+    g.push_byte(45)
+    g = g + my_le16(2) + my_le16(143)
+    g.push_byte(21)
+    for _ in 0:10 { g.push_byte(0) }
+    g = g + "901234567890" + string_from_byte(0) + "mysql_native_password" + string_from_byte(0)
+    if !write_all_fd(sfd, my_pkt(0, g)) { << false }
+    if my_read_pkt(sfd).len == 0 { << false }
+    << write_all_fd(sfd, my_ok_pkt(2, 0))
+}
+
+fn my_timeout_srv(ln net.Listener, done chan int) {
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !my_accept_handshake(sfd1) {
+        done <- 0
+        <<
+    }
+    p1 := my_read_pkt(sfd1)
+    if p1.len < 2 || (p1[0] & 255) != 3 || !write_all_fd(sfd1, my_ok_pkt(1, 1)) {
+        done <- 0
+        <<
+    }
+    _ := my_read_pkt(sfd1)
+    time.sleep(160000000)
+    _ := sc1.close() >>> (_) { << }
+
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !my_accept_handshake(sfd2) {
+        done <- 0
+        <<
+    }
+    p2 := my_read_pkt(sfd2)
+    if p2.len < 2 || (p2[0] & 255) != 3 || !write_all_fd(sfd2, my_ok_pkt(1, 7)) {
+        done <- 0
+        <<
+    }
+    pq := my_read_pkt(sfd2)
+    if pq.len == 1 && (pq[0] & 255) == 1 { done <- 1 } else { done <- 0 }
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_mysql_timeouts() int {
+    mcfg := mysql.parse_dsn("u1:p1@unix(/tmp/my.sock)/d1?connect_timeout=3s&read_timeout=160ms") >>>
+    if mcfg.connect_timeout_ns != 3000000000 || mcfg.io_timeout_ns != 160000000 {
+        >> errors.new("mysql DSN timeout parsing mismatch")
+    }
+    sp1 := "./v131_my_db.sock"
+    _ := os.remove(sp1 + "") >>> (_) { << 0 }
+    $ln1 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    d1 := chan int{cap: 1}
+    xu my_timeout_srv(ln1, d1)
+    $db := mysql.open_pool_with_ttl("u1@unix(" + sp1 + ")/d1?tls=false&read_timeout=70ms", 4, 2, 60000000000, 120000000000)
+    _ := db.exec("INSERT INTO t VALUES (1)") >>>
+    res2 := db.exec("INSERT INTO t VALUES (7)") >>>
+    if res2.rows_affected() != 7 || db.stats().open_connections != 1 {
+        >> errors.new("mysql sql.DB timeout bad-conn retry failed")
+    }
+    _ := db.close() >>>
+    if (<-d1) != 1 { >> errors.new("mysql sql.DB server did not receive COM_QUIT") }
+    _ := os.remove(sp1) >>> (_) { << 0 }
+
+    sp2 := "./v131_my_wp.sock"
+    _ := os.remove(sp2 + "") >>> (_) { << 0 }
+    $ln2 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    d2 := chan int{cap: 1}
+    xu my_timeout_srv(ln2, d2)
+    $wp := mysql.new_wire_pool("u1@unix(" + sp2 + ")/d1?tls=false&read_timeout=160ms", 4)
+    if wp.ping_on_borrow() || wp.timeout_ns() != 160000000 {
+        >> errors.new("mysql.WirePool initial getter mismatch")
+    }
+    wp.set_ping_on_borrow(true)
+    wp.set_timeout_ns(70000000)
+    if !wp.ping_on_borrow() || wp.timeout_ns() != 70000000 {
+        >> errors.new("mysql.WirePool setter/getter mismatch")
+    }
+    wp.set_ping_on_borrow(false)
+    r1 := wp.exec_sql("INSERT INTO t VALUES (1)")
+    r2 := wp.dup().exec_sql("INSERT INTO t VALUES (7)")
+    if r1.err.len > 0 || r2.err.len > 0 || r2.rows_affected != 7 || wp.idle_count() != 1 {
+        >> errors.new("mysql.WirePool timeout redial failed: " + r2.err)
+    }
+    wp.close()
+    if (<-d2) != 1 { >> errors.new("mysql.WirePool server did not receive COM_QUIT") }
+    _ := os.remove(sp2) >>> (_) { << 0 }
+    << 0
+}
+
+// 3. WebSocket legacy idle channel ping_on_borrow + is_closed + timeout_ns
+fn ws_read_client_frame_fd(sfd int) websocket.Frame {
+    hdr := read_exact_fd(sfd, 2)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    masked := (b1 & 128) != 0
+    n := b1 & 127
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_fd(sfd, 4)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_fd(sfd, n)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: b0 & 15, masked: masked, payload: pl}
+}
+
+fn ws_legacy_srv(ln net.Listener, done chan int) {
+    // First accepted conn closes immediately so client fd in wsp.idle is dead
+    $sc_dead := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sc_dead.close() >>> (_) { << }
+
+    // Second accepted conn is an already-upgraded WebSocket stream answering PING->PONG + TEXT->TEXT + CLOSE
+    $sc_live := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc_live.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    fp := ws_read_client_frame_fd(sfd)
+    if fp.opcode != websocket.OPCODE_PING {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_PONG, fp.payload, true, false)) {
+        done <- 0
+        <<
+    }
+    ft := ws_read_client_frame_fd(sfd)
+    if ft.opcode != websocket.OPCODE_TEXT || ft.payload != "ws-legacy-131" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, websocket.build_frame(websocket.OPCODE_TEXT, "echo:" + ft.payload, true, false)) {
+        done <- 0
+        <<
+    }
+    fc := ws_read_client_frame_fd(sfd)
+    if fc.opcode == websocket.OPCODE_CLOSE { done <- 1 } else { done <- 0 }
+    _ := sc_live.close() >>> (_) { << }
+}
+
+fn verify_websocket_legacy_and_timeout() int {
+    sp := "./v131_ws_leg.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu ws_legacy_srv(ln, done)
+
+    c_dead := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    fd_dead := c_dead.descriptor() >>>
+    c_live := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    fd_live := c_live.descriptor() >>>
+    time.sleep(5000000)
+
+    $wsp := websocket.open_pool("ws://ws.local:8080/chat", 4)
+    if wsp.ping_on_borrow() { >> errors.new("WsPool default ping_on_borrow should be false") }
+    wsp.set_ping_on_borrow(true)
+    wsp.set_timeout_ns(250000000)
+    if !wsp.ping_on_borrow() || wsp.timeout_ns() != 250000000 {
+        >> errors.new("WsPool ping_on_borrow/timeout_ns getter mismatch")
+    }
+    wsp.idle <- fd_dead
+    wsp.idle <- fd_live
+    out := wsp.dup().echo_text("ws-legacy-131") >>>
+    if out != "echo:ws-legacy-131" || wsp.idle_count() != 1 {
+        >> errors.new("WsPool legacy idle channel ping_on_borrow failed: " + out)
+    }
+    wsp.close()
+    if !wsp.is_closed() || wsp.get_conn() != -1 || (<-done) != 1 {
+        >> errors.new("WsPool close teardown failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 4. Gateway multi-route + redis_pool propagation, stale Redis single-reconnect & CB route_requests accuracy
+fn gw_redis_mock_srv(ln net.Listener, done chan int) {
+    $sc_dead := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sc_dead.close() >>> (_) { << }
+
+    $sc_live := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc_live.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    for {
+        chunk := net.conn_read(sfd, 1024) >>> (_) { <- }
+        if chunk.len == 0 { <- }
+        $rep := ":1\r\n"
+        if strings.contains(&chunk, "cb:oa1:open_until") {
+            rep = "$13\r\n9999999999999\r\n"
+        } else if strings.contains(&chunk, "cb:an1:open_until") && strings.contains(&chunk, "GET") {
+            rep = "$-1\r\n"
+        } else if strings.contains(&chunk, "HGETALL") {
+            rep = "*4\r\n$14\r\ntotal_requests\r\n$1\r\n1\r\n$9\r\nfallbacks\r\n$1\r\n0\r\n"
+        }
+        if !write_all_fd(sfd, rep) { <- }
+        if strings.contains(&chunk, "HGETALL") { <- }
+    }
+    done <- 1
+    _ := sc_live.close() >>> (_) { << }
+}
+
+fn gw_anth_mtls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 1) HEAD borrow probe
+    $req1 := ""
+    while !strings.contains(&req1, "\r\n\r\n") {
+        ch := sconn.read(1024) >>> (_) {
+            done <- 0
+            <<
+        }
+        if ch.len == 0 {
+            done <- 0
+            <<
+        }
+        req1 = req1 + ch
+    }
+    if !strings.has_prefix(&req1, "HEAD ") {
+        done <- 0
+        <<
+    }
+    head_ok := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    _ := sconn.write(&head_ok) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 2) POST /v1/messages
+    $req2 := ""
+    while !strings.contains(&req2, "\r\n\r\n") {
+        ch := sconn.read(2048) >>> (_) {
+            done <- 0
+            <<
+        }
+        if ch.len == 0 {
+            done <- 0
+            <<
+        }
+        req2 = req2 + ch
+    }
+    body := "{\"id\":\"msg_gw_131\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-7-sonnet\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"an-gw-131\"}],\"usage\":{\"input_tokens\":6,\"output_tokens\":4}}"
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+    _ := sconn.write(&resp) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn tls_hs_only_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, hs_done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    _ := tls.server_pipe(pc, &scfg) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    hs_done <- 1
+}
+
+fn verify_gateway_pool_and_redis(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    $oa_c := openai.new_client("https://localhost:8443", "k-oa")
+    oa_c.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    $an_c := anthropic.new_client_with_base("https://localhost:9443", "k-an")
+    an_c.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    $gm_c := gemini.new_client_with_base("https://localhost:9444", "k-gm")
+    gm_c.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+
+    $gw := gateway.new_gateway()
+    gw.add_route("oa1", oa_c.clone_client(), "gpt-4o-mini", 1.0, 2.0)
+    gw.set_idle_ttl_ns(2500000)
+    gw.set_ping_on_borrow(true)
+    gw.set_route_timeout_ns(4000000000)
+    gw.set_route_max_retries(2)
+    gw.add_anthropic_route("an1", an_c.clone_client(), "claude-3-7-sonnet", 2.0, 4.0, 1)
+    gw.add_gemini_route("gm1", gm_c.clone_client(), "gemini-2.5-flash", 0.5, 1.5, 1)
+
+    if gw.idle_ttl_ns() != 2500000 || !gw.ping_on_borrow() ||
+       oa_c.idle_ttl_ns() != 2500000 || !oa_c.ping_on_borrow() ||
+       an_c.idle_ttl_ns() != 2500000 || !an_c.ping_on_borrow() ||
+       gm_c.idle_ttl_ns() != 2500000 || !gm_c.ping_on_borrow() {
+        >> errors.new("Gateway did not propagate TTL & ping_on_borrow to existing and newly added routes")
+    }
+
+    rpool1 := redis.new_pool("127.0.0.1:6379", 4)
+    rpool2 := redis.new_pool("127.0.0.1:6380", 4)
+    gw.set_redis_pool(rpool1.dup(), "old:")
+    gw.set_redis_pool(rpool2.dup(), "v131:")
+    if !rpool1.is_closed() || rpool2.idle_ttl_ns() != 2500000 || !rpool2.ping_on_borrow() {
+        >> errors.new("Gateway set_redis_pool did not close replaced pool or propagate settings")
+    }
+
+    // Exercise stale Redis socket single-reconnect (with rpool2 ping_on_borrow=false) + Redis CB route_requests accuracy
+    gw.set_idle_ttl_ns(60000000000)
+    rpool2.set_ping_on_borrow(false)
+    rsp := "./v131_gw_redis.sock"
+    _ := os.remove(rsp + "") >>> (_) { << 0 }
+    $rln := net.listen_unix("unix", net.resolve_unix_addr("unix", rsp + "") >>>) >>>
+    rdone := chan int{cap: 1}
+    xu gw_redis_mock_srv(rln, rdone)
+    rc_dead := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", rsp + "") >>>) >>>
+    rc_live := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", rsp + "") >>>) >>>
+    time.sleep(5000000)
+    _ := rpool2.seed_fd(rc_dead.descriptor() >>>) >>>
+    _ := rpool2.seed_fd(rc_live.descriptor() >>>) >>>
+
+    // Seed [dead mTLS, live mTLS] into an_c (shared PoolCache with route an1, ping_on_borrow=true)
+    $pp_dead := net.pipe()
+    hs_d := chan int{cap: 1}
+    xu tls_hs_only_srv(pp_dead.c2, sc_txt + "", sk_txt + "", ca_txt + "", hs_d)
+    tc_dead := tls.client_pipe(pp_dead.c1, &ccfg) >>>
+    if (<-hs_d) != 1 { >> errors.new("dead an1 tls handshake failed") }
+    quiet_close_pipe($&pp_dead.c2)
+    _ := an_c.seed_conn(transport.from_tls(tc_dead)) >>>
+
+    pp_live := net.pipe()
+    an_done := chan int{cap: 1}
+    xu gw_anth_mtls_srv(pp_live.c2, sc_txt + "", sk_txt + "", ca_txt + "", an_done)
+    tc_live := tls.client_pipe(pp_live.c1, &ccfg) >>>
+    _ := an_c.seed_conn(transport.from_tls(tc_live)) >>>
+
+    creq := openai.chat_request("gpt-4o-mini", [openai.message("user", "hello gw")])
+    cresp := gw.chat_with_fallback(&creq) >>>
+    if cresp.content != "an-gw-131" || (<-an_done) != 1 {
+        >> errors.new("Gateway fallback over ping_on_borrow Anthropic mTLS failed: " + cresp.content)
+    }
+    prom := gw.format_metrics_prometheus()
+    if !strings.contains(&prom, "xu_gateway_route_requests_total{route=\"oa1\",provider=\"openai\",model=\"gpt-4o-mini\"} 0") ||
+       !strings.contains(&prom, "xu_gateway_route_requests_total{route=\"an1\",provider=\"anthropic\",model=\"claude-3-7-sonnet\"} 1") {
+        >> errors.new("Gateway route_requests metric falsely incremented on Redis CB open: " + prom)
+    }
+    if (<-rdone) != 1 || gw.idle_connections() < 2 {
+        >> errors.new("Gateway idle_connections mismatch")
+    }
+    gw.set_idle_ttl_ns(1)
+    time.sleep(2000000)
+    if gw.evict_expired() < 2 {
+        >> errors.new("Gateway evict_expired did not evict route + Redis idle conns")
+    }
+    _ := gw.close()
+    if gw.is_redis_enabled() || !rpool2.is_closed() {
+        >> errors.new("Gateway.close did not close redis_pool")
+    }
+    _ := os.remove(rsp) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+
+    _ := verify_postgres_timeouts() >>>
+    _ := verify_mysql_timeouts() >>>
+    _ := verify_websocket_legacy_and_timeout() >>>
+    _ := verify_gateway_pool_and_redis(ca_txt, sc_txt, sk_txt, cc_txt, ck_txt) >>>
+    println("V131_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

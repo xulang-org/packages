@@ -1,0 +1,301 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+struct TimestepMlp {
+    l1 LinearF16
+    l2 LinearF16
+}
+
+fn load_timestep_mlp(dev &metal.Device, st &StReader, prefix string, hidden int) TimestepMlp {
+    $l1 := load_linear_f16(dev, st, prefix + ".linear_1", hidden, hidden, true) >>>
+    l2 := load_linear_f16(dev, st, prefix + ".linear_2", hidden, hidden, true) >>> (err) {
+        close_linear_f16($&l1)
+        >> err
+    }
+    << TimestepMlp{l1: l1, l2: l2}
+}
+
+fn close_timestep_mlp(m $&TimestepMlp) {
+    close_linear_f16($&m.l1)
+    close_linear_f16($&m.l2)
+}
+
+fn (m &TimestepMlp) forward_batch(dev &metal.Device, t_vals &[]f64, hidden int) []f32 {
+    rows := t_vals.len
+    if rows <= 0 || hidden <= 0 { << []f32{} }
+    half := hidden / 2
+    $step := 0.0
+    if half > 1 { step = math.log(10000.0) / f64(half - 1) }
+    $emb_all := []f32{}
+    emb_all.resize_zero(rows * hidden)
+    for r in 0:rows {
+        base := r * hidden
+        tv := t_vals[r]
+        for j in 0:half {
+            ang := 1000.0 * tv * math.exp(f64(j) * (-step))
+            emb_all[base + j] = f32(math.sin(ang))
+            emb_all[base + half + j] = f32(math.cos(ang))
+        }
+    }
+    h1_vals := m.l1.forward_vals(dev, &emb_all, rows) >>>
+    $h1m := dev.matrix_f32(rows, hidden) >>>
+    $actm := dev.matrix_f32(rows, hidden) >>> (err) { qclose_f32($&h1m)
+        >> err }
+    _ := h1m.write_f32(&h1_vals) >>> (err) { qclose_f32($&actm)
+        qclose_f32($&h1m)
+        >> err }
+    $f := metal.silu_f32($&actm, &h1m) >>> (err) { qclose_f32($&actm)
+        qclose_f32($&h1m)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_f32($&actm)
+        qclose_f32($&h1m)
+        >> err }
+    qclose_fence($&f)
+    qclose_f32($&h1m)
+    act_vals := mat_to_f32(&actm) >>> (err) { qclose_f32($&actm)
+        >> err }
+    qclose_f32($&actm)
+    << m.l2.forward_vals(dev, &act_vals, rows) >>>
+}
+
+fn (m &TimestepMlp) forward_scalar(dev &metal.Device, t_val f64, hidden int) []f32 {
+    $ts := [t_val]
+    << m.forward_batch(dev, &ts, hidden) >>>
+}
+
+pub struct VoxCpmLocDiT {
+    in_proj LinearF16
+    cond_proj LinearF16
+    out_proj LinearF16
+    time_mlp TimestepMlp
+    delta_time_mlp TimestepMlp
+    decoder MiniCpmStack
+    dt_zero_emb []f32
+    hidden int
+    feat_dim int
+    pub closed bool
+}
+
+pub fn load_voxcpm_loc_dit(dev &metal.Device, st &StReader, n_layers int, hidden int, inter int,
+                            n_heads int, n_kv_heads int, feat_dim int, rms_eps f64, inv_freq &[]f32) VoxCpmLocDiT {
+    $ip := load_linear_f16(dev, st, "feat_decoder.estimator.in_proj", feat_dim, hidden, true) >>>
+    $cp := load_linear_f16(dev, st, "feat_decoder.estimator.cond_proj", feat_dim, hidden, true) >>> (err) {
+        close_linear_f16($&ip)
+        >> err
+    }
+    $op := load_linear_f16(dev, st, "feat_decoder.estimator.out_proj", hidden, feat_dim, true) >>> (err) {
+        close_linear_f16($&cp)
+        close_linear_f16($&ip)
+        >> err
+    }
+    $tm := load_timestep_mlp(dev, st, "feat_decoder.estimator.time_mlp", hidden) >>> (err) {
+        close_linear_f16($&op)
+        close_linear_f16($&cp)
+        close_linear_f16($&ip)
+        >> err
+    }
+    $dtm := load_timestep_mlp(dev, st, "feat_decoder.estimator.delta_time_mlp", hidden) >>> (err) {
+        close_timestep_mlp($&tm)
+        close_linear_f16($&op)
+        close_linear_f16($&cp)
+        close_linear_f16($&ip)
+        >> err
+    }
+    $dec := load_minicpm_stack(dev, st, "feat_decoder.estimator.decoder.layers.",
+                               "feat_decoder.estimator.decoder.norm.weight",
+                               n_layers, hidden, inter, n_heads, n_kv_heads, rms_eps, inv_freq) >>> (err) {
+        close_timestep_mlp($&dtm)
+        close_timestep_mlp($&tm)
+        close_linear_f16($&op)
+        close_linear_f16($&cp)
+        close_linear_f16($&ip)
+        >> err
+    }
+    dtz := dtm.forward_scalar(dev, 0.0, hidden) >>> (err) {
+        close_minicpm_stack($&dec)
+        close_timestep_mlp($&dtm)
+        close_timestep_mlp($&tm)
+        close_linear_f16($&op)
+        close_linear_f16($&cp)
+        close_linear_f16($&ip)
+        >> err
+    }
+    << VoxCpmLocDiT{
+        in_proj: ip, cond_proj: cp, out_proj: op,
+        time_mlp: tm, delta_time_mlp: dtm, decoder: dec,
+        dt_zero_emb: dtz, hidden: hidden, feat_dim: feat_dim, closed: false
+    }
+}
+
+pub fn (d $&VoxCpmLocDiT) close() {
+    if d.closed { << }
+    d.closed = true
+    close_linear_f16($&d.in_proj)
+    close_linear_f16($&d.cond_proj)
+    close_linear_f16($&d.out_proj)
+    close_timestep_mlp($&d.time_mlp)
+    close_timestep_mlp($&d.delta_time_mlp)
+    close_minicpm_stack($&d.decoder)
+}
+
+pub fn close_voxcpm_loc_dit(d $&VoxCpmLocDiT) { d.close() }
+
+fn build_dit_seq(mu_plus_t &[]f32, cond_emb &[]f32, x_emb &[]f32, hidden int) []f32 {
+    $buf := []f32{}
+    buf.reserve(hidden + cond_emb.len + x_emb.len)
+    for i in 0:hidden { buf.push(mu_plus_t[i]) }
+    for i in 0:cond_emb.len { buf.push(cond_emb[i]) }
+    for i in 0:x_emb.len { buf.push(x_emb[i]) }
+    << buf
+}
+
+fn cfm_rand_u01(state $&int) f64 {
+    $s := (*state * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+    if s == 0 { s = 1 }
+    *state = s
+    << f64((s >> 11) & 0xFFFFFFFFFFFFF) / f64(0x10000000000000)
+}
+
+fn cfm_step_once(dev &metal.Device, dit &VoxCpmLocDiT, in_ws $&LinearWorkspace, pair_ws $&MiniCpmPairWorkspace,
+                 mu &[]f32, cond_emb &[]f32, te_all &[]f32, te_off int, x $&[]f32,
+                 tail_off int, n_elems int, cfg_value f64, dt f64) int {
+    $mu_pos := []f32{}
+    $mu_neg := []f32{}
+    mu_pos.reserve(dit.hidden)
+    mu_neg.reserve(dit.hidden)
+    for j in 0:dit.hidden {
+        t_tot := f64(te_all[te_off + j]) + f64(dit.dt_zero_emb[j])
+        mu_pos.push(f32(f64(mu[j]) + t_tot))
+        mu_neg.push(f32(t_tot))
+    }
+    x_emb := dit.in_proj.forward_vals_ws(dev, in_ws, x) >>>
+    buf_pos := build_dit_seq(&mu_pos, cond_emb, &x_emb, dit.hidden)
+    buf_neg := build_dit_seq(&mu_neg, cond_emb, &x_emb, dit.hidden)
+    _ := write_mat_f32($&pair_ws.xm_a, &buf_pos) >>>
+    _ := write_mat_f32($&pair_ws.xm_b, &buf_neg) >>>
+    _ := dit.decoder.forward_bidir_linear_pair(dev, pair_ws, &dit.out_proj.w, &dit.out_proj.b, dit.out_proj.has_bias) >>>
+    pos_all := mat_to_f32(&pair_ws.dst_a) >>>
+    neg_all := mat_to_f32(&pair_ws.dst_b) >>>
+    $dot_pn := 0.0
+    $dot_nn := 1e-8
+    for j in 0:n_elems {
+        pv := f64(pos_all[tail_off + j])
+        nv := f64(neg_all[tail_off + j])
+        dot_pn += pv * nv
+        dot_nn += nv * nv
+    }
+    st_star := dot_pn / dot_nn
+    for j in 0:n_elems {
+        nv_s := f64(neg_all[tail_off + j]) * st_star
+        dphi := nv_s + cfg_value * (f64(pos_all[tail_off + j]) - nv_s)
+        x[j] = f32(f64(x[j]) - dt * dphi)
+    }
+    << 0
+}
+
+pub struct CfmWorkspace {
+    in_ws LinearWorkspace
+    pair_ws MiniCpmPairWorkspace
+    t_span []f64
+    te_all []f32
+    zero_init int
+    n_timesteps int
+    pub closed bool
+}
+
+pub fn (dit &VoxCpmLocDiT) alloc_cfm_workspace(dev &metal.Device, patch_size int, n_timesteps int) CfmWorkspace {
+    if dit.closed || patch_size <= 0 || dit.feat_dim <= 0 {
+        >> errors.new("voice_tts.voxcpm_dit: invalid alloc_cfm_workspace state")
+    }
+    $steps := n_timesteps
+    if steps < 2 { steps = 2 }
+    if steps > 256 { steps = 256 }
+    $t_span := []f64{}
+    t_span.reserve(steps + 1)
+    steps_f := f64(steps)
+    for k in 0:(steps + 1) {
+        u := 1.0 - f64(k) / steps_f
+        t_span.push(u + (math.cos(1.5707963267948966 * u) - 1.0 + u))
+    }
+    $zero_init := int(f64(steps + 1) * 0.04)
+    if zero_init < 1 { zero_init = 1 }
+    $active_ts := []f64{}
+    for st in 1:(steps + 1) {
+        if st > zero_init { active_ts.push(t_span[st - 1]) }
+    }
+    $te_all := []f32{}
+    if active_ts.len > 0 { te_all = dit.time_mlp.forward_batch(dev, &active_ts, dit.hidden) >>> }
+    $in_ws := dit.in_proj.alloc_workspace(dev, patch_size) >>>
+    seq_len := 1 + patch_size + patch_size
+    $pair_ws := dit.decoder.alloc_pair_workspace(dev, seq_len, dit.feat_dim) >>> (err) {
+        close_linear_workspace($&in_ws)
+        >> err
+    }
+    << CfmWorkspace{
+        in_ws: in_ws,
+        pair_ws: pair_ws,
+        t_span: ~t_span,
+        te_all: ~te_all,
+        zero_init: zero_init,
+        n_timesteps: steps,
+        closed: false
+    }
+}
+
+pub fn close_cfm_workspace(ws $&CfmWorkspace) {
+    if ws.closed { << }
+    ws.closed = true
+    close_pair_workspace($&ws.pair_ws)
+    close_linear_workspace($&ws.in_ws)
+}
+
+pub fn cfm_sample_ws(dev &metal.Device, dit &VoxCpmLocDiT, ws $&CfmWorkspace, mu &[]f32, cond &[]f32,
+                     patch_size int, cfg_value f64, temperature f64, rng $&int) []f32 {
+    if dit.closed || ws.closed || patch_size <= 0 || dit.feat_dim <= 0 {
+        >> errors.new("voice_tts.voxcpm_dit: invalid cfm_sample state")
+    }
+    n_elems := patch_size * dit.feat_dim
+    $x := []f32{}
+    x.resize_zero(n_elems)
+    $i := 0
+    while i < n_elems {
+        $u1 := cfm_rand_u01(rng)
+        if u1 < 1e-12 { u1 = 1e-12 }
+        u2 := cfm_rand_u01(rng)
+        mag := math.sqrt(-2.0 * math.log(u1))
+        ang := 6.283185307179586 * u2
+        x[i] = f32(mag * math.cos(ang) * temperature)
+        if i + 1 < n_elems { x[i + 1] = f32(mag * math.sin(ang) * temperature) }
+        i += 2
+    }
+    cond_emb := dit.cond_proj.forward_vals(dev, cond, patch_size) >>>
+    tail_off := (1 + patch_size) * dit.feat_dim
+    $active_idx := 0
+    $t := ws.t_span[0]
+    for st in 1:(ws.n_timesteps + 1) {
+        dt := t - ws.t_span[st]
+        if st > ws.zero_init {
+            te_off := active_idx * dit.hidden
+            active_idx += 1
+            _ := cfm_step_once(dev, dit, $&ws.in_ws, $&ws.pair_ws, mu, &cond_emb, &ws.te_all, te_off,
+                               $&x, tail_off, n_elems, cfg_value, dt) >>>
+        }
+        t = t - dt
+    }
+    << x
+}
+
+pub fn cfm_sample(dev &metal.Device, dit &VoxCpmLocDiT, mu &[]f32, cond &[]f32, patch_size int,
+                  n_timesteps int, cfg_value f64, temperature f64, rng $&int) []f32 {
+    $ws := dit.alloc_cfm_workspace(dev, patch_size, n_timesteps) >>>
+    out := cfm_sample_ws(dev, dit, $&ws, mu, cond, patch_size, cfg_value, temperature, rng) >>> (err) {
+        close_cfm_workspace($&ws)
+        >> err
+    }
+    close_cfm_workspace($&ws)
+    << out
+}

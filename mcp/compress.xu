@@ -1,0 +1,305 @@
+@"github.com/xulang-org/packages/mcp"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#encoding/json
+#errors
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+pub const MAX_MCP_STREAM_EVENTS = 4096
+
+fn normalize_mcp_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("mcp: unsupported content encoding: " + raw)
+}
+
+pub fn compress_rpc_payload(payload &string, encoding string) string {
+    if payload.len > MAX_MCP_RPC_BYTES {
+        >> errors.new("mcp: RPC request exceeds MAX_MCP_RPC_BYTES")
+    }
+    norm := normalize_mcp_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(payload) >>> (err) {
+            >> errors.new("mcp: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(payload) >>> (err) {
+            >> errors.new("mcp: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(payload)
+}
+
+fn validate_mcp_comp_headers(c &Client, is_stream bool) int {
+    _ := transport.validate_http_header_value(&c.session_id, "Mcp-Session-Id") >>>
+    _ := transport.validate_header_lines(&c.extra_headers) >>>
+    if transport.has_header_line(&c.extra_headers, "host") ||
+       transport.has_header_line(&c.extra_headers, "content-encoding") ||
+       transport.has_header_line(&c.extra_headers, "content-length") ||
+       transport.has_header_line(&c.extra_headers, "transfer-encoding") ||
+       transport.has_header_line(&c.extra_headers, "mcp-session-id") {
+        >> errors.new("mcp: extra_headers cannot override HTTP framing headers")
+    }
+    if is_stream && transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        >> errors.new("mcp: stream extra_headers cannot override Accept-Encoding")
+    }
+    << 0
+}
+
+fn (c $&Client) rpc_call_compressed_node(method string, params_json string, encoding string) RpcResult {
+    if c.is_closed() { >> errors.new("mcp: client is closed") }
+    if method.len == 0 { >> errors.new("mcp: empty RPC method") }
+    norm := normalize_mcp_encoding(encoding) >>>
+    id := c.next_id
+    c.next_id += 1
+    req_json := encode_rpc_request_checked(id, &method, &params_json, false) >>>
+    if req_json.len > MAX_MCP_RPC_BYTES {
+        >> errors.new("mcp: RPC request exceeds MAX_MCP_RPC_BYTES")
+    }
+    if c.local_mode == 1 {
+        h := c.local_handler
+        out := h(&req_json)
+        if out.len == 0 { << empty_rpc_result() }
+        << parse_rpc_response_json_id(&out, id) >>>
+    }
+    if c.local_mode == 2 {
+        $srv := <-c.local_srv
+        out := srv.handle_json_line(&req_json)
+        c.local_srv <- srv
+        if out.len == 0 { << empty_rpc_result() }
+        << parse_rpc_response_json_id(&out, id) >>>
+    }
+    _ := validate_mcp_comp_headers(c, false) >>>
+    comp_body := compress_rpc_payload(&req_json, norm + "") >>>
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    $path := ep.path + ""
+    if path.len == 0 { path = "/" }
+    $raw := "POST " + path + " HTTP/1.1\r\n" +
+            "Host: " + ep.host + ":" + str(ep.port) + "\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Encoding: " + norm + "\r\n" +
+            "Accept: application/json, text/event-stream\r\n"
+    if !transport.has_header_line(&c.extra_headers, "accept-encoding") {
+        raw = raw + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    }
+    if c.session_id.len > 0 {
+        raw = raw + "Mcp-Session-Id: " + c.session_id + "\r\n"
+    }
+    for hi in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[hi] + "\r\n"
+    }
+    raw = raw + "Content-Length: " + str(comp_body.len) + "\r\n"
+    if !transport.has_header_line(&c.extra_headers, "connection") {
+        raw = raw + "Connection: keep-alive\r\n\r\n"
+    } else {
+        raw = raw + "\r\n"
+    }
+    raw = raw + comp_body
+    ck := c.build_cache_key(&ep)
+    resp := mcp_request_retry(c, &ck, &ep, &raw, "POST") >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.code(resp.status_code, "mcp: HTTP " + str(resp.status_code) + " " + resp.body)
+    }
+    sid := resp.header("Mcp-Session-Id")
+    if sid.len > 0 {
+        _ := transport.validate_http_header_value(&sid, "Mcp-Session-Id") >>>
+        c.session_id = sid
+    }
+    if resp.status_code == 202 || resp.body.len == 0 {
+        << empty_rpc_result()
+    }
+    ctype := resp.header("Content-Type")
+    payload := parse_rpc_payload_for_id(&ctype, &resp.body, id)
+    << parse_rpc_response_json_id(&payload, id) >>>
+}
+
+fn try_mcp_open_stream(c &Client, ck &string, ep &transport.Endpoint, raw &string, wait int, err_out $&string) transport.HttpStream {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait)
+    }
+    hs := c.pool.open_http_stream(ck, ep_copy, cfg, (*raw) + "", wait) >>> (err) {
+        *err_out = err.msg()
+        << transport.closed_http_stream(wait)
+    }
+    << hs
+}
+
+fn open_mcp_stream_retry(c &Client, ep &transport.Endpoint, raw &string) transport.HttpStream {
+    wait := c.effective_timeout_ns()
+    ck := c.build_cache_key(ep)
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $dial_err := ""
+        $hs := try_mcp_open_stream(c, &ck, ep, raw, wait, $&dial_err)
+        if dial_err.len > 0 {
+            if attempt < max_r && transport.is_retriable_http_client_err(&dial_err) {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(dial_err)
+        }
+        if hs.status_code >= 200 && hs.status_code < 300 {
+            << hs
+        }
+        err_body := hs.read_all_body_quiet()
+        sc := hs.status_code
+        hdrs := hs.headers + ""
+        _ := hs.close()
+        if (sc == 429 || sc >= 500) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &hdrs))
+            attempt += 1
+            ->
+        }
+        if sc != 0 {
+            >> errors.code(sc, "mcp: HTTP " + str(sc) + " " + err_body)
+        }
+        >> errors.new("mcp: HTTP stream open failed")
+    }
+    >> errors.new("mcp: stream failed")
+}
+
+fn (c $&Client) rpc_call_stream_compressed_node(method string, params_json string, encoding string,
+                                                on_event fn(&string) bool) RpcResult {
+    if c.is_closed() { >> errors.new("mcp: client is closed") }
+    if method.len == 0 { >> errors.new("mcp: empty RPC method") }
+    norm := normalize_mcp_encoding(encoding) >>>
+    id := c.next_id
+    c.next_id += 1
+    req_json := encode_rpc_request_checked(id, &method, &params_json, false) >>>
+    if req_json.len > MAX_MCP_RPC_BYTES {
+        >> errors.new("mcp: RPC request exceeds MAX_MCP_RPC_BYTES")
+    }
+    if c.local_mode == 1 {
+        h := c.local_handler
+        out := h(&req_json)
+        if out.len == 0 { << empty_rpc_result() }
+        _ := on_event(&out)
+        << parse_rpc_response_json_id(&out, id) >>>
+    }
+    if c.local_mode == 2 {
+        $srv := <-c.local_srv
+        out := srv.handle_json_line(&req_json)
+        c.local_srv <- srv
+        if out.len == 0 { << empty_rpc_result() }
+        _ := on_event(&out)
+        << parse_rpc_response_json_id(&out, id) >>>
+    }
+    _ := validate_mcp_comp_headers(c, true) >>>
+    comp_body := compress_rpc_payload(&req_json, norm + "") >>>
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    $path := ep.path + ""
+    if path.len == 0 { path = "/" }
+    $raw := "POST " + path + " HTTP/1.1\r\n" +
+            "Host: " + ep.host + ":" + str(ep.port) + "\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Encoding: " + norm + "\r\n" +
+            "Accept: text/event-stream\r\n" +
+            "Accept-Encoding: identity\r\n"
+    if c.session_id.len > 0 {
+        raw = raw + "Mcp-Session-Id: " + c.session_id + "\r\n"
+    }
+    for hi in 0:c.extra_headers.len {
+        raw = raw + c.extra_headers[hi] + "\r\n"
+    }
+    raw = raw + "Content-Length: " + str(comp_body.len) + "\r\nConnection: close\r\n\r\n" + comp_body
+    $hs := open_mcp_stream_retry(c, &ep, &raw) >>>
+    sid := transport.header_value(&hs.headers, "mcp-session-id")
+    if sid.len > 0 {
+        _ := transport.validate_http_header_value(&sid, "Mcp-Session-Id") >>> (err) {
+            _ := hs.close()
+            >> err
+        }
+        c.session_id = sid
+    }
+    $matched_payload := ""
+    $fallback_payload := ""
+    $bad_payload := ""
+    $ev_count := 0
+    for {
+        ev := hs.next_sse_event() >>> (err) {
+            _ := hs.close()
+            >> err
+        }
+        if !ev.ok { <- }
+        ev_count += 1
+        if ev_count > MAX_MCP_STREAM_EVENTS {
+            _ := hs.close()
+            >> errors.new("mcp: SSE stream event count exceeds MAX_MCP_STREAM_EVENTS")
+        }
+        trimmed := strings.trim_space(&ev.data)
+        if trimmed.len == 0 || trimmed == "[DONE]" { -> }
+        _ := on_event(&trimmed)
+        cand := eval_sse_rpc_candidate(&trimmed, id, $&fallback_payload, $&bad_payload)
+        if cand.len > 0 {
+            matched_payload = cand
+        }
+    }
+    _ := hs.close()
+    $final_payload := matched_payload
+    if final_payload.len == 0 { final_payload = fallback_payload }
+    if final_payload.len == 0 { final_payload = bad_payload }
+    if final_payload.len == 0 { << empty_rpc_result() }
+    << parse_rpc_response_json_id(&final_payload, id) >>>
+}
+
+pub fn (c $&Client) rpc_call_compressed(method string, params_json string, encoding string) string {
+    rr := c.rpc_call_compressed_node(method, params_json, encoding) >>>
+    << doc_encode_or(&rr.doc, rr.node, "{}")
+}
+
+pub fn (c $&Client) rpc_call_lz4(method string, params_json string) string {
+    << c.rpc_call_compressed(method, params_json, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&Client) call_tool_compressed(name string, arguments_json string, encoding string) ToolResult {
+    if name.len == 0 { >> errors.new("mcp: empty tool name") }
+    args := normalize_mcp_args_json(&arguments_json) >>>
+    params := "{\"name\":" + json.quote(&name) + ",\"arguments\":" + args + "}"
+    rr := c.rpc_call_compressed_node("tools/call", params, encoding) >>>
+    << parse_tool_call_result(&rr.doc, rr.node) >>>
+}
+
+pub fn (c $&Client) call_tool_lz4(name string, arguments_json string) ToolResult {
+    << c.call_tool_compressed(name, arguments_json, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&Client) rpc_call_stream_lz4(method string, params_json string, on_event fn(&string) bool) string {
+    rr := c.rpc_call_stream_compressed_node(method, params_json, ENCODING_LZ4, on_event) >>>
+    << doc_encode_or(&rr.doc, rr.node, "{}")
+}
+
+pub fn (c $&Client) call_tool_stream_lz4(name string, arguments_json string, on_event fn(&string) bool) ToolResult {
+    if name.len == 0 { >> errors.new("mcp: empty tool name") }
+    args := normalize_mcp_args_json(&arguments_json) >>>
+    params := "{\"name\":" + json.quote(&name) + ",\"arguments\":" + args + "}"
+    rr := c.rpc_call_stream_compressed_node("tools/call", params, ENCODING_LZ4, on_event) >>>
+    << parse_tool_call_result(&rr.doc, rr.node) >>>
+}

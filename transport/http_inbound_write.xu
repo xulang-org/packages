@@ -1,0 +1,249 @@
+@"github.com/xulang-org/packages/transport"
+
+#compress/lz4
+#crypto/tls
+#errors
+#net
+#net/http
+#strings
+#time
+
+pub fn enable_fd_nosigpipe(fd int) {
+    enable_inbound_nosigpipe(fd)
+}
+
+pub fn fd_remaining_timeout_ns(timeout_ns int, deadline_ns int, label string) int {
+    if timeout_ns <= 0 { << 0 }
+    rem := deadline_ns - time.now()
+    if rem <= 0 {
+        >> errors.new(label + ": I/O total deadline exceeded")
+    }
+    if rem < 1000000 { << 1000000 }
+    << rem
+}
+
+pub fn write_fd_deadline(fd int, data &string, timeout_ns int, deadline_ns int, label string) int {
+    if fd < 0 { >> errors.new(label + ": invalid file descriptor") }
+    enable_inbound_nosigpipe(fd)
+    if data.len == 0 { << 0 }
+    $off := 0
+    while off < data.len {
+        rem := fd_remaining_timeout_ns(timeout_ns, deadline_ns, label + "") >>>
+        if rem > 0 { quiet_inbound_sock_timeout(fd, rem) }
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (err) {
+            >> errors.new(label + ": write failed: " + err.msg())
+        }
+        if n <= 0 {
+            >> errors.new(label + ": connection closed during write")
+        }
+        off += n
+    }
+    << 0
+}
+
+pub fn read_fd_exact_deadline(fd int, need int, max_bytes int, timeout_ns int, deadline_ns int, label string) string {
+    if fd < 0 { >> errors.new(label + ": invalid file descriptor") }
+    if need < 0 || (max_bytes > 0 && need > max_bytes) {
+        >> errors.new(label + ": read length out of bounds")
+    }
+    if need == 0 { << "" }
+    enable_inbound_nosigpipe(fd)
+    $buf := ""
+    while buf.len < need {
+        rem := fd_remaining_timeout_ns(timeout_ns, deadline_ns, label + "") >>>
+        if rem > 0 { quiet_inbound_sock_timeout(fd, rem) }
+        chunk := net.conn_read(fd, need - buf.len) >>> (err) {
+            >> errors.new(label + ": read failed: " + err.msg())
+        }
+        if chunk.len == 0 {
+            >> errors.new(label + ": unexpected EOF during read")
+        }
+        buf.push_str(chunk)
+    }
+    << buf
+}
+
+pub fn read_fd_crlf_line_deadline(fd int, max_line_bytes int, timeout_ns int, deadline_ns int, label string) string {
+    if fd < 0 { >> errors.new(label + ": invalid file descriptor") }
+    $lim := max_line_bytes
+    if lim <= 0 { lim = 4096 }
+    enable_inbound_nosigpipe(fd)
+    $buf := ""
+    for {
+        rem := fd_remaining_timeout_ns(timeout_ns, deadline_ns, label + "") >>>
+        if rem > 0 { quiet_inbound_sock_timeout(fd, rem) }
+        chunk := net.conn_read(fd, 1) >>> (err) {
+            >> errors.new(label + ": read failed: " + err.msg())
+        }
+        if chunk.len == 0 {
+            >> errors.new(label + ": unexpected EOF during line read")
+        }
+        buf.push_str(chunk)
+        if buf.len > lim {
+            >> errors.new(label + ": response line exceeds limit")
+        }
+        if buf.len >= 2 && (buf[buf.len - 2] & 255) == 13 && (buf[buf.len - 1] & 255) == 10 {
+            <-
+        }
+    }
+    << buf
+}
+
+pub fn roundtrip_fd_limit_timeout(fd int, req &string, method string, max_bytes int, timeout_ns int, reusable_out $&bool) http.Response {
+    *reusable_out = false
+    if fd < 0 { >> errors.new("transport: invalid file descriptor") }
+    _ := validate_outbound_http_request_head(req) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    _ := write_fd_deadline(fd, req, wait, deadline_ns, "transport") >>>
+    $c := Conn{fd: fd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}
+    resp := read_response_inner_deadline($&c, method + "", max_bytes, wait, deadline_ns) >>> (err) {
+        c.buf = ""
+        >> err
+    }
+    *reusable_out = c.buf.len == 0 && response_allows_keepalive(&resp, &c)
+    << resp
+}
+
+pub fn inbound_header_value(headers &string, name_lower string) string {
+    nl := strings.index_byte(headers, 10)
+    if nl < 0 || nl + 1 >= headers.len { << "" }
+    rest := (*headers)[nl + 1:headers.len]
+    << header_value(&rest, name_lower)
+}
+
+pub fn inbound_status_line(code int) string {
+    if code == 408 { << "HTTP/1.1 408 Request Timeout" }
+    if code == 413 { << "HTTP/1.1 413 Payload Too Large" }
+    if code == 415 { << "HTTP/1.1 415 Unsupported Media Type" }
+    if code == 431 { << "HTTP/1.1 431 Request Header Fields Too Large" }
+    if code == 501 { << "HTTP/1.1 501 Not Implemented" }
+    if code == 503 { << "HTTP/1.1 503 Service Unavailable" }
+    << "HTTP/1.1 400 Bad Request"
+}
+
+// write_inbound_all_deadline writes the full buffer to fd within a bounded wall-clock
+// timeout_ns budget, preventing stalled or zero-window slow consumers from pinning server
+// worker coroutines indefinitely.
+pub fn write_inbound_all_deadline(fd int, data &string, timeout_ns int) int {
+    if fd < 0 { << 0 }
+    if data.len == 0 { << 1 }
+    enable_inbound_nosigpipe(fd)
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    $off := 0
+    while off < data.len {
+        slice_ns := inbound_slice_timeout_ns(timeout_ns, deadline_ns)
+        if slice_ns < 0 { << 0 }
+        quiet_inbound_sock_timeout(fd, slice_ns)
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << 0 }
+        if n <= 0 { << 0 }
+        off += n
+    }
+    << 1
+}
+
+pub fn write_inbound_http_response_timeout(fd int, status_line string,
+                                           extra_headers string, ctype string,
+                                           body &string, keep_alive bool,
+                                           timeout_ns int) int {
+    if fd < 0 { << 0 }
+    $raw := status_line + "\r\n" + extra_headers
+    if ctype.len > 0 {
+        raw = raw + "Content-Type: " + ctype + "\r\n"
+    }
+    $conn_hdr := "Connection: close\r\n\r\n"
+    if keep_alive {
+        conn_hdr = "Connection: keep-alive\r\n\r\n"
+    }
+    raw = raw + "Content-Length: " + str(body.len) + "\r\n" + conn_hdr
+    if body.len > 0 {
+        raw = raw + (*body)
+    }
+    $eff_t := timeout_ns
+    if eff_t <= 0 { eff_t = DEFAULT_TIMEOUT_NS }
+    << write_inbound_all_deadline(fd, &raw, eff_t)
+}
+
+pub fn write_inbound_http_response(fd int, status_line string, extra_headers string,
+                                   ctype string, body &string, keep_alive bool) int {
+    << write_inbound_http_response_timeout(fd, status_line, extra_headers, ctype, body, keep_alive, DEFAULT_TIMEOUT_NS)
+}
+
+fn ae_q_is_zero(q_part &string) bool {
+    t := strings.trim_space(q_part)
+    if !strings.has_prefix(&t, "q=") && !strings.has_prefix(&t, "Q=") { << false }
+    qv := strings.trim_space(&t[2:t.len])
+    if qv.len == 0 { << false }
+    for i in 0:qv.len {
+        b := qv[i] & 255
+        if b != 48 && b != 46 { << false }
+    }
+    << true
+}
+
+pub fn inbound_accepts_lz4(headers &string) bool {
+    ae := inbound_header_value(headers, "accept-encoding")
+    if ae.len == 0 { << false }
+    parts := strings.split(&ae, ",")
+    for i in 0:parts.len {
+        seg := strings.trim_space(&parts[i])
+        if seg.len == 0 { -> }
+        semi := strings.index_byte(&seg, 59)
+        $name := seg + ""
+        $zero_q := false
+        if semi >= 0 {
+            name = strings.trim_space(&seg[0:semi])
+            params := strings.split(&seg[(semi + 1):seg.len], ";")
+            for pi in 0:params.len {
+                if ae_q_is_zero(&params[pi]) { zero_q = true }
+            }
+        }
+        low := strings.to_lower(&name)
+        if (low == "lz4" || low == "x-lz4") && !zero_q {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn write_inbound_http_response_lz4(fd int, status_line string, extra_headers string,
+                                       ctype string, body &string, req_headers &string,
+                                       keep_alive bool, timeout_ns int) int {
+    if body.len > 0 && inbound_accepts_lz4(req_headers) {
+        comp := lz4.compress(body)
+        hdr := extra_headers + "Content-Encoding: lz4\r\nVary: Accept-Encoding\r\n"
+        << write_inbound_http_response_timeout(fd, status_line, hdr, ctype, &comp, keep_alive, timeout_ns)
+    }
+    << write_inbound_http_response_timeout(fd, status_line, extra_headers, ctype, body, keep_alive, timeout_ns)
+}
+
+// format_sse_data_frame formats an SSE frame safely, splitting multi-line payloads
+// into individual `data: ` lines and stripping CR/LF/NUL from event_name to prevent
+// server-side SSE event injection.
+pub fn format_sse_data_frame(event_name string, payload &string) string {
+    $out := ""
+    if event_name.len > 0 {
+        $ev := ""
+        for i in 0:event_name.len {
+            b := event_name[i] & 255
+            if b >= 32 && b != 127 { ev.push_byte(b) }
+        }
+        if ev.len > 0 {
+            out = "event: " + ev + "\n"
+        }
+    }
+    lines := strings.split(payload, "\n")
+    for i in 0:lines.len {
+        $ln := lines[i] + ""
+        if ln.len > 0 && (ln[ln.len - 1] & 127) == 13 && (ln[ln.len - 1] & 255) == 13 {
+            ln = ln[0:ln.len - 1]
+        }
+        out.push_str("data: " + ln + "\n")
+    }
+    out.push_str("\n")
+    << out
+}

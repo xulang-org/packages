@@ -1,0 +1,687 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+anthropic #"github.com/xulang-org/packages/anthropic"
+cohere #"github.com/xulang-org/packages/cohere"
+eval #"github.com/xulang-org/packages/eval"
+gemini #"github.com/xulang-org/packages/gemini"
+gpu #"github.com/xulang-org/packages/gpu"
+graphql #"github.com/xulang-org/packages/graphql"
+grpc #"github.com/xulang-org/packages/grpc"
+kafka #"github.com/xulang-org/packages/kafka"
+mcp #"github.com/xulang-org/packages/mcp"
+metal_native #"github.com/xulang-org/packages/metal_native"
+mongodb #"github.com/xulang-org/packages/mongodb"
+nats #"github.com/xulang-org/packages/nats"
+oauth2 #"github.com/xulang-org/packages/oauth2"
+openai #"github.com/xulang-org/packages/openai"
+otel #"github.com/xulang-org/packages/otel"
+prompt #"github.com/xulang-org/packages/prompt"
+rag #"github.com/xulang-org/packages/rag"
+synth #"github.com/xulang-org/packages/synth"
+transport #"github.com/xulang-org/packages/transport"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn read_exact_srv(sconn $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := sconn.read(need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn mtls_kafka_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 4 frames over 1 reused TLS 1.3 mTLS connection:
+    // 0: SaslHandshake (17), 1: SaslAuthenticate (36), 2: ApiVersions (18), 3: Produce (0)
+    for step in 0:4 {
+        lhdr := read_exact_srv($&sconn, 4)
+        if lhdr.len != 4 {
+            done <- 0
+            <<
+        }
+        flen := kafka.decode_i32(&lhdr, 0)
+        body := read_exact_srv($&sconn, flen)
+        if body.len != flen || body.len < 8 {
+            done <- 0
+            <<
+        }
+        api_key := kafka.decode_i16(&body, 0)
+        corr := body[4:8] + ""
+        $resp_body := ""
+        if step == 0 {
+            if api_key != 17 {
+                done <- 0
+                <<
+            }
+            resp_body = corr + kafka.encode_i16(0) + kafka.encode_i32(1) + kafka.encode_string("PLAIN")
+        } else if step == 1 {
+            if api_key != 36 || !strings.contains(&body, "alice") || !strings.contains(&body, "ksecret") {
+                done <- 0
+                <<
+            }
+            resp_body = corr + kafka.encode_i16(0) + kafka.encode_null_string() + kafka.encode_bytes("")
+        } else if step == 2 {
+            if api_key != 18 {
+                done <- 0
+                <<
+            }
+            resp_body = corr + kafka.encode_i16(0)
+        } else {
+            if api_key != 0 || !strings.contains(&body, "orders") || !strings.contains(&body, "ev-v123") {
+                done <- 0
+                <<
+            }
+            resp_body = corr + kafka.encode_i32(1) + kafka.encode_string("orders") +
+                kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0) +
+                kafka.encode_i64(42) + kafka.encode_i64(0)
+        }
+        pkt := kafka.encode_i32(resp_body.len) + resp_body
+        _ := sconn.write(&pkt) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn read_crlf_srv(sconn $&tls.Conn, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := sconn.read(4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn read_bytes_srv(sconn $&tls.Conn, buf $&string, n int) string {
+    while (*buf).len < n {
+        chunk := sconn.read(4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    out := (*buf)[0:n] + ""
+    if n < (*buf).len {
+        *buf = (*buf)[n:(*buf).len] + ""
+    } else {
+        *buf = ""
+    }
+    << out
+}
+
+fn mtls_nats_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    info_pkt := "INFO {\"server_id\":\"xu-nats\",\"headers\":true}\r\n"
+    _ := sconn.write(&info_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    conn_line := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&conn_line, "CONNECT ") || !strings.contains(&conn_line, "\"user\":\"nuser\"") {
+        done <- 0
+        <<
+    }
+    ping0 := read_crlf_srv($&sconn, $&buf)
+    if ping0 != "PING" {
+        done <- 0
+        <<
+    }
+    pong_pkt := "PONG\r\n"
+    _ := sconn.write(&pong_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 1) PUB orders.new 6\r\nitem-1\r\n
+    pub_line := read_crlf_srv($&sconn, $&buf)
+    if pub_line != "PUB orders.new 6" {
+        done <- 0
+        <<
+    }
+    pub_body := read_bytes_srv($&sconn, $&buf, 8)
+    if pub_body != "item-1\r\n" {
+        done <- 0
+        <<
+    }
+    // 2) PING -> PONG
+    ping1 := read_crlf_srv($&sconn, $&buf)
+    if ping1 != "PING" {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&pong_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 3) request: SUB _INBOX.TLS.<n> <sid>, PUB rpc.echo _INBOX.TLS.<n> 5\r\nhello\r\n, UNSUB <sid>
+    sub_line := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&sub_line, "SUB _INBOX.TLS.") {
+        done <- 0
+        <<
+    }
+    req_pub := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&req_pub, "PUB rpc.echo _INBOX.TLS.") {
+        done <- 0
+        <<
+    }
+    req_body := read_bytes_srv($&sconn, $&buf, 7)
+    if req_body != "hello\r\n" {
+        done <- 0
+        <<
+    }
+    parts := strings.split(&sub_line, " ")
+    inbox := parts[1] + ""
+    sid := parts[2] + ""
+    msg_pkt := "MSG " + inbox + " " + sid + " 8\r\nok:hello\r\n"
+    _ := sconn.write(&msg_pkt) >>> (_) {
+        done <- 0
+        <<
+    }
+    unsub_line := read_crlf_srv($&sconn, $&buf)
+    if !strings.has_prefix(&unsub_line, "UNSUB ") {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn build_mongo_op_msg_reply(response_to int, doc_bytes string) string {
+    total_len := 16 + 4 + 1 + doc_bytes.len
+    $pkt := mongodb.encode_i32(total_len)
+    pkt = pkt + mongodb.encode_i32(100 + response_to)
+    pkt = pkt + mongodb.encode_i32(response_to)
+    pkt = pkt + mongodb.encode_i32(2013)
+    pkt = pkt + mongodb.encode_i32(0)
+    pkt.push_byte(0)
+    pkt = pkt + doc_bytes
+    << pkt
+}
+
+fn mtls_mongo_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    // 3 commands over 1 reused TLS 1.3 mTLS connection: hello -> ping -> insert
+    for step in 0:3 {
+        hdr := read_exact_srv($&sconn, 16)
+        if hdr.len != 16 {
+            done <- 0
+            <<
+        }
+        mlen := mongodb.decode_i32(&hdr, 0)
+        req_id := mongodb.decode_i32(&hdr, 4)
+        opcode := mongodb.decode_i32(&hdr, 12)
+        if opcode != 2013 || mlen < 26 {
+            done <- 0
+            <<
+        }
+        rest := read_exact_srv($&sconn, mlen - 16)
+        raw := hdr + rest
+        doc := mongodb.decode_op_msg_doc(raw) >>> (_) {
+            done <- 0
+            <<
+        }
+        if step == 0 && !mongodb.bson_has_field(doc + "", "hello") {
+            done <- 0
+            <<
+        }
+        if step == 1 && !mongodb.bson_has_field(doc + "", "ping") {
+            done <- 0
+            <<
+        }
+        if step == 2 && mongodb.find_bson_string(doc + "", "insert") != "events" {
+            done <- 0
+            <<
+        }
+        reply_doc := mongodb.build_doc(mongodb.bson_int32("n", 1) + mongodb.bson_double("ok", 1.0))
+        reply_pkt := build_mongo_op_msg_reply(req_id, reply_doc)
+        _ := sconn.write(&reply_pkt) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn hpack_lit_hdr(name string, val string) string {
+    $b := ""
+    b.push_byte(0)
+    b.push_byte(name.len & 127)
+    b = b + name
+    b.push_byte(val.len & 127)
+    b = b + val
+    << b
+}
+
+fn read_h2_srv_frame(sconn $&tls.Conn) grpc.H2Frame {
+    hdr := read_exact_srv(sconn, 9)
+    if hdr.len != 9 {
+        << grpc.H2Frame{length: -1, frame_type: -1, flags: 0, stream_id: 0, payload: ""}
+    }
+    flen := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    ftype := hdr[3] & 255
+    flags := hdr[4] & 255
+    sid := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    $payload := ""
+    if flen > 0 {
+        payload = read_exact_srv(sconn, flen)
+    }
+    << grpc.H2Frame{length: flen, frame_type: ftype, flags: flags, stream_id: sid, payload: payload}
+}
+
+fn drain_client_stream(sconn $&tls.Conn, expected_sid int) bool {
+    for {
+        f := read_h2_srv_frame(sconn)
+        if f.length < 0 { << false }
+        if f.frame_type == grpc.FRAME_SETTINGS || f.frame_type == grpc.FRAME_WINDOW_UPDATE {
+            ->
+        }
+        if f.stream_id != expected_sid { << false }
+        if f.frame_type == grpc.FRAME_DATA && (f.flags & grpc.FLAG_END_STREAM) != 0 {
+            << true
+        }
+    }
+    << false
+}
+
+fn send_grpc_stream_reply(sconn $&tls.Conn, sid int, payloads &[]string) bool {
+    $hblk := ""
+    hblk.push_byte(136) // :status 200
+    hblk = hblk + hpack_lit_hdr("content-type", "application/grpc")
+    hframe := grpc.encode_h2_header(hblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + hblk
+    _ := sconn.write(&hframe) >>> (_) { << false }
+    for i in 0:payloads.len {
+        gmsg := grpc.build_grpc_message(payloads[i] + "")
+        dframe := grpc.build_data_frame(sid, gmsg, false)
+        _ := sconn.write(&dframe) >>> (_) { << false }
+    }
+    tblk := hpack_lit_hdr("grpc-status", "0") + hpack_lit_hdr("grpc-message", "ok")
+    tframe := grpc.encode_h2_header(tblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + tblk
+    _ := sconn.write(&tframe) >>> (_) { << false }
+    << true
+}
+
+fn mtls_grpc_pool_server(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    preface := read_exact_srv($&sconn, grpc.H2_CLIENT_PREFACE.len)
+    if preface != grpc.H2_CLIENT_PREFACE {
+        done <- 0
+        <<
+    }
+    f_set := read_h2_srv_frame($&sconn)
+    if f_set.frame_type != grpc.FRAME_SETTINGS {
+        done <- 0
+        <<
+    }
+    srv_set := grpc.build_settings_frame(false)
+    _ := sconn.write(&srv_set) >>> (_) {
+        done <- 0
+        <<
+    }
+    // Stream 1: unary call
+    if !drain_client_stream($&sconn, 1) {
+        done <- 0
+        <<
+    }
+    u_msgs := [grpc.encode_string_field(1, "unary-mtls-ok")]
+    if !send_grpc_stream_reply($&sconn, 1, &u_msgs) {
+        done <- 0
+        <<
+    }
+    // Stream 3 on SAME mTLS HTTP/2 connection: server-streaming call
+    if !drain_client_stream($&sconn, 3) {
+        done <- 0
+        <<
+    }
+    s_msgs := [grpc.encode_string_field(1, "chunk-a"), grpc.encode_string_field(1, "chunk-b")]
+    if !send_grpc_stream_reply($&sconn, 3, &s_msgs) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn verify_ai_and_cloud_mtls_clients(ca_txt &string, cc_txt &string, ck_txt &string) int {
+    $oc := openai.new_client("https://openai.local", "sk-test")
+    oc.tls_server_name = "localhost"
+    oc.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    oc2 := oc.clone_client()
+    if oc2.tls_root_ca_pem != *ca_txt || oc2.tls_cert_pem != *cc_txt || oc2.tls_key_pem != *ck_txt || oc2.tls_server_name != "localhost" {
+        >> errors.new("openai clone_client lost mTLS PEM fields")
+    }
+    _ := oc.close()
+    _ := oc2.close()
+
+    $ac := anthropic.new_client_with_base("https://anthropic.local", "ak-test")
+    ac.tls_server_name = "localhost"
+    ac.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    ac2 := ac.clone_client()
+    if ac2.tls_cert_pem != *cc_txt || ac2.tls_key_pem != *ck_txt || ac2.tls_root_ca_pem != *ca_txt {
+        >> errors.new("anthropic clone_client lost mTLS PEM fields")
+    }
+    _ := ac.close()
+    _ := ac2.close()
+
+    $gc := gemini.new_client_with_base("https://gemini.local", "gk-test")
+    gc.tls_server_name = "localhost"
+    gc.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    gc2 := gc.clone_client()
+    if gc2.tls_cert_pem != *cc_txt || gc2.tls_key_pem != *ck_txt || gc2.tls_root_ca_pem != *ca_txt {
+        >> errors.new("gemini clone_client lost mTLS PEM fields")
+    }
+    _ := gc.close()
+    _ := gc2.close()
+
+    $cc := cohere.new_client_with_base("https://cohere.local", "ck-test")
+    cc.tls_server_name = "localhost"
+    cc.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    cc2 := cc.clone_client()
+    if cc2.tls_cert_pem != *cc_txt || cc2.tls_key_pem != *ck_txt || cc2.tls_root_ca_pem != *ca_txt {
+        >> errors.new("cohere clone_client lost mTLS PEM fields")
+    }
+    _ := cc.close()
+    _ := cc2.close()
+
+    $mc := mcp.new_http_client("https://mcp.local/mcp")
+    mc.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    mc2 := mc.clone_client()
+    if mc2.tls_cert_pem != *cc_txt || mc2.tls_key_pem != *ck_txt || mc2.tls_root_ca_pem != *ca_txt {
+        >> errors.new("mcp clone_client lost mTLS PEM fields")
+    }
+    _ := mc.close()
+    _ := mc2.close()
+
+    $a2c := a2a.new_client("https://a2a.local")
+    a2c.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    a2c2 := a2c.clone_client()
+    if a2c2.tls_cert_pem != *cc_txt || a2c2.tls_key_pem != *ck_txt || a2c2.tls_root_ca_pem != *ca_txt {
+        >> errors.new("a2a clone_client lost mTLS PEM fields")
+    }
+    _ := a2c.close()
+    _ := a2c2.close()
+
+    $gql := graphql.new_client("https://graphql.local/graphql")
+    gql.server_name = "localhost"
+    gql.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    gql2 := gql.clone_client()
+    if gql2.cert_pem != *cc_txt || gql2.root_ca_pem != *ca_txt || gql2.server_name != "localhost" {
+        >> errors.new("graphql set_tls_pem / clone_client mismatch")
+    }
+    _ := gql.close()
+    _ := gql2.close()
+
+    $oa := oauth2.new_config("cid", "csec", "https://oauth.local/token")
+    oa.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    if oa.tls_cert_pem != *cc_txt || oa.tls_root_ca_pem != *ca_txt {
+        >> errors.new("oauth2 Config set_tls_pem mismatch")
+    }
+    init_tok := oauth2.Token{
+        access_token: "at", token_type: "Bearer", refresh_token: "rt",
+        scope: "openid", id_token: "", expires_in: 3600, expires_at_sec: 4102444800
+    }
+    ts := oauth2.new_refresh_source(oa, init_tok, 30)
+    ts.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    tok := ts.token() >>>
+    if tok.access_token != "at" {
+        >> errors.new("oauth2 TokenSource token mismatch")
+    }
+    _ := ts.close()
+
+    $ox := otel.new_exporter("https://otel.local")
+    ox.set_tls_pem(*ca_txt + "", *cc_txt + "", *ck_txt + "", false)
+    if ox.tls_cert_pem != *cc_txt || ox.tls_root_ca_pem != *ca_txt {
+        >> errors.new("otel OtlpExporter set_tls_pem mismatch")
+    }
+    _ := ox.close()
+    << 0
+}
+
+fn verify_arena_migrations_and_splits() int {
+    // 1. eval raw JSON Schema Draft validator (migrated to json.ArenaDoc)
+    schema := "{\"type\":\"object\",\"required\":[\"name\",\"score\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":2},\"score\":{\"type\":\"number\",\"minimum\":0.5}}}"
+    good_json := "{\"name\":\"xu-v123\",\"score\":0.95}"
+    bad_json := "{\"name\":\"x\",\"score\":0.2}"
+    if !eval.evaluate_json_schema_raw(&good_json, &schema).valid {
+        >> errors.new("eval.evaluate_json_schema_raw rejected valid JSON")
+    }
+    if eval.evaluate_json_schema_raw(&bad_json, &schema).valid {
+        >> errors.new("eval.evaluate_json_schema_raw accepted invalid JSON")
+    }
+
+    // 2. prompt JSON block extraction + PromptRegistry ArenaDoc JSON round-trip
+    md_out := "Result:\n```json\n{\"status\":\"ready\",\"items\":[1,2,3]}\n```\nDone."
+    extracted := prompt.extract_json_block(&md_out)
+    if !strings.contains(&extracted, "\"status\":\"ready\"") {
+        >> errors.new("prompt.extract_json_block failed: " + extracted)
+    }
+    $reg := prompt.new_registry()
+    req_vars := ["user"]
+    reg.register(prompt.new_template("greet", "v1", "sys", "hello {{user}}", &req_vars))
+    reg_json := reg.to_json()
+    reg2 := prompt.registry_from_json(&reg_json) >>>
+    reg_names := reg2.list_names()
+    if reg_names.len != 1 {
+        >> errors.new("prompt.registry_from_json ArenaDoc round-trip failed")
+    }
+
+    // 3. synth SFT JSONL single-Arena loop
+    sft_examples := [
+        synth.SftExample{instruction: "q1", input: "", output: "answer-one", system: "sys"},
+        synth.SftExample{instruction: "q2", input: "", output: "answer-two", system: "sys"}
+    ]
+    sft_jsonl := synth.format_sft_jsonl(&sft_examples)
+    parsed_sft := synth.parse_sft_jsonl(&sft_jsonl) >>>
+    if parsed_sft.len != 2 || parsed_sft[0].instruction != "q1" || parsed_sft[1].output != "answer-two" {
+        >> errors.new("synth.parse_sft_jsonl single-Arena loop mismatch")
+    }
+
+    // 4. agent Session (split into agent/session.xu) + checkpoint ArenaDoc JSON round-trip
+    base_cli := openai.new_client("https://openai.local", "sk")
+    base_cli2 := base_cli.clone_client()
+    $ag := agent.new_agent(base_cli, "gpt-4o-mini")
+    ag.set_system_prompt("helpful")
+    $ag2 := agent.new_agent(base_cli2, "gpt-4o-mini")
+    ag2.set_system_prompt("helpful")
+    sess := agent.new_session(ag)
+    _ := sess.save_checkpoint_json("sess_ckpt.json") >>>
+    sess2 := agent.load_session_checkpoint(ag2, "sess_ckpt.json") >>>
+    shist := sess2.history()
+    if shist.len != 1 || shist[0].content != "helpful" {
+        >> errors.new("agent Session checkpoint ArenaDoc round-trip failed")
+    }
+
+    // 5. rag MemoryStore ArenaDoc JSON persistence + filter evaluation
+    $rstore := rag.new_store(2)
+    emb_vec := [1.0, 0.0]
+    _ := rstore.add_chunk("c1", "d1", "arena zero alloc", "s.md", "{\"tag\":\"v123\"}", &emb_vec) >>>
+    _ := rstore.save_json("rag_store.json") >>>
+    rstore2 := rag.load_json("rag_store.json") >>>
+    q_vec := [1.0, 0.0]
+    flts := [rag.meta_filter("tag", "eq", "v123")]
+    hits := rstore2.search_by_filters(&q_vec, 1, &flts) >>>
+    if hits.len != 1 || hits[0].chunk.id != "c1" {
+        >> errors.new("rag load_json ArenaDoc round-trip failed")
+    }
+
+    // 6. gpu split ops (gpu/ops.xu) + metal_native split batch ops (metal_native/batch_f16_ops.xu)
+    $gdev := gpu.open_backend("cpu") >>>
+    $ma := gdev.matrix_f32(1, 2) >>>
+    $mb := gdev.matrix_f32(2, 1) >>>
+    $mc := gdev.matrix_f32(1, 1) >>>
+    a_vals := [f32(2.0), f32(3.0)]
+    b_vals := [f32(4.0), f32(5.0)]
+    _ := ma.write_f32(&a_vals) >>>
+    _ := mb.write_f32(&b_vals) >>>
+    _ := gpu.gemm_f32($&gdev, $&mc, &ma, &mb) >>>
+    c_out := mc.to_f32() >>>
+    _ := ma.close() >>>
+    _ := mb.close() >>>
+    _ := mc.close() >>>
+    _ := gdev.close() >>>
+    if c_out.len != 1 || f64(c_out[0]) != 23.0 {
+        >> errors.new("gpu/ops.xu CPU gemm_f32 mismatch")
+    }
+    if metal_native.abi_version() < 2 {
+        >> errors.new("metal_native abi_version invalid")
+    }
+    _ := metal_native.batch_close(-1)
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json ArenaDoc parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    // 1. kafka.TlsPool with SASL PLAIN auto-auth + ping + produce over 1 mTLS 1.3 pipe
+    kpipe := net.pipe()
+    kdone := chan int{cap: 1}
+    xu mtls_kafka_pool_server(kpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", kdone)
+    $kpool := kafka.new_tls_pool_sasl_plain("tls://kafka.local:9093", "xu-v123-kafka", "alice", "ksecret", 4)
+    kpool.tls_server_name = "localhost"
+    kpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    kcconn := tls.client_pipe(kpipe.c1, &ccfg) >>>
+    _ := kpool.seed_conn(transport.Conn{fd: -1, tls_conn: kcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if kpool.idle_count() != 1 { >> errors.new("kafka.TlsPool initial idle_count != 1") }
+    if !kpool.ping() { >> errors.new("kafka.TlsPool ping failed") }
+    koff := kpool.dup().produce("orders", 0, "ev-v123") >>>
+    if koff != 42 || kpool.idle_count() != 1 || (<-kdone) != 1 {
+        >> errors.new("kafka.TlsPool SASL+produce did not reuse single mTLS session")
+    }
+    if kpool.close() != 1 { >> errors.new("kafka.TlsPool close count != 1") }
+
+    // 2. nats.TlsPool with INFO/CONNECT/PING auto-handshake + publish + ping + request over 1 mTLS 1.3 pipe
+    npipe := net.pipe()
+    ndone := chan int{cap: 1}
+    xu mtls_nats_pool_server(npipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", ndone)
+    $npool := nats.new_tls_pool_auth("tls://nats.local:4222", "nuser", "npass", 4)
+    npool.tls_server_name = "localhost"
+    npool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    ncconn := tls.client_pipe(npipe.c1, &ccfg) >>>
+    _ := npool.seed_conn(transport.Conn{fd: -1, tls_conn: ncconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if npool.idle_count() != 1 { >> errors.new("nats.TlsPool initial idle_count != 1") }
+    _ := npool.publish("orders.new", "item-1") >>>
+    if !npool.dup().ping() { >> errors.new("nats.TlsPool ping failed") }
+    nreply := npool.request("rpc.echo", "hello") >>>
+    if nreply.data != "ok:hello" || npool.idle_count() != 1 || (<-ndone) != 1 {
+        >> errors.new("nats.TlsPool did not reuse single mTLS session")
+    }
+    if npool.close() != 1 { >> errors.new("nats.TlsPool close count != 1") }
+
+    // 3. mongodb.TlsPool with OP_MSG hello auto-handshake + ping + insert_one over 1 mTLS 1.3 pipe
+    mpipe := net.pipe()
+    mdone := chan int{cap: 1}
+    xu mtls_mongo_pool_server(mpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", mdone)
+    $mpool := mongodb.new_tls_pool("tls://mongo.local:27017", 4)
+    mpool.tls_server_name = "localhost"
+    mpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    mcconn := tls.client_pipe(mpipe.c1, &ccfg) >>>
+    _ := mpool.seed_conn(transport.Conn{fd: -1, tls_conn: mcconn, secure: true, closed: false, eof: false, buf: ""}) >>>
+    if mpool.idle_count() != 1 { >> errors.new("mongodb.TlsPool initial idle_count != 1") }
+    if !mpool.ping() { >> errors.new("mongodb.TlsPool ping failed") }
+    mdoc := mongodb.build_doc(mongodb.bson_string("kind", "v123"))
+    mins := mpool.dup().insert_one("appdb", "events", mdoc) >>>
+    if mins != 0 || mpool.idle_count() != 1 || (<-mdone) != 1 {
+        >> errors.new("mongodb.TlsPool did not reuse single mTLS session")
+    }
+    if mpool.close() != 1 { >> errors.new("mongodb.TlsPool close count != 1") }
+
+    // 4. grpc.Pool (grpcs:// -> grpc.TlsPool) HTTP/2 stream ID 1 -> 3 reuse over 1 mTLS 1.3 pipe
+    gpipe := net.pipe()
+    gdone := chan int{cap: 1}
+    xu mtls_grpc_pool_server(gpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", gdone)
+    $gpool := grpc.open_pool("grpcs://grpc.local:9000", 4)
+    gpool.set_server_name("localhost")
+    gpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    gcconn := tls.client_pipe(gpipe.c1, &ccfg) >>>
+    _ := gpool.seed_tls_conn(gcconn) >>>
+    if gpool.idle_count() != 1 { >> errors.new("grpc.Pool grpcs:// initial idle_count != 1") }
+    uresp := gpool.call_unary("/demo.Echo/Unary", grpc.encode_string_field(1, "hi")) >>>
+    if uresp.status != 0 || grpc.get_string_field(uresp.payload, 1) != "unary-mtls-ok" {
+        >> errors.new("grpc.Pool grpcs:// stream 1 unary failed")
+    }
+    sresp := gpool.call_server_stream("/demo.Echo/Stream", grpc.encode_string_field(1, "go"), grpc.default_call_options()) >>>
+    if sresp.status != 0 || sresp.messages.len != 2 ||
+       grpc.get_string_field(sresp.messages[0], 1) != "chunk-a" ||
+       grpc.get_string_field(sresp.messages[1], 1) != "chunk-b" ||
+       gpool.idle_count() != 1 || (<-gdone) != 1 {
+        >> errors.new("grpc.Pool grpcs:// stream 3 server-stream reuse failed")
+    }
+    gpool.close()
+    if gpool.idle_count() != 0 { >> errors.new("grpc.Pool close left idle TLS sessions") }
+
+    // 5. Phase 2 AI & cloud-native mTLS client verification + Phase 1 ArenaDoc & split module verification
+    _ := verify_ai_and_cloud_mtls_clients(&ca_txt, &cc_txt, &ck_txt) >>>
+    _ := verify_arena_migrations_and_splits() >>>
+
+    println("V123_INPROC_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

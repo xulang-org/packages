@@ -1,0 +1,255 @@
+@"github.com/xulang-org/packages/qdrant"
+
+#encoding/json
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub fn (p &Pool) upsert_point(collection string, id int, vector []string, payload_json string) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    vec_json := format_vector_json_checked(&vector) >>> (_) { << false }
+    $body := "{\"points\":[{\"id\":" + str(id) + ",\"vector\":" + vec_json
+    if payload_json.len > 0 {
+        pj := transport.validate_json_object_or_default(&payload_json, "{}", "payload_json") >>> (_) { << false }
+        body = body + ",\"payload\":" + pj
+    }
+    body = body + "}]}"
+    if p.secure {
+        $c := p.get()
+        << c.upsert_point(collection, id, vector, payload_json)
+    }
+    << qd_pool_bool_retry(p, "PUT", "/collections/" + collection + "/points?wait=true", body)
+}
+
+pub fn (p &Pool) upsert_points(collection string, points []Point) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    if points.len == 0 { << true }
+    $pts := "["
+    for i in 0:points.len {
+        if i > 0 { pts.push_byte(44) }
+        pt := &points[i]
+        vj := format_vector_json_checked(&pt.vector) >>> (_) { << false }
+        pts.push_str("{\"id\":" + str(pt.id) + ",\"vector\":" + vj)
+        if pt.payload_json.len > 0 {
+            pj := transport.validate_json_object_or_default(&pt.payload_json, "{}", "payload_json") >>> (_) { << false }
+            pts.push_str(",\"payload\":" + pj)
+        }
+        pts.push_str("}")
+    }
+    pts.push_str("]")
+    if p.secure {
+        $c := p.get()
+        << c.upsert_points(collection, points)
+    }
+    << qd_pool_bool_retry(p, "PUT", "/collections/" + collection + "/points?wait=true", "{\"points\":" + pts + "}")
+}
+
+pub fn (p &Pool) delete_points(collection string, ids_json string) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&collection, "collection") >>> (_) { << false }
+    ids_a := validate_qdrant_json_array(&ids_json, "ids_json") >>> (_) { << false }
+    if p.secure {
+        $c := p.get()
+        << c.delete_points(collection, ids_a)
+    }
+    << qd_pool_bool_retry(p, "POST", "/collections/" + collection + "/points/delete?wait=true", "{\"points\":" + ids_a + "}")
+}
+
+pub fn (p &Pool) search(collection string, vector []string, limit int) []ScoredPoint {
+    << p.search_filtered(collection, vector, "", limit, "", true) >>>
+}
+
+fn qd_try_search_fd(p &Pool, fd int, collection &string, vcopy []string, filter_json &string,
+                    limit int, score_threshold &string, with_payload bool,
+                    reusable $&bool, err_out $&string) []ScoredPoint {
+    *err_out = ""
+    $c := p.get()
+    << c.search_filtered_at(fd, (*collection) + "", vcopy, (*filter_json) + "", limit, (*score_threshold) + "", with_payload, reusable) >>> (err) {
+        *err_out = err.msg()
+        << []ScoredPoint{}
+    }
+}
+
+pub fn (p &Pool) search_filtered(collection string, vector []string, filter_json string, limit int, score_threshold string, with_payload bool) []ScoredPoint {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    if limit <= 0 { >> errors.new("qdrant: search limit must be positive") }
+    _ := format_vector_json_checked(&vector) >>>
+    if filter_json.len > 0 {
+        _ := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+    }
+    if score_threshold.len > 0 {
+        _ := validate_qdrant_score_threshold(&score_threshold) >>>
+    }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.search_filtered(collection, vector, filter_json, limit, score_threshold, with_payload) >>>
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("qdrant: pool closed or dial failed") }
+        $vcopy := []string{}
+        for i in 0:vector.len { vcopy.push(vector[i] + "") }
+        $reusable := false
+        $err_msg := ""
+        res := qd_try_search_fd(p, fd, &collection, vcopy, &filter_json, limit, &score_threshold, with_payload, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << []ScoredPoint{}
+}
+
+pub fn (p &Pool) scroll(collection string, filter_json string, limit int, offset_json string, with_payload bool) ScrollResult {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    if limit < 0 { >> errors.new("qdrant: negative scroll limit") }
+    if filter_json.len > 0 {
+        _ := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+    }
+    if offset_json.len > 0 {
+        ot := strings.trim_space(&offset_json)
+        od := json.parse_arena(&ot)
+        if !od.ok() { >> errors.new("qdrant: invalid offset_json") }
+    }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.scroll(collection, filter_json, limit, offset_json, with_payload) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("qdrant: pool closed or dial failed") }
+    $reusable := false
+    $c := p.get()
+    res := c.scroll_at(fd, collection + "", filter_json + "", limit, offset_json + "", with_payload, $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            $c2 := p.get()
+            res2 := c2.scroll_at(fd2, collection, filter_json, limit, offset_json, with_payload, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) count_points(collection string, filter_json string, exact bool) int {
+    _ := transport.validate_url_path_segment(&collection, "collection") >>>
+    if filter_json.len > 0 {
+        _ := transport.validate_json_object_or_default(&filter_json, "{}", "filter_json") >>>
+    }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.count_points(collection, filter_json, exact) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("qdrant: pool closed or dial failed") }
+    $reusable := false
+    $c := p.get()
+    res := c.count_points_at(fd, collection + "", filter_json + "", exact, $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            $c2 := p.get()
+            res2 := c2.count_points_at(fd2, collection, filter_json, exact, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) list_collections() []string {
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.list_collections() >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("qdrant: pool closed or dial failed") }
+    $reusable := false
+    $c := p.get()
+    res := c.list_collections_at(fd, $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            $c2 := p.get()
+            res2 := c2.list_collections_at(fd2, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) collection_info(name string) string {
+    _ := transport.validate_url_path_segment(&name, "collection") >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.collection_info(name) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("qdrant: pool closed or dial failed") }
+    $reusable := false
+    $c := p.get()
+    res := c.collection_info_at(fd, name + "", $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            $c2 := p.get()
+            res2 := c2.collection_info_at(fd2, name, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}

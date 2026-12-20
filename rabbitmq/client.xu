@@ -1,0 +1,402 @@
+@"github.com/xulang-org/packages/rabbitmq"
+
+#net
+#errors
+#strings
+pub struct Message {
+    pub exchange string
+    pub routing_key string
+    pub body string
+    pub message_count int
+}
+
+pub struct Client {
+    pub fd int
+    pub host string
+    pub port int
+    pub user string
+    pub password string
+    pub vhost string
+    pub channel_id int
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.fd < 0
+}
+
+fn (c $&Client) abort_conn() {
+    if c.fd >= 0 {
+        safe_close(c.fd)
+        c.fd = -1
+    }
+}
+
+pub fn (c $&Client) write_exact(data string) int {
+    if c.fd < 0 { >> errors.new("rabbitmq: client closed") }
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(c.fd, &part) >>> (err) {
+            c.abort_conn()
+            >> errors.new("rabbitmq: write failed: " + err.msg())
+        }
+        if n <= 0 {
+            c.abort_conn()
+            >> errors.new("rabbitmq: connection closed by peer")
+        }
+        off = off + n
+    }
+    << 0
+}
+
+pub fn (c $&Client) read_exact(n int) string {
+    if c.fd < 0 { >> errors.new("rabbitmq: client closed") }
+    if n < 0 || n > MAX_AMQP_FRAME_BYTES {
+        c.abort_conn()
+        >> errors.new("rabbitmq: invalid frame payload size")
+    }
+    if n == 0 { << "" }
+    $res := ""
+    while res.len < n {
+        chunk := net.conn_read(c.fd, n - res.len) >>> (err) {
+            c.abort_conn()
+            >> errors.new("rabbitmq: read failed: " + err.msg())
+        }
+        if chunk.len == 0 {
+            c.abort_conn()
+            >> errors.new("rabbitmq: connection closed by peer")
+        }
+        res = res + chunk
+    }
+    << res
+}
+
+pub fn (c $&Client) send_frame(frame_type int, channel int, payload string) int {
+    if payload.len > MAX_AMQP_FRAME_BYTES {
+        >> errors.new("rabbitmq: outgoing frame exceeds max size")
+    }
+    f := build_frame(frame_type, channel, payload)
+    << c.write_exact(f) >>>
+}
+
+pub fn (c $&Client) read_frame() Frame {
+    hdr := c.read_exact(7) >>>
+    frame_type := hdr[0] & 255
+    channel := decode_u16_ref(&hdr, 1)
+    size := decode_i32_signed(&hdr, 3)
+    if size < 0 || size > MAX_AMQP_FRAME_BYTES {
+        c.abort_conn()
+        >> errors.new("rabbitmq: invalid frame payload size")
+    }
+
+    $payload := ""
+    if size > 0 {
+        payload = c.read_exact(size) >>>
+    }
+
+    end_byte := c.read_exact(1) >>>
+    if (end_byte[0] & 255) != FRAME_END {
+        c.abort_conn()
+        >> errors.new("rabbitmq: invalid frame end byte")
+    }
+
+    << Frame{frame_type: frame_type, channel: channel, payload: payload}
+}
+
+fn (c $&Client) check_server_close(payload &string) int {
+    cerr := amqp_server_close_err(payload)
+    if cerr.len > 0 {
+        if decode_u16_ref(payload, 0) == CLASS_CONNECTION {
+            c.abort_conn()
+        }
+        >> errors.new(cerr)
+    }
+    << 0
+}
+
+pub fn connect(host string, port int, user string, password string, vhost string) Client {
+    $h := host
+    if h.len == 0 { h = "127.0.0.1" }
+    $p := port
+    if p <= 0 { p = 5672 }
+    $u := user
+    if u.len == 0 { u = "guest" }
+    $pwd := password
+    if pwd.len == 0 { pwd = "guest" }
+    $vh := vhost
+    if vh.len == 0 { vh = "/" }
+
+    addr := h + ":" + str(p)
+    fd := net.dial(strings.clone(&addr)) >>> (err) {
+        >> errors.new("rabbitmq: dial failed: " + err.msg())
+    }
+    << connect_from_fd(fd, h, p, u, pwd, vh) >>>
+}
+
+pub fn connect_from_fd(fd int, h string, p int, u string, pwd string, vh string) Client {
+    $client := Client{
+        fd: fd,
+        host: h,
+        port: p,
+        user: u,
+        password: pwd,
+        vhost: vh,
+        channel_id: 1
+    }
+
+    $proto_hdr := ""
+    proto_hdr.push_byte(65)
+    proto_hdr.push_byte(77)
+    proto_hdr.push_byte(81)
+    proto_hdr.push_byte(80)
+    proto_hdr.push_byte(0)
+    proto_hdr.push_byte(0)
+    proto_hdr.push_byte(9)
+    proto_hdr.push_byte(1)
+    client.write_exact(proto_hdr) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+
+    f1 := client.read_non_heartbeat_frame() >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    if f1.frame_type != FRAME_METHOD || f1.payload.len < 4 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: expected Connection.Start method frame")
+    }
+    client.check_server_close(&f1.payload) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    c_id1 := decode_u16_ref(&f1.payload, 0)
+    m_id1 := decode_u16_ref(&f1.payload, 2)
+    if c_id1 != CLASS_CONNECTION || m_id1 != 10 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: unexpected method in handshake (class=" + str(c_id1) + ", method=" + str(m_id1) + ")")
+    }
+
+    $plain_resp := ""
+    plain_resp.push_byte(0)
+    plain_resp = plain_resp + client.user + ""
+    plain_resp.push_byte(0)
+    plain_resp = plain_resp + client.password + ""
+
+    $start_ok_args := encode_empty_table()
+    start_ok_args = start_ok_args + encode_shortstr("PLAIN")
+    start_ok_args = start_ok_args + encode_longstr(plain_resp)
+    start_ok_args = start_ok_args + encode_shortstr("en_US")
+
+    start_ok_payload := build_method_payload(CLASS_CONNECTION, 11, start_ok_args)
+    client.send_frame(FRAME_METHOD, 0, start_ok_payload) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+
+    f2 := client.read_non_heartbeat_frame() >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    if f2.frame_type == FRAME_METHOD && f2.payload.len >= 4 {
+        client.check_server_close(&f2.payload) >>> (err) {
+            client.abort_conn()
+            >> err
+        }
+    }
+    if f2.frame_type != FRAME_METHOD || f2.payload.len < 12 || decode_u16_ref(&f2.payload, 0) != CLASS_CONNECTION || decode_u16_ref(&f2.payload, 2) != 30 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: expected Connection.Tune method frame")
+    }
+    channel_max := decode_u16_ref(&f2.payload, 4)
+    frame_max := decode_i32_signed(&f2.payload, 6)
+    heartbeat := decode_u16_ref(&f2.payload, 10)
+
+    tune_ok_args := encode_i16(channel_max) + encode_i32(frame_max) + encode_i16(heartbeat)
+    client.send_frame(FRAME_METHOD, 0, build_method_payload(CLASS_CONNECTION, 31, tune_ok_args)) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+
+    open_args := encode_shortstr(client.vhost + "") + encode_shortstr("") + encode_i8(0)
+    client.send_frame(FRAME_METHOD, 0, build_method_payload(CLASS_CONNECTION, 40, open_args)) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+
+    f3 := client.read_non_heartbeat_frame() >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    if f3.frame_type != FRAME_METHOD || f3.payload.len < 4 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: expected Connection.Open-Ok method frame")
+    }
+    client.check_server_close(&f3.payload) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    if decode_u16_ref(&f3.payload, 0) != CLASS_CONNECTION || decode_u16_ref(&f3.payload, 2) != 41 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: expected Connection.Open-Ok method frame")
+    }
+
+    client.send_frame(FRAME_METHOD, 1, build_method_payload(CLASS_CHANNEL, 10, encode_shortstr(""))) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+
+    f4 := client.read_non_heartbeat_frame() >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    if f4.frame_type != FRAME_METHOD || f4.payload.len < 4 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: expected Channel.Open-Ok method frame")
+    }
+    client.check_server_close(&f4.payload) >>> (err) {
+        client.abort_conn()
+        >> err
+    }
+    if decode_u16_ref(&f4.payload, 0) != CLASS_CHANNEL || decode_u16_ref(&f4.payload, 2) != 11 {
+        client.abort_conn()
+        >> errors.new("rabbitmq: expected Channel.Open-Ok method frame")
+    }
+
+    << client
+}
+
+pub fn (c $&Client) declare_queue(queue_name string, durable bool) int {
+    _ := validate_amqp_shortstr(&queue_name, "queue_name") >>>
+    $flags := 0
+    if durable { flags = flags | 2 }
+    args := encode_i16(0) + encode_shortstr(queue_name) + encode_i8(flags) + encode_empty_table()
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_QUEUE, 10, args)) >>>
+
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        c.abort_conn()
+        >> errors.new("rabbitmq: invalid Queue.Declare response")
+    }
+    c.check_server_close(&resp.payload) >>>
+    if resp.channel != c.channel_id {
+        c.abort_conn()
+        >> errors.new("rabbitmq: Queue.Declare response channel mismatch")
+    }
+    c_id := decode_u16_ref(&resp.payload, 0)
+    m_id := decode_u16_ref(&resp.payload, 2)
+    if c_id != CLASS_QUEUE || m_id != 11 {
+        c.abort_conn()
+        >> errors.new("rabbitmq: expected Queue.Declare-Ok, got class=" + str(c_id) + ", method=" + str(m_id))
+    }
+    << 0
+}
+
+pub fn (c $&Client) declare_exchange(exchange_name string, exchange_type string, durable bool) int {
+    _ := validate_amqp_shortstr(&exchange_name, "exchange_name") >>>
+    _ := validate_amqp_shortstr(&exchange_type, "exchange_type") >>>
+    $flags := 0
+    if durable { flags = flags | 2 }
+    args := encode_i16(0) + encode_shortstr(exchange_name) + encode_shortstr(exchange_type) + encode_i8(flags) + encode_empty_table()
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_EXCHANGE, 10, args)) >>>
+
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        c.abort_conn()
+        >> errors.new("rabbitmq: invalid Exchange.Declare response")
+    }
+    c.check_server_close(&resp.payload) >>>
+    if resp.channel != c.channel_id || decode_u16_ref(&resp.payload, 0) != CLASS_EXCHANGE || decode_u16_ref(&resp.payload, 2) != 11 {
+        c.abort_conn()
+        >> errors.new("rabbitmq: expected Exchange.Declare-Ok")
+    }
+    << 0
+}
+
+pub fn (c $&Client) bind_queue(queue_name string, exchange_name string, routing_key string) int {
+    _ := validate_amqp_shortstr(&queue_name, "queue_name") >>>
+    _ := validate_amqp_shortstr(&exchange_name, "exchange_name") >>>
+    _ := validate_amqp_shortstr(&routing_key, "routing_key") >>>
+    args := encode_i16(0) + encode_shortstr(queue_name) + encode_shortstr(exchange_name) + encode_shortstr(routing_key) + encode_i8(0) + encode_empty_table()
+    c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_QUEUE, 20, args)) >>>
+
+    resp := c.read_non_heartbeat_frame() >>>
+    if resp.frame_type != FRAME_METHOD || resp.payload.len < 4 {
+        c.abort_conn()
+        >> errors.new("rabbitmq: invalid Queue.Bind response")
+    }
+    c.check_server_close(&resp.payload) >>>
+    if resp.channel != c.channel_id || decode_u16_ref(&resp.payload, 0) != CLASS_QUEUE || decode_u16_ref(&resp.payload, 2) != 21 {
+        c.abort_conn()
+        >> errors.new("rabbitmq: expected Queue.Bind-Ok")
+    }
+    << 0
+}
+
+pub fn (c $&Client) publish(exchange_name string, routing_key string, message_body string) int {
+    if message_body.len > MAX_AMQP_BODY_BYTES {
+        >> errors.new("rabbitmq: outgoing message body exceeds max size")
+    }
+    << c.publish_props(exchange_name, routing_key, message_body, default_publish_properties(), false) >>>
+}
+
+pub fn (c $&Client) get(queue_name string, auto_ack bool) string {
+    d := c.get_delivery(queue_name, auto_ack) >>>
+    if !d.found { << "" }
+    << d.body
+}
+
+// Non-mutating AMQP 0-9-1 Channel.Flow(active=true) -> Channel.Flow-Ok liveness check.
+fn (c $&Client) channel_flow_ping() bool {
+    if c.fd < 0 { << false }
+    $ch := c.channel_id
+    if ch <= 0 { ch = 1 }
+    payload := build_method_payload(CLASS_CHANNEL, 20, encode_i8(1))
+    _ := c.send_frame(FRAME_METHOD, ch, payload) >>> (_) { << false }
+    resp := c.read_non_heartbeat_frame() >>> (_) { << false }
+    if resp.frame_type != FRAME_METHOD || resp.channel != ch || resp.payload.len < 4 {
+        c.abort_conn()
+        << false
+    }
+    c_id := decode_u16_ref(&resp.payload, 0)
+    m_id := decode_u16_ref(&resp.payload, 2)
+    if c_id == CLASS_CHANNEL && m_id == 21 { << true }
+    c.abort_conn()
+    << false
+}
+
+pub fn (c $&Client) ping() bool {
+    << c.channel_flow_ping()
+}
+
+pub fn (c $&Client) close() {
+    if c.fd >= 0 {
+        $ch_close_args := encode_i16(200) + encode_shortstr("Normal shutdown") + encode_i16(0) + encode_i16(0)
+        c.send_frame(FRAME_METHOD, c.channel_id, build_method_payload(CLASS_CHANNEL, 40, ch_close_args)) >>> (e) {
+            c.abort_conn()
+            <<
+        }
+        c.read_frame() >>> (e) {
+            c.abort_conn()
+            <<
+        }
+        $conn_close_args := encode_i16(200) + encode_shortstr("Normal shutdown") + encode_i16(0) + encode_i16(0)
+        c.send_frame(FRAME_METHOD, 0, build_method_payload(CLASS_CONNECTION, 50, conn_close_args)) >>> (e) {
+            c.abort_conn()
+            <<
+        }
+        c.read_frame() >>> (e) {
+            c.abort_conn()
+            <<
+        }
+        c.abort_conn()
+    }
+}

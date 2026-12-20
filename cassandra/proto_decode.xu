@@ -1,0 +1,300 @@
+@"github.com/xulang-org/packages/cassandra"
+
+#errors
+#strconv
+#math
+#encoding/hex
+
+fn read_short_str(body &string, off int) StrDecode {
+    n := decode_u16_at(body, off)
+    if n < 0 || n > body.len - off - 2 {
+        << StrDecode{val: "", next: off, err: "cassandra: malformed CQL string"}
+    }
+    << StrDecode{val: (*body)[(off + 2):(off + 2 + n)] + "", next: off + 2 + n, err: ""}
+}
+
+fn skip_cql_option(body &string, off int, depth int) OptDecode {
+    if depth > 16 { << OptDecode{type_id: -1, next: off, err: "cassandra: CQL type nesting too deep"} }
+    tid := decode_u16_at(body, off)
+    if tid < 0 { << OptDecode{type_id: -1, next: off, err: "cassandra: truncated CQL option"} }
+    $cur := off + 2
+    if tid == TYPE_CUSTOM {
+        s := read_short_str(body, cur)
+        if s.err.len > 0 { << OptDecode{type_id: -1, next: cur, err: s.err} }
+        cur = s.next
+    } else if tid == TYPE_LIST || tid == TYPE_SET {
+        sub := skip_cql_option(body, cur, depth + 1)
+        if sub.err.len > 0 { << sub }
+        cur = sub.next
+    } else if tid == TYPE_MAP {
+        k := skip_cql_option(body, cur, depth + 1)
+        if k.err.len > 0 { << k }
+        v := skip_cql_option(body, k.next, depth + 1)
+        if v.err.len > 0 { << v }
+        cur = v.next
+    } else if tid == TYPE_UDT {
+        ks := read_short_str(body, cur)
+        if ks.err.len > 0 { << OptDecode{type_id: -1, next: cur, err: ks.err} }
+        tn := read_short_str(body, ks.next)
+        if tn.err.len > 0 { << OptDecode{type_id: -1, next: cur, err: tn.err} }
+        nf := decode_u16_at(body, tn.next)
+        cur = tn.next + 2
+        if nf < 0 || nf > (body.len - cur) / 4 {
+            << OptDecode{type_id: -1, next: cur, err: "cassandra: malformed UDT field count"}
+        }
+        for _ in 0:nf {
+            fn_r := read_short_str(body, cur)
+            if fn_r.err.len > 0 { << OptDecode{type_id: -1, next: cur, err: fn_r.err} }
+            ft := skip_cql_option(body, fn_r.next, depth + 1)
+            if ft.err.len > 0 { << ft }
+            cur = ft.next
+        }
+    } else if tid == TYPE_TUPLE {
+        nf := decode_u16_at(body, cur)
+        cur += 2
+        if nf < 0 || nf > (body.len - cur) / 2 {
+            << OptDecode{type_id: -1, next: cur, err: "cassandra: malformed tuple count"}
+        }
+        for _ in 0:nf {
+            ft := skip_cql_option(body, cur, depth + 1)
+            if ft.err.len > 0 { << ft }
+            cur = ft.next
+        }
+    }
+    << OptDecode{type_id: tid, next: cur, err: ""}
+}
+
+fn decode_metadata(body &string, start_off int, has_pk bool) MetaDecode {
+    if start_off < 0 || start_off + 8 > body.len {
+        << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: start_off, err: "cassandra: truncated metadata"}
+    }
+    flags := decode_i32_at(body, start_off)
+    col_cnt := decode_i32_at(body, start_off + 4)
+    if flags < 0 || col_cnt < 0 || col_cnt > 4096 {
+        << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: start_off, err: "cassandra: invalid metadata header"}
+    }
+    $off := start_off + 8
+    if has_pk {
+        if off + 4 > body.len {
+            << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: "cassandra: truncated pk metadata"}
+        }
+        pk_cnt := decode_i32_at(body, off)
+        off += 4
+        if pk_cnt < 0 || pk_cnt > (body.len - off) / 2 {
+            << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: "cassandra: invalid pk metadata"}
+        }
+        off = off + pk_cnt * 2
+    }
+    $paging_state := ""
+    $has_more := false
+    if (flags & 2) != 0 {
+        has_more = true
+        if off + 4 > body.len {
+            << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: "cassandra: truncated paging_state length"}
+        }
+        plen := decode_i32_at(body, off)
+        off += 4
+        if plen < 0 || plen > body.len - off {
+            << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: "cassandra: malformed paging_state"}
+        }
+        paging_state = (*body)[off:(off + plen)] + ""
+        off += plen
+    }
+    $global_ks := ""
+    $global_tbl := ""
+    has_global := (flags & 1) != 0
+    if has_global {
+        ks_r := read_short_str(body, off)
+        if ks_r.err.len > 0 {
+            << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: ks_r.err}
+        }
+        tbl_r := read_short_str(body, ks_r.next)
+        if tbl_r.err.len > 0 {
+            << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: tbl_r.err}
+        }
+        global_ks = ks_r.val
+        global_tbl = tbl_r.val
+        off = tbl_r.next
+    }
+    $cols := []ColumnSpec{}
+    no_meta := (flags & 4) != 0
+    if !no_meta {
+        for _ in 0:col_cnt {
+            $cks := global_ks + ""
+            $ctbl := global_tbl + ""
+            if !has_global {
+                ks_r := read_short_str(body, off)
+                if ks_r.err.len > 0 {
+                    << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: ks_r.err}
+                }
+                tbl_r := read_short_str(body, ks_r.next)
+                if tbl_r.err.len > 0 {
+                    << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: tbl_r.err}
+                }
+                cks = ks_r.val
+                ctbl = tbl_r.val
+                off = tbl_r.next
+            }
+            cn_r := read_short_str(body, off)
+            if cn_r.err.len > 0 {
+                << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: cn_r.err}
+            }
+            opt := skip_cql_option(body, cn_r.next, 0)
+            if opt.err.len > 0 {
+                << MetaDecode{columns: []ColumnSpec{}, paging_state: "", has_more_pages: false, next: off, err: opt.err}
+            }
+            cols.push(ColumnSpec{keyspace: cks, table: ctbl, name: cn_r.val, type_id: opt.type_id})
+            off = opt.next
+        }
+    }
+    << MetaDecode{columns: cols, paging_state: paging_state, has_more_pages: has_more, next: off, err: ""}
+}
+
+pub fn decode_cql_value(type_id int, raw string) string {
+    if type_id == TYPE_ASCII || type_id == TYPE_VARCHAR || type_id == TYPE_INET {
+        << raw + ""
+    }
+    if type_id == TYPE_INT && raw.len == 4 {
+        << str(decode_i32_at(&raw, 0))
+    }
+    if (type_id == TYPE_BIGINT || type_id == TYPE_COUNTER || type_id == TYPE_TIMESTAMP) && raw.len == 8 {
+        << str(decode_i64_at(&raw, 0))
+    }
+    if type_id == TYPE_SMALLINT && raw.len == 2 {
+        << str(decode_i16_at(&raw, 0))
+    }
+    if type_id == TYPE_TINYINT && raw.len == 1 {
+        $v := raw[0] & 255
+        if v >= 128 { v = v - 256 }
+        << str(v)
+    }
+    if type_id == TYPE_BOOLEAN && raw.len >= 1 {
+        if (raw[0] & 255) != 0 { << "true" }
+        << "false"
+    }
+    if type_id == TYPE_FLOAT && raw.len == 4 {
+        bits := decode_u32_at(&raw, 0)
+        f := math.float32_from_bits(bits)
+        << strconv.format_float(f, 103, -1) >>> (_) { << "0" }
+    }
+    if type_id == TYPE_DOUBLE && raw.len == 8 {
+        bits := decode_i64_at(&raw, 0)
+        f := math.float64_from_bits(bits)
+        << strconv.format_float(f, 103, -1) >>> (_) { << "0" }
+    }
+    if (type_id == TYPE_UUID || type_id == TYPE_TIMEUUID) && raw.len == 16 {
+        h := hex.encode_to_string(raw)
+        if h.len == 32 {
+            << h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+        }
+    }
+    if type_id == TYPE_BLOB {
+        << "0x" + hex.encode_to_string(raw)
+    }
+    << raw + ""
+}
+
+fn copy_col_specs(src &[]ColumnSpec) []ColumnSpec {
+    $out := []ColumnSpec{}
+    for i in 0:src.len {
+        out.push(ColumnSpec{
+            keyspace: src[i].keyspace + "",
+            table: src[i].table + "",
+            name: src[i].name + "",
+            type_id: src[i].type_id
+        })
+    }
+    << out
+}
+
+pub fn decode_rows_result(body &string) RowsResult {
+    if body.len < 4 { >> errors.new("cassandra: empty ROWS result") }
+    kind := decode_i32_at(body, 0)
+    if kind != RESULT_KIND_ROWS {
+        if kind == RESULT_KIND_VOID || kind == RESULT_KIND_SCHEMA_CHANGE || kind == RESULT_KIND_SET_KEYSPACE {
+            << RowsResult{columns: []ColumnSpec{}, rows: [][]string{}, row_nulls: [][]bool{}, paging_state: "", has_more_pages: false}
+        }
+        >> errors.new("cassandra: unexpected result kind: " + str(kind))
+    }
+    meta := decode_metadata(body, 4, false)
+    if meta.err.len > 0 { >> errors.new(meta.err) }
+    $off := meta.next
+    if off + 4 > body.len { >> errors.new("cassandra: truncated rows count") }
+    row_cnt := decode_i32_at(body, off)
+    off += 4
+    if row_cnt < 0 || row_cnt > 1000000 { >> errors.new("cassandra: invalid rows count") }
+    $rows := [][]string{}
+    $nulls := [][]bool{}
+    ncols := meta.columns.len
+    if row_cnt > 0 {
+        if ncols <= 0 { >> errors.new("cassandra: non-zero rows with zero columns") }
+        min_row_bytes := ncols * 4
+        if min_row_bytes > 0 && row_cnt > (body.len - off) / min_row_bytes {
+            >> errors.new("cassandra: truncated rows payload")
+        }
+    }
+    for _ in 0:row_cnt {
+        $row := []string{}
+        $row_n := []bool{}
+        for c in 0:ncols {
+            if off + 4 > body.len { >> errors.new("cassandra: truncated cell length") }
+            clen := decode_i32_at(body, off)
+            off += 4
+            if clen < -2 {
+                >> errors.new("cassandra: invalid negative cell length " + str(clen))
+            }
+            if clen < 0 {
+                row.push("")
+                row_n.push(true)
+            } else {
+                if clen > body.len - off { >> errors.new("cassandra: truncated cell payload") }
+                raw := (*body)[off:(off + clen)] + ""
+                off += clen
+                row.push(decode_cql_value(meta.columns[c].type_id, raw))
+                row_n.push(false)
+            }
+        }
+        rows.push(row)
+        nulls.push(row_n)
+    }
+    cols := copy_col_specs(&meta.columns)
+    << RowsResult{
+        columns: cols,
+        rows: rows,
+        row_nulls: nulls,
+        paging_state: meta.paging_state + "",
+        has_more_pages: meta.has_more_pages
+    }
+}
+
+pub fn decode_prepared_result(body &string) PreparedQuery {
+    if body.len < 6 { >> errors.new("cassandra: empty PREPARED result") }
+    kind := decode_i32_at(body, 0)
+    if kind != RESULT_KIND_PREPARED { >> errors.new("cassandra: expected PREPARED result") }
+    id_r := read_short_str(body, 4)
+    if id_r.err.len > 0 { >> errors.new(id_r.err) }
+    bind_meta := decode_metadata(body, id_r.next, true)
+    if bind_meta.err.len > 0 { >> errors.new(bind_meta.err) }
+    res_meta := decode_metadata(body, bind_meta.next, false)
+    if res_meta.err.len > 0 { >> errors.new(res_meta.err) }
+    bcols := copy_col_specs(&bind_meta.columns)
+    rcols := copy_col_specs(&res_meta.columns)
+    << PreparedQuery{
+        id: id_r.val + "",
+        bind_columns: bcols,
+        result_columns: rcols
+    }
+}
+
+pub fn decode_cql_error(body &string) string {
+    if body.len >= 6 {
+        err_code := decode_u32_at(body, 0)
+        msg_len := decode_u16_at(body, 4)
+        $err_msg := "unknown"
+        if msg_len >= 0 && msg_len <= body.len - 6 {
+            err_msg = (*body)[6:(6 + msg_len)] + ""
+        }
+        << "cql error (" + str(err_code) + "): " + err_msg
+    }
+    << "cql error"
+}

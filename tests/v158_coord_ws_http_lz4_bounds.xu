@@ -1,0 +1,412 @@
+@main
+#compress/lz4
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+anthropic #"github.com/xulang-org/packages/anthropic"
+cohere #"github.com/xulang-org/packages/cohere"
+consul #"github.com/xulang-org/packages/consul"
+etcd #"github.com/xulang-org/packages/etcd"
+gateway #"github.com/xulang-org/packages/gateway"
+gemini #"github.com/xulang-org/packages/gemini"
+nacos #"github.com/xulang-org/packages/nacos"
+oauth2 #"github.com/xulang-org/packages/oauth2"
+openai #"github.com/xulang-org/packages/openai"
+transport #"github.com/xulang-org/packages/transport"
+ws #"github.com/xulang-org/packages/websocket"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn write_tls_q(sc $&tls.Conn, data &string) { _ := sc.write(data) >>> (_) { << } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v158: " + msg) }
+    << 0
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn finish_http_body_len(buf &string) int {
+    sep := strings.index_of(buf, "\r\n\r\n")
+    if sep < 0 { << -1 }
+    hdrs := (*buf)[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << sep + 4 }
+    << sep + 4 + cl
+}
+fn read_full_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while buf.len < need {
+        c := net.conn_read(fd, need - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn read_full_http_req_tls(sc $&tls.Conn) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sc.read(8192) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while buf.len < need {
+        c := sc.read(need - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn http_lz4_resp(status string, ctype string, plain_body string) string {
+    comp := lz4.compress(&plain_body)
+    << "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype + "\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+}
+fn http_fd_capture_peer(fd int, replies []string, out chan []string) {
+    $reqs := []string{}
+    for i in 0:replies.len {
+        r := read_full_http_req_fd(fd)
+        if r.len == 0 { <- }
+        reqs.push(r)
+        if replies[i].len == 0 || !write_all_fd(fd, replies[i]) { <- }
+    }
+    close_fd_q(fd)
+    out <- reqs
+}
+fn spawn_http_fd(replies []string, out chan []string) int {
+    pr := make_pair() >>>
+    xu http_fd_capture_peer(pr[1], replies, out)
+    << pr[0]
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn http_tls_multi_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string) []string {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    $reqs := []string{}
+    for i in 0:replies.len {
+        req := read_full_http_req_tls($&sc)
+        if req.len == 0 { <- }
+        reqs.push(req)
+        if replies[i].len == 0 { <- }
+        write_tls_q($&sc, &replies[i])
+    }
+    << reqs
+}
+fn http_tls_multi_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string) []string { << http_tls_multi_run(pc, sc_txt, sk_txt, ca_txt, replies) >>> (_) { << []string{} } }
+fn http_tls_multi_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan []string) { out <- http_tls_multi_safe(pc, sc_txt, sk_txt, ca_txt, replies) }
+fn spawn_http_tls_multi(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan []string) transport.Conn {
+    tp := net.pipe()
+    xu http_tls_multi_peer(tp.c2, sc_txt, sk_txt, ca_txt, replies, out)
+    raw_tc := tls.client_pipe(tp.c1, ccfg) >>>
+    << transport.from_tls(raw_tc)
+}
+fn decode_http_lz4_msg(raw_msg &string, check_ae bool) string {
+    sep := strings.index_of(raw_msg, "\r\n\r\n")
+    if sep < 0 { << "" }
+    hdrs := (*raw_msg)[0:sep] + ""
+    if transport.inbound_header_value(&hdrs, "content-encoding") != "lz4" { << "" }
+    if check_ae && !strings.contains(&transport.inbound_header_value(&hdrs, "accept-encoding"), "gzip, zstd, lz4") { << "" }
+    body := (*raw_msg)[(sep + 4):raw_msg.len] + ""
+    << transport.lz4_decompress_limit(&body, 131072) >>> (_) { << "" }
+}
+fn expect_etcd_put_err(p &etcd.Pool, k string) bool {
+    _ := p.put_lz4(k, "v") >>> (_) { << true }
+    << false
+}
+fn expect_etcd_txn_err(p &etcd.Pool, j string) bool {
+    _ := p.txn_raw_lz4(j) >>> (_) { << true }
+    << false
+}
+fn expect_etcd_cas_err(p &etcd.Pool, k string) bool {
+    _ := p.compare_and_swap_lz4(k, "a", "b") >>> (_) { << true }
+    << false
+}
+fn expect_nacos_hdr_err(c nacos.Client) bool {
+    _ := c.request_compressed("POST", "/nacos/v1/cs/configs", "a=1", "Content-Encoding: gzip\r\n", "lz4") >>> (_) { << true }
+    << false
+}
+fn test_cloud_coord_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    et_ch := chan []string{cap: 1}
+    $ep := etcd.new_pool("http://no-redial.invalid:2379", 4)
+    fd_et := spawn_http_fd([http_lz4_resp("200 OK", "application/json", "{\"header\":{\"revision\":\"158\"}}")], et_ch) >>>
+    _ := ep.seed_fd(fd_et) >>>
+    _ := ep.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(expect_etcd_put_err(&ep, "") && expect_etcd_txn_err(&ep, "not-json") && ep.idle_count() == 2, "etcd pre-borrow validation") >>>
+    _ := ep.put_lz4("/cfg/app", "xu-v158") >>>
+    ep.close()
+    et_reqs := <-et_ch
+    _ := assert_ok(et_reqs.len == 1 && strings.contains(&decode_http_lz4_msg(&et_reqs[0], true), "\"key\""), "etcd Pool.put_lz4 stale failover + lz4 wire") >>>
+    et_eof := chan []string{cap: 1}
+    $ep2 := etcd.new_pool("http://no-redial.invalid:2379", 4)
+    _ := ep2.seed_fd(closed_local_fd() >>>) >>>
+    fd_et_e := spawn_http_fd([""], et_eof) >>>
+    _ := ep2.seed_fd(fd_et_e) >>>
+    _ := assert_ok(expect_etcd_cas_err(&ep2, "/cfg/lock") && (<-et_eof).len == 1 && ep2.idle_count() == 1, "etcd Pool.compare_and_swap_lz4 post-write EOF non-replay") >>>
+    ep2.close()
+    et_tls_ch := chan []string{cap: 1}
+    tc_et := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", "{\"succeeded\":true}")], et_tls_ch) >>>
+    $etp := etcd.new_pool("https://localhost:2379", 4)
+    etp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := etp.seed_tls_conn(tc_et) >>>
+    cas_ok := etp.compare_and_swap_lz4("/cfg/app", "v1", "v2") >>>
+    et_treqs := <-et_tls_ch
+    etp.close()
+    _ := assert_ok(cas_ok && et_treqs.len == 1 && strings.contains(&decode_http_lz4_msg(&et_treqs[0], true), "compare"), "etcd HTTPS mTLS compare_and_swap_lz4") >>>
+    cs_ch := chan []string{cap: 1}
+    $cp := consul.new_pool("http://no-redial.invalid:8500", "tok-158", 4)
+    fd_cs := spawn_http_fd([http_lz4_resp("200 OK", "application/json", "true")], cs_ch) >>>
+    _ := cp.seed_fd(fd_cs) >>>
+    _ := cp.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(!cp.put_kv_lz4("../bad", "v") && !cp.put_kv_cas_lz4("app/k", "v", -1) && !cp.register_service_lz4("id1", "svc", "127.0.0.1", 70000) && cp.idle_count() == 2, "consul pre-borrow validation") >>>
+    _ := assert_ok(cp.put_kv_lz4("app/v158", "consul-lz4-val") && cp.idle_count() == 1, "consul Pool.put_kv_lz4 stale failover") >>>
+    cp.close()
+    cs_reqs := <-cs_ch
+    _ := assert_ok(cs_reqs.len == 1 && decode_http_lz4_msg(&cs_reqs[0], true) == "consul-lz4-val", "consul outbound lz4 KV payload") >>>
+    cs_eof := chan []string{cap: 1}
+    $cp2 := consul.new_pool("http://no-redial.invalid:8500", "", 4)
+    _ := cp2.seed_fd(closed_local_fd() >>>) >>>
+    fd_cs_e := spawn_http_fd([""], cs_eof) >>>
+    _ := cp2.seed_fd(fd_cs_e) >>>
+    _ := assert_ok(!cp2.put_kv_cas_lz4("app/cas", "v2", 9) && (<-cs_eof).len == 1 && cp2.idle_count() == 1, "consul Pool.put_kv_cas_lz4 post-write EOF non-replay") >>>
+    cp2.close()
+    cs_tls_ch := chan []string{cap: 1}
+    tc_cs := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", ""), http_lz4_resp("200 OK", "text/plain", "raw-lz4-kv")], cs_tls_ch) >>>
+    $ctp := consul.new_pool("https://localhost:8500", "tok-tls", 4)
+    ctp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ctp.seed_tls_conn(tc_cs) >>>
+    reg_ok := ctp.register_service_lz4("svc-158", "api", "127.0.0.1", 8080)
+    kv_got := ctp.get_kv("app/v158") >>>
+    cs_treqs := <-cs_tls_ch
+    ctp.close()
+    _ := assert_ok(reg_ok && kv_got == "raw-lz4-kv" && cs_treqs.len == 2 && strings.contains(&decode_http_lz4_msg(&cs_treqs[0], true), "svc-158"), "consul HTTPS mTLS register_service_lz4 + lz4 get_kv") >>>
+    nc_ch := chan []string{cap: 1}
+    $np := nacos.new_pool_token("http://no-redial.invalid:8848", "ns-158", "atok", 4)
+    fd_nc := spawn_http_fd([http_lz4_resp("200 OK", "text/plain", "true")], nc_ch) >>>
+    _ := np.seed_fd(fd_nc) >>>
+    _ := np.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(!np.publish_config_lz4("", "DEFAULT_GROUP", "x") && expect_nacos_hdr_err(np.get()) && np.idle_count() == 2, "nacos pre-borrow + header override guard") >>>
+    _ := assert_ok(np.publish_config_lz4("app.yaml", "PROD", "port: 8848") && np.idle_count() == 1, "nacos Pool.publish_config_lz4 stale failover") >>>
+    np.close()
+    nc_reqs := <-nc_ch
+    _ := assert_ok(nc_reqs.len == 1 && strings.contains(&decode_http_lz4_msg(&nc_reqs[0], true), "dataId=app.yaml"), "nacos outbound lz4 form verified") >>>
+    nc_tls_ch := chan []string{cap: 1}
+    tc_nc := spawn_http_tls_multi(ccfg, sc_txt, sk_txt, ca_txt + "", [http_lz4_resp("200 OK", "text/plain", "true"), http_lz4_resp("200 OK", "text/plain", "port: 8848")], nc_tls_ch) >>>
+    $ntp := nacos.new_pool("https://localhost:8848", "public", 4)
+    ntp.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := ntp.seed_tls_conn(tc_nc) >>>
+    pub_ok := ntp.publish_config_typed_lz4("svc.yaml", "PROD", "port: 8848", "yaml")
+    cfg_got := ntp.get_config("svc.yaml", "PROD") >>>
+    nc_treqs := <-nc_tls_ch
+    ntp.close()
+    _ := assert_ok(pub_ok && cfg_got == "port: 8848" && nc_treqs.len == 2 && strings.contains(&decode_http_lz4_msg(&nc_treqs[0], true), "type=yaml"), "nacos HTTPS mTLS publish_config_typed_lz4 + lz4 get_config") >>>
+    << 0
+}
+fn ws_plain_lz4_run(fd int, bomb_payload string) string {
+    cli := ws.new_client("ws://localhost:8080/ws")
+    m1 := cli.read_lz4_limit(fd, 65536) >>>
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_PING, "hb", true, false))
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_BINARY, ws.compress_payload_lz4(&("ws-echo:" + m1)) >>>, true, false))
+    p_frm := cli.read_frame(fd) >>>
+    if p_frm.opcode != ws.OPCODE_PONG { << "" }
+    _ := cli.read_lz4_limit(fd, 65536) >>>
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_BINARY, ws.compress_payload_lz4(&bomb_payload) >>>, true, false))
+    close_fd_q(fd)
+    << m1
+}
+fn ws_plain_lz4_safe(fd int, bomb_payload string) string { << ws_plain_lz4_run(fd, bomb_payload) >>> (_) { << "" } }
+fn ws_plain_lz4_peer(fd int, bomb_payload string, done chan string) { done <- ws_plain_lz4_safe(fd, bomb_payload) }
+fn ws_tls_lz4_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) string {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    raw_sc := tls.server_pipe(pc, &scfg) >>>
+    $tc := transport.from_tls(raw_sc)
+    cli := ws.new_client("wss://localhost:8443/ws")
+    got := cli.read_lz4_secure_limit($&tc, 65536) >>>
+    reply := ws.build_frame(ws.OPCODE_BINARY, ws.compress_payload_lz4(&("wss-echo:" + got)) >>>, true, false)
+    _ := tc.write_all(reply) >>>
+    << got
+}
+fn ws_tls_lz4_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) string { << ws_tls_lz4_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { << "" } }
+fn ws_tls_lz4_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan string) { done <- ws_tls_lz4_safe(pc, sc_txt, sk_txt, ca_txt) }
+fn expect_ws_err(p &ws.WsPool, msg string, lim int, needle string) bool {
+    _ := p.roundtrip_lz4_limit(msg, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_tp_hdr_err(p &transport.ConnPool) bool {
+    bad := ["Content-Encoding: gzip"]
+    body := "hello"
+    _ := p.post_lz4_limit("/v1/ingest", "text/plain", &bad, &body, 4096) >>> (_) { << true }
+    << false
+}
+fn gw_oai_route(path &string, body &string) string {
+    _ := path
+    $tag := "miss"
+    if strings.contains(body, "openai-to-gateway-lz4") { tag = "gw-lz4-reply-158" }
+    jb := "{\"id\":\"chatcmpl-158\",\"object\":\"chat.completion\",\"model\":\"qwen-158\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + tag + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}"
+    << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(jb.len) + "\r\n\r\n" + jb
+}
+fn gw_worker(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+fn test_ws_and_http_clients_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    ws_pr := make_pair() >>>
+    ws_done := chan string{cap: 1}
+    pat_b := "ws-lz4-decompression-bomb-block-"
+    xu ws_plain_lz4_peer(ws_pr[1], strings.repeat(&pat_b, 30), ws_done)
+    $wsp := ws.open_pool("ws://no-redial.invalid:18080/ws", 4)
+    _ := wsp.seed_fd(ws_pr[0]) >>>
+    _ := assert_ok(expect_ws_err(&wsp, "hi", 0, "invalid lz4 max_out") && wsp.idle_count() == 1, "websocket WsPool pre-borrow max_out check") >>>
+    ws_out := wsp.echo_lz4("hello-ws-lz4") >>>
+    _ := assert_ok(ws_out == "ws-echo:hello-ws-lz4" && wsp.idle_count() == 1, "websocket WsPool.echo_lz4 + interleaved PING") >>>
+    _ := assert_ok(expect_ws_err(&wsp, "trigger-bomb", 64, "exceeds limit") && wsp.idle_count() == 0 && (<-ws_done) == "hello-ws-lz4", "websocket WsPool lz4 bomb evicts socket") >>>
+    wsp.close()
+    wss_pipe := net.pipe()
+    wss_done := chan string{cap: 1}
+    xu ws_tls_lz4_peer(wss_pipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", wss_done)
+    $wsst := ws.open_pool("wss://localhost:18443/ws", 4)
+    wsst.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tc_ws := transport.from_tls(tls.client_pipe(wss_pipe.c1, ccfg) >>>)
+    _ := wsst.seed_secure_conn(tc_ws) >>>
+    wss_out := wsst.roundtrip_lz4_limit("hello-wss-mtls", 4096) >>>
+    _ := assert_ok(wss_out == "wss-echo:hello-wss-mtls" && (<-wss_done) == "hello-wss-mtls" && wsst.idle_count() == 1, "websocket wss:// mTLS roundtrip_lz4_limit") >>>
+    wsst.close()
+    tp_ch := chan []string{cap: 1}
+    tc_tp := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", "{\"ingested\":true}")], tp_ch) >>>
+    ep_tp := transport.parse_endpoint("https://localhost:9443", 443) >>>
+    $cpool := transport.new_conn_pool_pem(ep_tp, "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false, 4, 2000000000) >>>
+    _ := cpool.seed_conn(tc_tp) >>>
+    _ := assert_ok(expect_tp_hdr_err(&cpool) && cpool.idle_count() == 1, "transport ConnPool.post_lz4_limit pre-borrow header guard") >>>
+    eh_empty := []string{}
+    tp_body := "{\"batch\":\"transport-lz4\"}"
+    tp_resp := cpool.post_lz4_limit("/v1/ingest", "application/json", &eh_empty, &tp_body, 65536) >>>
+    tp_reqs := <-tp_ch
+    _ := cpool.close()
+    _ := assert_ok(tp_resp.status_code == 200 && strings.contains(&tp_resp.body, "true") && tp_reqs.len == 1 && decode_http_lz4_msg(&tp_reqs[0], true) == tp_body, "transport ConnPool.post_lz4_limit bidirectional mTLS lz4") >>>
+    oa_ch := chan []string{cap: 1}
+    tc_oa := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [
+        http_lz4_resp("200 OK", "application/json", "{\"access_token\":\"at-lz4-158\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+        http_lz4_resp("200 OK", "application/json", "{\"active\":true,\"sub\":\"u-158\"}"),
+        http_lz4_resp("200 OK", "application/json", "{\"keys\":[]}")
+    ], oa_ch) >>>
+    $ocfg := oauth2.new_config("cid", "csec", "https://localhost:8443/oauth/token")
+    ocfg.introspect_url = "https://localhost:8443/oauth/introspect"
+    ocfg.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ocfg.seed_conn(tc_oa) >>>
+    otok := oauth2.client_credentials_lz4(&ocfg) >>>
+    oint := oauth2.introspect_token_lz4(&ocfg, otok.access_token + "") >>>
+    ojwks := oauth2.fetch_jwks_with_config(&ocfg, "https://localhost:8443/.well-known/jwks.json") >>>
+    oa_reqs := <-oa_ch
+    _ := ocfg.close()
+    _ := assert_ok(otok.access_token == "at-lz4-158" && oint.active && oint.sub == "u-158" && strings.contains(&ojwks, "keys") && oa_reqs.len == 3 && strings.contains(&decode_http_lz4_msg(&oa_reqs[0], true), "client_credentials"), "oauth2 client_credentials_lz4 + introspect_token_lz4 + lz4 JWKS") >>>
+    $gw := gateway.new_gateway()
+    gw.add_local_raw_route("edge", "qwen-158", gw_oai_route, 1)
+    sg := gateway.share_gateway(~gw)
+    gw_pr := make_pair() >>>
+    gw_done := chan int{cap: 1}
+    xu gw_worker(sg.dup(), gw_pr[1], gw_done)
+    $oai := openai.new_client("http://no-redial.invalid:18080", "sk-158")
+    fc_oai := transport.from_fd(gw_pr[0]) >>>
+    _ := oai.seed_conn(fc_oai) >>>
+    oreq := openai.chat_request("qwen-158", [openai.message("user", "openai-to-gateway-lz4")])
+    ores := oai.chat_lz4(&oreq) >>>
+    _ := oai.close()
+    _ := sg.close()
+    _ := <-gw_done
+    _ := assert_ok(ores.content == "gw-lz4-reply-158", "openai Client.chat_lz4 <-> gateway SharedGateway bidirectional lz4") >>>
+    ant_ch := chan []string{cap: 1}
+    tc_ant := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", "{\"id\":\"msg-158\",\"model\":\"claude-4\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"anth-lz4-ok\"}],\"usage\":{\"input_tokens\":4,\"output_tokens\":3}}")], ant_ch) >>>
+    $ant := anthropic.new_client_with_base("https://localhost:8443", "ak-158")
+    ant.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ant.seed_conn(tc_ant) >>>
+    areq := anthropic.messages_request("claude-4", [anthropic.message("user", "anth-in-lz4")], 64)
+    ares := ant.messages_lz4(&areq) >>>
+    ant_reqs := <-ant_ch
+    _ := ant.close()
+    _ := assert_ok(ares.content == "anth-lz4-ok" && ant_reqs.len == 1 && strings.contains(&decode_http_lz4_msg(&ant_reqs[0], true), "anth-in-lz4"), "anthropic HTTPS mTLS messages_lz4") >>>
+    gem_ch := chan []string{cap: 1}
+    tc_gem := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem-lz4-ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}}")], gem_ch) >>>
+    $gem := gemini.new_client_with_base("https://localhost:8443", "gk-158")
+    gem.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := gem.seed_conn(tc_gem) >>>
+    greq := gemini.generate_request("gemini-2.5-flash", [gemini.user_text("gem-in-lz4")])
+    gres := gem.generate_lz4(&greq) >>>
+    gem_reqs := <-gem_ch
+    _ := gem.close()
+    _ := assert_ok(gres.text == "gem-lz4-ok" && gem_reqs.len == 1 && strings.contains(&decode_http_lz4_msg(&gem_reqs[0], true), "gem-in-lz4"), "gemini HTTPS mTLS generate_lz4") >>>
+    coh_ch := chan []string{cap: 1}
+    tc_coh := spawn_http_tls_multi(ccfg, sc_txt, sk_txt, ca_txt + "", [http_lz4_resp("200 OK", "application/json", "{\"id\":\"coh-158\",\"finish_reason\":\"COMPLETE\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"coh-lz4-ok\"}]},\"usage\":{\"tokens\":{\"input_tokens\":3,\"output_tokens\":2}}}")], coh_ch) >>>
+    $coh := cohere.new_client_with_base("https://localhost:8443", "ck-158")
+    coh.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := coh.seed_conn(tc_coh) >>>
+    creq := cohere.chat_request("command-a", [cohere.message("user", "coh-in-lz4")])
+    cres := coh.chat_with_lz4(&creq) >>>
+    coh_reqs := <-coh_ch
+    _ := coh.close()
+    _ := assert_ok(cres.text == "coh-lz4-ok" && coh_reqs.len == 1 && strings.contains(&decode_http_lz4_msg(&coh_reqs[0], true), "coh-in-lz4"), "cohere HTTPS mTLS chat_with_lz4") >>>
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_cloud_coord_lz4(&ccfg, ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_ws_and_http_clients_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v158: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v158_coord_ws_http_lz4_bounds")
+    << 0
+}

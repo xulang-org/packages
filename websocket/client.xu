@@ -1,0 +1,361 @@
+@"github.com/xulang-org/packages/websocket"
+
+#net
+#os
+#strings
+#errors
+#time
+#crypto/rand
+#encoding/base64
+transport #github.com/xulang-org/packages/transport
+
+pub struct WsClient {
+    pub host string
+    pub port int
+    pub path string
+    pub secure bool
+    pub timeout_ns int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+}
+
+fn ws_base_client(host string, port int, path string, secure bool) WsClient {
+    << WsClient{
+        host: host,
+        port: port,
+        path: path,
+        secure: secure,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false
+    }
+}
+
+pub fn (c &WsClient) clone_client() WsClient {
+    << WsClient{
+        host: c.host + "",
+        port: c.port,
+        path: c.path + "",
+        secure: c.secure,
+        timeout_ns: c.timeout_ns,
+        tls_server_name: c.tls_server_name + "",
+        tls_root_ca_pem: c.tls_root_ca_pem + "",
+        tls_cert_pem: c.tls_cert_pem + "",
+        tls_key_pem: c.tls_key_pem + "",
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify
+    }
+}
+
+pub fn (c $&WsClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&WsClient) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&WsClient) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+fn apply_ws_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+pub struct Message {
+    pub opcode int
+    pub payload string
+    pub close_code int
+    pub close_reason string
+}
+
+pub struct DialResult {
+    pub fd int
+    pub protocol string
+    pub headers map[string]string
+}
+
+pub struct SecureDialResult {
+    pub conn transport.Conn
+    pub protocol string
+    pub headers map[string]string
+}
+
+fn clone_ws_headers(m &map[string]string) map[string]string {
+    $out := map[string]string{}
+    for k, v in m {
+        out[k] = v
+    }
+    << out
+}
+
+fn read_handshake_headers_fd(fd int, timeout_ns int) string {
+    if fd < 0 { >> errors.new("ws: invalid socket descriptor") }
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    $resp := ""
+    while resp.len < 65536 {
+        if timeout_ns > 0 {
+            slice_ns := ws_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 {
+                >> errors.new("ws handshake read deadline exceeded")
+            }
+            apply_ws_fd_timeout(fd, slice_ns)
+        }
+        chunk := net.conn_read(fd, 1) >>> (err) {
+            >> errors.new("ws handshake read error: " + err.msg())
+        }
+        if chunk.len == 0 {
+            >> errors.new("ws handshake unexpected EOF")
+        }
+        resp = resp + chunk
+        n := resp.len
+        if n >= 4 && (resp[n - 4] & 255) == 13 && (resp[n - 3] & 255) == 10 && (resp[n - 2] & 255) == 13 && (resp[n - 1] & 255) == 10 {
+            apply_ws_fd_timeout(fd, timeout_ns)
+            << resp
+        }
+    }
+    >> errors.new("ws handshake headers too large")
+}
+
+fn read_exact_deadline(fd int, need int, timeout_ns int, deadline_ns int) string {
+    if fd < 0 { >> errors.new("ws: socket closed") }
+    if need < 0 || need > MAX_FRAME_BYTES { >> errors.new("ws: invalid read length") }
+    if need == 0 { << "" }
+    $buf := ""
+    while buf.len < need {
+        if timeout_ns > 0 {
+            slice_ns := ws_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 {
+                safe_close(fd)
+                >> errors.new("ws read frame deadline exceeded")
+            }
+            apply_ws_fd_timeout(fd, slice_ns)
+        }
+        want := need - buf.len
+        chunk := net.conn_read(fd, want) >>> (err) {
+            safe_close(fd)
+            >> errors.new("ws read error: " + err.msg())
+        }
+        if chunk.len == 0 {
+            safe_close(fd)
+            >> errors.new("ws read unexpected EOF")
+        }
+        buf = buf + chunk
+    }
+    << buf
+}
+
+fn write_all_deadline(fd int, data string, timeout_ns int) bool {
+    if fd < 0 { >> errors.new("ws: socket closed") }
+    enable_ws_nosigpipe(fd)
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+    $off := 0
+    while off < data.len {
+        if timeout_ns > 0 {
+            slice_ns := ws_slice_timeout_ns(timeout_ns, deadline_ns)
+            if slice_ns < 0 {
+                safe_close(fd)
+                >> errors.new("ws write deadline exceeded")
+            }
+            apply_ws_fd_timeout(fd, slice_ns)
+        }
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (err) {
+            safe_close(fd)
+            >> errors.new("ws write error: " + err.msg())
+        }
+        if n <= 0 {
+            safe_close(fd)
+            >> errors.new("ws write unexpected EOF")
+        }
+        off = off + n
+    }
+    apply_ws_fd_timeout(fd, timeout_ns)
+    << true
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (_) {
+            <<
+        }
+    }
+}
+
+pub fn new_client(endpoint string) WsClient {
+    if strings.has_prefix(&endpoint, "wss://") {
+        ep := transport.parse_endpoint("https://" + endpoint[6:endpoint.len], 443) >>> (_) {
+            << ws_base_client("127.0.0.1", 443, "/", true)
+        }
+        $path0 := ep.path
+        if path0.len == 0 { path0 = "/" }
+        << ws_base_client(ep.host, ep.port, path0, true)
+    }
+    $ep := endpoint
+    prefix_ws := "ws://"
+    if ep.len >= prefix_ws.len && ep[0:prefix_ws.len] == prefix_ws {
+        ep = ep[prefix_ws.len:ep.len]
+    }
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+
+    $host := "127.0.0.1"
+    $port := 8080
+    $path := "/"
+
+    slash := strings.index_of(&ep, "/")
+    if slash >= 0 {
+        path = ep[slash:ep.len]
+        ep = ep[0:slash]
+    }
+
+    colon := strings.index_of(&ep, ":")
+    if colon >= 0 {
+        host = ep[0:colon]
+        port_str := ep[(colon + 1):ep.len]
+        p_val := parse_int(port_str) >>> (_) {
+            port = 8080
+            << ws_base_client(host, 8080, path, false)
+        }
+        port = p_val
+    } else if ep.len > 0 {
+        host = ep
+    }
+
+    << ws_base_client(host, port, path, false)
+}
+
+pub fn (c WsClient) handshake_fd_with_options(fd int, opts DialOptions) DialResult {
+    enable_ws_nosigpipe(fd)
+    verr := validate_dial_options(&c.host, &c.path, &opts)
+    if verr.len > 0 {
+        safe_close(fd)
+        >> errors.new(verr)
+    }
+    nonce := rand.read(16) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    client_key := base64.encode_to_string(nonce)
+    req := build_handshake_request_opts(c.host, c.port, c.path, client_key + "", &opts)
+    write_all_deadline(fd, req, wait) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    resp := read_handshake_headers_fd(fd, wait) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    res := parse_handshake_response_full(resp)
+    if res.status_code != 101 {
+        safe_close(fd)
+        >> errors.new("ws handshake rejected, status: " + str(res.status_code))
+    }
+    expected_accept := compute_accept_key(client_key)
+    if res.accept_key != expected_accept {
+        safe_close(fd)
+        >> errors.new("ws handshake Sec-WebSocket-Accept mismatch: expected " + expected_accept + ", got " + res.accept_key)
+    }
+    rerr := validate_handshake_headers_rfc6455(&res, &opts)
+    if rerr.len > 0 {
+        safe_close(fd)
+        >> errors.new(rerr)
+    }
+    << DialResult{fd: fd, protocol: res.protocol + "", headers: clone_ws_headers(&res.headers)}
+}
+
+pub fn (c WsClient) connect_with_options(opts DialOptions) DialResult {
+    if c.secure { >> errors.new("ws: use connect_secure_config for wss endpoint") }
+    verr := validate_dial_options(&c.host, &c.path, &opts)
+    if verr.len > 0 { >> errors.new(verr) }
+    addr := c.host + ":" + str(c.port)
+    $wait := c.timeout_ns
+    if wait <= 0 { wait = transport.DEFAULT_TIMEOUT_NS }
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("ws dial failed: " + err.msg())
+    }
+    enable_ws_nosigpipe(fd)
+    apply_ws_fd_timeout(fd, wait)
+    << c.handshake_fd_with_options(fd, opts) >>>
+}
+
+pub fn (c WsClient) connect() int {
+    res := c.connect_with_options(default_dial_options()) >>>
+    << res.fd
+}
+
+pub fn (c WsClient) send_text(fd int, text string) bool {
+    if text.len > MAX_FRAME_BYTES { >> errors.new("ws: outgoing message exceeds max size") }
+    if !is_valid_ws_utf8(&text) { >> errors.new("ws: outgoing text is not valid UTF-8") }
+    f := build_frame(OPCODE_TEXT, text, true, true)
+    << write_all_deadline(fd, f, c.timeout_ns) >>>
+}
+
+pub fn (c WsClient) send_binary(fd int, data string) bool {
+    if data.len > MAX_FRAME_BYTES { >> errors.new("ws: outgoing message exceeds max size") }
+    f := build_frame(OPCODE_BINARY, data, true, true)
+    << write_all_deadline(fd, f, c.timeout_ns) >>>
+}
+
+pub fn (c WsClient) send_ping(fd int, payload string) bool {
+    if payload.len > MAX_CONTROL_PAYLOAD_BYTES { >> errors.new("ws: control frame payload exceeds 125 bytes") }
+    f := build_frame(OPCODE_PING, payload, true, true)
+    << write_all_deadline(fd, f, c.timeout_ns) >>>
+}
+
+pub fn (c WsClient) send_pong(fd int, payload string) bool {
+    if payload.len > MAX_CONTROL_PAYLOAD_BYTES { >> errors.new("ws: control frame payload exceeds 125 bytes") }
+    f := build_frame(OPCODE_PONG, payload, true, true)
+    << write_all_deadline(fd, f, c.timeout_ns) >>>
+}
+
+pub fn (c WsClient) send_close(fd int, code int, reason string) bool {
+    f := build_frame(OPCODE_CLOSE, build_close_payload(code, reason), true, true)
+    << write_all_deadline(fd, f, c.timeout_ns) >>>
+}
+
+pub fn (c WsClient) send_fragmented_text(fd int, chunks []string) bool {
+    if chunks.len == 0 { << c.send_text(fd, "") >>> }
+    if chunks.len > MAX_FRAGMENT_FRAMES { >> errors.new("ws: outgoing fragment count exceeds max limit") }
+    $total := 0
+    for i in 0:chunks.len {
+        total += chunks[i].len
+        if total > MAX_FRAME_BYTES { >> errors.new("ws: outgoing fragmented message exceeds max size") }
+    }
+    for i in 0:chunks.len {
+        if chunks[i].len > MAX_FRAME_BYTES { >> errors.new("ws: outgoing fragment exceeds max size") }
+        $op := OPCODE_CONTINUATION
+        if i == 0 { op = OPCODE_TEXT }
+        fin := i == (chunks.len - 1)
+        f := build_frame(op, chunks[i] + "", fin, true)
+        write_all_deadline(fd, f, c.timeout_ns) >>>
+    }
+    << true
+}
+
+pub fn (c WsClient) close_conn(fd int) {
+    if fd >= 0 {
+        f := build_frame(OPCODE_CLOSE, build_close_payload(CLOSE_NORMAL, ""), true, true)
+        write_all_deadline(fd, f, c.timeout_ns) >>> (_) {
+            <<
+        }
+        safe_close(fd)
+    }
+}

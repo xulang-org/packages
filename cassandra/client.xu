@@ -1,0 +1,358 @@
+@"github.com/xulang-org/packages/cassandra"
+
+#errors
+#net
+#os
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub keyspace string
+    pub username string
+    pub password string
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 { << def }
+    n := parse_int(s) >>> (err) { << def }
+    << n
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+pub fn new_client(endpoint string, keyspace string) Client {
+    $ep := endpoint
+    $host := "127.0.0.1"
+    $port := 9042
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 9042)
+    } else if ep.len > 0 {
+        host = ep
+    }
+    << Client{
+        host: host,
+        port: port,
+        keyspace: keyspace,
+        username: "",
+        password: ""
+    }
+}
+
+pub fn new_client_auth(endpoint string, keyspace string, username string, password string) Client {
+    $c := new_client(endpoint, keyspace)
+    c.username = username
+    c.password = password
+    << c
+}
+
+fn read_exact_deadline(fd int, need int, timeout_ns int, deadline_ns int) string {
+    << transport.read_fd_exact_deadline(fd, need, MAX_CQL_FRAME_BYTES, timeout_ns, deadline_ns, "cassandra") >>>
+}
+
+fn write_all_deadline(fd int, data &string, timeout_ns int, deadline_ns int) bool {
+    _ := transport.write_fd_deadline(fd, data, timeout_ns, deadline_ns, "cassandra") >>>
+    << true
+}
+
+fn read_frame_stream_deadline(fd int, expected_stream int, timeout_ns int, deadline_ns int) Frame {
+    hdr := read_exact_deadline(fd, 9, timeout_ns, deadline_ns) >>>
+    body_len := validate_cql_resp_header(&hdr, expected_stream) >>>
+    ver := hdr[0] & 255
+    flags := hdr[1] & 255
+    stream := decode_i16_at(&hdr, 2)
+    opcode := hdr[4] & 255
+
+    $body := ""
+    if body_len > 0 {
+        body = read_exact_deadline(fd, body_len, timeout_ns, deadline_ns) >>>
+    }
+
+    << Frame{
+        version: ver,
+        flags: flags,
+        stream: stream,
+        opcode: opcode,
+        body: body
+    }
+}
+
+pub fn (c Client) read_frame(fd int) Frame {
+    << read_frame_stream_deadline(fd, -1, DEFAULT_CQL_TIMEOUT_NS, time.now() + DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) init_session_fd_timeout(fd int, timeout_ns int) int {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    transport.enable_fd_nosigpipe(fd)
+    startup := build_startup_frame()
+    _ := write_all_deadline(fd, &startup, wait, deadline_ns) >>>
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new("cassandra startup error: " + decode_cql_error(&resp.body))
+    }
+    if resp.opcode == OPCODE_AUTHENTICATE {
+        if c.username.len == 0 {
+            >> errors.new("cassandra: authentication required")
+        }
+        auth_pkt := build_auth_response_plain(c.username, c.password, 1)
+        _ := validate_cql_outbound_frame(&auth_pkt) >>>
+        _ := write_all_deadline(fd, &auth_pkt, wait, deadline_ns) >>>
+        auth_resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+        if auth_resp.opcode == OPCODE_ERROR {
+            >> errors.new("cassandra auth error: " + decode_cql_error(&auth_resp.body))
+        }
+        if auth_resp.opcode != OPCODE_AUTH_SUCCESS {
+            >> errors.new("cassandra: unexpected auth response opcode " + str(auth_resp.opcode))
+        }
+    } else if resp.opcode != OPCODE_READY {
+        >> errors.new("cassandra: unexpected startup opcode " + str(resp.opcode))
+    }
+    if c.keyspace.len > 0 {
+        cql := "USE " + c.keyspace + ";"
+        query := build_query_frame(cql, 1)
+        _ := validate_cql_outbound_frame(&query) >>>
+        _ := write_all_deadline(fd, &query, wait, deadline_ns) >>>
+        q_resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+        if q_resp.opcode == OPCODE_ERROR {
+            >> errors.new("cassandra USE keyspace failed: " + decode_cql_error(&q_resp.body))
+        }
+        if q_resp.opcode != OPCODE_RESULT {
+            >> errors.new("cassandra: unexpected USE keyspace opcode " + str(q_resp.opcode))
+        }
+    }
+    << 0
+}
+
+pub fn (c Client) init_session_fd(fd int) int {
+    << c.init_session_fd_timeout(fd, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) options_on_fd_timeout(fd int, timeout_ns int) bool {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_frame(OPCODE_OPTIONS, 1, "")
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>> (_) { << false }
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>> (_) { << false }
+    << resp.opcode == OPCODE_SUPPORTED || resp.opcode == OPCODE_READY
+}
+
+pub fn (c Client) options_on_fd(fd int) bool {
+    << c.options_on_fd_timeout(fd, DEFAULT_CQL_TIMEOUT_NS)
+}
+
+pub fn (c Client) connect_timeout(timeout_ns int) int {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("cassandra dial failed: " + err.msg())
+    }
+    transport.enable_fd_nosigpipe(fd)
+    _ := os.set_sock_timeout(fd, wait) >>> (_) { << fd }
+    _ := c.init_session_fd_timeout(fd, wait) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    << fd
+}
+
+pub fn (c Client) connect() int {
+    << c.connect_timeout(DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) query_on_fd_timeout(fd int, cql string, consistency int, values &[]QueryValue, page_size int, paging_state string, timeout_ns int) RowsResult {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_query_frame_opts(cql, 1, consistency, values, page_size, paging_state)
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected query response opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>>
+}
+
+pub fn (c Client) query_on_fd(fd int, cql string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    << c.query_on_fd_timeout(fd, cql, consistency, values, page_size, paging_state, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) query(cql string) RowsResult {
+    fd := c.connect() >>>
+    res := c.query_on_fd(fd, cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "") >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) query_paged(cql string, consistency int, page_size int, paging_state string) RowsResult {
+    fd := c.connect() >>>
+    res := c.query_on_fd(fd, cql, consistency, &[]QueryValue{}, page_size, paging_state) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) prepare_on_fd_timeout(fd int, cql string, timeout_ns int) PreparedQuery {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_prepare_frame(cql, 1)
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected prepare response opcode " + str(resp.opcode))
+    }
+    << decode_prepared_result(&resp.body) >>>
+}
+
+pub fn (c Client) prepare_on_fd(fd int, cql string) PreparedQuery {
+    << c.prepare_on_fd_timeout(fd, cql, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) prepare(cql string) PreparedQuery {
+    fd := c.connect() >>>
+    res := c.prepare_on_fd(fd, cql) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) execute_prepared_on_fd_timeout(fd int, stmt_id string, consistency int, values &[]QueryValue, page_size int, paging_state string, timeout_ns int) RowsResult {
+    if stmt_id.len == 0 || stmt_id.len > MAX_CQL_SHORT_BYTES {
+        >> errors.new("cassandra: invalid prepared statement id length")
+    }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_execute_frame(stmt_id, 1, consistency, values, page_size, paging_state)
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected execute response opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>>
+}
+
+pub fn (c Client) execute_prepared_on_fd(fd int, stmt_id string, consistency int, values &[]QueryValue, page_size int, paging_state string) RowsResult {
+    << c.execute_prepared_on_fd_timeout(fd, stmt_id, consistency, values, page_size, paging_state, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) batch_on_fd_timeout(fd int, batch_type int, queries &[]BatchQuery, consistency int, timeout_ns int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_batch_frame(batch_type, queries, consistency, 1)
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected batch response opcode " + str(resp.opcode))
+    }
+    << "VOID"
+}
+
+pub fn (c Client) batch_on_fd(fd int, batch_type int, queries &[]BatchQuery, consistency int) string {
+    << c.batch_on_fd_timeout(fd, batch_type, queries, consistency, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) batch(batch_type int, queries &[]BatchQuery, consistency int) string {
+    fd := c.connect() >>>
+    res := c.batch_on_fd(fd, batch_type, queries, consistency) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c Client) execute_on_fd_timeout(fd int, cql string, timeout_ns int) string {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    query := build_query_frame(cql, 1)
+    _ := validate_cql_outbound_frame(&query) >>>
+    _ := write_all_deadline(fd, &query, wait, deadline_ns) >>>
+
+    resp := read_frame_stream_deadline(fd, 1, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new(decode_cql_error(&resp.body))
+    }
+    if resp.opcode != OPCODE_RESULT || resp.body.len < 4 {
+        >> errors.new("cassandra: unexpected execute response opcode " + str(resp.opcode))
+    }
+    kind := decode_i32_at(&resp.body, 0)
+    if kind == RESULT_KIND_VOID { << "VOID" }
+    if kind == RESULT_KIND_SCHEMA_CHANGE { << "SCHEMA_CHANGE" }
+    if kind == RESULT_KIND_SET_KEYSPACE { << "SET_KEYSPACE" }
+    if kind == RESULT_KIND_ROWS {
+        if resp.body.len >= 12 { << "ROWS (len=" + str(resp.body.len) + ")" }
+        << "ROWS"
+    }
+    << "RESULT_OK"
+}
+
+pub fn (c Client) execute_on_fd(fd int, cql string) string {
+    << c.execute_on_fd_timeout(fd, cql, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) execute(cql string) string {
+    fd := c.connect() >>>
+    res := c.execute_on_fd(fd, cql) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << res
+}

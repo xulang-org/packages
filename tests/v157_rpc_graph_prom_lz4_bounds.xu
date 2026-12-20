@@ -1,0 +1,486 @@
+@main
+#compress/lz4
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+gateway #"github.com/xulang-org/packages/gateway"
+graphql #"github.com/xulang-org/packages/graphql"
+grpc #"github.com/xulang-org/packages/grpc"
+mcp #"github.com/xulang-org/packages/mcp"
+neo4j #"github.com/xulang-org/packages/neo4j"
+prom #"github.com/xulang-org/packages/prometheus"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn write_tls_q(sc $&tls.Conn, data &string) { _ := sc.write(data) >>> (_) { << } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v157: " + msg) }
+    << 0
+}
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        ch := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        out = out + ch
+    }
+    << out
+}
+fn read_all_fd(fd int) string {
+    $out := ""
+    for {
+        ch := net.conn_read(fd, 4096) >>> (_) { <- }
+        if ch.len == 0 { <- }
+        out = out + ch
+    }
+    << out
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn finish_http_body_len(buf &string) int {
+    sep := strings.index_of(buf, "\r\n\r\n")
+    if sep < 0 { << -1 }
+    hdrs := (*buf)[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << sep + 4 }
+    << sep + 4 + cl
+}
+fn read_full_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while buf.len < need {
+        c := net.conn_read(fd, need - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn read_full_http_req_tls(sc $&tls.Conn) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sc.read(8192) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while buf.len < need {
+        c := sc.read(need - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn http_lz4_resp(status string, ctype string, plain_body string) string {
+    comp := lz4.compress(&plain_body)
+    << "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype + "\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+}
+fn http_fd_capture_peer(fd int, replies []string, out chan []string) {
+    $reqs := []string{}
+    for i in 0:replies.len {
+        r := read_full_http_req_fd(fd)
+        if r.len == 0 { <- }
+        reqs.push(r)
+        if replies[i].len == 0 || !write_all_fd(fd, replies[i]) { <- }
+    }
+    close_fd_q(fd)
+    out <- reqs
+}
+fn spawn_http_fd(replies []string, out chan []string) int {
+    pr := make_pair() >>>
+    xu http_fd_capture_peer(pr[1], replies, out)
+    << pr[0]
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn http_tls_multi_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string) []string {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    $reqs := []string{}
+    for i in 0:replies.len {
+        req := read_full_http_req_tls($&sc)
+        if req.len == 0 { <- }
+        reqs.push(req)
+        if replies[i].len == 0 { <- }
+        write_tls_q($&sc, &replies[i])
+    }
+    << reqs
+}
+fn http_tls_multi_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string) []string { << http_tls_multi_run(pc, sc_txt, sk_txt, ca_txt, replies) >>> (_) { << []string{} } }
+fn http_tls_multi_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan []string) { out <- http_tls_multi_safe(pc, sc_txt, sk_txt, ca_txt, replies) }
+fn spawn_http_tls_multi(ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan []string) transport.Conn {
+    tp := net.pipe()
+    xu http_tls_multi_peer(tp.c2, sc_txt, sk_txt, ca_txt, replies, out)
+    raw_tc := tls.client_pipe(tp.c1, ccfg) >>>
+    << transport.from_tls(raw_tc)
+}
+fn decode_http_lz4_msg(raw_msg &string, check_ae bool) string {
+    sep := strings.index_of(raw_msg, "\r\n\r\n")
+    if sep < 0 { << "" }
+    hdrs := (*raw_msg)[0:sep] + ""
+    if transport.inbound_header_value(&hdrs, "content-encoding") != "lz4" { << "" }
+    if check_ae && !strings.contains(&transport.inbound_header_value(&hdrs, "accept-encoding"), "lz4") { << "" }
+    body := (*raw_msg)[(sep + 4):raw_msg.len] + ""
+    << transport.lz4_decompress_limit(&body, 131072) >>> (_) { << "" }
+}
+fn hpack_lit(name string, val string) string { << string_from_byte(0) + string_from_byte(name.len) + name + string_from_byte(val.len) + val }
+fn h2_lz4_resp_wire(sid int, plain_pb string) string {
+    hblk := string_from_byte(136) + hpack_lit("content-type", "application/grpc") + hpack_lit("grpc-encoding", "lz4")
+    hfrm := grpc.encode_h2_header(hblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + hblk
+    gmsg := grpc.build_grpc_message_lz4(plain_pb) >>> (_) { << "" }
+    tblk := hpack_lit("grpc-status", "0")
+    tfrm := grpc.encode_h2_header(tblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + tblk
+    << hfrm + grpc.build_data_frame(sid, gmsg, false) + tfrm
+}
+fn h2_read_frame_fd(fd int) grpc.H2Frame {
+    hdr := read_exact_fd(fd, 9)
+    if hdr.len != 9 { << grpc.H2Frame{length: -1, frame_type: -1, flags: 0, stream_id: 0, payload: ""} }
+    flen := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    $pl := ""
+    if flen > 0 { pl = read_exact_fd(fd, flen) }
+    sid := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    << grpc.H2Frame{length: flen, frame_type: hdr[3] & 255, flags: hdr[4] & 255, stream_id: sid, payload: pl}
+}
+fn h2_lz4_plain_run(fd int) string {
+    _ := read_exact_fd(fd, 24)
+    _ := h2_read_frame_fd(fd)
+    _ := write_all_fd(fd, grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0) + grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0))
+    $sid := 1
+    $data_pl := ""
+    for {
+        f := h2_read_frame_fd(fd)
+        if f.length < 0 { << "" }
+        if f.frame_type == grpc.FRAME_HEADERS { sid = f.stream_id }
+        if f.frame_type == grpc.FRAME_DATA {
+            data_pl = data_pl + f.payload
+            if (f.flags & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+    }
+    if data_pl.len < 5 || (data_pl[0] & 255) != 1 { << "" }
+    dec := grpc.decode_grpc_message_limit(data_pl, "lz4", 65536) >>>
+    in_s := grpc.get_string_field(dec, 1)
+    _ := write_all_fd(fd, h2_lz4_resp_wire(sid, grpc.encode_string_field(1, "plain-lz4:" + in_s)))
+    << in_s
+}
+fn h2_lz4_plain_safe(fd int) string { << h2_lz4_plain_run(fd) >>> (_) { << "" } }
+fn h2_lz4_plain_peer(fd int, done chan string) { done <- h2_lz4_plain_safe(fd) }
+fn read_exact_tls_s(sc $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        ch := sc.read(need - out.len) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        out = out + ch
+    }
+    << out
+}
+fn h2_lz4_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) string {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    _ := read_exact_tls_s($&sc, 24)
+    shdr := read_exact_tls_s($&sc, 9)
+    sflen := ((shdr[0] & 255) << 16) | ((shdr[1] & 255) << 8) | (shdr[2] & 255)
+    if sflen > 0 { _ := read_exact_tls_s($&sc, sflen) }
+    init_s := grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0) + grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0)
+    _ := sc.write(&init_s) >>>
+    $sid := 1
+    $data_pl := ""
+    for {
+        fh := read_exact_tls_s($&sc, 9)
+        if fh.len != 9 { << "" }
+        flen := ((fh[0] & 255) << 16) | ((fh[1] & 255) << 8) | (fh[2] & 255)
+        $pl := ""
+        if flen > 0 { pl = read_exact_tls_s($&sc, flen) }
+        if (fh[3] & 255) == grpc.FRAME_HEADERS { sid = ((fh[5] & 127) << 24) | ((fh[6] & 255) << 16) | ((fh[7] & 255) << 8) | (fh[8] & 255) }
+        if (fh[3] & 255) == grpc.FRAME_DATA {
+            data_pl = data_pl + pl
+            if ((fh[4] & 255) & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+    }
+    if data_pl.len < 5 || (data_pl[0] & 255) != 1 { << "" }
+    in_s := grpc.get_string_field(grpc.decode_grpc_message_limit(data_pl, "lz4", 65536) >>>, 1)
+    wire := h2_lz4_resp_wire(sid, grpc.encode_string_field(1, "mtls-lz4:" + in_s))
+    _ := sc.write(&wire) >>>
+    << in_s
+}
+fn h2_lz4_tls_safe(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) string { << h2_lz4_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { << "" } }
+fn h2_lz4_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan string) { done <- h2_lz4_tls_safe(pc, sc_txt, sk_txt, ca_txt) }
+fn expect_grpc_bomb(raw string, lim int) bool {
+    _ := grpc.decode_grpc_message_limit(raw, "x-lz4", lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn expect_grpc_bad_path(p &grpc.Pool) bool {
+    _ := p.call_unary_lz4("bad_no_slash", "") >>> (_) { << true }
+    << false
+}
+fn gw_local_json_route(path &string, body &string) string {
+    _ := path
+    $tag := "plain"
+    if strings.contains(body, "lz4-chat-input") { tag = "lz4-echo-ok" }
+    jb := "{\"id\":\"cmpl-157\",\"object\":\"chat.completion\",\"model\":\"qwen-edge\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + tag + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}"
+    << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(jb.len) + "\r\n\r\n" + jb
+}
+fn gw_serve_worker(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+fn gw_roundtrip(sg &gateway.SharedGateway, raw_req string) string {
+    pr := make_pair() >>>
+    done := chan int{cap: 1}
+    xu gw_serve_worker(sg.dup(), pr[0], done)
+    _ := write_all_fd(pr[1], raw_req)
+    resp := read_all_fd(pr[1])
+    close_fd_q(pr[1])
+    _ := <-done
+    << resp
+}
+fn mcp_echo_tool(args_json &string) mcp.ToolResult { << mcp.text_result("mcp-lz4:" + (*args_json)) }
+fn mcp_serve_worker(srv mcp.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+fn a2a_echo_handler(tid &string, inp &string) string { << (*tid) + ":" + (*inp) }
+fn a2a_serve_worker(srv a2a.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+fn test_gateway_grpc_and_rpc_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    h_yes := "POST / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, lz4;q=0.9\r\n\r\n"
+    h_no := "POST / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, lz4;q=0\r\n\r\n"
+    _ := assert_ok(transport.inbound_accepts_lz4(&h_yes) && !transport.inbound_accepts_lz4(&h_no), "transport inbound_accepts_lz4 q-weight check") >>>
+    $gw := gateway.new_gateway()
+    gw.add_local_raw_route("edge", "qwen-edge", gw_local_json_route, 1)
+    sg := gateway.share_gateway(~gw)
+    sg.set_max_body_bytes(512)
+    opt_resp := gw_roundtrip(&sg, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: x-lz4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") >>>
+    _ := assert_ok(strings.contains(&opt_resp, "204 No Content"), "gateway empty-body x-lz4 allowed") >>>
+    dup_resp := gw_roundtrip(&sg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: lz4\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") >>>
+    _ := assert_ok(strings.contains(&dup_resp, "400 Bad Request"), "gateway conflicting Content-Encoding rejected") >>>
+    pat_bomb := "{\"model\":\"qwen-edge\",\"messages\":[{\"role\":\"user\",\"content\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}"
+    big_chat := strings.repeat(&pat_bomb, 20)
+    bomb_comp := gateway.compress_chat_request_lz4(&big_chat) >>>
+    bmb_resp := gw_roundtrip(&sg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(bomb_comp.len) + "\r\nConnection: close\r\n\r\n" + bomb_comp) >>>
+    _ := assert_ok(strings.contains(&bmb_resp, "413 Payload Too Large"), "gateway inbound lz4 bomb returns 413") >>>
+    chat_in := "{\"model\":\"qwen-edge\",\"messages\":[{\"role\":\"user\",\"content\":\"lz4-chat-input\"}]}"
+    chat_comp := gateway.compress_chat_request_lz4(&chat_in) >>>
+    gw_resp := gw_roundtrip(&sg, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: lz4\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(chat_comp.len) + "\r\nConnection: close\r\n\r\n" + chat_comp) >>>
+    _ := sg.close()
+    gw_dec := decode_http_lz4_msg(&gw_resp, false)
+    _ := assert_ok(strings.contains(&gw_dec, "lz4-echo-ok") && strings.contains(&gw_resp, "Vary: Accept-Encoding"), "gateway bidirectional lz4 roundtrip") >>>
+    pat_g := "grpc-protobuf-lz4-frame-"
+    pb_big := grpc.encode_string_field(1, strings.repeat(&pat_g, 40))
+    gwire := grpc.build_grpc_message_lz4(pb_big + "") >>>
+    _ := assert_ok((gwire[0] & 255) == 1 && grpc.decode_grpc_message_limit(gwire + "", "lz4", 4096) >>> == pb_big && expect_grpc_bomb(gwire, 64), "grpc build/decode lz4 + bomb guard") >>>
+    gp_pr := make_pair() >>>
+    gp_done := chan string{cap: 1}
+    xu h2_lz4_plain_peer(gp_pr[1], gp_done)
+    $gpool := grpc.new_pool("grpc://no-redial.invalid:19000", 4)
+    _ := gpool.seed_fd(gp_pr[0]) >>>
+    _ := assert_ok(expect_grpc_bad_path(&gpool) && gpool.idle_count() == 1, "grpc Pool pre-borrow path check") >>>
+    gresp := gpool.call_unary_lz4("/demo.Svc/EchoLz4", grpc.encode_string_field(1, "hello-h2-lz4")) >>>
+    _ := assert_ok(grpc.get_string_field(gresp.payload, 1) == "plain-lz4:hello-h2-lz4" && (<-gp_done) == "hello-h2-lz4" && gpool.idle_count() == 1, "grpc Pool plain call_unary_lz4") >>>
+    gpool.close()
+    close_fd_q(gp_pr[1])
+    gt_pipe := net.pipe()
+    gt_done := chan string{cap: 1}
+    xu h2_lz4_tls_peer(gt_pipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", gt_done)
+    $gtpool := grpc.new_pool("grpcs://localhost:19443", 4)
+    gtpool.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tc_raw := tls.client_pipe(gt_pipe.c1, ccfg) >>>
+    _ := gtpool.seed_tls_conn(tc_raw) >>>
+    gtresp := gtpool.call_unary_lz4("/demo.Svc/EchoLz4", grpc.encode_string_field(1, "mtls-h2-lz4")) >>>
+    _ := assert_ok(grpc.get_string_field(gtresp.payload, 1) == "mtls-lz4:mtls-h2-lz4" && (<-gt_done) == "mtls-h2-lz4" && gtpool.idle_count() == 1, "grpc Pool mTLS call_unary_lz4") >>>
+    gtpool.close()
+    $msrv := mcp.new_server("mcp-157", "1.57.0")
+    msrv.add_tool("echo_lz4", "echo", "{\"type\":\"object\"}", mcp_echo_tool)
+    mp_pr := make_pair() >>>
+    mp_done := chan int{cap: 1}
+    xu mcp_serve_worker(msrv.dup(), mp_pr[1], mp_done)
+    $mcli := mcp.new_http_client("http://no-redial.invalid:18088/mcp")
+    fc_mcp := transport.from_fd(mp_pr[0]) >>>
+    _ := mcli.seed_conn(fc_mcp) >>>
+    tres := mcli.call_tool_lz4("echo_lz4", "{\"k\":\"v157\"}") >>>
+    _ := mcli.close()
+    _ := msrv.close()
+    _ := <-mp_done
+    _ := assert_ok(!tres.is_error && tres.content.len == 1 && strings.contains(&tres.content[0].text, "v157"), "mcp Client.call_tool_lz4 <-> Server bidirectional lz4") >>>
+    card := a2a.new_agent_card("a2a-157", "lz4", "http://localhost", "1.57.0")
+    asrv := a2a.new_server(card, a2a_echo_handler)
+    ap_pr := make_pair() >>>
+    ap_done := chan int{cap: 1}
+    xu a2a_serve_worker(asrv.dup(), ap_pr[1], ap_done)
+    acli := a2a.new_client("http://no-redial.invalid:18089")
+    fc_a2a := transport.from_fd(ap_pr[0]) >>>
+    _ := acli.seed_conn(fc_a2a) >>>
+    atask := acli.send_task_lz4("t-157", "run-lz4-job") >>>
+    _ := acli.close()
+    _ := asrv.close()
+    _ := <-ap_done
+    _ := assert_ok(atask.state == "completed" && atask.output == "t-157:run-lz4-job", "a2a Client.send_task_lz4 <-> Server bidirectional lz4") >>>
+    gql_ch := chan []string{cap: 1}
+    tc_gql := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", "{\"data\":{\"viewer\":{\"login\":\"xu-lz4\"}}}"), http_lz4_resp("200 OK", "application/json", "[{\"data\":{\"ping\":\"ok1\"}},{\"data\":{\"ping\":\"ok2\"}}]")], gql_ch) >>>
+    $gql_cli := graphql.new_client("https://localhost:8443/graphql")
+    gql_cli.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := gql_cli.seed_conn(tc_gql) >>>
+    qresp := gql_cli.query_lz4("query($id:ID!){ viewer(id:$id){ login } }", "{\"id\":\"157\"}") >>>
+    breqs := [graphql.new_request("{ ping }"), graphql.new_request("{ ping }")]
+    bresp := gql_cli.batch_execute_lz4(&breqs) >>>
+    gql_captured := <-gql_ch
+    _ := gql_cli.close()
+    _ := assert_ok(!qresp.has_errors() && strings.contains(&qresp.data_json, "xu-lz4") && bresp.len == 2 && gql_captured.len == 2 && strings.contains(&decode_http_lz4_msg(&gql_captured[0], true), "viewer"), "graphql HTTPS mTLS query_lz4 + batch_execute_lz4") >>>
+    << 0
+}
+fn expect_neo_err(p &neo4j.Pool, stmt string, params string) bool {
+    _ := p.query_lz4(stmt, params) >>> (_) { << true }
+    << false
+}
+fn expect_prom_err(p &prom.Pool, job string, body string) bool {
+    _ := p.push_metrics_lz4(job, body) >>> (_) { << true }
+    << false
+}
+fn prom_serve_worker(reg prom.Registry, fd int, done chan int) {
+    _ := reg.serve_metrics_conn(fd, 2000000000)
+    done <- 1
+}
+fn prom_scrape_roundtrip(reg &prom.Registry, ae_hdr string) string {
+    pr := make_pair() >>>
+    done := chan int{cap: 1}
+    xu prom_serve_worker(reg.dup(), pr[0], done)
+    _ := write_all_fd(pr[1], "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: " + ae_hdr + "\r\nConnection: close\r\n\r\n")
+    resp := read_all_fd(pr[1])
+    close_fd_q(pr[1])
+    _ := <-done
+    << resp
+}
+fn test_neo4j_and_prometheus_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    neo_ok_body := "{\"results\":[{\"columns\":[\"name\"],\"data\":[{\"row\":[\"Alice-LZ4\"]}]}],\"errors\":[]}"
+    neo_ch := chan []string{cap: 1}
+    $np := neo4j.new_pool("http://no-redial.invalid:7474", "neo4j", "sec", "neo4j", 4)
+    fd_neo := spawn_http_fd([http_lz4_resp("200 OK", "application/json", neo_ok_body + "")], neo_ch) >>>
+    _ := np.seed_fd(fd_neo) >>>
+    _ := np.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(expect_neo_err(&np, "   ", "") && expect_neo_err(&np, "MATCH (n) RETURN n", "bad-json") && np.idle_count() == 2, "neo4j pre-borrow checks") >>>
+    nres := np.query_lz4("MATCH (p:Person {id: $id}) RETURN p.name AS name", "{\"id\":157}") >>>
+    np.close()
+    neo_reqs := <-neo_ch
+    _ := assert_ok(nres.rows.len == 1 && nres.rows[0][0] == "Alice-LZ4" && neo_reqs.len == 1 && strings.contains(&decode_http_lz4_msg(&neo_reqs[0], true), "Person"), "neo4j Pool.query_lz4 read-only stale failover + bidirectional lz4") >>>
+    neo_eof := chan []string{cap: 1}
+    $np2 := neo4j.new_pool("http://no-redial.invalid:7474", "neo4j", "sec", "neo4j", 4)
+    _ := np2.seed_fd(closed_local_fd() >>>) >>>
+    fd_neo_e := spawn_http_fd([""], neo_eof) >>>
+    _ := np2.seed_fd(fd_neo_e) >>>
+    _ := assert_ok(expect_neo_err(&np2, "CREATE (n:Event {id: 157}) RETURN n.id", "") && (<-neo_eof).len == 1 && np2.idle_count() == 1, "neo4j mutating CREATE query_lz4 post-write EOF non-replay") >>>
+    np2.close()
+    neo_tls_ch := chan []string{cap: 1}
+    tc_neo := spawn_http_tls_multi(ccfg, sc_txt + "", sk_txt + "", ca_txt + "", [http_lz4_resp("200 OK", "application/json", neo_ok_body)], neo_tls_ch) >>>
+    $ntp := neo4j.new_pool("https://localhost:7473", "neo4j", "sec", "neo4j", 4)
+    ntp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ntp.seed_tls_conn(tc_neo) >>>
+    ntres := ntp.query_lz4("MATCH (n) RETURN n.name AS name", "") >>>
+    neo_treqs := <-neo_tls_ch
+    ntp.close()
+    _ := assert_ok(ntres.rows.len == 1 && neo_treqs.len == 1 && strings.contains(&decode_http_lz4_msg(&neo_treqs[0], true), "MATCH"), "neo4j HTTPS mTLS query_lz4") >>>
+    $reg := prom.new_registry()
+    $cnt := prom.new_counter("xu_lz4_pushes_total", "Total LZ4 telemetry pushes")
+    cnt.inc_labels([prom.Label{name: "wave", value: "157"}], 42)
+    reg.register_counter(cnt)
+    presp1 := prom_scrape_roundtrip(&reg, "gzip, lz4;q=0.8") >>>
+    pdec1 := decode_http_lz4_msg(&presp1, false)
+    _ := assert_ok(strings.contains(&pdec1, "xu_lz4_pushes_total{wave=\"157\"} 42") && strings.contains(&presp1, "Vary: Accept-Encoding"), "prometheus /metrics Accept-Encoding lz4 scrape") >>>
+    presp2 := prom_scrape_roundtrip(&reg, "lz4;q=0") >>>
+    mtxt := reg.gather()
+    _ := reg.close()
+    _ := assert_ok(!strings.contains(&presp2, "Content-Encoding: lz4") && strings.contains(&presp2, "xu_lz4_pushes_total"), "prometheus /metrics honors lz4;q=0") >>>
+    pr_ch := chan []string{cap: 1}
+    $pp := prom.new_pool("http://no-redial.invalid:9091", 4)
+    fd_pr := spawn_http_fd(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"], pr_ch) >>>
+    _ := pp.seed_fd(fd_pr) >>>
+    _ := pp.seed_fd(closed_local_fd() >>>) >>>
+    _ := assert_ok(expect_prom_err(&pp, "bad/job", mtxt + "") && expect_prom_err(&pp, "edge_worker", "  ") && pp.idle_count() == 2, "prometheus pre-borrow validation") >>>
+    _ := assert_ok(pp.push_replace_metrics_lz4("edge_worker", mtxt + "") >>> && pp.idle_count() == 1, "prometheus Pool.push_replace_metrics_lz4 PUT stale failover") >>>
+    pp.close()
+    pr_reqs := <-pr_ch
+    _ := assert_ok(pr_reqs.len == 1 && decode_http_lz4_msg(&pr_reqs[0], true) == mtxt, "prometheus outbound lz4 body verified") >>>
+    pr_eof := chan []string{cap: 1}
+    $pp2 := prom.new_pool("http://no-redial.invalid:9091", 4)
+    _ := pp2.seed_fd(closed_local_fd() >>>) >>>
+    fd_pr_e := spawn_http_fd([""], pr_eof) >>>
+    _ := pp2.seed_fd(fd_pr_e) >>>
+    _ := assert_ok(expect_prom_err(&pp2, "edge_worker", mtxt + "") && (<-pr_eof).len == 1 && pp2.idle_count() == 1, "prometheus POST push_metrics_lz4 post-write EOF non-replay") >>>
+    pp2.close()
+    pr_tls_ch := chan []string{cap: 1}
+    tc_pr := spawn_http_tls_multi(ccfg, sc_txt, sk_txt, ca_txt + "", ["HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"], pr_tls_ch) >>>
+    $ptp := prom.new_pool("https://localhost:9091", 4)
+    ptp.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := ptp.seed_tls_conn(tc_pr) >>>
+    _ := assert_ok(ptp.push_metrics_lz4("edge_mtls", mtxt + "") >>>, "prometheus HTTPS mTLS push_metrics_lz4") >>>
+    pr_treqs := <-pr_tls_ch
+    ptp.close()
+    _ := assert_ok(pr_treqs.len == 1 && decode_http_lz4_msg(&pr_treqs[0], true) == mtxt, "prometheus HTTPS mTLS lz4 body verified") >>>
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_gateway_grpc_and_rpc_lz4(&ccfg, ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_neo4j_and_prometheus_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v157: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v157_rpc_graph_prom_lz4_bounds")
+    << 0
+}

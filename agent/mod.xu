@@ -1,0 +1,442 @@
+@"github.com/xulang-org/packages/agent"
+
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+mcp #github.com/xulang-org/packages/mcp
+rag #github.com/xulang-org/packages/rag
+guardrails #github.com/xulang-org/packages/guardrails
+
+pub const MAX_AGENT_INPUT_BYTES = 4194304
+pub const MAX_TOOL_ARGS_BYTES = 1048576
+pub const MAX_TOOL_NAME_BYTES = 256
+pub const MAX_TOOL_CALLS_PER_TURN = 64
+pub const MAX_AGENT_TURNS = 256
+pub const MAX_CHECKPOINT_BYTES = 16777216
+pub const MAX_CHECKPOINT_MESSAGES = 4096
+pub const MAX_GRAPH_STEPS = 4096
+
+pub struct LocalTool {
+    pub name string
+    pub description string
+    pub parameters_json string
+    pub handler fn(&string) string
+}
+
+pub struct Step {
+    pub turn int
+    pub tool_name string
+    pub arguments_json string
+    pub output string
+    pub is_error bool
+}
+
+pub struct RunResult {
+    pub content string
+    pub reasoning_content string
+    pub steps []Step
+    pub turns int
+    pub prompt_tokens int
+    pub completion_tokens int
+    pub total_tokens int
+    pub finish_reason string
+}
+
+pub struct AgentEvent {
+    pub kind string
+    pub turn int
+    pub text_delta string
+    pub reasoning_delta string
+    pub tool_name string
+    pub arguments_json string
+    pub tool_output string
+    pub is_error bool
+    pub finish_reason string
+}
+
+pub struct Skill {
+    pub name string
+    pub description string
+    pub body string
+    pub path string
+}
+
+pub struct SkillMeta {
+    pub name string
+    pub description string
+    pub body string
+    pub path string
+    pub tags []string
+    pub allowed_tools []string
+    pub metadata map[string]string
+}
+
+pub struct TraceSpan {
+    pub trace_id string
+    pub kind string
+    pub name string
+    pub turn int
+    pub duration_ms int
+    pub tokens int
+    pub is_error bool
+    pub detail string
+}
+
+pub struct AgentMemory {
+    pub store rag.MemoryStore
+    next_id int
+}
+
+pub struct WorkflowStepResult {
+    pub agent_name string
+    pub result RunResult
+}
+
+fn default_tool_hook(name &string, args_json &string) string {
+    _ := name
+    _ := args_json
+    << ""
+}
+
+fn default_trace_hook(sp TraceSpan) {
+    _ := sp
+}
+
+fn default_approval_hook(name &string, args_json &string) bool {
+    _ := name
+    _ := args_json
+    << true
+}
+
+fn default_local_chat_fn(req &openai.ChatRequest) openai.ChatResponse {
+    _ := req
+    << empty_chat_resp()
+}
+
+fn new_agent_closed_ch() chan bool {
+    ch := chan bool{cap: 1}
+    ch <- false
+    << ch
+}
+
+fn read_agent_closed_ch(ch chan bool) bool {
+    v := <-ch
+    ch <- v
+    << v
+}
+
+fn mark_agent_closed_ch(ch chan bool) bool {
+    prev := <-ch
+    ch <- true
+    << prev
+}
+
+pub struct Agent {
+    pub client openai.Client
+    pub model string
+    pub system_prompt string
+    pub max_turns int
+    pub temperature f64
+    pub has_temperature bool
+    pub max_tokens int
+    pub max_total_tokens int
+    pub tool_choice string
+    pub response_format_json string
+    pub parallel_tools bool
+    pub context_max_tokens int
+    pub max_tool_output_chars int
+    pub progressive_skills bool
+    local_tools []LocalTool
+    skills []Skill
+    tool_hook fn(&string, &string) string
+    guard_policy guardrails.Policy
+    has_guardrails bool
+    trace_hook fn(TraceSpan)
+    has_trace_hook bool
+    approval_hook fn(&string, &string) bool
+    has_approval_hook bool
+    token_counter fn(&string) int
+    has_local_chat bool
+    local_chat_fn fn(&openai.ChatRequest) openai.ChatResponse
+    closed_ch chan bool
+}
+
+pub fn new_agent(client openai.Client, model string) Agent {
+    << Agent{
+        client: ~client,
+        model: model,
+        system_prompt: "",
+        max_turns: 8,
+        temperature: 0.0,
+        has_temperature: false,
+        max_tokens: 0,
+        max_total_tokens: 0,
+        tool_choice: "",
+        response_format_json: "",
+        parallel_tools: false,
+        context_max_tokens: 0,
+        max_tool_output_chars: 0,
+        progressive_skills: false,
+        local_tools: []LocalTool{},
+        skills: []Skill{},
+        tool_hook: default_tool_hook,
+        guard_policy: guardrails.default_policy(),
+        has_guardrails: false,
+        trace_hook: default_trace_hook,
+        has_trace_hook: false,
+        approval_hook: default_approval_hook,
+        has_approval_hook: false,
+        token_counter: estimate_tokens,
+        has_local_chat: false,
+        local_chat_fn: default_local_chat_fn,
+        closed_ch: new_agent_closed_ch()
+    }
+}
+
+pub fn (a $&Agent) set_token_counter(counter fn(&string) int) {
+    a.token_counter = counter
+}
+
+pub fn (a $&Agent) set_tool_hook(hook fn(&string, &string) string) {
+    a.tool_hook = hook
+}
+
+pub fn (a $&Agent) add_skill(skill Skill) {
+    a.skills.push(~skill)
+}
+
+pub fn (a $&Agent) set_context_budget(max_tokens int, max_tool_output_chars int) {
+    a.context_max_tokens = max_tokens
+    a.max_tool_output_chars = max_tool_output_chars
+}
+
+pub fn (a $&Agent) set_progressive_skills(enabled bool) {
+    a.progressive_skills = enabled
+}
+
+pub fn (a $&Agent) set_guardrails_policy(policy guardrails.Policy) {
+    a.guard_policy = ~policy
+    a.has_guardrails = true
+}
+
+pub fn (a $&Agent) set_trace_hook(hook fn(TraceSpan)) {
+    a.trace_hook = hook
+    a.has_trace_hook = true
+}
+
+pub fn (a $&Agent) set_approval_hook(hook fn(&string, &string) bool) {
+    a.approval_hook = hook
+    a.has_approval_hook = true
+}
+
+pub fn (a $&Agent) set_system_prompt(prompt string) {
+    a.system_prompt = prompt + ""
+}
+
+pub fn (a $&Agent) set_max_turns(max_turns int) {
+    if max_turns > 0 {
+        a.max_turns = max_turns
+    }
+}
+
+pub fn (a $&Agent) set_temperature(t f64) {
+    a.temperature = t
+    a.has_temperature = true
+}
+
+pub fn (a $&Agent) set_max_tokens(n int) {
+    if n > 0 {
+        a.max_tokens = n
+    }
+}
+
+pub fn (a $&Agent) set_max_total_tokens(n int) {
+    if n >= 0 {
+        a.max_total_tokens = n
+    }
+}
+
+pub fn (a $&Agent) set_tool_choice(choice string) {
+    a.tool_choice = choice + ""
+}
+
+pub fn (a $&Agent) set_response_format(format_json string) {
+    a.response_format_json = format_json + ""
+}
+
+pub fn (a $&Agent) set_parallel_tools(enabled bool) {
+    a.parallel_tools = enabled
+}
+
+pub fn (a $&Agent) add_tool(name string, description string, parameters_json string,
+                             handler fn(&string) string) {
+    params := sanitize_tool_schema_json(&parameters_json)
+    a.local_tools.push(LocalTool{
+        name: name,
+        description: description,
+        parameters_json: params,
+        handler: handler
+    })
+}
+
+pub fn from_mcp_tools(tools &[]mcp.ToolInfo) []openai.ToolDef {
+    $out := []openai.ToolDef{}
+    for i in 0:tools.len {
+        t := &tools[i]
+        schema := sanitize_tool_schema_json(&t.input_schema_json)
+        out.push(openai.tool(t.name + "", t.description + "", schema))
+    }
+    << out
+}
+
+pub fn from_mcp_anthropic_tools(tools &[]mcp.ToolInfo) []anthropic.Tool {
+    $out := []anthropic.Tool{}
+    for i in 0:tools.len {
+        t := &tools[i]
+        schema := sanitize_tool_schema_json(&t.input_schema_json)
+        out.push(anthropic.tool(t.name + "", t.description + "", schema))
+    }
+    << out
+}
+
+fn copy_tool_calls(src &[]openai.ToolCall) []openai.ToolCall {
+    $out := []openai.ToolCall{}
+    for i in 0:src.len {
+        tc := &src[i]
+        out.push(openai.ToolCall{
+            id: tc.id + "",
+            kind: tc.kind + "",
+            name: tc.name + "",
+            arguments: tc.arguments + ""
+        })
+    }
+    << out
+}
+
+fn copy_parts(src &[]openai.ContentPart) []openai.ContentPart {
+    $out := []openai.ContentPart{}
+    for i in 0:src.len {
+        p := &src[i]
+        out.push(openai.ContentPart{
+            kind: p.kind + "",
+            text: p.text + "",
+            image_url: p.image_url + "",
+            detail: p.detail + ""
+        })
+    }
+    << out
+}
+
+fn copy_message(m &openai.Message) openai.Message {
+    << openai.Message{
+        role: m.role + "",
+        content: m.content + "",
+        parts: copy_parts(&m.parts),
+        tool_call_id: m.tool_call_id + "",
+        tool_calls: copy_tool_calls(&m.tool_calls)
+    }
+}
+
+fn copy_messages(src &[]openai.Message) []openai.Message {
+    $out := []openai.Message{}
+    for i in 0:src.len {
+        out.push(copy_message(&src[i]))
+    }
+    << out
+}
+
+fn load_skill_tool_schema() string {
+    << "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Exact skill name to load\"}},\"required\":[\"name\"]}"
+}
+
+fn build_tool_defs_ex(local_tools &[]LocalTool, extra_tools &[]mcp.ToolInfo, include_load_skill bool) []openai.ToolDef {
+    $out := []openai.ToolDef{}
+    for i in 0:local_tools.len {
+        lt := &local_tools[i]
+        out.push(openai.tool(lt.name + "", lt.description + "", lt.parameters_json + ""))
+    }
+    if include_load_skill {
+        out.push(openai.tool("load_skill", "Load full instructions for a skill by name from available_skills.", load_skill_tool_schema()))
+    }
+    mcp_defs := from_mcp_tools(extra_tools)
+    for i in 0:mcp_defs.len {
+        td := &mcp_defs[i]
+        out.push(openai.tool(td.name + "", td.description + "", td.parameters_json + ""))
+    }
+    << out
+}
+
+fn build_tool_defs(local_tools &[]LocalTool, extra_tools &[]mcp.ToolInfo) []openai.ToolDef {
+    << build_tool_defs_ex(local_tools, extra_tools, false)
+}
+
+fn find_local_tool(local_tools &[]LocalTool, name &string) int {
+    for i in 0:local_tools.len {
+        if local_tools[i].name == *name {
+            << i
+        }
+    }
+    << -1
+}
+
+fn join_mcp_result(res &mcp.ToolResult) string {
+    $out := ""
+    for i in 0:res.content.len {
+        if i > 0 { out.push_byte(10) }
+        out.push_str(res.content[i].text)
+    }
+    << out
+}
+
+fn build_initial_history(a &Agent, user_prompt &string) []openai.Message {
+    $msgs := []openai.Message{}
+    if a.system_prompt.len > 0 {
+        msgs.push(openai.message("system", a.system_prompt + ""))
+    }
+    msgs.push(openai.message("user", *user_prompt + ""))
+    << msgs
+}
+
+fn make_turn_request(a &Agent, history &[]openai.Message, extra_tools &[]mcp.ToolInfo) openai.ChatRequest {
+    $msgs := copy_messages(history)
+    if a.skills.len > 0 {
+        $sk_txt := ""
+        if a.progressive_skills {
+            sk_txt = format_skills_catalog(&a.skills)
+        } else {
+            $last_user := ""
+            for mi in 0:msgs.len {
+                if msgs[mi].role == "user" { last_user = msgs[mi].content + "" }
+            }
+            sk_txt = format_skills_prompt(&a.skills, &last_user)
+        }
+        if sk_txt.len > 0 {
+            if msgs.len > 0 && msgs[0].role == "system" {
+                msgs[0].content = msgs[0].content + "\n\n" + sk_txt
+            } else {
+                $with_sys := []openai.Message{}
+                with_sys.push(openai.message("system", sk_txt))
+                for mi in 0:msgs.len { with_sys.push(copy_message(&msgs[mi])) }
+                msgs = ~with_sys
+            }
+        }
+    }
+    if a.context_max_tokens > 0 {
+        msgs = compact_messages_with(&msgs, a.context_max_tokens, 4, a.token_counter)
+    }
+    $req := openai.chat_request(a.model + "", ~msgs)
+    req.tools = build_tool_defs_ex(&a.local_tools, extra_tools, a.progressive_skills && a.skills.len > 0)
+    if a.has_temperature {
+        req.temperature = a.temperature
+        req.has_temperature = true
+    }
+    if a.max_tokens > 0 {
+        req.max_tokens = a.max_tokens
+    }
+    if a.tool_choice.len > 0 {
+        req.tool_choice = a.tool_choice + ""
+    }
+    if a.response_format_json.len > 0 {
+        req.response_format_json = a.response_format_json + ""
+    }
+    << req
+}

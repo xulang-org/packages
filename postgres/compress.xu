@@ -1,0 +1,279 @@
+@"github.com/xulang-org/packages/postgres"
+
+#compress/lz4
+#database/sql
+#database/sql/driver
+#encoding/hex
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+pub const MAX_PG_LZ4_PACKET_BYTES = 16777216
+pub const MAX_PG_LZ4_BYTES = 67108864
+
+fn eff_pg_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_PG_LZ4_BYTES {
+        >> errors.new("postgres: invalid LZ4 max_bytes out of bounds")
+    }
+    << max_bytes
+}
+
+fn pg_bytes_to_u8(s &string) []u8 {
+    $out := []u8{}
+    for i in 0:s.len {
+        out.push(u8((*s)[i] & 255))
+    }
+    << out
+}
+
+fn pg_u8_to_str(bs &[]u8) string {
+    $out := ""
+    for i in 0:bs.len {
+        out.push_byte(int(bs[i]) & 255)
+    }
+    << out
+}
+
+fn pg_is_lz4_magic(s &string) bool {
+    if s.len < 4 { << false }
+    << ((*s)[0] & 255) == 4 && ((*s)[1] & 255) == 34 && ((*s)[2] & 255) == 77 && ((*s)[3] & 255) == 24
+}
+
+fn pg_extract_lz4_bytes(wire_or_cell &string) string {
+    if wire_or_cell.len == 0 {
+        >> errors.new("postgres: empty BYTEA LZ4 payload")
+    }
+    if *wire_or_cell == "n:" {
+        >> errors.new("postgres: NULL BYTEA LZ4 cell")
+    }
+    if strings.has_prefix(wire_or_cell, "y:") {
+        hx := (*wire_or_cell)[2:wire_or_cell.len]
+        if hx.len == 0 {
+            >> errors.new("postgres: empty BYTEA LZ4 cell")
+        }
+        << hex.decode_string(hx) >>> (err) {
+            >> errors.new("postgres: malformed BYTEA cell hex: " + err.msg())
+        }
+    }
+    $s := (*wire_or_cell) + ""
+    if strings.has_prefix(&s, "s:") {
+        s = s[2:s.len] + ""
+    }
+    if pg_is_lz4_magic(&s) {
+        << s
+    }
+    if strings.has_prefix(&s, "\\x") || strings.has_prefix(&s, "\\X") {
+        hx := s[2:s.len]
+        if hx.len == 0 {
+            >> errors.new("postgres: empty BYTEA hex payload")
+        }
+        << hex.decode_string(hx) >>> (err) {
+            >> errors.new("postgres: malformed BYTEA wire hex: " + err.msg())
+        }
+    }
+    if s.len == 0 || (s.len % 2) != 0 {
+        >> errors.new("postgres: malformed BYTEA LZ4 hex or frame")
+    }
+    << hex.decode_string(s) >>> (err) {
+        >> errors.new("postgres: malformed BYTEA hex string: " + err.msg())
+    }
+}
+
+pub fn compress_bytea_lz4(raw &string) string {
+    if raw.len > MAX_PG_LZ4_BYTES {
+        >> errors.new("postgres: BYTEA payload exceeds MAX_PG_LZ4_BYTES")
+    }
+    comp := lz4.compress(raw) >>>
+    if comp.len > MAX_PG_LZ4_BYTES {
+        >> errors.new("postgres: compressed BYTEA LZ4 exceeds MAX_PG_LZ4_BYTES")
+    }
+    << comp
+}
+
+pub fn decompress_bytea_lz4_limit(data &string, max_bytes int) string {
+    lim := eff_pg_lz4_max(max_bytes) >>>
+    if data.len == 0 {
+        >> errors.new("postgres: empty compressed BYTEA LZ4 payload")
+    }
+    if data.len > MAX_PG_LZ4_BYTES {
+        >> errors.new("postgres: compressed BYTEA LZ4 exceeds MAX_PG_LZ4_BYTES")
+    }
+    << transport.lz4_decompress_limit(data, lim) >>>
+}
+
+pub fn decompress_bytea_lz4(data &string) string {
+    << decompress_bytea_lz4_limit(data, MAX_PG_LZ4_BYTES) >>>
+}
+
+pub fn encode_bytea_hex_lz4(raw &string) string {
+    comp := compress_bytea_lz4(raw) >>>
+    hex_len := 2 + comp.len * 2
+    if hex_len > MAX_PG_LZ4_PACKET_BYTES - 64 {
+        >> errors.new("postgres: encoded BYTEA LZ4 hex exceeds wire packet limit")
+    }
+    << "\\x" + hex.encode_to_string(comp)
+}
+
+pub fn decode_bytea_hex_lz4_limit(wire_or_cell &string, max_bytes int) string {
+    lim := eff_pg_lz4_max(max_bytes) >>>
+    comp := pg_extract_lz4_bytes(wire_or_cell) >>>
+    << decompress_bytea_lz4_limit(&comp, lim) >>>
+}
+
+pub fn decode_bytea_hex_lz4(wire_or_cell &string) string {
+    << decode_bytea_hex_lz4_limit(wire_or_cell, MAX_PG_LZ4_BYTES) >>>
+}
+
+pub fn bytea_sql_literal_lz4(raw &string) string {
+    hx := encode_bytea_hex_lz4(raw) >>>
+    << "'" + hx + "'::bytea"
+}
+
+pub fn bytea_param_lz4(ordinal int, raw &string) driver.NamedValue {
+    if ordinal <= 0 {
+        >> errors.new("postgres: parameter ordinal must be positive")
+    }
+    comp := compress_bytea_lz4(raw) >>>
+    if 2 + comp.len * 2 > MAX_PG_LZ4_PACKET_BYTES - 64 {
+        >> errors.new("postgres: compressed BYTEA parameter exceeds wire packet limit")
+    }
+    bs := pg_bytes_to_u8(&comp)
+    << driver.NamedValue{name: "", ordinal: ordinal, value: ~bs}
+}
+
+// ---- PgConn (Plain FD + TLS/mTLS) Bounded LZ4 Helpers ----
+
+pub fn (c PgConn) exec_bytea_lz4(q string, prefix_args []driver.NamedValue, raw &string) int {
+    if pg_has_nul_byte(&q) {
+        >> errors.new("postgres: SQL query contains NUL byte")
+    }
+    $args := prefix_args
+    p_lz4 := bytea_param_lz4(args.len + 1, raw) >>>
+    args.push(p_lz4)
+    res := c.exec(q, args)
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << res.rows_affected
+}
+
+pub fn (c PgConn) query_bytea_lz4_limit(q string, args []driver.NamedValue, max_bytes int) string {
+    lim := eff_pg_lz4_max(max_bytes) >>>
+    if pg_has_nul_byte(&q) {
+        >> errors.new("postgres: SQL query contains NUL byte")
+    }
+    rr := c.query(q, args)
+    if rr.err.len > 0 { >> errors.new(rr.err) }
+    if rr.cells.len == 0 {
+        >> errors.new("postgres: query_bytea_lz4 returned no rows")
+    }
+    << decode_bytea_hex_lz4_limit(&rr.cells[0], lim) >>>
+}
+
+pub fn (c PgConn) query_bytea_lz4(q string, args []driver.NamedValue) string {
+    << c.query_bytea_lz4_limit(q, args, MAX_PG_LZ4_BYTES) >>>
+}
+
+pub fn (c PgConn) copy_from_bytea_lz4(copy_sql string, payloads &[]string) int {
+    if pg_has_nul_byte(&copy_sql) {
+        >> errors.new("postgres: COPY SQL contains NUL byte")
+    }
+    $rows := []string{}
+    for i in 0:payloads.len {
+        hx := encode_bytea_hex_lz4(&payloads[i]) >>>
+        // PostgreSQL text COPY escapes backslash as double-backslash (\\x<hex>\n)
+        row := "\\" + hx + "\n"
+        if row.len + 5 > MAX_PG_PACKET_BYTES {
+            >> errors.new("postgres: COPY IN LZ4 row exceeds maximum packet size")
+        }
+        rows.push(row)
+    }
+    << c.copy_from(copy_sql, ~rows) >>>
+}
+
+pub fn (c PgConn) copy_to_lz4_limit(copy_sql string, max_bytes int) string {
+    lim := eff_pg_lz4_max(max_bytes) >>>
+    chunks := c.copy_to(copy_sql) >>>
+    $stream := ""
+    for i in 0:chunks.len {
+        if stream.len + chunks[i].len > MAX_PG_LZ4_BYTES {
+            >> errors.new("postgres: COPY OUT LZ4 stream exceeds maximum size")
+        }
+        stream = stream + chunks[i]
+    }
+    trimmed := strings.trim_space(&stream)
+    if strings.has_prefix(&trimmed, "\\\\x") || strings.has_prefix(&trimmed, "\\\\X") {
+        un := "\\" + trimmed[2:trimmed.len]
+        << decode_bytea_hex_lz4_limit(&un, lim) >>>
+    }
+    << decode_bytea_hex_lz4_limit(&stream, lim) >>>
+}
+
+// ---- WirePool Bounded LZ4 Helpers (Stale-Read Failover + Post-Write Non-Replay) ----
+
+pub fn (p &WirePool) exec_bytea_sql_lz4(sql_prefix string, raw &string, sql_suffix string) int {
+    if pg_has_nul_byte(&sql_prefix) || pg_has_nul_byte(&sql_suffix) {
+        >> errors.new("postgres: SQL query contains NUL byte")
+    }
+    lit := bytea_sql_literal_lz4(raw) >>>
+    full_q := sql_prefix + lit + sql_suffix
+    if full_q.len + 6 > MAX_PG_LZ4_PACKET_BYTES {
+        >> errors.new("postgres: SQL statement with BYTEA LZ4 literal exceeds packet limit")
+    }
+    wr := p.exec_sql(full_q)
+    if wr.err.len > 0 { >> errors.new(wr.err) }
+    << wr.rows_affected
+}
+
+pub fn (p &WirePool) query_bytea_lz4_limit(q string, max_bytes int) string {
+    lim := eff_pg_lz4_max(max_bytes) >>>
+    if pg_has_nul_byte(&q) {
+        >> errors.new("postgres: SQL query contains NUL byte")
+    }
+    wr := p.query_sql(q)
+    if wr.err.len > 0 { >> errors.new(wr.err) }
+    if wr.cells.len == 0 {
+        >> errors.new("postgres: query_bytea_lz4 returned no rows")
+    }
+    << decode_bytea_hex_lz4_limit(&wr.cells[0], lim) >>>
+}
+
+pub fn (p &WirePool) query_bytea_lz4(q string) string {
+    << p.query_bytea_lz4_limit(q, MAX_PG_LZ4_BYTES) >>>
+}
+
+// ---- database/sql.DB Pool Bounded LZ4 Helpers ----
+
+pub fn pool_exec_bytea_lz4(db $&sql.DB, q string, key string, raw &string) int {
+    if pg_has_nul_byte(&q) || pg_has_nul_byte(&key) {
+        >> errors.new("postgres: SQL query or key contains NUL byte")
+    }
+    comp := compress_bytea_lz4(raw) >>>
+    if 2 + comp.len * 2 > MAX_PG_LZ4_PACKET_BYTES - 64 {
+        >> errors.new("postgres: compressed BYTEA parameter exceeds wire packet limit")
+    }
+    bs := pg_bytes_to_u8(&comp)
+    res := db.exec(q, key, ~bs) >>>
+    << res.rows_affected()
+}
+
+pub fn pool_query_bytea_lz4_limit(db $&sql.DB, q string, key string, max_bytes int) string {
+    lim := eff_pg_lz4_max(max_bytes) >>>
+    if pg_has_nul_byte(&q) || pg_has_nul_byte(&key) {
+        >> errors.new("postgres: SQL query or key contains NUL byte")
+    }
+    row := db.query_row(q, key)
+    vals := row.take() >>>
+    if vals.len == 0 {
+        >> errors.new("postgres: pool_query_bytea_lz4 returned empty row")
+    }
+    if vals[0] is []u8 {
+        bs := vals[0] as []u8
+        comp := pg_u8_to_str(&bs)
+        << decompress_bytea_lz4_limit(&comp, lim) >>>
+    }
+    if vals[0] is string {
+        cell_s := vals[0] as string
+        << decode_bytea_hex_lz4_limit(&cell_s, lim) >>>
+    }
+    >> errors.new("postgres: NULL or unsupported BYTEA column value")
+}

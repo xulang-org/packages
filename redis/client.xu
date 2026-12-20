@@ -1,0 +1,280 @@
+@"github.com/xulang-org/packages/redis"
+
+#errors
+#net
+#os
+#strconv
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct Client {
+    pub fd int
+    pub buf string
+    pub addr string
+}
+
+pub fn dial_timeout(addr string, timeout_ns int) Client {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_REDIS_TIMEOUT_NS }
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("redis: dial failed: " + err.msg())
+    }
+    transport.enable_fd_nosigpipe(fd)
+    _ := os.set_sock_timeout(fd, wait) >>> (_) { << Client{fd: fd, buf: "", addr: addr} }
+    << Client{fd: fd, buf: "", addr: addr}
+}
+
+pub fn dial(addr string) Client {
+    << dial_timeout(addr, DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+pub fn client_from_fd(fd int, addr string) Client {
+    if fd >= 0 { transport.enable_fd_nosigpipe(fd) }
+    << Client{fd: fd, buf: "", addr: addr}
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.fd < 0
+}
+
+fn (c $&Client) abort_conn() {
+    if c.fd >= 0 {
+        net.conn_close(c.fd) >>> (_) { << }
+        c.fd = -1
+    }
+    c.buf = ""
+}
+
+fn (c $&Client) fill_deadline(timeout_ns int, deadline_ns int) int {
+    if c.fd < 0 {
+        >> errors.new("redis: connection closed")
+    }
+    transport.enable_fd_nosigpipe(c.fd)
+    if timeout_ns > 0 {
+        rem := transport.fd_remaining_timeout_ns(timeout_ns, deadline_ns, "redis") >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        _ := os.set_sock_timeout(c.fd, rem) >>> (_) { << 0 }
+    }
+    chunk := net.conn_read(c.fd, 4096) >>> (err) {
+        c.abort_conn()
+        >> errors.new("redis: read error: " + err.msg())
+    }
+    if chunk.len == 0 {
+        c.abort_conn()
+        >> errors.new("redis: connection closed")
+    }
+    if c.buf.len + chunk.len > MAX_BUF_BYTES {
+        c.abort_conn()
+        >> errors.new("redis: response size limit exceeded")
+    }
+    c.buf = c.buf + chunk
+    << chunk.len
+}
+
+fn (c $&Client) read_line_deadline(timeout_ns int, deadline_ns int) string {
+    $scan_off := 0
+    while true {
+        idx := find_crlf_from(&c.buf, scan_off)
+        if idx >= 0 {
+            if idx > MAX_LINE_BYTES {
+                c.abort_conn()
+                >> errors.new("redis: response line exceeds limit")
+            }
+            line := c.buf[0:idx]
+            if idx + 2 < c.buf.len {
+                c.buf = c.buf[(idx + 2):c.buf.len]
+            } else {
+                c.buf = ""
+            }
+            << line
+        }
+        if c.buf.len > MAX_LINE_BYTES {
+            c.abort_conn()
+            >> errors.new("redis: response line exceeds limit")
+        }
+        if c.buf.len > 0 {
+            scan_off = c.buf.len - 1
+        }
+        c.fill_deadline(timeout_ns, deadline_ns) >>>
+    }
+    << ""
+}
+
+pub fn (c $&Client) read_line() string {
+    << c.read_line_deadline(DEFAULT_REDIS_TIMEOUT_NS, time.now() + DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) read_bytes_deadline(n int, timeout_ns int, deadline_ns int) string {
+    if n < 0 || n > MAX_RESP_BYTES {
+        c.abort_conn()
+        >> errors.new("redis: invalid bulk length")
+    }
+    if n == 0 {
+        << ""
+    }
+    while c.buf.len < n {
+        c.fill_deadline(timeout_ns, deadline_ns) >>>
+    }
+    res := c.buf[0:n]
+    if n < c.buf.len {
+        c.buf = c.buf[n:c.buf.len]
+    } else {
+        c.buf = ""
+    }
+    << res
+}
+
+pub fn (c $&Client) read_bytes(n int) string {
+    << c.read_bytes_deadline(n, DEFAULT_REDIS_TIMEOUT_NS, time.now() + DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) read_value_deadline(timeout_ns int, deadline_ns int) Value {
+    v := c.read_value_depth_deadline(0, timeout_ns, deadline_ns) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << v
+}
+
+pub fn (c $&Client) read_value_timeout(timeout_ns int) Value {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_REDIS_TIMEOUT_NS }
+    << c.read_value_deadline(wait, time.now() + wait) >>>
+}
+
+pub fn (c $&Client) read_value() Value {
+    << c.read_value_timeout(DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+fn (c $&Client) read_value_depth_deadline(depth int, timeout_ns int, deadline_ns int) Value {
+    if depth > MAX_RESP_DEPTH { >> errors.new("redis: response nesting limit exceeded") }
+    line := c.read_line_deadline(timeout_ns, deadline_ns) >>>
+    if line.len == 0 { >> errors.new("redis: empty response") }
+    prefix := line[0] & 255
+    $v := nil_value()
+    $raw := line + "\r\n"
+    text := line[1:line.len] + ""
+    if prefix == 43 { v = str_value(text) }
+    else if prefix == 45 { v = err_value(text) }
+    else if prefix == 58 { v = int_value(parse_int(text) >>>) }
+    else if prefix == 36 || prefix == 33 || prefix == 61 {
+        n := parse_int(text) >>>
+        if n == -1 && prefix == 36 { << nil_value() }
+        if n < 0 || n > MAX_RESP_BYTES { >> errors.new("redis: invalid bulk length") }
+        data := c.read_bytes_deadline(n, timeout_ns, deadline_ns) >>>
+        tail := c.read_bytes_deadline(2, timeout_ns, deadline_ns) >>>
+        if tail != "\r\n" { >> errors.new("redis: bad bulk CRLF") }
+        raw = raw + data + tail
+        if prefix == 33 { v = err_value(data) }
+        else if prefix == 61 {
+            if data.len < 4 || (data[3] & 255) != 58 { >> errors.new("redis: invalid verbatim string") }
+            v = str_value(data)
+            v.typ = TYPE_VERBATIM
+        } else { v = str_value(data) }
+    } else if prefix == 42 || prefix == 37 || prefix == 126 || prefix == 62 {
+        count := parse_int(text) >>>
+        if count == -1 && prefix == 42 { << nil_value() }
+        if count < 0 || count > MAX_AGGREGATE_ELEMS { >> errors.new("redis: invalid aggregate count") }
+        $typ := TYPE_ARR
+        $total := count
+        if prefix == 37 {
+            typ = TYPE_MAP
+            total = count * 2
+        }
+        if total > MAX_AGGREGATE_ELEMS { >> errors.new("redis: invalid aggregate count") }
+        if prefix == 126 { typ = TYPE_SET }
+        if prefix == 62 { typ = TYPE_PUSH }
+        $strings_only := []string{}
+        for i in 0:total {
+            elem := c.read_value_depth_deadline(depth + 1, timeout_ns, deadline_ns) >>>
+            raw = raw + elem.raw
+            if raw.len > MAX_BUF_BYTES { >> errors.new("redis: response size limit exceeded") }
+            if elem.typ == TYPE_STR { strings_only.push(elem.str_val + "") }
+        }
+        v = arr_value(strings_only)
+        v.typ = typ
+    } else if prefix == 95 {
+        if line != "_" { >> errors.new("redis: malformed null") }
+    } else if prefix == 35 {
+        if text != "t" && text != "f" { >> errors.new("redis: malformed bool") }
+        v = bool_value(text == "t")
+    } else if prefix == 44 {
+        if text != "inf" && text != "-inf" && text != "nan" {
+            strconv.parse_float(&text) >>>
+        }
+        v = str_value(text)
+        v.typ = TYPE_DOUBLE
+    } else if prefix == 40 {
+        $start := 0
+        if text.len > 0 && (text[0] & 255) == 45 { start = 1 }
+        if start == text.len { >> errors.new("redis: malformed big number") }
+        for i in start:text.len {
+            if (text[i] & 255) < 48 || (text[i] & 255) > 57 { >> errors.new("redis: malformed big number") }
+        }
+        v = str_value(text)
+        v.typ = TYPE_BIG_NUMBER
+    } else { >> errors.new("redis: unsupported response prefix: " + str(prefix)) }
+    v.raw = raw
+    << v
+}
+
+fn (c $&Client) write_raw_deadline(data &string, timeout_ns int, deadline_ns int) int {
+    if c.fd < 0 {
+        >> errors.new("redis: client closed")
+    }
+    _ := transport.write_fd_deadline(c.fd, data, timeout_ns, deadline_ns, "redis") >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << 0
+}
+
+pub fn (c $&Client) write_raw(data string) int {
+    << c.write_raw_deadline(&data, DEFAULT_REDIS_TIMEOUT_NS, time.now() + DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) do_timeout(args []string, timeout_ns int) Value {
+    if args.len == 0 {
+        >> errors.new("redis: empty command args")
+    }
+    if c.fd < 0 {
+        >> errors.new("redis: client closed")
+    }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_REDIS_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    raw := encode_cmd(args)
+    c.write_raw_deadline(&raw, wait, deadline_ns) >>>
+    << c.read_value_deadline(wait, deadline_ns) >>>
+}
+
+pub fn (c $&Client) do(args []string) Value {
+    << c.do_timeout(args, DEFAULT_REDIS_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) auth(password string) string {
+    v := c.do(["AUTH", password]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) auth_user(username string, password string) string {
+    if username.len == 0 {
+        << c.auth(password) >>>
+    }
+    v := c.do(["AUTH", username, password]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) select_db(index int) string {
+    if index < 0 { >> errors.new("redis: negative database index") }
+    v := c.do(["SELECT", str(index)]) >>>
+    << v.as_string() >>>
+}
+
+pub fn (c $&Client) close() int {
+    c.abort_conn()
+    << 0
+}

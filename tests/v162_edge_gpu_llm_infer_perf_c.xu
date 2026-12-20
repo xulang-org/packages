@@ -1,0 +1,232 @@
+@main
+#errors
+#math
+#time
+gpu #"github.com/xulang-org/packages/gpu"
+llm #"github.com/xulang-org/packages/llm_metal"
+metal #"github.com/xulang-org/packages/metal"
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v162_c: " + msg) }
+    << 0
+}
+
+fn gpu_hold_worker(lease gpu.DeviceLease, ready chan int, rel chan int, done chan int) {
+    _ := lease.pin() >>> (_) {
+        done <- 0
+        <<
+    }
+    ready <- 1
+    _ := <-rel
+    lease.unpin()
+    done <- 1
+}
+
+fn gpu_mass_closer(sdev gpu.SharedDevice, done chan int) {
+    _ := sdev.close()
+    done <- 1
+}
+
+fn expect_row_oob_err(m &gpu.F32Matrix, r int, buf $&[]f32) bool {
+    _ := m.copy_row_f32(r, buf) >>> (_) { << true }
+    << false
+}
+
+fn expect_not_finite_err(m &gpu.F32Matrix) bool {
+    _ := m.validate_finite() >>> (_) { << true }
+    << false
+}
+
+fn test_gpu_spin_free_ids_300_waiter_drain_and_copy_row() int {
+    t0 := time.now()
+    $prev_id := -1
+    for i in 0:64 {
+        $d := gpu.open_backend("cpu") >>>
+        id := d.device_id()
+        if i > 0 {
+            _ := assert_ok(id == prev_id + 1, "gpu device_id strictly monotonic without spin") >>>
+        }
+        prev_id = id
+        _ := d.close()
+    }
+    elapsed_ms := (time.now() - t0) / 1000000
+    _ := assert_ok(elapsed_ms < 500, "64 spin-free gpu device opens completed under 500ms") >>>
+
+    // 300 concurrent close() callers exceeding the legacy 256-slot channel cliff while 4 pins are active
+    base_dev := gpu.open_backend("cpu") >>>
+    sdev := gpu.share_device(base_dev)
+    ready := chan int{cap: 4}
+    rel := chan int{cap: 4}
+    hdone := chan int{cap: 4}
+    for _ in 0:4 {
+        xu gpu_hold_worker(sdev.lease(), ready, rel, hdone)
+    }
+    for _ in 0:4 { _ := <-ready }
+    _ := assert_ok(sdev.inflight_count() == 4, "4 active pins before 300-closer storm") >>>
+
+    cdone := chan int{cap: 300}
+    for _ in 0:300 {
+        xu gpu_mass_closer(sdev.dup(), cdone)
+    }
+    time.sleep(10000000)
+    for _ in 0:4 { rel <- 1 }
+    for _ in 0:4 { _ := assert_ok((<-hdone) == 1, "pinned worker drained cleanly") >>> }
+    for _ in 0:300 { _ := assert_ok((<-cdone) == 1, "all 300 concurrent close() waiters woke cleanly") >>> }
+    _ := assert_ok(sdev.is_closed() && sdev.inflight_count() == 0, "SharedDevice closed with 0 inflight") >>>
+
+    // Zero-allocation copy_row_f32 + zero-boxing validate_finite across CPU and Metal (when available)
+    $cdev := gpu.open_backend("cpu") >>>
+    $cmat := cdev.matrix_f32(3, 4) >>>
+    vals := [
+        f32(1.0), f32(2.0), f32(3.0), f32(4.0),
+        f32(5.5), f32(-6.5), f32(7.25), f32(-8.25),
+        f32(9.0), f32(10.0), f32(11.0), f32(12.0)
+    ]
+    _ := cmat.write_f32_checked(&vals) >>>
+    _ := cmat.validate_finite() >>>
+    $row_buf := []f32{}
+    row_buf.resize_zero(4)
+    _ := cmat.copy_row_f32(1, $&row_buf) >>>
+    _ := assert_ok(math.abs(f64(row_buf[0]) - 5.5) < 0.0001 && math.abs(f64(row_buf[3]) + 8.25) < 0.0001, "cpu copy_row_f32 row 1") >>>
+    _ := assert_ok(expect_row_oob_err(&cmat, -1, $&row_buf) && expect_row_oob_err(&cmat, 3, $&row_buf), "copy_row_f32 row bounds") >>>
+    $bad_len := [f32(0.0), f32(0.0)]
+    _ := assert_ok(expect_row_oob_err(&cmat, 0, $&bad_len), "copy_row_f32 length mismatch guard") >>>
+    inf_bits := [0, 0, 0, 0, 0, 0x7F800000, 0, 0, 0, 0, 0, 0]
+    _ := cmat.write_bits(&inf_bits) >>>
+    _ := assert_ok(expect_not_finite_err(&cmat), "cpu validate_finite catches +Inf via to_f32") >>>
+    _ := cmat.close()
+    _ := cdev.close()
+
+    if metal.available() {
+        live0 := metal.live_handles()
+        $mdev := gpu.open_backend("metal") >>>
+        $mmat := mdev.matrix_f32(3, 4) >>>
+        _ := mmat.write_f32_checked(&vals) >>>
+        _ := mmat.validate_finite() >>>
+        $mrow := []f32{}
+        mrow.resize_zero(4)
+        _ := mmat.copy_row_f32(2, $&mrow) >>>
+        _ := assert_ok(math.abs(f64(mrow[0]) - 9.0) < 0.0001 && math.abs(f64(mrow[3]) - 12.0) < 0.0001, "metal copy_row_f32 row 2") >>>
+        _ := mmat.write_bits(&inf_bits) >>>
+        _ := assert_ok(expect_not_finite_err(&mmat), "metal validate_finite catches +Inf via to_f32") >>>
+        _ := mmat.close()
+        _ := mdev.close()
+        _ := assert_ok(metal.live_handles() == live0, "metal live_handles zero leak delta") >>>
+    }
+    << 0
+}
+
+fn test_utf8_stream_decoder_rfc3629_and_malformed_boundaries() int {
+    ok_str := "Hello 跨模块推理 🚀!"
+    _ := assert_ok(llm.is_valid_utf8_piece(&ok_str), "valid ASCII + CJK + Emoji UTF-8 piece") >>>
+    overlong2 := string_from_byte(0xC0) + string_from_byte(0x80)
+    overlong3 := string_from_byte(0xE0) + string_from_byte(0x80) + string_from_byte(0x80)
+    surrogate := string_from_byte(0xED) + string_from_byte(0xA0) + string_from_byte(0x80)
+    too_high := string_from_byte(0xF4) + string_from_byte(0x90) + string_from_byte(0x80) + string_from_byte(0x80)
+    _ := assert_ok(!llm.is_valid_utf8_piece(&overlong2) && !llm.is_valid_utf8_piece(&overlong3) && !llm.is_valid_utf8_piece(&surrogate) && !llm.is_valid_utf8_piece(&too_high), "RFC 3629 rejects overlong, surrogate, and >U+10FFFF") >>>
+
+    // 1. 1-byte-at-a-time split across 3-byte CJK "界" (E7 95 8C) + 4-byte Emoji "🚀" (F0 9F 9A 80)
+    $dec := llm.new_utf8_stream_decoder()
+    raw_bytes := [0xE7, 0x95, 0x8C, 0xF0, 0x9F, 0x9A, 0x80]
+    $acc := ""
+    for i in 0:raw_bytes.len {
+        p := string_from_byte(raw_bytes[i])
+        acc = acc + dec.push(&p)
+    }
+    acc = acc + dec.flush()
+    _ := assert_ok(acc == "界🚀" && dec.pending_bytes() == 0, "1-byte split multi-byte UTF-8 reconstruction") >>>
+
+    // 2. Truncated lead byte 0xE4 followed immediately by ASCII "OK" MUST NOT swallow 'O' and 'K'!
+    fffd := string_from_byte(239) + string_from_byte(191) + string_from_byte(189)
+    $dec2 := llm.new_utf8_stream_decoder()
+    p_bad := string_from_byte(0xE4)
+    p_ok := "OK"
+    out1 := dec2.push(&p_bad)
+    _ := assert_ok(out1 == "" && dec2.pending_bytes() == 1, "lead 0xE4 buffered awaiting continuation") >>>
+    out2 := dec2.push(&p_ok)
+    _ := assert_ok(out2 == fffd + "OK" && llm.is_valid_utf8_piece(&out2), "broken prefix replaced with U+FFFD without swallowing ASCII OK") >>>
+
+    // 3. Trailing incomplete 2-byte prefix of 4-byte Emoji at EOS -> flush() emits U+FFFD
+    p_tail := string_from_byte(0xF0) + string_from_byte(0x9F)
+    _ := assert_ok(dec2.push(&p_tail) == "" && dec2.pending_bytes() == 2, "incomplete 4-byte prefix held") >>>
+    flushed := dec2.flush()
+    _ := assert_ok(flushed == fffd && dec2.pending_bytes() == 0 && llm.is_valid_utf8_piece(&flushed), "flush() emits U+FFFD for trailing incomplete UTF-8") >>>
+    << 0
+}
+
+fn test_sample_logits_nan_dedup_and_32k_topk_throughput() int {
+    nan32 := f32(math.nan())
+    inf32 := f32(math.inf(1))
+    ninf32 := f32(math.inf(-1))
+
+    // 1. NaN at index 0 + NaN temperature + +-Inf logits must never poison sampling
+    logits_nan := [nan32, f32(1.5), f32(4.25), ninf32]
+    $cfg_nan := llm.default_sample_config()
+    cfg_nan.temperature = math.nan()
+    empty_r := []int{}
+    picked_nan := llm.sample_logits(&logits_nan, &empty_r, &cfg_nan, 0)
+    _ := assert_ok(picked_nan == 2, "NaN logit[0] + NaN temperature falls back cleanly to finite argmax 2") >>>
+
+    logits_inf := [nan32, inf32, inf32, f32(9.0)]
+    $cfg_inf := llm.default_sample_config()
+    cfg_inf.temperature = 0.8
+    cfg_inf.top_k = 4
+    picked_inf := llm.sample_logits(&logits_inf, &empty_r, &cfg_inf, 1)
+    _ := assert_ok(picked_inf == 1 || picked_inf == 2, "dual +Inf logits sampled without Inf-Inf NaN collapse") >>>
+
+    // 2. Deduplicated repeat_penalty: token 2 has logit 10.0, token 1 has logit 6.0, rp = 1.25.
+    // Penalized once: token 2 -> 10.0 / 1.25 = 8.0 (> 6.0, so greedy picks token 2!).
+    // Legacy bug (penalized 5x): 10.0 / 1.25^5 = 3.27 (< 6.0, wrongly picking token 1!).
+    logits_rp := [f32(1.0), f32(6.0), f32(10.0)]
+    rep_20 := [2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    $cfg_rp := llm.default_sample_config()
+    cfg_rp.temperature = 0.0
+    cfg_rp.repeat_penalty = 1.25
+    picked_rp := llm.sample_logits(&logits_rp, &rep_20, &cfg_rp, 0)
+    _ := assert_ok(picked_rp == 2, "repeat_penalty deduplicates repeated recent token IDs") >>>
+
+    // 3. 32,768-vocab O(N log K) Top-K=128 Nucleus Top-P=0.9 throughput & determinism benchmark
+    vocab_n := 32768
+    $big_logits := []f32{}
+    big_logits.reserve(vocab_n)
+    for i in 0:vocab_n {
+        // Plant dominant top cluster at indices 20000..20007
+        if i >= 20000 && i < 20008 {
+            big_logits.push(f32(30.0 + f64(i - 20000) * 0.5))
+        } else {
+            big_logits.push(f32(f64((i * 17) % 97) * 0.05 - 5.0))
+        }
+    }
+    $cfg_bench := llm.default_sample_config()
+    cfg_bench.temperature = 0.6
+    cfg_bench.top_k = 128
+    cfg_bench.top_p = 0.9
+    cfg_bench.repeat_penalty = 1.05
+    recent_hist := [10, 20, 30, 40, 10, 20]
+
+    t_start := time.now()
+    for step in 0:48 {
+        tok := llm.sample_logits(&big_logits, &recent_hist, &cfg_bench, step)
+        _ := assert_ok(tok >= 20000 && tok < 20008, "32k-vocab top_k=128 min-heap selected dominant cluster token") >>>
+    }
+    bench_ms := (time.now() - t_start) / 1000000
+    _ := assert_ok(bench_ms < 1500, "48 steps of 32k-vocab top_k=128 sampling completed under 1500ms") >>>
+    << 0
+}
+
+fn run_all() int {
+    _ := test_gpu_spin_free_ids_300_waiter_drain_and_copy_row() >>>
+    _ := test_utf8_stream_decoder_rfc3629_and_malformed_boundaries() >>>
+    _ := test_sample_logits_nan_dedup_and_32k_topk_throughput() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v162_c: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v162_edge_gpu_llm_infer_perf_c")
+    << 0
+}

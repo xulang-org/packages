@@ -1,0 +1,443 @@
+@"github.com/xulang-org/packages/gateway"
+
+#encoding/json
+#errors
+#net
+#net/http
+#strings
+openai #"github.com/xulang-org/packages/openai"
+transport #"github.com/xulang-org/packages/transport"
+
+pub fn (g $&Gateway) set_server_api_key(token string) {
+    gw_lock(g)
+    g.srv_api_key = token + ""
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) server_api_key() string {
+    gw_lock_ro(g)
+    k := g.srv_api_key + ""
+    gw_unlock_ro(g)
+    << k
+}
+
+pub fn (g $&Gateway) set_server_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    gw_lock(g)
+    g.srv_timeout_ns = ns
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) server_timeout_ns() int {
+    gw_lock_ro(g)
+    ns := g.srv_timeout_ns
+    gw_unlock_ro(g)
+    << ns
+}
+
+pub fn (g $&Gateway) set_max_body_bytes(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_HTTP_BODY_BYTES }
+    gw_lock(g)
+    g.srv_max_body_bytes = lim
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) max_body_bytes() int {
+    gw_lock_ro(g)
+    lim := g.srv_max_body_bytes
+    gw_unlock_ro(g)
+    << lim
+}
+
+pub fn (g $&Gateway) set_max_concurrent_conns(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_CONCURRENT_CONNS }
+    if lim > MAX_CONCURRENT_CONNS_CAP { lim = MAX_CONCURRENT_CONNS_CAP }
+    gw_lock(g)
+    g.srv_max_conns = lim
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) max_concurrent_conns() int {
+    gw_lock_ro(g)
+    lim := g.srv_max_conns
+    gw_unlock_ro(g)
+    << lim
+}
+
+pub fn (g &Gateway) active_connections() int {
+    gw_lock_ro(g)
+    n := g.srv_active_conns
+    gw_unlock_ro(g)
+    << n
+}
+
+fn gw_try_acquire_conn_local(g $&Gateway) bool {
+    gw_lock(g)
+    if g.closed || (g.srv_max_conns > 0 && g.srv_active_conns >= g.srv_max_conns) {
+        gw_unlock(g)
+        << false
+    }
+    g.srv_active_conns += 1
+    gw_unlock(g)
+    << true
+}
+
+fn gw_release_conn_local(g $&Gateway) {
+    gw_lock(g)
+    if g.srv_active_conns > 0 { g.srv_active_conns -= 1 }
+    gw_unlock(g)
+}
+
+fn gw_conn_close_quiet(fd int) int {
+    _ := net.conn_close(fd) >>> (_) { << 0 }
+    << 0
+}
+
+fn gw_accept_fd_or(lfd int) int {
+    << net.accept(lfd) >>> (_) { << -1 }
+}
+
+fn gw_is_safe_header_val(v &string, max_len int) bool {
+    if v.len > max_len { << false }
+    for i in 0:v.len {
+        b := (*v)[i] & 255
+        if b < 32 || b == 127 { << false }
+    }
+    << true
+}
+
+fn gw_check_auth(api_key &string, raw_headers &string) bool {
+    if api_key.len == 0 { << true }
+    auth_hdr := transport.inbound_header_value(raw_headers, "authorization")
+    xkey := transport.inbound_header_value(raw_headers, "x-api-key")
+    expected := "Bearer " + (*api_key)
+    << auth_hdr == expected || xkey == (*api_key)
+}
+
+fn gw_err_json(msg string, err_type string) string {
+    << "{\"error\":{\"message\":" + json.quote(&msg) + ",\"type\":" + json.quote(&err_type) + "}}"
+}
+
+fn gw_upstream_status_line(err_msg &string) string {
+    if strings.contains(err_msg, "rate limit") || strings.contains(err_msg, "budget limit") {
+        << "HTTP/1.1 429 Too Many Requests"
+    }
+    if strings.contains(err_msg, "gateway is closed") || strings.contains(err_msg, "no provider routes") {
+        << "HTTP/1.1 503 Service Unavailable"
+    }
+    << "HTTP/1.1 502 Bad Gateway"
+}
+
+fn try_parse_chat_req_quiet(body &string, stream_out $&bool, err_out $&string) openai.ChatRequest {
+    *err_out = ""
+    << parse_chat_completion_json(body, stream_out) >>> (err) {
+        *err_out = err.msg()
+        << openai.chat_request("", []openai.Message{})
+    }
+}
+
+fn try_gw_chat_dispatch(is_shared bool, g $&Gateway, sg &SharedGateway,
+                        req &openai.ChatRequest, err_out $&string) openai.ChatResponse {
+    *err_out = ""
+    if is_shared {
+        << sg.chat_with_fallback(req) >>> (err) {
+            *err_out = err.msg()
+            << empty_gw_chat_resp()
+        }
+    }
+    << g.chat_with_fallback(req) >>> (err) {
+        *err_out = err.msg()
+        << empty_gw_chat_resp()
+    }
+}
+
+fn try_gw_stream_dispatch(is_shared bool, g $&Gateway, sg &SharedGateway,
+                          req &openai.ChatRequest, dch chan openai.StreamDelta,
+                          err_out $&string) openai.ChatResponse {
+    *err_out = ""
+    if is_shared {
+        << sg.chat_stream_chan_with_fallback(req, dch) >>> (err) {
+            *err_out = err.msg()
+            << empty_gw_chat_resp()
+        }
+    }
+    << g.chat_stream_chan_with_fallback(req, dch) >>> (err) {
+        *err_out = err.msg()
+        << empty_gw_chat_resp()
+    }
+}
+
+fn gw_sse_fd_writer(fd int, stream_id string, model_hint string, cors string,
+                    timeout_ns int, dch chan openai.StreamDelta, done_ch chan int) {
+    $headers_sent := 0
+    $alive := true
+    $mname := model_hint + ""
+    if mname.len == 0 { mname = "gateway" }
+    for {
+        sd := <-dch
+        if sd.done && sd.finish_reason == "error" && headers_sent == 0 {
+            <-
+        }
+        if headers_sent == 0 {
+            hdr := "HTTP/1.1 200 OK\r\n" + cors +
+                   "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            if transport.write_inbound_all_deadline(fd, &hdr, timeout_ns) == 0 {
+                alive = false
+            }
+            headers_sent = 1
+        }
+        if alive && (!sd.done || sd.has_usage || sd.finish_reason.len > 0 || sd.content.len > 0) {
+            chunk_j := encode_chat_completion_chunk_json(&stream_id, &mname, &sd)
+            frame := transport.format_sse_data_frame("", &chunk_j)
+            if transport.write_inbound_all_deadline(fd, &frame, timeout_ns) == 0 {
+                alive = false
+            }
+        }
+        if sd.done {
+            if alive {
+                done_frame := "data: [DONE]\n\n"
+                _ := transport.write_inbound_all_deadline(fd, &done_frame, timeout_ns)
+            }
+            <-
+        }
+    }
+    done_ch <- headers_sent
+}
+
+fn serve_gw_inbound_inner(fd int, is_shared bool, g $&Gateway, sg &SharedGateway) int {
+    cors := "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Content-Encoding, Accept-Encoding, Authorization, X-API-Key\r\n"
+    $ic := transport.new_inbound_http_conn(fd)
+    for {
+        $cl := false
+        $tout := transport.DEFAULT_TIMEOUT_NS
+        $mbody := DEFAULT_MAX_HTTP_BODY_BYTES
+        $akey := ""
+        if is_shared {
+            cl = sg.is_closed()
+            tout = sg.server_timeout_ns()
+            mbody = sg.max_body_bytes()
+            akey = sg.server_api_key()
+        } else {
+            cl = g.is_closed()
+            tout = g.server_timeout_ns()
+            mbody = g.max_body_bytes()
+            akey = g.server_api_key()
+        }
+        if cl {
+            _ := ic.close()
+            << 0
+        }
+        req := transport.read_inbound_http_request($&ic, tout, transport.MAX_INBOUND_HEADER_BYTES, mbody)
+        if !req.ok {
+            if !req.clean_eof {
+                eb := gw_err_json(req.err_msg, "invalid_request_error")
+                _ := transport.write_inbound_http_response_timeout(fd, transport.inbound_status_line(req.err_status),
+                                                                   "", "application/json", &eb, false, tout)
+            }
+            _ := ic.close()
+            << 0
+        }
+        origin := transport.inbound_header_value(&req.headers, "origin")
+        if !gw_is_safe_header_val(&origin, 2048) {
+            eb := gw_err_json("invalid Origin header", "invalid_request_error")
+            _ := transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 400 Bad Request", "", "application/json", &eb, false, tout)
+            _ := ic.close()
+            << 0
+        }
+        keep_alive := req.keep_alive
+        method := req.method
+        path := req.path
+        if method == "OPTIONS" {
+            empty := ""
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 204 No Content", cors, "", &empty, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if (method == "GET" || method == "HEAD") && (path == "/healthz" || path == "/v1/healthz") {
+            $hb := "{\"status\":\"ok\"}"
+            if method == "HEAD" { hb = "" }
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 200 OK", cors, "application/json", &hb, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if !gw_check_auth(&akey, &req.headers) {
+            eb := gw_err_json("unauthorized", "authentication_error")
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 401 Unauthorized", cors + "WWW-Authenticate: Bearer\r\n", "application/json", &eb, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if method == "GET" && path == "/metrics" {
+            $mtxt := ""
+            if is_shared { mtxt = sg.format_metrics_prometheus() } else { mtxt = g.format_metrics_prometheus() }
+            if transport.write_inbound_http_response_lz4(fd, "HTTP/1.1 200 OK", cors, "text/plain; version=0.0.4", &mtxt, &req.headers, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if path != "/v1/chat/completions" && path != "/chat/completions" {
+            eb := gw_err_json("not found", "invalid_request_error")
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 404 Not Found", cors, "application/json", &eb, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if method != "POST" {
+            eb := gw_err_json("method not allowed", "invalid_request_error")
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 405 Method Not Allowed", cors, "application/json", &eb, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        $want_stream := false
+        $parse_err := ""
+        chat_req := try_parse_chat_req_quiet(&req.body, $&want_stream, $&parse_err)
+        if parse_err.len > 0 {
+            eb := gw_err_json(parse_err, "invalid_request_error")
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 400 Bad Request", cors, "application/json", &eb, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if want_stream {
+            dch := chan openai.StreamDelta{cap: 64}
+            done_ch := chan int{cap: 1}
+            xu gw_sse_fd_writer(fd, "chatcmpl-xu-gw", chat_req.model + "", cors + "", tout, dch, done_ch)
+            $st_err := ""
+            _ := try_gw_stream_dispatch(is_shared, g, sg, &chat_req, dch, $&st_err)
+            sent_hdr := <-done_ch
+            if st_err.len > 0 && sent_hdr == 0 {
+                eb := gw_err_json(st_err, "upstream_error")
+                _ := transport.write_inbound_http_response_timeout(fd, gw_upstream_status_line(&st_err), cors, "application/json", &eb, false, tout)
+            }
+            _ := ic.close()
+            << 0
+        }
+        $call_err := ""
+        cresp := try_gw_chat_dispatch(is_shared, g, sg, &chat_req, $&call_err)
+        if call_err.len > 0 {
+            eb := gw_err_json(call_err, "upstream_error")
+            if transport.write_inbound_http_response_timeout(fd, gw_upstream_status_line(&call_err), cors, "application/json", &eb, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        out_j := encode_chat_completion_json(&cresp)
+        if transport.write_inbound_http_response_lz4(fd, "HTTP/1.1 200 OK", cors, "application/json", &out_j, &req.headers, keep_alive, tout) == 0 || !keep_alive {
+            _ := ic.close()
+            << 0
+        }
+    }
+    << 0
+}
+
+fn serve_gw_inbound_loop(fd int, is_shared bool, g $&Gateway, sg &SharedGateway) int {
+    if fd < 0 { << 0 }
+    if (is_shared && sg.is_closed()) || (!is_shared && g.is_closed()) {
+        _ := gw_conn_close_quiet(fd)
+        << 0
+    }
+    $ok_slot := false
+    if is_shared {
+        ok_slot = sg.try_acquire_conn_slot()
+    } else {
+        ok_slot = gw_try_acquire_conn_local(g)
+    }
+    if !ok_slot {
+        eb := gw_err_json("server busy: max concurrent connections reached", "rate_limit_error")
+        _ := transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 503 Service Unavailable", "", "application/json", &eb, false, transport.OVERLOAD_WRITE_TIMEOUT_NS)
+        _ := gw_conn_close_quiet(fd)
+        << 0
+    }
+    rc := serve_gw_inbound_inner(fd, is_shared, g, sg)
+    if is_shared {
+        sg.release_conn_slot()
+    } else {
+        gw_release_conn_local(g)
+    }
+    << rc
+}
+
+pub fn (g $&Gateway) serve_conn_fd(fd int) int {
+    dummy_ch := chan Gateway{cap: 1}
+    dummy_sg := SharedGateway{state_ch: dummy_ch}
+    << serve_gw_inbound_loop(fd, false, g, &dummy_sg)
+}
+
+pub fn (g $&Gateway) serve_http_server(srv $&http.Server) int {
+    if g.is_closed() { >> errors.new("gateway: gateway is closed") }
+    if srv.lfd < 0 { >> errors.new("gateway: HTTP server is not listening") }
+    for {
+        if g.is_closed() { <- }
+        fd := gw_accept_fd_or(srv.lfd)
+        if fd < 0 { <- }
+        if g.is_closed() {
+            _ := gw_conn_close_quiet(fd)
+            <-
+        }
+        _ := g.serve_conn_fd(fd)
+    }
+    << 0
+}
+
+pub fn (g $&Gateway) serve_http(addr string) int {
+    if g.is_closed() { >> errors.new("gateway: gateway is closed") }
+    $srv := http.new_server()
+    _ := srv.listen(addr) >>>
+    rc := g.serve_http_server($&srv) >>> (err) {
+        _ := srv.close()
+        >> err
+    }
+    _ := srv.close()
+    << rc
+}
+
+pub fn (s &SharedGateway) serve_conn_fd(fd int) int {
+    $dummy_gw := new_gateway()
+    _ := dummy_gw.close()
+    << serve_gw_inbound_loop(fd, true, $&dummy_gw, s)
+}
+
+fn gw_shared_conn_worker(sg SharedGateway, fd int) {
+    _ := sg.serve_conn_fd(fd)
+}
+
+pub fn (s &SharedGateway) serve_http_server(srv $&http.Server) int {
+    if s.is_closed() { >> errors.new("gateway: gateway is closed") }
+    if srv.lfd < 0 { >> errors.new("gateway: HTTP server is not listening") }
+    for {
+        if s.is_closed() { <- }
+        fd := gw_accept_fd_or(srv.lfd)
+        if fd < 0 { <- }
+        if s.is_closed() {
+            _ := gw_conn_close_quiet(fd)
+            <-
+        }
+        xu gw_shared_conn_worker(s.dup(), fd)
+    }
+    << 0
+}
+
+pub fn (s &SharedGateway) serve_http(addr string) int {
+    if s.is_closed() { >> errors.new("gateway: gateway is closed") }
+    $srv := http.new_server()
+    _ := srv.listen(addr) >>>
+    rc := s.serve_http_server($&srv) >>> (err) {
+        _ := srv.close()
+        >> err
+    }
+    _ := srv.close()
+    << rc
+}

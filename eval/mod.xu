@@ -1,0 +1,414 @@
+@"github.com/xulang-org/packages/eval"
+
+#encoding/json
+#errors
+#math
+#strconv
+#strings
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_EVAL_TEXT_BYTES = 4194304
+pub const MAX_EVAL_TOKENS = 32768
+pub const MAX_ROUGE_L_TOKENS = 4096
+pub const MAX_ECE_BINS = 1024
+pub const MAX_SCHEMA_ERRORS = 256
+pub const MAX_DATASET_BYTES = 67108864
+pub const MAX_EVAL_CASES = 100000
+
+pub struct JudgeResult {
+    pub score f64
+    pub passed bool
+    pub reasoning string
+}
+
+pub struct EvalCase {
+    pub id string
+    pub input string
+    pub expected string
+}
+
+pub struct EvalSummary {
+    pub total int
+    pub exact_match_avg f64
+    pub token_f1_avg f64
+    pub rouge_l_avg f64
+}
+
+pub struct RagasReport {
+    pub context_precision f64
+    pub context_recall f64
+    pub faithfulness f64
+    pub answer_relevancy f64
+    pub overall f64
+}
+
+fn eval_is_finite(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+fn clamp_unit_score(v f64) f64 {
+    if !eval_is_finite(v) { << 0.0 }
+    if v < 0.0 { << 0.0 }
+    if v > 1.0 { << 1.0 }
+    << v
+}
+
+fn eval_utf8_floor(s &string, max_b int) int {
+    if max_b <= 0 { << 0 }
+    if s.len <= max_b { << s.len }
+    $k := max_b
+    while k > 0 && (((*s)[k] & 255) & 192) == 128 {
+        k -= 1
+    }
+    << k
+}
+
+fn normalize_ws_lower(s &string) string {
+    lim := eval_utf8_floor(s, MAX_EVAL_TEXT_BYTES)
+    $out := ""
+    $prev_sp := true
+    for i in 0:lim {
+        ch := (*s)[i] & 255
+        is_ws := ch == 32 || ch == 9 || ch == 10 || ch == 13
+        is_punct := ch == 46 || ch == 44 || ch == 33 || ch == 63 || ch == 58 || ch == 59
+        if is_ws || is_punct {
+            if !prev_sp && out.len > 0 {
+                out.push_byte(32)
+                prev_sp = true
+            }
+        } else {
+            $c := ch
+            if c >= 65 && c <= 90 { c += 32 }
+            out.push_byte(c)
+            prev_sp = false
+        }
+    }
+    if out.len > 0 && (out[out.len - 1] & 255) == 32 {
+        out = out[0:out.len - 1]
+    }
+    << out
+}
+
+fn eval_tokenize(s &string) []string {
+    norm := normalize_ws_lower(s)
+    $toks := []string{}
+    $cur := ""
+    $i := 0
+    while i < norm.len && toks.len < MAX_EVAL_TOKENS {
+        b0 := norm[i] & 255
+        if b0 < 128 {
+            if b0 == 32 {
+                if cur.len > 0 {
+                    toks.push(cur)
+                    cur = ""
+                }
+            } else {
+                cur.push_byte(b0)
+            }
+            i += 1
+        } else {
+            if cur.len > 0 {
+                toks.push(cur)
+                cur = ""
+                if toks.len >= MAX_EVAL_TOKENS { <- }
+            }
+            $clen := 2
+            if b0 >= 240 { clen = 4 }
+            else if b0 >= 224 { clen = 3 }
+            if i + clen > norm.len { clen = norm.len - i }
+            ch_str := norm[i:(i + clen)]
+            is_cjk_punct := ch_str == "。" || ch_str == "，" || ch_str == "、" || ch_str == "；" ||
+                            ch_str == "：" || ch_str == "？" || ch_str == "！"
+            if !is_cjk_punct {
+                toks.push(ch_str)
+            }
+            i += clen
+        }
+    }
+    if cur.len > 0 && toks.len < MAX_EVAL_TOKENS { toks.push(cur) }
+    << toks
+}
+
+pub fn exact_match(pred &string, gold &string, normalize bool) f64 {
+    if pred.len > MAX_EVAL_TEXT_BYTES || gold.len > MAX_EVAL_TEXT_BYTES { << 0.0 }
+    if normalize {
+        if normalize_ws_lower(pred) == normalize_ws_lower(gold) { << 1.0 }
+        << 0.0
+    }
+    if strings.trim_space(pred) == strings.trim_space(gold) { << 1.0 }
+    << 0.0
+}
+
+fn ngram_key(toks &[]string, start int, n int) string {
+    $k := ""
+    for j in 0:n {
+        if j > 0 { k.push_byte(31) }
+        k.push_str(toks[start + j])
+    }
+    << k
+}
+
+fn count_overlap(a &[]string, b &[]string) int {
+    $counts := map[string]int{}
+    for j in 0:b.len {
+        bk := b[j] + ""
+        counts[bk] = counts.get_or(bk, 0) + 1
+    }
+    $hits := 0
+    for i in 0:a.len {
+        ak := a[i] + ""
+        rem := counts.get_or(ak, 0)
+        if rem > 0 {
+            counts[ak] = rem - 1
+            hits += 1
+        }
+    }
+    << hits
+}
+
+pub fn token_f1(pred &string, gold &string) f64 {
+    ptoks := eval_tokenize(pred)
+    gtoks := eval_tokenize(gold)
+    if ptoks.len == 0 && gtoks.len == 0 { << 1.0 }
+    if ptoks.len == 0 || gtoks.len == 0 { << 0.0 }
+    hits := count_overlap(&ptoks, &gtoks)
+    if hits == 0 { << 0.0 }
+    prec := f64(hits) / f64(ptoks.len)
+    rec := f64(hits) / f64(gtoks.len)
+    if prec + rec <= 0.0 { << 0.0 }
+    << (2.0 * prec * rec) / (prec + rec)
+}
+
+pub fn rouge_n(pred &string, reference &string, n int) f64 {
+    if n <= 0 || n > MAX_EVAL_TOKENS { << 0.0 }
+    ptoks := eval_tokenize(pred)
+    rtoks := eval_tokenize(reference)
+    if ptoks.len < n || rtoks.len < n {
+        if ptoks.len == 0 && rtoks.len == 0 { << 1.0 }
+        << 0.0
+    }
+    $png := []string{}
+    $rng := []string{}
+    for i in 0:(ptoks.len - n + 1) { png.push(ngram_key(&ptoks, i, n)) }
+    for i in 0:(rtoks.len - n + 1) { rng.push(ngram_key(&rtoks, i, n)) }
+    hits := count_overlap(&png, &rng)
+    if hits == 0 { << 0.0 }
+    prec := f64(hits) / f64(png.len)
+    rec := f64(hits) / f64(rng.len)
+    if prec + rec <= 0.0 { << 0.0 }
+    << (2.0 * prec * rec) / (prec + rec)
+}
+
+fn lcs_rolling_len(long_toks &[]string, long_len int, short_toks &[]string, short_len int) int {
+    cols := short_len + 1
+    $prev := []int{}
+    $cur := []int{}
+    for _ in 0:cols {
+        prev.push(0)
+        cur.push(0)
+    }
+    for i in 1:(long_len + 1) {
+        cur[0] = 0
+        im1 := i - 1
+        lt := &long_toks[im1]
+        for j in 1:cols {
+            if *lt == short_toks[j - 1] {
+                cur[j] = prev[j - 1] + 1
+            } else {
+                up := prev[j]
+                left := cur[j - 1]
+                if up >= left { cur[j] = up } else { cur[j] = left }
+            }
+        }
+        for j in 0:cols { prev[j] = cur[j] }
+    }
+    << prev[short_len]
+}
+
+// rouge_l computes ROUGE-L using a 2-row O(min(M, N)) rolling DP buffer capped at
+// MAX_ROUGE_L_TOKENS per input, preventing multi-gigabyte 2D matrix OOM crashes.
+pub fn rouge_l(pred &string, reference &string) f64 {
+    ptoks := eval_tokenize(pred)
+    rtoks := eval_tokenize(reference)
+    if ptoks.len == 0 && rtoks.len == 0 { << 1.0 }
+    if ptoks.len == 0 || rtoks.len == 0 { << 0.0 }
+    $plen := ptoks.len
+    if plen > MAX_ROUGE_L_TOKENS { plen = MAX_ROUGE_L_TOKENS }
+    $rlen := rtoks.len
+    if rlen > MAX_ROUGE_L_TOKENS { rlen = MAX_ROUGE_L_TOKENS }
+    $lcs := 0
+    if plen >= rlen {
+        lcs = lcs_rolling_len(&ptoks, plen, &rtoks, rlen)
+    } else {
+        lcs = lcs_rolling_len(&rtoks, rlen, &ptoks, plen)
+    }
+    if lcs == 0 { << 0.0 }
+    prec := f64(lcs) / f64(plen)
+    rec := f64(lcs) / f64(rlen)
+    if prec + rec <= 0.0 { << 0.0 }
+    << (2.0 * prec * rec) / (prec + rec)
+}
+
+pub fn bleu_score(pred &string, reference &string, max_n int) f64 {
+    ptoks := eval_tokenize(pred)
+    rtoks := eval_tokenize(reference)
+    if ptoks.len == 0 || rtoks.len == 0 { << 0.0 }
+    $mn := max_n
+    if mn <= 0 { mn = 4 }
+    if mn > 16 { mn = 16 }
+    if ptoks.len < mn { mn = ptoks.len }
+    if rtoks.len < mn { mn = rtoks.len }
+    if mn <= 0 { << 0.0 }
+    $log_sum := 0.0
+    for n in 1:(mn + 1) {
+        $png := []string{}
+        $rng := []string{}
+        for i in 0:(ptoks.len - n + 1) { png.push(ngram_key(&ptoks, i, n)) }
+        for i in 0:(rtoks.len - n + 1) { rng.push(ngram_key(&rtoks, i, n)) }
+        if png.len == 0 { -> }
+        hits := count_overlap(&png, &rng)
+        $p := f64(hits) / f64(png.len)
+        if hits == 0 { p = 1.0 / (f64(png.len) + 1.0) }
+        log_sum += math.log(p) / f64(mn)
+    }
+    $bp := 1.0
+    if ptoks.len < rtoks.len {
+        bp = math.exp(1.0 - f64(rtoks.len) / f64(ptoks.len))
+    }
+    << bp * math.exp(log_sum)
+}
+
+pub fn json_valid_score(output &string, required_keys &[]string) f64 {
+    if output.len > MAX_EVAL_TEXT_BYTES { << 0.0 }
+    trimmed := strings.trim_space(output)
+    doc := json.parse_arena(&trimmed)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << 0.0 }
+    root := doc.root()
+    if required_keys.len == 0 { << 1.0 }
+    $found := 0
+    for i in 0:required_keys.len {
+        if transport.arena_has(&doc, root, required_keys[i] + "") { found += 1 }
+    }
+    << f64(found) / f64(required_keys.len)
+}
+
+fn eval_json_f64_or(doc &json.ArenaDoc, obj int, key string, def f64) f64 {
+    << transport.arena_f64_or(doc, obj, key, def)
+}
+
+fn eval_json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn eval_parse_f64_or(s &string, def f64) f64 {
+    << strconv.parse_float(s) >>> (_) { << def }
+}
+
+fn parse_judge_response(raw_text &string, pass_threshold f64) JudgeResult {
+    $raw := strings.trim_space(raw_text)
+    if strings.has_prefix(&raw, "```json") {
+        raw = raw[7:raw.len]
+        raw = strings.trim_space(&raw)
+    } else if strings.has_prefix(&raw, "```") {
+        raw = raw[3:raw.len]
+        raw = strings.trim_space(&raw)
+    }
+    if strings.has_suffix(&raw, "```") && raw.len >= 3 {
+        raw = raw[0:raw.len - 3]
+        raw = strings.trim_space(&raw)
+    }
+    doc := json.parse_arena(&raw)
+    $sc := 0.0
+    $reas := raw + ""
+    if doc.ok() && doc.is_dict(doc.root()) {
+        root := doc.root()
+        sc = eval_json_f64_or(&doc, root, "score", 0.0)
+        reas = eval_json_str_or(&doc, root, "reasoning", reas)
+    } else {
+        sc = eval_parse_f64_or(&raw, 0.0)
+    }
+    clean_sc := clamp_unit_score(sc)
+    clean_th := clamp_unit_score(pass_threshold)
+    << JudgeResult{score: clean_sc, passed: clean_sc >= clean_th, reasoning: reas}
+}
+
+pub fn judge_local(handler fn(&string, &string) string, question string,
+                   answer string, rubric string, pass_threshold f64) JudgeResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: judge input exceeds max size")
+    }
+    sys := "You are an impartial evaluator. Score the assistant answer from 0.0 to 1.0 against the rubric and respond ONLY with a JSON object: {\"score\": <number>, \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
+    raw := handler(&sys, &usr)
+    << parse_judge_response(&raw, pass_threshold)
+}
+
+pub fn judge_openai(client &openai.Client, model string, question string,
+                    answer string, rubric string, pass_threshold f64) JudgeResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: judge input exceeds max size")
+    }
+    sys := "You are an impartial evaluator. Score the assistant answer from 0.0 to 1.0 against the rubric and respond ONLY with a JSON object: {\"score\": <number>, \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
+    $req := openai.chat_request(model, [openai.message("system", sys), openai.message("user", usr)])
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_format_json = "{\"type\":\"json_object\"}"
+    resp := client.chat(&req) >>>
+    << parse_judge_response(&resp.content, pass_threshold)
+}
+
+pub fn judge_anthropic(client &anthropic.Client, model string, question string,
+                       answer string, rubric string, pass_threshold f64) JudgeResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: judge input exceeds max size")
+    }
+    sys := "You are an impartial evaluator. Score the assistant answer from 0.0 to 1.0 against the rubric and respond ONLY with a JSON object: {\"score\": <number>, \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
+    $req := anthropic.messages_request(model, [anthropic.message("user", usr)], 512)
+    req.system = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    resp := client.messages(&req) >>>
+    << parse_judge_response(&resp.content, pass_threshold)
+}
+
+pub fn judge_gemini(client &gemini.Client, model string, question string,
+                    answer string, rubric string, pass_threshold f64) JudgeResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: judge input exceeds max size")
+    }
+    sys := "You are an impartial evaluator. Score the assistant answer from 0.0 to 1.0 against the rubric and respond ONLY with a JSON object: {\"score\": <number>, \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer:\n" + answer + "\n\nRubric:\n" + rubric
+    $req := gemini.generate_request(model, [gemini.user_text(usr)])
+    req.system_instruction = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_mime_type = "application/json"
+    resp := client.generate(&req) >>>
+    << parse_judge_response(&resp.text, pass_threshold)
+}
+
+pub fn run_suite(cases &[]EvalCase, predictor fn(&string) string) EvalSummary {
+    $lim := cases.len
+    if lim > MAX_EVAL_CASES { lim = MAX_EVAL_CASES }
+    if lim == 0 {
+        << EvalSummary{total: 0, exact_match_avg: 0.0, token_f1_avg: 0.0, rouge_l_avg: 0.0}
+    }
+    $em := 0.0
+    $f1 := 0.0
+    $rl := 0.0
+    for i in 0:lim {
+        c := &cases[i]
+        inp := c.input + ""
+        pred := predictor(&inp)
+        em += exact_match(&pred, &c.expected, true)
+        f1 += token_f1(&pred, &c.expected)
+        rl += rouge_l(&pred, &c.expected)
+    }
+    n := f64(lim)
+    << EvalSummary{total: lim, exact_match_avg: em / n, token_f1_avg: f1 / n, rouge_l_avg: rl / n}
+}

@@ -1,0 +1,371 @@
+@"github.com/xulang-org/packages/rag"
+
+#encoding/json
+#strconv
+#strings
+#tensor
+#math
+
+fn fmt_f64_or(v f64, def string) string {
+    if !rag_is_finite_f64(v) { << def }
+    << strconv.format_float(v, 102, 4) >>> (_) { << def }
+}
+
+fn parse_md_heading(line &string, level_out $&int, title_out $&string) bool {
+    trimmed := strings.trim_space(line)
+    if trimmed.len == 0 || trimmed[0] != 35 { << false }
+    $lvl := 0
+    while lvl < trimmed.len && lvl < 6 && trimmed[lvl] == 35 {
+        lvl += 1
+    }
+    if lvl >= trimmed.len || trimmed[lvl] != 32 { << false }
+    rest := trimmed[lvl + 1:trimmed.len]
+    *level_out = lvl
+    *title_out = strings.trim_space(&rest)
+    << true
+}
+
+fn join_heading_stack(levels &[]int, titles &[]string) string {
+    $out := ""
+    for i in 0:levels.len {
+        if i > 0 { out.push_str(" > ") }
+        out.push_str(titles[i])
+    }
+    << out
+}
+
+fn emit_md_section(doc_id &string, source &string, crumb &string, body &string,
+                   max_chars int, overlap int, out $&[]Chunk) {
+    if out.len >= MAX_RAG_CHUNKS { << }
+    bt := strings.trim_space(body)
+    if bt.len == 0 { << }
+    $prefix := ""
+    if crumb.len > 0 { prefix = "[" + (*crumb) + "]\n" }
+    $piece_limit := max_chars
+    if piece_limit <= 0 { piece_limit = 512 }
+    $avail := piece_limit - prefix.len
+    if avail < 32 { avail = piece_limit }
+    pieces := chunk_text(bt, avail, overlap)
+    meta := "{\"heading\":" + json.quote(crumb) + "}"
+    for pi in 0:pieces.len {
+        if out.len >= MAX_RAG_CHUNKS { <- }
+        idx := out.len
+        out.push(Chunk{
+            id: (*doc_id) + "#md" + str(idx),
+            doc_id: (*doc_id) + "",
+            text: prefix + pieces[pi],
+            source: (*source) + "",
+            metadata_json: meta + "",
+            embedding: []f32{}
+        })
+    }
+}
+
+pub fn chunk_markdown(doc_id string, source string, markdown string, max_chars int, overlap int) []Chunk {
+    $out := []Chunk{}
+    if markdown.len == 0 { << out }
+    $md := markdown
+    if md.len > MAX_RAG_TEXT_BYTES {
+        cut := utf8_floor(&md, MAX_RAG_TEXT_BYTES)
+        md = md[0:cut]
+    }
+    $h_levels := []int{}
+    $h_titles := []string{}
+    $buf := ""
+    $pos := 0
+    while pos <= md.len && out.len < MAX_RAG_CHUNKS {
+        $nl := pos
+        while nl < md.len && md[nl] != 10 { nl += 1 }
+        line := md[pos:nl]
+        $lvl := 0
+        $title := ""
+        if parse_md_heading(&line, $&lvl, $&title) {
+            crumb := join_heading_stack(&h_levels, &h_titles)
+            emit_md_section(&doc_id, &source, &crumb, &buf, max_chars, overlap, $&out)
+            buf = ""
+            $nl_v := []int{}
+            $nt_v := []string{}
+            for hi in 0:h_levels.len {
+                if h_levels[hi] < lvl {
+                    nl_v.push(h_levels[hi])
+                    nt_v.push(h_titles[hi])
+                }
+            }
+            h_levels = ~nl_v
+            h_titles = ~nt_v
+            h_levels.push(lvl)
+            h_titles.push(title)
+        } else {
+            if buf.len > 0 { buf.push_byte(10) }
+            buf.push_str(line)
+        }
+        if nl >= md.len { <- }
+        pos = nl + 1
+    }
+    crumb := join_heading_stack(&h_levels, &h_titles)
+    emit_md_section(&doc_id, &source, &crumb, &buf, max_chars, overlap, $&out)
+    << out
+}
+
+fn is_ascii_term_byte(b int) bool {
+    << (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn tokenize_terms(text &string) []string {
+    $lim := text.len
+    if lim > MAX_RAG_TEXT_BYTES {
+        lim = utf8_floor(text, MAX_RAG_TEXT_BYTES)
+    }
+    $out := []string{}
+    $cur := ""
+    $prev_cjk := ""
+    $i := 0
+    while i < lim && out.len < 262144 {
+        $b := (*text)[i] & 255
+        if b < 128 {
+            if is_ascii_term_byte(b) {
+                if b >= 65 && b <= 90 { b += 32 }
+                cur.push_byte(b)
+            } else {
+                if cur.len > 0 {
+                    out.push(cur)
+                    cur = ""
+                }
+                if b != 32 && b != 9 && b != 10 && b != 13 {
+                    prev_cjk = ""
+                }
+            }
+            i += 1
+        } else {
+            if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            $clen := 2
+            if b >= 240 { clen = 4 }
+            else if b >= 224 { clen = 3 }
+            if i + clen > lim { clen = lim - i }
+            ch_str := (*text)[i:(i + clen)]
+            is_cjk_punct := ch_str == "。" || ch_str == "，" || ch_str == "、" || ch_str == "；" ||
+                            ch_str == "：" || ch_str == "？" || ch_str == "！" || ch_str == "（" ||
+                            ch_str == "）" || ch_str == "《" || ch_str == "》" || ch_str == "　"
+            if is_cjk_punct {
+                prev_cjk = ""
+            } else {
+                out.push(ch_str + "")
+                if prev_cjk.len > 0 {
+                    out.push(prev_cjk + ch_str)
+                }
+                prev_cjk = ch_str
+            }
+            i += clen
+        }
+    }
+    if cur.len > 0 && out.len < 262144 { out.push(cur) }
+    << out
+}
+
+fn bm25_scored_from_stats(s &MemoryStore, q_terms &[]string, filter_doc_id &string, filters &[]MetaFilter,
+                          doc_lens &[]int, doc_tfs &[]map[string]int, df &map[string]int, total_len int,
+                          out_idx $&[]int, out_scores $&[]f64) {
+    if s.closed { << }
+    n_docs := s.chunks.len
+    if n_docs == 0 || doc_lens.len != n_docs { << }
+    avgdl := f64(total_len) / f64(n_docs)
+    if avgdl <= 0.0 { << }
+    k1 := 1.5
+    b_param := 0.75
+    $raw_idx := []int{}
+    $raw_sc := []f32{}
+    for i in 0:n_docs {
+        c := &s.chunks[i]
+        if filter_doc_id.len > 0 && c.doc_id != *filter_doc_id { -> }
+        if !chunk_matches_filters(c, filters) { -> }
+        $score := 0.0
+        dl := f64(doc_lens[i])
+        tf_map := &doc_tfs[i]
+        for qi in 0:q_terms.len {
+            qt := q_terms[qi]
+            tf_v := tf_map.get_or(qt, 0)
+            if tf_v <= 0 { -> }
+            df_v := f64(df.get_or(qt, 0))
+            idf := math.log((f64(n_docs) - df_v + 0.5) / (df_v + 0.5) + 1.0)
+            tf_f := f64(tf_v)
+            denom := tf_f + k1 * (1.0 - b_param + b_param * (dl / avgdl))
+            if denom > 0.0 {
+                score += idf * ((tf_f * (k1 + 1.0)) / denom)
+            }
+        }
+        if score > 0.0 {
+            raw_idx.push(i)
+            raw_sc.push(f32(score))
+        }
+    }
+    if raw_idx.len == 0 { << }
+    $t_idx := []int{}
+    $t_val := []f32{}
+    for _ in 0:raw_idx.len {
+        t_idx.push(0)
+        t_val.push(f32(0))
+    }
+    picked := tensor.topk_f32(&raw_sc, raw_sc.len, raw_sc.len, $&t_idx, $&t_val)
+    for r in 0:picked {
+        ri := t_idx[r]
+        out_idx.push(raw_idx[ri])
+        out_scores.push(f64(t_val[r]))
+    }
+}
+
+fn bm25_scored_indices_ex(s &MemoryStore, query &string, filter_doc_id &string, filters &[]MetaFilter,
+                          out_idx $&[]int, out_scores $&[]f64) {
+    if s.closed { << }
+    n_docs := s.chunks.len
+    if n_docs == 0 { << }
+    q_terms_raw := tokenize_terms(query)
+    if q_terms_raw.len == 0 { << }
+    $q_terms := []string{}
+    $q_seen := map[string]bool{}
+    for i in 0:q_terms_raw.len {
+        qt := q_terms_raw[i]
+        if !q_seen.get_or(qt, false) {
+            q_seen[qt] = true
+            q_terms.push(qt)
+        }
+    }
+    if !s.bm25_dirty && s.bm25_doc_lens.len == n_docs {
+        bm25_scored_from_stats(s, &q_terms, filter_doc_id, filters,
+                               &s.bm25_doc_lens, &s.bm25_doc_tfs, &s.bm25_df, s.bm25_total_len,
+                               out_idx, out_scores)
+        <<
+    }
+    $doc_lens := []int{}
+    $doc_tfs := []map[string]int{}
+    $df := map[string]int{}
+    $total_len := 0
+    for i in 0:n_docs {
+        terms := tokenize_terms(&s.chunks[i].text)
+        doc_lens.push(terms.len)
+        total_len += terms.len
+        $tf := map[string]int{}
+        $d_seen := map[string]bool{}
+        for j in 0:terms.len {
+            t := terms[j]
+            tf[t] = tf.get_or(t, 0) + 1
+            if !d_seen.get_or(t, false) {
+                d_seen[t] = true
+                df[t] = df.get_or(t, 0) + 1
+            }
+        }
+        doc_tfs.push(~tf)
+    }
+    bm25_scored_from_stats(s, &q_terms, filter_doc_id, filters,
+                           &doc_lens, &doc_tfs, &df, total_len,
+                           out_idx, out_scores)
+}
+
+fn bm25_scored_indices_filtered(s &MemoryStore, query &string, filter_doc_id &string,
+                                 out_idx $&[]int, out_scores $&[]f64) {
+    no_filters := []MetaFilter{}
+    bm25_scored_indices_ex(s, query, filter_doc_id, &no_filters, out_idx, out_scores)
+}
+
+pub fn (s &MemoryStore) search_bm25_filtered(query string, top_k int, filter_doc_id string) []SearchHit {
+    $hits := []SearchHit{}
+    if s.closed || top_k <= 0 || s.chunks.len == 0 { << hits }
+    $idxs := []int{}
+    $scores := []f64{}
+    bm25_scored_indices_filtered(s, &query, &filter_doc_id, $&idxs, $&scores)
+    $lim := top_k
+    if lim > idxs.len { lim = idxs.len }
+    for r in 0:lim {
+        ci := idxs[r]
+        hits.push(SearchHit{chunk: copy_store_chunk(s, ci), score: scores[r]})
+    }
+    << hits
+}
+
+pub fn (s &MemoryStore) search_bm25(query string, top_k int) []SearchHit {
+    << s.search_bm25_filtered(query, top_k, "")
+}
+
+pub fn (s &MemoryStore) search_hybrid_filtered(query string, query_emb &[]f64, top_k int,
+                                              rrf_k int, filter_doc_id string) []SearchHit {
+    $hits := []SearchHit{}
+    if s.closed { << hits }
+    n_docs := s.chunks.len
+    if top_k <= 0 || n_docs == 0 { << hits }
+    $rk := rrf_k
+    if rk <= 0 { rk = 60 }
+    $fused := []f32{}
+    for _ in 0:n_docs { fused.push(f32(0.0)) }
+
+    if s.dim > 0 && s.dim <= MAX_RAG_DIM && query_emb.len == s.dim && rag_is_finite_f64_vec(query_emb) {
+        $matched := []int{}
+        $corpus := []f32{}
+        for i in 0:n_docs {
+            if filter_doc_id.len > 0 && s.chunks[i].doc_id != filter_doc_id { -> }
+            if !store_append_vec_at(s, i, $&corpus) { -> }
+            matched.push(i)
+        }
+        if matched.len > 0 {
+            $q_f32 := []f32{}
+            q_f32.reserve(s.dim)
+            $q_ok := true
+            for j in 0:s.dim {
+                fv := f32(query_emb[j])
+                x := f64(fv)
+                if !(x == x && x - x == 0.0) { q_ok = false }
+                q_f32.push(fv)
+            }
+            if q_ok {
+                $d_idx := []int{}
+                $d_sc := []f32{}
+                for _ in 0:matched.len {
+                    d_idx.push(0)
+                    d_sc.push(f32(0))
+                }
+                picked := tensor.topk_cosine_f32(&q_f32, &corpus, matched.len, s.dim, matched.len, $&d_idx, $&d_sc)
+                for rank in 0:picked {
+                    mi := d_idx[rank]
+                    if mi >= 0 && mi < matched.len {
+                        orig := matched[mi]
+                        fused[orig] += f32(1.0 / f64(rk + rank + 1))
+                    }
+                }
+            }
+        }
+    }
+
+    $b_idx := []int{}
+    $b_sc := []f64{}
+    bm25_scored_indices_filtered(s, &query, &filter_doc_id, $&b_idx, $&b_sc)
+    for rank in 0:b_idx.len {
+        orig := b_idx[rank]
+        fused[orig] += f32(1.0 / f64(rk + rank + 1))
+    }
+
+    $raw_idx := []int{}
+    $raw_sc := []f32{}
+    for i in 0:n_docs {
+        if f64(fused[i]) > 0.0 {
+            raw_idx.push(i)
+            raw_sc.push(fused[i])
+        }
+    }
+    if raw_idx.len == 0 { << hits }
+    $lim := top_k
+    if lim > raw_idx.len { lim = raw_idx.len }
+    $t_idx := []int{}
+    $t_val := []f32{}
+    for _ in 0:lim {
+        t_idx.push(0)
+        t_val.push(f32(0))
+    }
+    picked := tensor.topk_f32(&raw_sc, raw_sc.len, lim, $&t_idx, $&t_val)
+    for r in 0:picked {
+        ri := t_idx[r]
+        orig := raw_idx[ri]
+        hits.push(SearchHit{chunk: copy_store_chunk(s, orig), score: f64(t_val[r])})
+    }
+    << hits
+}

@@ -1,0 +1,445 @@
+@"github.com/xulang-org/packages/mysql"
+
+#database/sql/driver
+#encoding/hex
+#strconv
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+pub struct MysqlDriver {
+    pub tag int
+    pub dsn string
+}
+
+struct MysqlState {
+    pub fd int
+    pub secure int
+    pub tc_chan chan transport.Conn
+    pub closed int
+    pub open_err string
+    pub tx int
+    pub io_timeout_ns int
+    pub deadline_ns int
+}
+
+struct MysqlConn {
+    pub st chan MysqlState
+}
+
+struct MysqlStmtState {
+    pub stmt_id int
+    pub num_params int
+    pub num_cols int
+    pub closed int
+    pub prep_err string
+}
+
+struct MysqlStmt {
+    pub st chan MysqlState
+    pub sst chan MysqlStmtState
+}
+
+struct MysqlTx {
+    pub st chan MysqlState
+    pub err string
+}
+
+fn begin_mysql_op_deadline(s $&MysqlState, ctx_deadline_ns int) int {
+    prev := s.deadline_ns
+    $dl := prev
+    if s.io_timeout_ns > 0 {
+        io_dl := time.now() + s.io_timeout_ns
+        if dl <= 0 || io_dl < dl { dl = io_dl }
+    }
+    if ctx_deadline_ns > 0 {
+        if dl <= 0 || ctx_deadline_ns < dl { dl = ctx_deadline_ns }
+    }
+    s.deadline_ns = dl
+    << prev
+}
+
+fn end_mysql_op_deadline(s $&MysqlState, prev int) {
+    s.deadline_ns = prev
+}
+
+fn quote_string(s &string) string {
+    $out := "'"
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 0 { out = out + "\\0" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c == 92 { out = out + "\\\\" }
+        else if c == 39 { out = out + "''" }
+        else if c == 34 { out = out + "\\\"" }
+        else if c == 26 { out = out + "\\Z" }
+        else { out.push_byte(c) }
+    }
+    << out + "'"
+}
+
+fn pad2(n int) string {
+    if n < 10 && n >= 0 { << "0" + str(n) }
+    << str(n)
+}
+
+fn pad4(n int) string {
+    if n >= 0 && n < 10 { << "000" + str(n) }
+    if n >= 0 && n < 100 { << "00" + str(n) }
+    if n >= 0 && n < 1000 { << "0" + str(n) }
+    << str(n)
+}
+
+fn format_mysql_datetime(t time.Time) string {
+    << pad4(t.year()) + "-" + pad2(t.month()) + "-" + pad2(t.day()) + " " +
+       pad2(t.hour()) + ":" + pad2(t.minute()) + ":" + pad2(t.second())
+}
+
+fn format_mysql_f64(x f64) string {
+    << strconv.format_float(x, 103, -1) >>> (err) { << "0" }
+}
+
+fn encode_mysql_args(args []driver.NamedValue) []string {
+    $out := []string{}
+    for i in 0:args.len {
+        if args[i].value is int {
+            x := args[i].value as int
+            out.push(str(x))
+        } else if args[i].value is string {
+            x := args[i].value as string
+            out.push(quote_string(&x))
+        } else if args[i].value is bool {
+            x := args[i].value as bool
+            if x { out.push("1") } else { out.push("0") }
+        } else if args[i].value is f64 {
+            x := args[i].value as f64
+            out.push(format_mysql_f64(x))
+        } else if args[i].value is time.Time {
+            x := args[i].value as time.Time
+            ts := format_mysql_datetime(x)
+            out.push(quote_string(&ts))
+        } else if args[i].value is []u8 {
+            bs := args[i].value as []u8
+            $raw := ""
+            for k in 0:bs.len { raw.push_byte(int(bs[k]) & 255) }
+            out.push("X'" + hex.encode_to_string(raw) + "'")
+        } else {
+            out.push("NULL")
+        }
+    }
+    << out
+}
+
+fn interpolate(q string, vals &[]string) string {
+    if vals.len == 0 { << strings.clone(&q) }
+    $out := ""
+    $i := 0
+    $ai := 0
+    $quote := 0
+    $line_comment := false
+    $block_comment := false
+    while i < q.len {
+        c := q[i] & 255
+        if line_comment {
+            out.push_byte(c)
+            if c == 10 || c == 13 { line_comment = false }
+            i += 1
+            ->
+        }
+        if block_comment {
+            out.push_byte(c)
+            if c == 42 && i + 1 < q.len && (q[i + 1] & 255) == 47 {
+                out.push_byte(47)
+                i += 2
+                block_comment = false
+            } else { i += 1 }
+            ->
+        }
+        if quote != 0 {
+            out.push_byte(c)
+            if c == 92 && i + 1 < q.len {
+                out.push_byte(q[i + 1] & 255)
+                i += 2
+                ->
+            }
+            if c == quote {
+                if i + 1 < q.len && (q[i + 1] & 255) == quote {
+                    out.push_byte(quote)
+                    i += 2
+                    ->
+                }
+                quote = 0
+            }
+            i += 1
+            ->
+        }
+        if c == 39 || c == 34 || c == 96 {
+            quote = c
+            out.push_byte(c)
+            i += 1
+            ->
+        }
+        if c == 35 {
+            line_comment = true
+            out.push_byte(c)
+            i += 1
+            ->
+        }
+        if c == 45 && i + 2 < q.len && (q[i + 1] & 255) == 45 && ((q[i + 2] & 255) == 32 || (q[i + 2] & 255) == 9) {
+            line_comment = true
+            out.push_byte(45)
+            out.push_byte(45)
+            i += 2
+            ->
+        }
+        if c == 47 && i + 1 < q.len && (q[i + 1] & 255) == 42 {
+            block_comment = true
+            out.push_byte(47)
+            out.push_byte(42)
+            i += 2
+            ->
+        }
+        if c == 63 && ai < vals.len {
+            out = out + vals[ai]
+            ai += 1
+            i += 1
+            ->
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if ai != vals.len { << "" }
+    << out
+}
+
+fn parse_coldef(body string) ColumnDef {
+    $off := 0
+    $name := ""
+    for i in 0:6 {
+        r := read_len(&body, off)
+        if r.err.len > 0 || r.null != 0 || r.n < 0 || r.n > body.len - r.next { << ColumnDef{name: "", kind: -1, flags: 0} }
+        if i == 4 { name = body[r.next:r.next + r.n] }
+        off = r.next + r.n
+    }
+    fixed := read_len(&body, off)
+    if fixed.err.len > 0 || fixed.null != 0 || fixed.n < 7 || fixed.n > body.len - fixed.next { << ColumnDef{name: "", kind: -1, flags: 0} }
+    kind_off := fixed.next + 2 + 4
+    if kind_off >= body.len { << ColumnDef{name: "", kind: -1, flags: 0} }
+    $flags := 0
+    if fixed.n >= 9 && fixed.next + 8 < body.len {
+        f := le16_at(&body, fixed.next + 7)
+        if f >= 0 { flags = f }
+    }
+    << ColumnDef{name: name, kind: body[kind_off] & 255, flags: flags}
+}
+
+fn is_eof(body &string) bool {
+    << body.len > 0 && (body[0] & 255) == 254 && body.len < 9
+}
+
+fn mysql_cell(kind int, payload string) string {
+    if kind == 1 || kind == 2 || kind == 3 || kind == 8 || kind == 9 || kind == 13 { << "i:" + payload }
+    if kind == 4 || kind == 5 || kind == 246 { << "f:" + payload }
+    if kind == 249 || kind == 250 || kind == 251 || kind == 252 || kind == 255 {
+        $bs := []u8{}
+        for i in 0:payload.len { bs.push(u8(payload[i] & 255)) }
+        << driver.encode_value(bs)
+    }
+    << "s:" + payload
+}
+
+fn parse_ok(body string) QueryResult {
+    $qr := empty_query()
+    if body.len == 0 || (body[0] & 255) != 0 {
+        qr.err = "mysql: malformed OK packet"
+        << qr
+    }
+    a := read_len(&body, 1)
+    if a.err.len > 0 {
+        qr.err = a.err
+        << qr
+    }
+    b := read_len(&body, a.next)
+    if b.err.len > 0 {
+        qr.err = b.err
+        << qr
+    }
+    qr.rows_affected = a.n
+    qr.last_id = b.n
+    if b.next + 2 <= body.len {
+        sf := le16_at(&body, b.next)
+        if sf >= 0 { qr.status_flags = sf }
+    }
+    << qr
+}
+
+fn parse_result_deadline(fd int, first string, timeout_ns int, deadline_ns int) QueryResult {
+    if first.len == 0 {
+        $q := empty_query()
+        q.err = "mysql: empty response"
+        << q
+    }
+    tag := first[0] & 255
+    if tag == 0 { << parse_ok(first) }
+    if tag == 255 {
+        $q := empty_query()
+        q.err = err_text(first)
+        << q
+    }
+    cnt := read_len(&first, 0)
+    if cnt.err.len > 0 || cnt.null != 0 || cnt.n <= 0 || cnt.n > 4096 || cnt.next != first.len {
+        $q := empty_query()
+        q.err = "mysql: malformed result set"
+        << q
+    }
+    $qr := empty_query()
+    qr.ncols = cnt.n
+    $kinds := []int{}
+    $total_bytes := 0
+    for i in 0:cnt.n {
+        p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        d := parse_coldef(p.payload)
+        if d.kind < 0 {
+            qr.err = "mysql: malformed column definition"
+            << qr
+        }
+        total_bytes += d.name.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        qr.columns.push(d.name)
+        kinds.push(d.kind)
+    }
+    eof := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+    if eof.err.len > 0 {
+        qr.err = eof.err
+        << qr
+    }
+    eof_payload := eof.payload
+    if !is_eof(&eof_payload) {
+        if eof_payload.len > 0 && (eof_payload[0] & 255) == 255 {
+            qr.err = err_text(eof_payload)
+            << qr
+        }
+        qr.err = "mysql: expected EOF packet after column definitions"
+        << qr
+    }
+    $done := false
+    while !done {
+        p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+        if p.err.len > 0 {
+            qr.err = p.err
+            << qr
+        }
+        if is_eof(&p.payload) {
+            if p.payload.len >= 5 {
+                sf := le16_at(&p.payload, 3)
+                if sf >= 0 { qr.status_flags = sf }
+            }
+            done = true
+            ->
+        }
+        if p.payload.len > 0 && (p.payload[0] & 255) == 255 {
+            qr.err = err_text(p.payload)
+            << qr
+        }
+        total_bytes += p.payload.len
+        if total_bytes > MAX_RESULT_BYTES {
+            qr.err = "mysql: result set exceeds maximum size"
+            << qr
+        }
+        $off := 0
+        for i in 0:cnt.n {
+            r := read_len(&p.payload, off)
+            if r.err.len > 0 {
+                qr.err = r.err
+                << qr
+            }
+            off = r.next
+            if r.null != 0 { qr.cells.push("n:") }
+            else {
+                if r.n < 0 || r.n > p.payload.len - off {
+                    qr.err = "mysql: malformed row"
+                    << qr
+                }
+                value := p.payload[off:off + r.n]
+                off += r.n
+                qr.cells.push(mysql_cell(kinds[i], value))
+            }
+        }
+        if off != p.payload.len {
+            qr.err = "mysql: trailing row bytes"
+            << qr
+        }
+    }
+    << qr
+}
+
+fn parse_result(fd int, first string) QueryResult {
+    << parse_result_deadline(fd, first, 0, 0)
+}
+
+fn query_wire_deadline(fd int, q string, args []driver.NamedValue, timeout_ns int, deadline_ns int) QueryResult {
+    $qr := empty_query()
+    if mysql_has_nul_byte(&q) {
+        qr.err = "mysql: SQL contains NUL byte"
+        << qr
+    }
+    vals := encode_mysql_args(args)
+    sql := interpolate(strings.clone(&q), &vals)
+    if sql.len == 0 && (q.len > 0 || vals.len > 0) {
+        qr.err = "mysql: parameter count mismatch"
+        << qr
+    }
+    e := send_packet_deadline(fd, 0, string_from_byte(3) + sql, timeout_ns, deadline_ns)
+    if e.len > 0 {
+        qr.err = e
+        << qr
+    }
+    p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+    if p.err.len > 0 {
+        qr.err = p.err
+        << qr
+    }
+    << parse_result_deadline(fd, p.payload, timeout_ns, deadline_ns)
+}
+
+fn query_wire_timeout(fd int, q string, args []driver.NamedValue, timeout_ns int) QueryResult {
+    $dl := 0
+    if timeout_ns > 0 { dl = time.now() + timeout_ns }
+    << query_wire_deadline(fd, q, args, timeout_ns, dl)
+}
+
+fn query_wire(fd int, q string, args []driver.NamedValue) QueryResult {
+    << query_wire_deadline(fd, q, args, 0, 0)
+}
+
+fn command_ok_deadline(fd int, command int, timeout_ns int, deadline_ns int) string {
+    e := send_packet_deadline(fd, 0, string_from_byte(command), timeout_ns, deadline_ns)
+    if e.len > 0 { << e }
+    p := recv_packet_deadline(fd, timeout_ns, deadline_ns)
+    if p.err.len > 0 { << p.err }
+    if p.payload.len == 0 { << "mysql: empty response" }
+    if (p.payload[0] & 255) == 0 { << "" }
+    if (p.payload[0] & 255) == 255 { << err_text(p.payload) }
+    << "mysql: unexpected command response"
+}
+
+fn command_ok_timeout(fd int, command int, timeout_ns int) string {
+    $dl := 0
+    if timeout_ns > 0 { dl = time.now() + timeout_ns }
+    << command_ok_deadline(fd, command, timeout_ns, dl)
+}
+
+fn command_ok(fd int, command int) string {
+    << command_ok_deadline(fd, command, 0, 0)
+}

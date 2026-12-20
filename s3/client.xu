@@ -1,0 +1,457 @@
+@"github.com/xulang-org/packages/s3"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#os
+#time
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+pub struct Response {
+    pub status_code int
+    pub body string
+    pub headers string
+}
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub secure bool
+    pub access_key string
+    pub secret_key string
+    pub region string
+    pub session_token string
+    pub virtual_host bool
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 {
+        << def
+    }
+    n := parse_int(s) >>> (err) {
+        << def
+    }
+    << n
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn s3_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn parse_endpoint(raw string) []string {
+    ep := transport.parse_endpoint(raw, 9000) >>> (err) {
+        << ["127.0.0.1", "9000", "false"]
+    }
+    << [ep.host, str(ep.port), if_secure(ep.secure)]
+}
+
+fn if_secure(v bool) string {
+    if v { << "true" }
+    << "false"
+}
+
+pub fn new_client(endpoint string, access_key string, secret_key string, region string) Client {
+    ep_parts := parse_endpoint(endpoint)
+    host := ep_parts[0]
+    port := parse_int_def(ep_parts[1], 9000)
+    secure := ep_parts[2] == "true"
+    $reg := region
+    if reg.len == 0 {
+        reg = "us-east-1"
+    }
+    << Client{
+        host: host + "",
+        port: port,
+        secure: secure,
+        access_key: access_key,
+        secret_key: secret_key,
+        region: reg,
+        session_token: "",
+        virtual_host: false,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(4)
+    }
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+pub fn (c $&Client) set_session_token(token string) {
+    c.session_token = token + ""
+}
+
+pub fn (c $&Client) set_virtual_host(vh bool) {
+    c.virtual_host = vh
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_server_name(sni string) {
+    c.tls_server_name = sni + ""
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+fn (c &Client) build_tls_config() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 {
+        sni = c.tls_server_name + ""
+    }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("s3: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn pad2(n int) string {
+    if n < 10 {
+        << "0" + str(n)
+    }
+    << str(n)
+}
+
+fn get_amz_dates() []string {
+    t := time.now_time()
+    y := t.year()
+    mo := t.month()
+    d := t.day()
+    h := t.hour()
+    mi := t.minute()
+    s := t.second()
+    date_stamp := str(y) + pad2(mo) + pad2(d)
+    amz_date := date_stamp + "T" + pad2(h) + pad2(mi) + pad2(s) + "Z"
+    << [amz_date, date_stamp]
+}
+
+fn format_host_header(host string, port int, secure bool) string {
+    if (!secure && port == 80) || (secure && port == 443) {
+        << host + ""
+    }
+    << host + ":" + str(port)
+}
+
+fn split_path_query(raw string) []string {
+    qpos := strings.index_byte(&raw, 63)
+    if qpos < 0 {
+        << [raw + "", ""]
+    }
+    << [raw[0:qpos] + "", raw[qpos + 1:raw.len] + ""]
+}
+
+fn header_value_ci(headers &string, name_lower string) string {
+    if headers.len == 0 || name_lower.len == 0 { << "" }
+    lines := strings.split(headers, "\r\n")
+    for i in 0:lines.len {
+        line := &lines[i]
+        colon := strings.index_byte(line, 58)
+        if colon < 1 { -> }
+        k := strings.to_lower(&(*line)[0:colon])
+        if k == name_lower {
+            << strings.trim_space(&(*line)[colon + 1:line.len])
+        }
+    }
+    << ""
+}
+
+
+
+pub fn (c $&Client) request(method string, path string, body string, content_type string) Response {
+    pq := split_path_query(path)
+    << c.request_ex(method, pq[0], pq[1], body, content_type, []string{}, []string{}) >>>
+}
+
+fn s3_tls_cache_key(c &Client) string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + if_secure(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn s3_clone_strs(src &[]string) []string {
+    $out := []string{}
+    for i in 0:src.len { out.push(src[i] + "") }
+    << out
+}
+
+fn s3_is_prewrite_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "read") || strings.contains(&low, "exceed") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "is closed") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor")
+}
+
+fn s3_is_idempotent_op(method &string, query &string) bool {
+    if *method == "GET" || *method == "HEAD" || *method == "PUT" || *method == "DELETE" {
+        << true
+    }
+    if *method == "POST" && (*query == "delete" || strings.has_prefix(query, "uploadId=")) {
+        << true
+    }
+    << false
+}
+
+fn s3_should_retry_resp(status_code int, err_msg &string, idempotent bool) bool {
+    if err_msg.len > 0 {
+        if s3_is_prewrite_stale_err(err_msg) { << true }
+        << idempotent && transport.sp_is_retriable_err(err_msg)
+    }
+    << idempotent && (status_code == 429 || status_code >= 500)
+}
+
+fn s3_try_tls_once(c $&Client, ck &string, method &string, path &string, query &string, body &string, ct &string, extra_names &[]string, extra_vals &[]string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_config() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    req := c.build_request_ex((*method) + "", (*path) + "", (*query) + "", (*body) + "", (*ct) + "", s3_clone_strs(extra_names), s3_clone_strs(extra_vals), "")
+    _ := transport.validate_outbound_http_request_head(&req) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, req, (*method) + "", wait, transport.MAX_LARGE_MESSAGE_BYTES) >>> (err) {
+        *err_out = "s3: TLS request failed: " + err.msg()
+        << http.new_response()
+    }
+}
+
+fn s3_try_plain_once(c $&Client, addr &string, method &string, path &string, query &string, body &string, ct &string, extra_names &[]string, extra_vals &[]string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "s3: dial failed: " + err.msg()
+        << Response{status_code: 0, body: "", headers: ""}
+    }
+    s3_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_ex_on_fd(fd, (*method) + "", (*path) + "", (*query) + "", (*body) + "", (*ct) + "", s3_clone_strs(extra_names), s3_clone_strs(extra_vals), $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, body: "", headers: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c $&Client) request_ex(method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string) Response {
+    if c.is_closed() { >> errors.new("s3: client is closed") }
+    if body.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    _ := c.validate_s3_headers(&content_type, &extra_names, &extra_vals) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    idemp := s3_is_idempotent_op(&method, &query)
+    if c.secure {
+        ck := s3_tls_cache_key(c)
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := s3_try_tls_once(c, &ck, &method, &path, &query, &body, &content_type, &extra_names, &extra_vals, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body, headers: resp.headers}
+            }
+            if attempt < max_r && s3_should_retry_resp(resp.status_code, &err_msg, idemp) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body, headers: resp.headers}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := s3_try_plain_once(c, &addr, &method, &path, &query, &body, &content_type, &extra_names, &extra_vals, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && s3_should_retry_resp(res.status_code, &err_msg, idemp) {
+            time.sleep(transport.retry_backoff_ns(attempt, &res.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: "", headers: ""}
+}
+
+fn (c $&Client) request_at(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
+    pq := split_path_query(path)
+    << c.request_ex_at(fd, method, pq[0], pq[1], body, content_type, []string{}, []string{}, reusable) >>>
+}
+
+fn (c $&Client) request_ex_at(fd int, method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, reusable $&bool) Response {
+    if c.secure { << c.request_ex(method, path, query, body, content_type, extra_names, extra_vals) >>> }
+    if fd < 0 { << c.request_ex(method, path, query, body, content_type, extra_names, extra_vals) >>> }
+    << c.request_ex_on_fd(fd, method, path, query, body, content_type, extra_names, extra_vals, reusable) >>>
+}
+
+fn (c $&Client) target_host_and_path(bucket string, key string) []string {
+    $k := key + ""
+    while k.len > 0 && (k[0] & 255) == 47 { k = k[1:k.len] }
+    if c.virtual_host && bucket.len > 0 {
+        vh := bucket + "." + c.host
+        $p := "/" + k
+        << [vh, p]
+    }
+    if bucket.len == 0 { << [c.host + "", "/"] }
+    if k.len == 0 { << [c.host + "", "/" + bucket] }
+    << [c.host + "", "/" + bucket + "/" + k]
+}
+
+fn (c $&Client) build_request_ex(method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, host_override string) string {
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    $eff_host := c.host + ""
+    if host_override.len > 0 {
+        eff_host = host_override + ""
+    } else if c.virtual_host && p.len > 1 {
+        rest := p[1:p.len]
+        slash := strings.index_byte(&rest, 47)
+        if slash < 0 {
+            eff_host = rest + "." + c.host
+            p = "/"
+        } else if slash > 0 {
+            bucket_part := rest[0:slash]
+            eff_host = bucket_part + "." + c.host
+            p = rest[slash:rest.len]
+            if p.len == 0 { p = "/" }
+        }
+    }
+    enc_p := uri_encode(p + "", false)
+    canon_q := canonical_query_string(query + "")
+    $req_target := enc_p + ""
+    if canon_q.len > 0 { req_target = enc_p + "?" + canon_q }
+
+    dates := get_amz_dates()
+    amz_date := dates[0]
+    date_stamp := dates[1]
+    payload_hash := sha256_hex(body + "")
+    host_hdr := format_host_header(eff_host, c.port, c.secure)
+
+    $extra_hdrs := ""
+    $n_extra := extra_names.len
+    if extra_vals.len < n_extra { n_extra = extra_vals.len }
+    for i in 0:n_extra {
+        extra_hdrs = extra_hdrs + extra_names[i] + ": " + extra_vals[i] + "\r\n"
+    }
+
+    auth_hdr := compute_auth_header_ex(
+        method + "", p + "", query + "", host_hdr + "",
+        c.access_key + "", c.secret_key + "", c.session_token + "",
+        c.region + "", amz_date + "", date_stamp, payload_hash + "",
+        extra_names, extra_vals
+    )
+    $req := method + " " + req_target + " HTTP/1.1\r\n"
+    req = req + "Host: " + host_hdr + "\r\n"
+    req = req + "x-amz-date: " + amz_date + "\r\n"
+    req = req + "x-amz-content-sha256: " + payload_hash + "\r\n"
+    if c.session_token.len > 0 { req = req + "x-amz-security-token: " + c.session_token + "\r\n" }
+    if extra_hdrs.len > 0 { req = req + extra_hdrs }
+    req = req + "Authorization: " + auth_hdr + "\r\n"
+    if content_type.len > 0 { req = req + "Content-Type: " + content_type + "\r\n" }
+    req = req + "Content-Length: " + str(body.len) + "\r\n"
+    req = req + "Connection: keep-alive\r\n\r\n"
+    if body.len > 0 { req = req + body }
+    << req
+}
+
+fn (c &Client) validate_s3_headers(content_type &string, extra_names &[]string, extra_vals &[]string) int {
+    _ := transport.validate_http_header_value(&c.access_key, "access_key") >>>
+    _ := transport.validate_http_header_value(&c.region, "region") >>>
+    _ := transport.validate_http_header_value(&c.session_token, "x-amz-security-token") >>>
+    _ := transport.validate_http_header_value(content_type, "Content-Type") >>>
+    $n_extra := extra_names.len
+    if extra_vals.len < n_extra { n_extra = extra_vals.len }
+    for i in 0:n_extra {
+        _ := transport.validate_http_header_kv(&extra_names[i], &extra_vals[i]) >>>
+    }
+    << 0
+}
+
+fn (c $&Client) request_ex_on_transport(tc $&transport.Conn, method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("s3: client is closed") }
+    if body.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    _ := c.validate_s3_headers(&content_type, &extra_names, &extra_vals) >>>
+    req := c.build_request_ex(method + "", path, query, body, content_type, extra_names, extra_vals, "")
+    _ := transport.validate_outbound_http_request_head(&req) >>>
+    tc.write_all(req) >>> (err) { >> errors.new("s3: TLS write failed: " + err.msg()) }
+    resp := transport.read_response_limit(tc, method + "", transport.MAX_LARGE_MESSAGE_BYTES) >>>
+    *reusable = resp.status_code >= 200 && resp.status_code < 500 && resp.reusable(method + "")
+    << Response{status_code: resp.status_code, body: resp.body, headers: resp.headers}
+}
+
+fn (c $&Client) request_ex_on_fd(fd int, method string, path string, query string, body string, content_type string, extra_names []string, extra_vals []string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("s3: client is closed") }
+    if body.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    _ := c.validate_s3_headers(&content_type, &extra_names, &extra_vals) >>>
+    wait := c.effective_timeout_ns()
+    req := c.build_request_ex(method + "", path, query, body, content_type, extra_names, extra_vals, "")
+    $fd_keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", transport.MAX_LARGE_MESSAGE_BYTES, wait, $&fd_keep) >>>
+    *reusable = fd_keep && resp.status_code >= 200 && resp.status_code < 500 && resp.reusable(method + "")
+    << Response{status_code: resp.status_code, body: resp.body, headers: resp.headers}
+}
+
+fn (c $&Client) probe_head_at(fd int) bool {
+    wait := c.effective_timeout_ns()
+    req := c.build_request_ex("HEAD", "/", "", "", "", []string{}, []string{}, "")
+    $fd_keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, "HEAD", 65536, wait, $&fd_keep) >>> (_) { << false }
+    << fd_keep && resp.status_code >= 200 && resp.status_code < 500 && resp.reusable("HEAD")
+}

@@ -1,0 +1,453 @@
+@main
+#compress/lz4
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strconv
+#strings
+eval #"github.com/xulang-org/packages/eval"
+guardrails #"github.com/xulang-org/packages/guardrails"
+openai #"github.com/xulang-org/packages/openai"
+prompt #"github.com/xulang-org/packages/prompt"
+smtp #"github.com/xulang-org/packages/smtp"
+synth #"github.com/xulang-org/packages/synth"
+transport #"github.com/xulang-org/packages/transport"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v160_b: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+fn write_raw_file(path string, content string) int {
+    quiet_rm(path + "")
+    $f := os.create(path + "") >>>
+    _ := f.write(content) >>>
+    _ := f.close() >>>
+    << 0
+}
+fn file_exists(path string) bool {
+    _ := os.read(path) >>> (_) { << false }
+    << true
+}
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn zk_stat_bytes(dlen int) string {
+    $s := ""
+    for _ in 0:4 { s = s + zookeeper.zk_enc_i64(1) }
+    s = s + zookeeper.zk_enc_i32(1) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(0)
+    << s + zookeeper.zk_enc_i32(dlen) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+}
+fn zk_conn_resp() string {
+    body := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(10000) + zookeeper.zk_enc_i64(77) + zookeeper.zk_enc_buf("0123456789abcdef") + string_from_byte(0)
+    << zookeeper.zk_enc_i32(body.len) + body
+}
+fn zk_plain_peer(fd int, init_comp string, drop_set bool, out chan int) {
+    lh := transport.read_fd_exact_deadline(fd, 4, 4, 0, 0, "zk") >>> (_) {
+        close_fd_q(fd)
+        out <- 0
+        <<
+    }
+    _ := transport.read_fd_exact_deadline(fd, zookeeper.zk_dec_i32(&lh, 0), 4096, 0, 0, "zk") >>> (_) {
+        close_fd_q(fd)
+        out <- 0
+        <<
+    }
+    if !write_all_fd(fd, zk_conn_resp()) {
+        close_fd_q(fd)
+        out <- 0
+        <<
+    }
+    $cur := init_comp + ""
+    $ops := 0
+    while true {
+        fh := transport.read_fd_exact_deadline(fd, 4, 4, 0, 0, "zk") >>> (_) { <- }
+        fb := transport.read_fd_exact_deadline(fd, zookeeper.zk_dec_i32(&fh, 0), 65536, 0, 0, "zk") >>> (_) { <- }
+        xid := zookeeper.zk_dec_i32(&fb, 0)
+        op := zookeeper.zk_dec_i32(&fb, 4)
+        if op == zookeeper.OP_CLOSE { <- }
+        ops += 1
+        if op == zookeeper.OP_GET_DATA {
+            rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(2) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_buf(cur + "") + zk_stat_bytes(cur.len)
+            if !write_all_fd(fd, zookeeper.zk_enc_i32(rb.len) + rb) { <- }
+        } else if op == zookeeper.OP_CREATE {
+            plen := zookeeper.zk_dec_i32(&fb, 8)
+            pstr := fb[12:(12 + plen)] + ""
+            dlen := zookeeper.zk_dec_i32(&fb, 12 + plen)
+            cur = fb[(16 + plen):(16 + plen + dlen)] + ""
+            rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(3) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_str(pstr)
+            if !write_all_fd(fd, zookeeper.zk_enc_i32(rb.len) + rb) { <- }
+        } else if op == zookeeper.OP_SET_DATA {
+            if drop_set { <- }
+            plen := zookeeper.zk_dec_i32(&fb, 8)
+            dlen := zookeeper.zk_dec_i32(&fb, 12 + plen)
+            cur = fb[(16 + plen):(16 + plen + dlen)] + ""
+            rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(4) + zookeeper.zk_enc_i32(0) + zk_stat_bytes(cur.len)
+            if !write_all_fd(fd, zookeeper.zk_enc_i32(rb.len) + rb) { <- }
+        } else { <- }
+    }
+    close_fd_q(fd)
+    out <- ops
+}
+fn zk_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $tc := zookeeper.tls_from_conn(transport.from_tls(tls.server_pipe(pc, &scfg) >>>), "localhost", 2281)
+    chdr := tc.read_exact(4) >>>
+    _ := tc.read_exact(zookeeper.zk_dec_i32(&chdr, 0)) >>>
+    _ := tc.write_all(zk_conn_resp()) >>>
+    $cur := ""
+    for _ in 0:3 {
+        fh := tc.read_exact(4) >>>
+        fb := tc.read_exact(zookeeper.zk_dec_i32(&fh, 0)) >>>
+        xid := zookeeper.zk_dec_i32(&fb, 0)
+        op := zookeeper.zk_dec_i32(&fb, 4)
+        if op == zookeeper.OP_CREATE {
+            plen := zookeeper.zk_dec_i32(&fb, 8)
+            dlen := zookeeper.zk_dec_i32(&fb, 12 + plen)
+            cur = fb[(16 + plen):(16 + plen + dlen)] + ""
+            rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_str(fb[12:(12 + plen)] + "")
+            _ := tc.write_all(zookeeper.zk_enc_i32(rb.len) + rb) >>>
+        } else if op == zookeeper.OP_SET_DATA {
+            plen := zookeeper.zk_dec_i32(&fb, 8)
+            dlen := zookeeper.zk_dec_i32(&fb, 12 + plen)
+            cur = fb[(16 + plen):(16 + plen + dlen)] + ""
+            rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(2) + zookeeper.zk_enc_i32(0) + zk_stat_bytes(cur.len)
+            _ := tc.write_all(zookeeper.zk_enc_i32(rb.len) + rb) >>>
+        } else {
+            rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(3) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_buf(cur + "") + zk_stat_bytes(cur.len)
+            _ := tc.write_all(zookeeper.zk_enc_i32(rb.len) + rb) >>>
+        }
+    }
+    << 3
+}
+fn zk_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, out chan int) {
+    rc := zk_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) {
+        $mpc0 := pc
+        _ := mpc0.close()
+        out <- 0
+        <<
+    }
+    $mpc := pc
+    _ := mpc.close()
+    out <- rc
+}
+fn extract_mime_b64(mime &string) string {
+    marker := "filename=\"audit.log.lz4\"\r\n\r\n"
+    mlen := marker.len
+    idx := strings.index_of(mime, marker)
+    if idx < 0 { << "" }
+    rest := (*mime)[(idx + mlen):mime.len]
+    end := strings.index_of(&rest, "\r\n--")
+    if end < 0 { << "" }
+    << rest[0:end] + ""
+}
+fn smtp_plain_peer(fd int, drop_post_data bool, b64_out chan string) {
+    if !write_all_fd(fd, "220 xu.local ESMTP\r\n") {
+        close_fd_q(fd)
+        b64_out <- ""
+        <<
+    }
+    $captured := ""
+    while true {
+        ln := transport.read_fd_crlf_line_deadline(fd, 4096, 0, 0, "smtp") >>> (_) { <- }
+        if strings.has_prefix(&ln, "EHLO") || strings.has_prefix(&ln, "MAIL FROM:") || strings.has_prefix(&ln, "RCPT TO:") || strings.has_prefix(&ln, "RSET") {
+            if !write_all_fd(fd, "250 OK\r\n") { <- }
+        } else if strings.has_prefix(&ln, "DATA") {
+            if !write_all_fd(fd, "354 End data\r\n") { <- }
+            $data := ""
+            while !strings.has_suffix(&data, "\r\n.\r\n") {
+                part := read_q_fd(fd, 8192)
+                if part.len == 0 { <- }
+                data = data + part
+            }
+            if drop_post_data {
+                captured = "DROPPED"
+                <-
+            }
+            captured = extract_mime_b64(&data)
+            if !write_all_fd(fd, "250 Queued\r\n") { <- }
+        } else if strings.has_prefix(&ln, "QUIT") {
+            _ := write_all_fd(fd, "221 Bye\r\n")
+            <-
+        }
+    }
+    close_fd_q(fd)
+    b64_out <- captured
+}
+fn smtp_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) string {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $tc := smtp.tls_from_conn(transport.from_tls(tls.server_pipe(pc, &scfg) >>>), "localhost", 465)
+    _ := tc.write_all("220 xu.local ESMTP\r\n") >>>
+    for {
+        ln := tc.read_line() >>>
+        if strings.has_prefix(&ln, "EHLO") || strings.has_prefix(&ln, "MAIL FROM:") || strings.has_prefix(&ln, "RCPT TO:") {
+            _ := tc.write_all("250 OK\r\n") >>>
+        } else if strings.has_prefix(&ln, "DATA") {
+            _ := tc.write_all("354 End data\r\n") >>>
+            $data := ""
+            while !strings.has_suffix(&data, "\r\n.\r\n") {
+                part := tc.read(8192) >>>
+                if part.len == 0 { << "" }
+                data = data + part
+            }
+            _ := tc.write_all("250 Queued\r\n") >>>
+            << extract_mime_b64(&data)
+        }
+    }
+    << ""
+}
+fn smtp_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, out chan string) {
+    s := smtp_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) {
+        $mpc0 := pc
+        _ := mpc0.close()
+        out <- ""
+        <<
+    }
+    $mpc := pc
+    _ := mpc.close()
+    out <- s
+}
+fn expect_zk_get_err(p &zookeeper.Pool, path string, lim int, needle string) bool {
+    _ := p.get_data_lz4_limit(path, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_zk_set_err(p &zookeeper.Pool, path string, raw string) bool {
+    _ := p.set_data_lz4(path, raw, -1) >>> (_) { << true }
+    << false
+}
+fn expect_smtp_err(p &smtp.SmtpPool, fname string, raw &string) bool {
+    _ := p.send_attachment_lz4("a@xu.local", ["b@xu.local"], "Subj", "Body", fname, raw) >>> (_) { << true }
+    << false
+}
+fn expect_smtp_b64_err(b64 &string, lim int, needle string) bool {
+    _ := smtp.decode_base64_attachment_lz4_limit(b64, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn test_zk_and_smtp_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    pat := "coord-znode-and-mime-lz4-payload-"
+    big := strings.repeat(&pat, 24)
+    init_c := zookeeper.compress_znode_lz4(&big) >>>
+    zpr := make_pair() >>>
+    zch := chan int{cap: 1}
+    xu zk_plain_peer(zpr[1], init_c + "", false, zch)
+    $zp := zookeeper.open_pool("no-redial.invalid:2181", 4)
+    zp.put_session(zookeeper.Session{fd: closed_local_fd() >>>, host: "local", port: 2181, session_id: 1, timeout_ms: 2000, io_timeout_ns: 2000000000, password: "", last_zxid: 0, next_xid: 1, events: []zookeeper.WatchEvent{}})
+    _ := zp.seed_fd(zpr[0]) >>>
+    _ := assert_ok(expect_zk_get_err(&zp, "bad", 1024, "must start") && expect_zk_get_err(&zp, "/ok", 0, "out of bounds") && zp.idle_count() == 2, "zk pre-borrow checks") >>>
+    _ := assert_ok((zp.get_data_lz4("/cfg") >>>).data == big && zp.idle_count() == 1, "zk Pool.get_data_lz4 stale failover") >>>
+    _ := assert_ok((zp.create_lz4("/cfg/n", big + "v2", zookeeper.MODE_PERSISTENT) >>>) == "/cfg/n" && (zp.set_data_lz4("/cfg/n", big + "v3", -1) >>>).data_length > 0, "zk create_lz4 + set_data_lz4") >>>
+    _ := assert_ok(expect_zk_get_err(&zp, "/cfg/n", 48, "exceeds limit") && (zp.get_data_lz4_limit("/cfg/n", 4096) >>>).data == big + "v3", "zk bomb guard + get_data_lz4_limit") >>>
+    zp.close()
+    _ := assert_ok((<-zch) == 5, "zk plain peer ops") >>>
+    ze1 := make_pair() >>>
+    zech := chan int{cap: 1}
+    xu zk_plain_peer(ze1[1], init_c, true, zech)
+    $zp2 := zookeeper.open_pool("no-redial.invalid:2181", 4)
+    _ := zp2.seed_fd(ze1[0]) >>>
+    zp2.put_session(zookeeper.Session{fd: closed_local_fd() >>>, host: "local", port: 2181, session_id: 2, timeout_ms: 2000, io_timeout_ns: 2000000000, password: "", last_zxid: 0, next_xid: 1, events: []zookeeper.WatchEvent{}})
+    _ := assert_ok(expect_zk_set_err(&zp2, "/cfg", big + "") && (<-zech) == 1 && zp2.idle_count() == 1, "zk set_data_lz4 post-write EOF non-replay") >>>
+    zp2.close()
+    ztp := net.pipe()
+    ztch := chan int{cap: 1}
+    xu zk_tls_peer(ztp.c2, sc_txt + "", sk_txt + "", ca_txt + "", ztch)
+    $ztls := zookeeper.new_tls_pool("localhost:2281", 4)
+    ztls.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    _ := ztls.seed_conn(transport.from_tls(tls.client_pipe(ztp.c1, ccfg) >>>)) >>>
+    _ := assert_ok((ztls.create_lz4("/tls/a", big + "", 0) >>>) == "/tls/a" && (ztls.set_data_lz4("/tls/a", big + "tls", -1) >>>).version == 1 && (ztls.get_data_lz4_limit("/tls/a", 4096) >>>).data == big + "tls" && (<-ztch) == 3, "zk TlsPool mTLS LZ4 roundtrip") >>>
+    _ := ztls.close()
+
+    spr := make_pair() >>>
+    sch := chan string{cap: 1}
+    xu smtp_plain_peer(spr[1], false, sch)
+    $sp := smtp.open_pool("no-redial.invalid:1025", 4)
+    sp.put_conn(closed_local_fd() >>>)
+    _ := sp.seed_fd(spr[0]) >>>
+    _ := assert_ok(expect_smtp_err(&sp, "bad\r\nname", &big) && sp.idle_count() == 2, "smtp pre-borrow header injection guard") >>>
+    _ := assert_ok((sp.send_attachment_lz4("ops@xu.local", ["dev@xu.local"], "Audit", "Report", "audit.log", &big) >>>) && sp.idle_count() == 1, "smtp SmtpPool.send_attachment_lz4 pre-DATA failover") >>>
+    sp.close()
+    got_b64 := <-sch
+    _ := assert_ok((smtp.decode_base64_attachment_lz4_limit(&got_b64, 4096) >>>) == big && expect_smtp_b64_err(&got_b64, 48, "exceeds limit"), "smtp MIME base64 LZ4 decode + bomb guard") >>>
+    se1 := make_pair() >>>
+    sech := chan string{cap: 1}
+    xu smtp_plain_peer(se1[1], true, sech)
+    $sp2 := smtp.open_pool("no-redial.invalid:1025", 4)
+    _ := sp2.seed_fd(se1[0]) >>>
+    sp2.put_conn(closed_local_fd() >>>)
+    _ := assert_ok(expect_smtp_err(&sp2, "audit.log", &big) && (<-sech) == "DROPPED" && sp2.idle_count() == 1, "smtp post-DATA EOF non-replay") >>>
+    sp2.close()
+    stp := net.pipe()
+    stch := chan string{cap: 1}
+    xu smtp_tls_peer(stp.c2, sc_txt, sk_txt, ca_txt + "", stch)
+    $stls := smtp.new_tls_pool("localhost:465", "xu.local", 4)
+    stls.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := stls.seed_conn(transport.from_tls(tls.client_pipe(stp.c1, ccfg) >>>)) >>>
+    _ := assert_ok(stls.send_attachment_lz4("ops@xu.local", ["dev@xu.local"], "TLS", "Body", "audit.log", &big) >>>, "smtp TlsPool mTLS send_attachment_lz4") >>>
+    _ := stls.close()
+    tls_b64 := <-stch
+    _ := assert_ok((smtp.decode_base64_attachment_lz4_limit(&tls_b64, 4096) >>>) == big, "smtp TlsPool MIME LZ4 payload verified") >>>
+    << 0
+}
+fn parse_clen_hdr(hdrs &string) int {
+    lines := strings.split(hdrs, "\r\n")
+    for i in 1:lines.len {
+        low := strings.to_lower(&lines[i])
+        if strings.has_prefix(&low, "content-length:") {
+            raw_v := lines[i][15:lines[i].len]
+            val := strings.trim_space(&raw_v)
+            << strconv.atoi(&val) >>> (_) { << -1 }
+        }
+    }
+    << 0
+}
+fn ai_lz4_http_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    $buf := ""
+    for i in 0:replies.len {
+        while strings.index_of(&buf, "\r\n\r\n") < 0 {
+            chunk := sc.read(4096) >>>
+            if chunk.len == 0 { << 0 }
+            buf = buf + chunk
+        }
+        hend := strings.index_of(&buf, "\r\n\r\n")
+        hdrs := buf[0:hend] + ""
+        buf = buf[(hend + 4):buf.len] + ""
+        low_h := strings.to_lower(&hdrs)
+        if !strings.contains(&low_h, "content-encoding: lz4") || !strings.contains(&low_h, "accept-encoding: gzip, zstd, lz4") {
+            << 0
+        }
+        clen := parse_clen_hdr(&hdrs)
+        if clen <= 0 { << 0 }
+        while buf.len < clen {
+            chunk := sc.read(4096) >>>
+            if chunk.len == 0 { << 0 }
+            buf = buf + chunk
+        }
+        raw_body := buf[0:clen] + ""
+        buf = buf[clen:buf.len] + ""
+        plain := transport.lz4_decompress_limit(&raw_body, 65536) >>>
+        if !strings.contains(&plain, "\"model\"") { << 0 }
+        cbody := lz4.compress(&replies[i]) >>>
+        resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(cbody.len) + "\r\nConnection: keep-alive\r\n\r\n" + cbody
+        _ := sc.write(&resp) >>>
+    }
+    << replies.len
+}
+fn ai_lz4_http_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, replies []string, out chan int) {
+    rc := ai_lz4_http_run(pc, sc_txt, sk_txt, ca_txt, replies) >>> (_) {
+        $mpc0 := pc
+        _ := mpc0.close()
+        out <- 0
+        <<
+    }
+    $mpc := pc
+    _ := mpc.close()
+    out <- rc
+}
+fn expect_eval_load_err(p string, lim int) bool {
+    _ := eval.load_cases_jsonl_lz4_limit(p, lim) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn test_ai_pools_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    replies := [
+        "{\"id\":\"1\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"answer\\\":\\\"lz4-ok\\\"}\"}}]}",
+        "{\"id\":\"2\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"score\\\":0.95,\\\"reasoning\\\":\\\"solid\\\"}\"}}]}",
+        "{\"id\":\"3\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"safe\\\":true,\\\"category\\\":\\\"none\\\",\\\"reason\\\":\\\"clean\\\"}\"}}]}",
+        "{\"id\":\"4\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"[{\\\"instruction\\\":\\\"inst1\\\",\\\"input\\\":\\\"\\\",\\\"output\\\":\\\"out1\\\"}]\"}}]}"
+    ]
+    tp := net.pipe()
+    ach := chan int{cap: 1}
+    xu ai_lz4_http_peer(tp.c2, sc_txt, sk_txt, ca_txt + "", replies, ach)
+    $oai := openai.new_client("https://localhost:8443", "sk-test")
+    oai.set_tls_pem(ca_txt, cc_txt, ck_txt, false)
+    _ := oai.seed_conn(transport.from_tls(tls.client_pipe(tp.c1, ccfg) >>>)) >>>
+    ex := prompt.new_openai_executor(oai.clone_client(), "gpt-4o-mini")
+    jg := eval.new_openai_judge(oai.clone_client(), "gpt-4o-mini", 0.8)
+    gd := guardrails.new_openai_guard(guardrails.default_policy(), oai.clone_client(), "gpt-4o-mini")
+    gn := synth.new_openai_generator(oai.clone_client(), "gpt-4o-mini")
+    req_keys := ["answer"]
+    js := ex.extract_json_lz4("Return JSON", "Say lz4-ok", &req_keys) >>>
+    jr := jg.score_lz4("Q", "A", "Accuracy") >>>
+    chk_in := "Normal user question about Xu LZ4"
+    gr := gd.check_input_lz4(&chk_in) >>>
+    sfts := gn.generate_sft_lz4("Xu", 1, "expert") >>>
+    _ := assert_ok(strings.contains(&js, "lz4-ok") && jr.passed && jr.score > 0.9 && gr.allowed && sfts.len == 1 && sfts[0].instruction == "inst1" && oai.idle_connections() == 1 && (<-ach) == 4, "pooled Executor/Judge/SafetyGuard/Generator mTLS LZ4 reuse") >>>
+    _ := oai.close()
+
+    pat := "synthetic-sft-dataset-compressible-line-"
+    big_out := strings.repeat(&pat, 20)
+    ecases := [eval.EvalCase{id: "e1", input: "q1", expected: big_out + ""}]
+    _ := eval.save_cases_jsonl_lz4("eval_v160.lz4", &ecases) >>>
+    _ := assert_ok((eval.load_cases_jsonl_lz4("eval_v160.lz4") >>>).len == 1 && expect_eval_load_err("eval_v160.lz4", 48), "eval JSONL LZ4 persistence + anti-bomb") >>>
+    g1 := [synth.SftExample{instruction: "i1", input: "", output: big_out + "1", system: "sys"}]
+    g2 := [synth.SftExample{instruction: "i1", input: "", output: big_out + "1", system: "sys"}, synth.SftExample{instruction: "i2", input: "", output: big_out + "2", system: "sys"}]
+    _ := synth.save_sft_jsonl_lz4("sft_v160.lz4", &g1) >>>
+    _ := synth.save_sft_jsonl_lz4("sft_v160.lz4", &g2) >>>
+    _ := write_raw_file("sft_v160.lz4", "power-loss-corrupt") >>>
+    rec := synth.load_sft_jsonl_lz4_recoverable_limit("sft_v160.lz4", 65536) >>>
+    _ := assert_ok(rec.len == 1 && (synth.load_sft_jsonl_lz4("sft_v160.lz4") >>>).len == 1 && !file_exists("sft_v160.lz4.tmp"), "synth SFT LZ4 .bak self-healing recovery") >>>
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_zk_and_smtp_lz4(&ccfg, ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_ai_pools_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v160_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v160_sql_blob_pools_lz4_bounds_b")
+    << 0
+}

@@ -1,0 +1,487 @@
+@main
+#errors
+#net
+#os
+#strings
+cassandra #"github.com/xulang-org/packages/cassandra"
+kafka #"github.com/xulang-org/packages/kafka"
+memcached #"github.com/xulang-org/packages/memcached"
+mongodb #"github.com/xulang-org/packages/mongodb"
+redis #"github.com/xulang-org/packages/redis"
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn read_crlf_fd(fd int, buf $&string) string {
+    for {
+        idx := strings.index_of(buf, "\r\n")
+        if idx >= 0 {
+            line := (*buf)[0:idx] + ""
+            if idx + 2 < (*buf).len {
+                *buf = (*buf)[(idx + 2):(*buf).len] + ""
+            } else {
+                *buf = ""
+            }
+            << line
+        }
+        chunk := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    << ""
+}
+
+fn read_bytes_fd(fd int, buf $&string, n int) string {
+    while (*buf).len < n {
+        chunk := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        *buf = *buf + chunk
+    }
+    out := (*buf)[0:n] + ""
+    if n < (*buf).len {
+        *buf = (*buf)[n:(*buf).len] + ""
+    } else {
+        *buf = ""
+    }
+    << out
+}
+
+// 1. redis.Pool
+fn read_resp_arr(fd int, buf $&string) []string {
+    hdr := read_crlf_fd(fd, buf)
+    if hdr.len < 2 || (hdr[0] & 255) != 42 { << []string{} }
+    cnt := parse_int(hdr[1:hdr.len] + "") >>> (_) { << []string{} }
+    $items := []string{}
+    for _ in 0:cnt {
+        bh := read_crlf_fd(fd, buf)
+        if bh.len < 2 || (bh[0] & 255) != 36 { << []string{} }
+        blen := parse_int(bh[1:bh.len] + "") >>> (_) { << []string{} }
+        raw := read_bytes_fd(fd, buf, blen + 2)
+        if raw.len != blen + 2 { << []string{} }
+        items.push(raw[0:blen] + "")
+    }
+    << items
+}
+
+fn redis_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    c1 := read_resp_arr(sfd, $&buf)
+    if c1.len != 1 || c1[0] != "PING" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "+PONG\r\n") {
+        done <- 0
+        <<
+    }
+    c2 := read_resp_arr(sfd, $&buf)
+    if c2.len != 3 || c2[0] != "SET" || c2[1] != "rk1" || c2[2] != "rv126" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "+OK\r\n") {
+        done <- 0
+        <<
+    }
+    c3 := read_resp_arr(sfd, $&buf)
+    if c3.len != 2 || c3[0] != "INCR" || c3[1] != "rcnt" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, ":7\r\n") {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn expect_redis_get_closed(p &redis.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_redis_pool() int {
+    sp := "v126_r.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu redis_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := redis.new_pool("redis.local:6379", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if pool.ping() >>> != "PONG" { >> errors.new("redis.Pool ping failed") }
+    if pool.dup().set_val("rk1", "rv126") >>> != "OK" { >> errors.new("redis.Pool set_val failed") }
+    if pool.incr("rcnt") >>> != 7 || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("redis.Pool reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_redis_get_closed(&pool) {
+        >> errors.new("redis.Pool close mismatch")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 2. mongodb.Pool
+fn mongo_reply_pkt(resp_to int, doc_bytes string) string {
+    tlen := 16 + 4 + 1 + doc_bytes.len
+    $pkt := mongodb.encode_i32(tlen) + mongodb.encode_i32(800 + resp_to) + mongodb.encode_i32(resp_to) + mongodb.encode_i32(2013) + mongodb.encode_i32(0)
+    pkt.push_byte(0)
+    << pkt + doc_bytes
+}
+
+fn mongo_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    for step in 0:3 {
+        hdr := read_exact_fd(sfd, 16)
+        if hdr.len != 16 {
+        done <- 0
+        <<
+    }
+        mlen := mongodb.decode_i32(&hdr, 0)
+        rid := mongodb.decode_i32(&hdr, 4)
+        if rid != step + 1 {
+        done <- 0
+        <<
+    }
+        rest := read_exact_fd(sfd, mlen - 16)
+        doc := mongodb.decode_op_msg_doc(hdr + rest) >>> (_) {
+        done <- 0
+        <<
+    }
+        if step == 0 && !mongodb.bson_has_field(doc + "", "hello") {
+        done <- 0
+        <<
+    }
+        if step == 1 && !mongodb.bson_has_field(doc + "", "ping") {
+        done <- 0
+        <<
+    }
+        if step == 2 && mongodb.find_bson_string(doc + "", "insert") != "items" {
+        done <- 0
+        <<
+    }
+        rep := mongo_reply_pkt(rid, mongodb.build_doc(mongodb.bson_int32("n", 1) + mongodb.bson_double("ok", 1.0)))
+        if !write_all_fd(sfd, rep) {
+        done <- 0
+        <<
+    }
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn expect_mongo_get_closed(p &mongodb.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_mongodb_pool() int {
+    sp := "v126_m.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu mongo_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := mongodb.new_pool("mongo.local:27017", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if !pool.ping() { >> errors.new("mongodb.Pool ping failed") }
+    doc := mongodb.build_doc(mongodb.bson_string("k", "v126"))
+    if pool.dup().insert_one("db1", "items", doc) >>> != 0 || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("mongodb.Pool monotonic req_id reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_mongo_get_closed(&pool) {
+        >> errors.new("mongodb.Pool close failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 3. cassandra.Pool
+fn cass_srv_pkt(opcode int, stream int, body string) string {
+    $h := ""
+    h.push_byte(132)
+    h.push_byte(0)
+    h.push_byte((stream >> 8) & 255)
+    h.push_byte(stream & 255)
+    h.push_byte(opcode & 255)
+    bl := body.len
+    h.push_byte((bl >> 24) & 255)
+    h.push_byte((bl >> 16) & 255)
+    h.push_byte((bl >> 8) & 255)
+    h.push_byte(bl & 255)
+    << h + body
+}
+
+fn cass_read_fd(fd int) cassandra.Frame {
+    h := read_exact_fd(fd, 9)
+    if h.len != 9 { << cassandra.Frame{version: 0, flags: 0, stream: 0, opcode: -1, body: ""} }
+    st := ((h[2] & 255) << 8) | (h[3] & 255)
+    bl := ((h[5] & 255) << 24) | ((h[6] & 255) << 16) | ((h[7] & 255) << 8) | (h[8] & 255)
+    $b := ""
+    if bl > 0 { b = read_exact_fd(fd, bl) }
+    << cassandra.Frame{version: h[0] & 255, flags: h[1] & 255, stream: st, opcode: h[4] & 255, body: b}
+}
+
+fn cass_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    f0 := cass_read_fd(sfd)
+    if f0.opcode != cassandra.OPCODE_STARTUP {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, cass_srv_pkt(cassandra.OPCODE_READY, f0.stream, "")) {
+        done <- 0
+        <<
+    }
+    f3 := cass_read_fd(sfd)
+    if f3.opcode != cassandra.OPCODE_OPTIONS {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, cass_srv_pkt(cassandra.OPCODE_SUPPORTED, f3.stream, cassandra.encode_u16(0))) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_cassandra_pool() int {
+    sp := "v126_c.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu cass_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := cassandra.new_pool("cass.local:9042", "", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if !pool.dup().ping() || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("cassandra.Pool reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || pool.get_conn() != -1 {
+        >> errors.new("cassandra.Pool post-close guard failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 4. memcached.Pool
+fn mc_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    if read_crlf_fd(sfd, $&buf) != "set mk1 0 60 5" {
+        done <- 0
+        <<
+    }
+    if read_bytes_fd(sfd, $&buf, 7) != "mv126\r\n" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "STORED\r\n") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "get mk1" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "VALUE mk1 0 5\r\nmv126\r\nEND\r\n") {
+        done <- 0
+        <<
+    }
+    if read_crlf_fd(sfd, $&buf) != "version" {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd, "VERSION 1.6.30\r\n") {
+        done <- 0
+        <<
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn expect_mc_get_closed(p &memcached.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_memcached_pool() int {
+    sp := "v126_mc.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu mc_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := memcached.new_pool("mc.local:11211", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if !pool.set("mk1", "mv126", 0, 60) >>> { >> errors.new("memcached.Pool set failed") }
+    if pool.dup().get_val("mk1") >>> != "mv126" || !pool.ping() || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("memcached.Pool reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_mc_get_closed(&pool) {
+        >> errors.new("memcached.Pool close failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 5. kafka.Pool (new_pool_sasl_plain)
+fn kafka_unix_srv(ln net.Listener, done chan int) {
+    $sc := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd := sc.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    for step in 0:4 {
+        lh := read_exact_fd(sfd, 4)
+        if lh.len != 4 {
+        done <- 0
+        <<
+    }
+        flen := kafka.decode_i32(&lh, 0)
+        body := read_exact_fd(sfd, flen)
+        akey := kafka.decode_i16(&body, 0)
+        corr_id := kafka.decode_i32(&body, 4)
+        if corr_id != step + 1 {
+        done <- 0
+        <<
+    }
+        corr := body[4:8] + ""
+        $rb := ""
+        if step == 0 {
+            if akey != 17 {
+        done <- 0
+        <<
+    }
+            rb = corr + kafka.encode_i16(0) + kafka.encode_i32(1) + kafka.encode_string("PLAIN")
+        } else if step == 1 {
+            if akey != 36 || !strings.contains(&body, "ku126") {
+        done <- 0
+        <<
+    }
+            rb = corr + kafka.encode_i16(0) + kafka.encode_null_string() + kafka.encode_bytes("")
+        } else if step == 2 {
+            if akey != 18 {
+        done <- 0
+        <<
+    }
+            rb = corr + kafka.encode_i16(0)
+        } else {
+            if akey != 0 {
+        done <- 0
+        <<
+    }
+            rb = corr + kafka.encode_i32(1) + kafka.encode_string("orders") + kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0) + kafka.encode_i64(88) + kafka.encode_i64(0)
+        }
+        if !write_all_fd(sfd, kafka.encode_i32(rb.len) + rb) {
+        done <- 0
+        <<
+    }
+    }
+    done <- 1
+    _ := sc.close() >>> (_) { << }
+}
+
+fn expect_kafka_get_closed(p &kafka.Pool) bool {
+    _ := p.get() >>> (_) { << true }
+    << false
+}
+
+fn verify_kafka_pool() int {
+    sp := "v126_k.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu kafka_unix_srv(ln, done)
+    cc := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    cfd := cc.descriptor() >>>
+    $pool := kafka.new_pool_sasl_plain("kafka.local:9092", "xu-k126", "ku126", "ks126", 4)
+    _ := pool.seed_fd(cfd) >>>
+    if !pool.ping() { >> errors.new("kafka.Pool SASL ping failed") }
+    if pool.dup().produce("orders", 0, "ev-126") >>> != 88 || pool.idle_count() != 1 || (<-done) != 1 {
+        >> errors.new("kafka.Pool SASL reuse failed")
+    }
+    pool.close()
+    if !pool.is_closed() || pool.idle_count() != 0 || !expect_kafka_get_closed(&pool) {
+        >> errors.new("kafka.Pool close failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_redis_pool() >>>
+    _ := verify_mongodb_pool() >>>
+    _ := verify_cassandra_pool() >>>
+    _ := verify_memcached_pool() >>>
+    _ := verify_kafka_pool() >>>
+    println("V126_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

@@ -1,0 +1,296 @@
+@"github.com/xulang-org/packages/neo4j"
+
+#net/pool
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct Pool {
+    pub client Neo4jClient
+    pub state chan pool.State
+    pub max_idle int
+    plain_meta chan transport.HttpPlainMeta
+}
+
+fn clone_cypher_stmts(stmts &[]CypherStatement) []CypherStatement {
+    $out := []CypherStatement{}
+    for i in 0:stmts.len {
+        out.push(CypherStatement{
+            statement: stmts[i].statement + "",
+            params_json: stmts[i].params_json + ""
+        })
+    }
+    << out
+}
+
+pub fn new_pool(endpoint string, user string, pass string, db string, max_idle int) Pool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    $c := new_client(endpoint, user, pass, db)
+    c.tls_pool = transport.new_pool_cache(cap_val)
+    state := pool.new_state()
+    pm := transport.new_http_plain_meta()
+    << Pool{
+        client: c,
+        state: state,
+        max_idle: cap_val,
+        plain_meta: pm
+    }
+}
+
+pub fn open_pool(endpoint string, user string, pass string, db string, max_idle int) Pool {
+    << new_pool(endpoint, user, pass, db, max_idle)
+}
+
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.client.tls_root_ca_pem = root_ca_pem + ""
+    p.client.tls_cert_pem = cert_pem + ""
+    p.client.tls_key_pem = key_pem + ""
+    p.client.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.client.idle_connections()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.client.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.client.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.client.secure { << p.client.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.client.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.client.secure, "neo4j", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.client.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("neo4j: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("neo4j: pool is closed")
+    }
+    ep := transport.Endpoint{scheme: "https", host: p.client.host + "", port: p.client.port, path: "", secure: true}
+    cfg := p.client.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := p.client.tls_cache_key()
+    << p.client.tls_pool.seed_conn(&ck, ep, cfg, p.timeout_ns(), mc) >>>
+}
+
+pub fn (p &Pool) get() Neo4jClient {
+    << client_copy(p)
+}
+
+fn client_copy(p &Pool) Neo4jClient {
+    $c := p.client.clone_client()
+    c.timeout_ns = transport.sp_timeout_ns(p.plain_meta)
+    c.max_retries = transport.sp_max_retries(p.plain_meta)
+    << c
+}
+
+fn secure_client(p &Pool) Neo4jClient {
+    if p.is_closed() { >> errors.new("neo4j: pool is closed") }
+    << client_copy(p)
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        client: client_copy(p),
+        state: p.state,
+        max_idle: p.max_idle,
+        plain_meta: p.plain_meta
+    }
+}
+
+pub fn (p &Pool) get_conn() int {
+    $reused := false
+    << p.get_conn_ex($&reused)
+}
+
+pub fn (p &Pool) put_conn(fd int) {
+    if p.client.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
+}
+
+pub fn (p &Pool) discard_conn(fd int) {
+    if p.client.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
+}
+
+pub fn (p &Pool) execute(stmt string) string {
+    _ := transport.validate_url_path_segment(&p.client.database, "database") >>>
+    _ := build_statements_payload(&[CypherStatement{statement: stmt + "", params_json: ""}]) >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.execute(stmt) >>>
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("neo4j: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := neo4j_try_exec_fd(p, fd, &stmt, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && !strings.contains(&err_msg, "cypher error") && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << ""
+}
+
+pub fn (p &Pool) execute_params(stmt string, params_json string) string {
+    _ := transport.validate_url_path_segment(&p.client.database, "database") >>>
+    _ := build_statements_payload(&[CypherStatement{statement: stmt + "", params_json: params_json + ""}]) >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.execute_params(stmt, params_json) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("neo4j: pool closed or dial failed") }
+    $reusable := false
+    c := client_copy(p)
+    res := c.execute_params_on_fd(fd, stmt + "", params_json + "", true, $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            c2 := client_copy(p)
+            res2 := c2.execute_params_on_fd(fd2, stmt, params_json, true, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) query(stmt string, params_json string) CypherResult {
+    _ := transport.validate_url_path_segment(&p.client.database, "database") >>>
+    _ := build_statements_payload(&[CypherStatement{statement: stmt + "", params_json: params_json + ""}]) >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.query(stmt, params_json) >>>
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("neo4j: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := neo4j_try_query_fd(p, fd, &stmt, &params_json, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&err_msg) { -> }
+        if !reusable && !strings.contains(&err_msg, "cypher error") && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: ""}
+}
+
+pub fn (p &Pool) execute_batch(stmts []CypherStatement) []CypherResult {
+    _ := transport.validate_url_path_segment(&p.client.database, "database") >>>
+    _ := build_statements_payload(&stmts) >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.execute_batch(stmts) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("neo4j: pool closed or dial failed") }
+    stmts_first := clone_cypher_stmts(&stmts)
+    $reusable := false
+    c := client_copy(p)
+    res := c.execute_batch_on_fd(fd, stmts_first, true, $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && transport.sp_is_stale_conn_err(&em) {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            c2 := client_copy(p)
+            res2 := c2.execute_batch_on_fd(fd2, stmts, true, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << res2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << res
+}
+
+pub fn (p &Pool) begin_tx() Transaction {
+    if p.is_closed() {
+        >> errors.new("neo4j: pool is closed")
+    }
+    c := client_copy(p)
+    << c.begin_tx() >>>
+}
+
+pub fn (p &Pool) close() {
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.client.close()
+}

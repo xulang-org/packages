@@ -1,0 +1,474 @@
+@"github.com/xulang-org/packages/eval"
+
+#encoding/json
+#errors
+#strings
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_RAGAS_CONTEXTS = 256
+
+fn noop_eval_local_fn(sys &string, usr &string) string {
+    _ := sys
+    _ := usr
+    << "{\"score\":0.0,\"winner\":\"tie\",\"reasoning\":\"unconfigured local judge\"}"
+}
+
+fn eval_strip_json_fences(raw_in &string) string {
+    $raw := strings.trim_space(raw_in)
+    if strings.has_prefix(&raw, "```json") {
+        raw = strings.trim_space(&raw[7:raw.len])
+    } else if strings.has_prefix(&raw, "```") {
+        raw = strings.trim_space(&raw[3:raw.len])
+    }
+    if strings.has_suffix(&raw, "```") && raw.len >= 3 {
+        raw = strings.trim_space(&raw[0:raw.len - 3])
+    }
+    << raw
+}
+
+fn parse_ragas_judge_json(raw_in &string) RagasReport {
+    if raw_in.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: ragas judge output exceeds max size")
+    }
+    raw := eval_strip_json_fences(raw_in)
+    doc := json.parse_arena(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("eval: judge returned non-JSON Ragas output")
+    }
+    root := doc.root()
+    cp := clamp_unit_score(eval_json_f64_or(&doc, root, "context_precision", 0.0))
+    cr := clamp_unit_score(eval_json_f64_or(&doc, root, "context_recall", 0.0))
+    fa := clamp_unit_score(eval_json_f64_or(&doc, root, "faithfulness", 0.0))
+    ar := clamp_unit_score(eval_json_f64_or(&doc, root, "answer_relevancy", 0.0))
+    << RagasReport{
+        context_precision: cp,
+        context_recall: cr,
+        faithfulness: fa,
+        answer_relevancy: ar,
+        overall: (cp + cr + fa + ar) / 4.0
+    }
+}
+
+fn parse_pairwise_judge_json(raw_in &string) PairwiseResult {
+    if raw_in.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: pairwise judge output exceeds max size")
+    }
+    raw := eval_strip_json_fences(raw_in)
+    doc := json.parse_arena(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("eval: pairwise judge returned non-JSON output")
+    }
+    root := doc.root()
+    $w := strings.trim_space(&eval_json_str_or(&doc, root, "winner", "tie"))
+    if w == "a" || w == "A" { w = "A" }
+    else if w == "b" || w == "B" { w = "B" }
+    else { w = "tie" }
+    << PairwiseResult{winner: w, reasoning: eval_json_str_or(&doc, root, "reasoning", "")}
+}
+
+fn merge_debiased_pairwise(fwd &PairwiseResult, rev &PairwiseResult) PairwiseResult {
+    $rev_mapped := "tie"
+    if rev.winner == "A" { rev_mapped = "B" }
+    else if rev.winner == "B" { rev_mapped = "A" }
+    if fwd.winner == rev_mapped {
+        << PairwiseResult{
+            winner: fwd.winner + "",
+            reasoning: fwd.reasoning + " | swap: " + rev.reasoning
+        }
+    }
+    << PairwiseResult{
+        winner: "tie",
+        reasoning: "position-bias disagreement (forward=" + fwd.winner + ", swapped=" + rev.winner + "): " + fwd.reasoning + " | " + rev.reasoning
+    }
+}
+
+fn validate_ragas_inputs(question &string, answer &string, retrieved_texts &[]string) int {
+    if retrieved_texts.len > MAX_RAGAS_CONTEXTS {
+        >> errors.new("eval: ragas retrieved_texts count exceeds MAX_RAGAS_CONTEXTS")
+    }
+    if question.len > MAX_EVAL_TEXT_BYTES || answer.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: ragas judge input exceeds max size")
+    }
+    $total := question.len + answer.len + 64
+    for i in 0:retrieved_texts.len {
+        total += retrieved_texts[i].len + 16
+        if total > MAX_EVAL_TEXT_BYTES {
+            >> errors.new("eval: ragas judge input exceeds max size")
+        }
+    }
+    << 0
+}
+
+fn build_ragas_prompt_user(question &string, answer &string, retrieved_texts &[]string) string {
+    $lim := retrieved_texts.len
+    if lim > MAX_RAGAS_CONTEXTS { lim = MAX_RAGAS_CONTEXTS }
+    $ctx := ""
+    for i in 0:lim {
+        if i > 0 { ctx.push_byte(10) }
+        ctx.push_str("[" + str(i + 1) + "] " + retrieved_texts[i])
+    }
+    << "Question:\n" + (*question) + "\n\nContext:\n" + ctx + "\n\nAnswer:\n" + (*answer)
+}
+
+pub fn evaluate_rag_judge_anthropic(client &anthropic.Client, model string, question string,
+                                    answer string, retrieved_texts &[]string) RagasReport {
+    _ := validate_ragas_inputs(&question, &answer, retrieved_texts) >>>
+    sys := "You are a Ragas RAG evaluator. Score 0.0..1.0 and respond ONLY with JSON: {\"context_precision\":<num>,\"context_recall\":<num>,\"faithfulness\":<num>,\"answer_relevancy\":<num>}."
+    usr := build_ragas_prompt_user(&question, &answer, retrieved_texts)
+    if usr.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: ragas judge input exceeds max size")
+    }
+    $req := anthropic.messages_request(model + "", [anthropic.message("user", usr)], 512)
+    req.system = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    resp := client.messages(&req) >>>
+    << parse_ragas_judge_json(&resp.content) >>>
+}
+
+pub fn evaluate_rag_judge_gemini(client &gemini.Client, model string, question string,
+                                 answer string, retrieved_texts &[]string) RagasReport {
+    _ := validate_ragas_inputs(&question, &answer, retrieved_texts) >>>
+    sys := "You are a Ragas RAG evaluator. Score 0.0..1.0 and respond ONLY with JSON: {\"context_precision\":<num>,\"context_recall\":<num>,\"faithfulness\":<num>,\"answer_relevancy\":<num>}."
+    usr := build_ragas_prompt_user(&question, &answer, retrieved_texts)
+    if usr.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: ragas judge input exceeds max size")
+    }
+    $req := gemini.generate_request(model + "", [gemini.user_text(usr)])
+    req.system_instruction = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_mime_type = "application/json"
+    resp := client.generate(&req) >>>
+    << parse_ragas_judge_json(&resp.text) >>>
+}
+
+pub fn compare_anthropic(client &anthropic.Client, model string, question string,
+                         answer_a string, answer_b string, rubric string) PairwiseResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer_a.len > MAX_EVAL_TEXT_BYTES ||
+       answer_b.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: pairwise compare input exceeds max size")
+    }
+    sys := "You are an impartial pairwise evaluator. Compare Answer A and Answer B against the rubric and respond ONLY with JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer A:\n" + answer_a + "\n\nAnswer B:\n" + answer_b + "\n\nRubric:\n" + rubric
+    $req := anthropic.messages_request(model + "", [anthropic.message("user", usr)], 512)
+    req.system = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    resp := client.messages(&req) >>>
+    << parse_pairwise_judge_json(&resp.content) >>>
+}
+
+pub fn compare_anthropic_debiased(client &anthropic.Client, model string, question string,
+                                  answer_a string, answer_b string, rubric string) PairwiseResult {
+    fwd := compare_anthropic(client, model + "", question + "", answer_a + "", answer_b + "", rubric + "") >>>
+    rev := compare_anthropic(client, model + "", question + "", answer_b + "", answer_a + "", rubric + "") >>>
+    << merge_debiased_pairwise(&fwd, &rev)
+}
+
+pub fn compare_gemini(client &gemini.Client, model string, question string,
+                      answer_a string, answer_b string, rubric string) PairwiseResult {
+    if question.len > MAX_EVAL_TEXT_BYTES || answer_a.len > MAX_EVAL_TEXT_BYTES ||
+       answer_b.len > MAX_EVAL_TEXT_BYTES || rubric.len > MAX_EVAL_TEXT_BYTES {
+        >> errors.new("eval: pairwise compare input exceeds max size")
+    }
+    sys := "You are an impartial pairwise evaluator. Compare Answer A and Answer B against the rubric and respond ONLY with JSON: {\"winner\": \"A\"|\"B\"|\"tie\", \"reasoning\": \"...\"}."
+    usr := "Question:\n" + question + "\n\nAnswer A:\n" + answer_a + "\n\nAnswer B:\n" + answer_b + "\n\nRubric:\n" + rubric
+    $req := gemini.generate_request(model + "", [gemini.user_text(usr)])
+    req.system_instruction = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_mime_type = "application/json"
+    resp := client.generate(&req) >>>
+    << parse_pairwise_judge_json(&resp.text) >>>
+}
+
+pub fn compare_gemini_debiased(client &gemini.Client, model string, question string,
+                               answer_a string, answer_b string, rubric string) PairwiseResult {
+    fwd := compare_gemini(client, model + "", question + "", answer_a + "", answer_b + "", rubric + "") >>>
+    rev := compare_gemini(client, model + "", question + "", answer_b + "", answer_a + "", rubric + "") >>>
+    << merge_debiased_pairwise(&fwd, &rev)
+}
+
+pub struct Judge {
+    pub backend string
+    pub model string
+    pub pass_threshold f64
+    oai openai.Client
+    ant anthropic.Client
+    gem gemini.Client
+    local_fn fn(&string, &string) string
+    closed_ch chan bool
+}
+
+fn eval_new_closed_ch() chan bool {
+    ch := chan bool{cap: 1}
+    ch <- false
+    << ch
+}
+
+pub fn new_local_judge(model string, pass_threshold f64, handler fn(&string, &string) string) Judge {
+    << Judge{
+        backend: "local",
+        model: model + "",
+        pass_threshold: clamp_unit_score(pass_threshold),
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: handler,
+        closed_ch: eval_new_closed_ch()
+    }
+}
+
+pub fn new_openai_judge(client openai.Client, model string, pass_threshold f64) Judge {
+    << Judge{
+        backend: "openai",
+        model: model + "",
+        pass_threshold: clamp_unit_score(pass_threshold),
+        oai: client,
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: noop_eval_local_fn,
+        closed_ch: eval_new_closed_ch()
+    }
+}
+
+pub fn new_anthropic_judge(client anthropic.Client, model string, pass_threshold f64) Judge {
+    << Judge{
+        backend: "anthropic",
+        model: model + "",
+        pass_threshold: clamp_unit_score(pass_threshold),
+        oai: openai.new_client("", ""),
+        ant: client,
+        gem: gemini.new_client(""),
+        local_fn: noop_eval_local_fn,
+        closed_ch: eval_new_closed_ch()
+    }
+}
+
+pub fn new_gemini_judge(client gemini.Client, model string, pass_threshold f64) Judge {
+    << Judge{
+        backend: "gemini",
+        model: model + "",
+        pass_threshold: clamp_unit_score(pass_threshold),
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: client,
+        local_fn: noop_eval_local_fn,
+        closed_ch: eval_new_closed_ch()
+    }
+}
+
+pub fn (j &Judge) dup() Judge {
+    << Judge{
+        backend: j.backend + "",
+        model: j.model + "",
+        pass_threshold: j.pass_threshold,
+        oai: j.oai.clone_client(),
+        ant: j.ant.clone_client(),
+        gem: j.gem.clone_client(),
+        local_fn: j.local_fn,
+        closed_ch: j.closed_ch
+    }
+}
+
+pub fn (j &Judge) is_closed() bool {
+    v := <-j.closed_ch
+    j.closed_ch <- v
+    << v
+}
+
+pub fn (j &Judge) close() int {
+    _ := <-j.closed_ch
+    j.closed_ch <- true
+    << j.oai.close() + j.ant.close() + j.gem.close()
+}
+
+pub fn (j &Judge) set_idle_ttl_ns(ttl_ns int) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" { j.ant.set_idle_ttl_ns(ttl_ns) }
+    else if j.backend == "gemini" { j.gem.set_idle_ttl_ns(ttl_ns) }
+    else { j.oai.set_idle_ttl_ns(ttl_ns) }
+}
+
+pub fn (j &Judge) idle_ttl_ns() int {
+    if j.backend == "local" { << 0 }
+    if j.backend == "anthropic" { << j.ant.idle_ttl_ns() }
+    if j.backend == "gemini" { << j.gem.idle_ttl_ns() }
+    << j.oai.idle_ttl_ns()
+}
+
+pub fn (j &Judge) evict_expired() int {
+    if j.backend == "local" { << 0 }
+    if j.backend == "anthropic" { << j.ant.evict_expired() }
+    if j.backend == "gemini" { << j.gem.evict_expired() }
+    << j.oai.evict_expired()
+}
+
+pub fn (j &Judge) idle_connections() int {
+    if j.backend == "local" { << 0 }
+    if j.backend == "anthropic" { << j.ant.idle_connections() }
+    if j.backend == "gemini" { << j.gem.idle_connections() }
+    << j.oai.idle_connections()
+}
+
+pub fn (j &Judge) set_ping_on_borrow(enable bool) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" { j.ant.set_ping_on_borrow(enable) }
+    else if j.backend == "gemini" { j.gem.set_ping_on_borrow(enable) }
+    else { j.oai.set_ping_on_borrow(enable) }
+}
+
+pub fn (j &Judge) ping_on_borrow() bool {
+    if j.backend == "local" { << false }
+    if j.backend == "anthropic" { << j.ant.ping_on_borrow() }
+    if j.backend == "gemini" { << j.gem.ping_on_borrow() }
+    << j.oai.ping_on_borrow()
+}
+
+pub fn (j $&Judge) set_timeout_ns(ns int) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" {
+        c := $&j.ant
+        c.set_timeout_ns(ns)
+    } else if j.backend == "gemini" {
+        c := $&j.gem
+        c.set_timeout_ns(ns)
+    } else {
+        c := $&j.oai
+        c.set_timeout_ns(ns)
+    }
+}
+
+pub fn (j &Judge) timeout_ns() int {
+    if j.backend == "local" { << 0 }
+    if j.backend == "anthropic" { << j.ant.timeout_ns }
+    if j.backend == "gemini" { << j.gem.timeout_ns }
+    << j.oai.timeout_ns
+}
+
+pub fn (j $&Judge) set_max_retries(n int) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" {
+        c := $&j.ant
+        c.set_max_retries(n)
+    } else if j.backend == "gemini" {
+        c := $&j.gem
+        c.set_max_retries(n)
+    } else {
+        c := $&j.oai
+        c.set_max_retries(n)
+    }
+}
+
+pub fn (j &Judge) max_retries() int {
+    if j.backend == "local" { << 0 }
+    if j.backend == "anthropic" { << j.ant.max_retries }
+    if j.backend == "gemini" { << j.gem.max_retries }
+    << j.oai.max_retries
+}
+
+pub fn (j $&Judge) set_insecure_skip_verify(skip bool) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" {
+        c := $&j.ant
+        c.set_insecure_skip_verify(skip)
+    } else if j.backend == "gemini" {
+        c := $&j.gem
+        c.set_insecure_skip_verify(skip)
+    } else {
+        c := $&j.oai
+        c.set_insecure_skip_verify(skip)
+    }
+}
+
+pub fn (j $&Judge) set_tls_server_name(name string) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" {
+        c := $&j.ant
+        c.set_tls_server_name(name)
+    } else if j.backend == "gemini" {
+        c := $&j.gem
+        c.set_tls_server_name(name)
+    } else {
+        c := $&j.oai
+        c.set_tls_server_name(name)
+    }
+}
+
+pub fn (j $&Judge) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    if j.backend == "local" { << }
+    if j.backend == "anthropic" {
+        c := $&j.ant
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else if j.backend == "gemini" {
+        c := $&j.gem
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else {
+        c := $&j.oai
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    }
+}
+
+pub fn (j &Judge) seed_conn(conn transport.Conn) int {
+    $mc := conn
+    if j.is_closed() || j.backend == "local" {
+        transport.sp_quiet_close_tconn($&mc)
+        if j.is_closed() { >> errors.new("eval: judge is closed") }
+        >> errors.new("eval: local judge does not use network connections")
+    }
+    if j.backend == "anthropic" { << j.ant.seed_conn(mc) >>> }
+    if j.backend == "gemini" { << j.gem.seed_conn(mc) >>> }
+    << j.oai.seed_conn(mc) >>>
+}
+
+pub fn (j &Judge) probe_http() bool {
+    if j.is_closed() { << false }
+    if j.backend == "local" { << true }
+    if j.backend == "anthropic" { << j.ant.probe_http() }
+    if j.backend == "gemini" { << j.gem.probe_http() }
+    << j.oai.probe_http()
+}
+
+pub fn (j &Judge) ping() bool {
+    if j.is_closed() { << false }
+    if j.backend == "local" { << true }
+    if j.backend == "anthropic" { << j.ant.ping() }
+    if j.backend == "gemini" { << j.gem.ping() }
+    << j.oai.ping()
+}
+
+pub fn (j &Judge) score(question string, answer string, rubric string) JudgeResult {
+    if j.is_closed() { >> errors.new("eval: judge is closed") }
+    if j.backend == "local" { << judge_local(j.local_fn, question, answer, rubric, j.pass_threshold) >>> }
+    if j.backend == "anthropic" { << judge_anthropic(&j.ant, j.model + "", question, answer, rubric, j.pass_threshold) >>> }
+    if j.backend == "gemini" { << judge_gemini(&j.gem, j.model + "", question, answer, rubric, j.pass_threshold) >>> }
+    << judge_openai(&j.oai, j.model + "", question, answer, rubric, j.pass_threshold) >>>
+}
+
+pub fn (j &Judge) compare(question string, answer_a string, answer_b string, rubric string) PairwiseResult {
+    if j.is_closed() { >> errors.new("eval: judge is closed") }
+    if j.backend == "local" { << compare_local(j.local_fn, question, answer_a, answer_b, rubric) >>> }
+    if j.backend == "anthropic" { << compare_anthropic(&j.ant, j.model + "", question, answer_a, answer_b, rubric) >>> }
+    if j.backend == "gemini" { << compare_gemini(&j.gem, j.model + "", question, answer_a, answer_b, rubric) >>> }
+    << compare_openai(&j.oai, j.model + "", question, answer_a, answer_b, rubric) >>>
+}
+
+pub fn (j &Judge) compare_debiased(question string, answer_a string, answer_b string, rubric string) PairwiseResult {
+    if j.is_closed() { >> errors.new("eval: judge is closed") }
+    if j.backend == "local" { << compare_local_debiased(j.local_fn, question, answer_a, answer_b, rubric) >>> }
+    if j.backend == "anthropic" { << compare_anthropic_debiased(&j.ant, j.model + "", question, answer_a, answer_b, rubric) >>> }
+    if j.backend == "gemini" { << compare_gemini_debiased(&j.gem, j.model + "", question, answer_a, answer_b, rubric) >>> }
+    << compare_openai_debiased(&j.oai, j.model + "", question, answer_a, answer_b, rubric) >>>
+}
+
+pub fn (j &Judge) evaluate_rag(question string, answer string, retrieved_texts &[]string) RagasReport {
+    if j.is_closed() { >> errors.new("eval: judge is closed") }
+    if j.backend == "local" { << evaluate_rag_judge_local(j.local_fn, question, answer, retrieved_texts) >>> }
+    if j.backend == "anthropic" { << evaluate_rag_judge_anthropic(&j.ant, j.model + "", question, answer, retrieved_texts) >>> }
+    if j.backend == "gemini" { << evaluate_rag_judge_gemini(&j.gem, j.model + "", question, answer, retrieved_texts) >>> }
+    << evaluate_rag_judge_openai(&j.oai, j.model + "", question, answer, retrieved_texts) >>>
+}

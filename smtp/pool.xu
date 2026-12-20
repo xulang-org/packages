@@ -1,0 +1,408 @@
+@"github.com/xulang-org/packages/smtp"
+
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+const DEFAULT_SMTP_POOL_IDLE_TTL_NS = 60000000000
+
+struct SmtpPlainPoolMeta {
+    closed bool
+    max_idle int
+    count int
+    idle_ttl_ns int
+    io_timeout_ns int
+    ping_on_borrow bool
+}
+
+pub struct SmtpPool {
+    pub client SmtpClient
+    pub idle chan int
+    pub max_idle int
+    meta chan SmtpPlainPoolMeta
+    idle_fds chan int
+    idle_since chan int
+}
+
+fn clone_smtp_plain_client(c &SmtpClient, timeout_ns int) SmtpClient {
+    $wait := timeout_ns
+    if wait <= 0 { wait = c.timeout_ns }
+    if wait <= 0 { wait = DEFAULT_SMTP_TIMEOUT_NS }
+    << SmtpClient{
+        host: c.host + "",
+        port: c.port,
+        username: c.username + "",
+        password: c.password + "",
+        timeout_ns: wait
+    }
+}
+
+fn new_smtp_plain_pool_base(c SmtpClient, max_idle int) SmtpPool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    ch := chan int{cap: cap_val}
+    mch := chan SmtpPlainPoolMeta{cap: 1}
+    mch <- SmtpPlainPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        count: 0,
+        idle_ttl_ns: DEFAULT_SMTP_POOL_IDLE_TTL_NS,
+        io_timeout_ns: DEFAULT_SMTP_TIMEOUT_NS,
+        ping_on_borrow: false
+    }
+    fch := chan int{cap: cap_val}
+    tch := chan int{cap: cap_val}
+    << SmtpPool{
+        client: c,
+        idle: ch,
+        max_idle: cap_val,
+        meta: mch,
+        idle_fds: fch,
+        idle_since: tch
+    }
+}
+
+pub fn new_pool(endpoint string, max_idle int) SmtpPool {
+    << new_smtp_plain_pool_base(new_client(endpoint), max_idle)
+}
+
+pub fn open_pool(endpoint string, max_idle int) SmtpPool {
+    << new_pool(endpoint, max_idle)
+}
+
+pub fn new_pool_auth(endpoint string, username string, secret string, max_idle int) SmtpPool {
+    << new_smtp_plain_pool_base(new_client_auth(endpoint, username, secret), max_idle)
+}
+
+pub fn open_pool_auth(endpoint string, username string, secret string, max_idle int) SmtpPool {
+    << new_pool_auth(endpoint, username, secret, max_idle)
+}
+
+pub fn (p &SmtpPool) dup() SmtpPool {
+    << SmtpPool{
+        client: clone_smtp_plain_client(&p.client, p.timeout_ns()),
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_fds: p.idle_fds,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &SmtpPool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $m := <-p.meta
+    m.io_timeout_ns = ns
+    p.meta <- m
+}
+
+pub fn (p &SmtpPool) timeout_ns() int {
+    m := <-p.meta
+    t := m.io_timeout_ns
+    p.meta <- m
+    if t <= 0 { << DEFAULT_SMTP_TIMEOUT_NS }
+    << t
+}
+
+fn (p &SmtpPool) pool_client() SmtpClient {
+    << clone_smtp_plain_client(&p.client, p.timeout_ns())
+}
+
+pub fn (p &SmtpPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns <= 0 { m.idle_ttl_ns = 0 } else { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &SmtpPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &SmtpPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &SmtpPool) ping_on_borrow() bool {
+    m := <-p.meta
+    v := m.ping_on_borrow
+    p.meta <- m
+    << v
+}
+
+pub fn (p &SmtpPool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.idle_ttl_ns <= 0 || m.count == 0 {
+        p.meta <- m
+        << 0
+    }
+    ttl := m.idle_ttl_ns
+    n := m.count
+    $kept_fds := []int{}
+    $kept_ts := []int{}
+    for _ in 0:n {
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        if fd < 0 { -> }
+        if now_ns - since >= ttl {
+            to_close.push(fd)
+        } else {
+            kept_fds.push(fd)
+            kept_ts.push(since)
+        }
+    }
+    for i in 0:kept_fds.len {
+        p.idle_fds <- kept_fds[i]
+        p.idle_since <- kept_ts[i]
+    }
+    m.count = kept_fds.len
+    p.meta <- m
+    for i in 0:to_close.len {
+        safe_close(to_close[i])
+    }
+    << to_close.len
+}
+
+fn probe_smtp_fd(cli &SmtpClient, fd int) bool {
+    ok := cli.noop_on_fd(fd) >>> (_) { << false }
+    << ok
+}
+
+pub fn (p &SmtpPool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("smtp: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("smtp: SmtpPool is closed")
+    }
+    transport.enable_fd_nosigpipe(fd)
+    cli := p.pool_client()
+    _ := cli.init_session_fd(fd) >>>
+    p.put_conn(fd)
+    << 0
+}
+
+fn (p &SmtpPool) checkout_fd_ex(reused_out $&bool) int {
+    *reused_out = false
+    now_ns := time.now()
+    for {
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("smtp: SmtpPool is closed")
+        }
+        ttl := m.idle_ttl_ns
+        do_ping := m.ping_on_borrow
+        wait := m.io_timeout_ns
+        if m.count == 0 {
+            p.meta <- m
+            select {
+                fd := <-p.idle {
+                    if fd >= 0 {
+                        if p.is_closed() {
+                            safe_close(fd)
+                            >> errors.new("smtp: SmtpPool is closed")
+                        }
+                        transport.enable_fd_nosigpipe(fd)
+                        if do_ping {
+                            cli := clone_smtp_plain_client(&p.client, wait)
+                            if !probe_smtp_fd(&cli, fd) {
+                                safe_close(fd)
+                                ->
+                            }
+                        }
+                        *reused_out = true
+                        << fd
+                    }
+                }
+                else {}
+            }
+            fd := clone_smtp_plain_client(&p.client, wait).connect() >>>
+            if p.is_closed() {
+                safe_close(fd)
+                >> errors.new("smtp: SmtpPool is closed")
+            }
+            << fd
+        }
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        m.count = m.count - 1
+        p.meta <- m
+        if fd < 0 { -> }
+        if ttl > 0 && now_ns - since >= ttl {
+            safe_close(fd)
+            ->
+        }
+        transport.enable_fd_nosigpipe(fd)
+        if do_ping {
+            cli := clone_smtp_plain_client(&p.client, wait)
+            if !probe_smtp_fd(&cli, fd) {
+                safe_close(fd)
+                ->
+            }
+        }
+        *reused_out = true
+        << fd
+    }
+    >> errors.new("smtp: SmtpPool acquire failed")
+}
+
+fn (p &SmtpPool) checkout_fd() int {
+    $reused := false
+    << p.checkout_fd_ex($&reused) >>>
+}
+
+pub fn (p &SmtpPool) get_conn() int {
+    fd := p.checkout_fd() >>> (_) { << -1 }
+    << fd
+}
+
+pub fn (p &SmtpPool) put_conn(fd int) {
+    if fd < 0 { << }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        wait := m.io_timeout_ns
+        p.meta <- m
+        clone_smtp_plain_client(&p.client, wait).close_conn(fd)
+        <<
+    }
+    p.idle_fds <- fd
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &SmtpPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &SmtpPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+fn (p &SmtpPool) recycle_or_close_fd(fd int, err_msg &string) {
+    if !is_smtp_reusable_rejection(err_msg) {
+        safe_close(fd)
+        <<
+    }
+    p.put_conn(fd)
+}
+
+fn clone_plain_msg(m &Message) Message {
+    << Message{from: m.from + "", to: m.to + "", subject: m.subject + "", body: m.body + ""}
+}
+
+pub fn (p &SmtpPool) send_mail(msg Message) bool {
+    _ := validate_plain_message(&msg) >>>
+    $reused := false
+    fd := p.checkout_fd_ex($&reused) >>>
+    cli := p.pool_client()
+    m1 := clone_plain_msg(&msg)
+    cli.send_mail_on_fd(fd, m1) >>> (err) {
+        em := err.msg()
+        p.recycle_or_close_fd(fd, &em)
+        if reused && is_smtp_retriable_pre_data_err(&em) {
+            fd2 := p.checkout_fd() >>> (_) { >> err }
+            cli.send_mail_on_fd(fd2, msg) >>> (err2) {
+                em2 := err2.msg()
+                p.recycle_or_close_fd(fd2, &em2)
+                >> err2
+            }
+            p.put_conn(fd2)
+            << true
+        }
+        >> err
+    }
+    p.put_conn(fd)
+    << true
+}
+
+pub fn (p &SmtpPool) send_rich_mail(msg RichMessage) bool {
+    payload := build_mime_payload(&msg) >>>
+    $reused := false
+    fd := p.checkout_fd_ex($&reused) >>>
+    cli := p.pool_client()
+    cli.send_rich_payload_on_fd(fd, &msg, &payload) >>> (err) {
+        em := err.msg()
+        p.recycle_or_close_fd(fd, &em)
+        if reused && is_smtp_retriable_pre_data_err(&em) {
+            fd2 := p.checkout_fd() >>> (_) { >> err }
+            cli.send_rich_payload_on_fd(fd2, &msg, &payload) >>> (err2) {
+                em2 := err2.msg()
+                p.recycle_or_close_fd(fd2, &em2)
+                >> err2
+            }
+            p.put_conn(fd2)
+            << true
+        }
+        >> err
+    }
+    p.put_conn(fd)
+    << true
+}
+
+pub fn (p &SmtpPool) ping() bool {
+    $reused := false
+    fd := p.checkout_fd_ex($&reused) >>> (_) { << false }
+    cli := p.pool_client()
+    if probe_smtp_fd(&cli, fd) {
+        p.put_conn(fd)
+        << true
+    }
+    safe_close(fd)
+    if !reused { << false }
+    fd2 := p.checkout_fd() >>> (_) { << false }
+    if !probe_smtp_fd(&cli, fd2) {
+        safe_close(fd2)
+        << false
+    }
+    p.put_conn(fd2)
+    << true
+}
+
+pub fn (p &SmtpPool) noop() bool {
+    << p.ping()
+}
+
+pub fn (p &SmtpPool) close() {
+    cli := p.pool_client()
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        p.meta <- m
+        for _ in 0:rem {
+            fd := <-p.idle_fds
+            _ := <-p.idle_since
+            if fd >= 0 { cli.close_conn(fd) }
+        }
+    } else {
+        p.meta <- m
+    }
+    $done := false
+    while !done {
+        select {
+            fd := <-p.idle {
+                if fd >= 0 { cli.close_conn(fd) }
+            }
+            else {
+                done = true
+                <-
+            }
+        }
+    }
+}

@@ -1,0 +1,254 @@
+@"github.com/xulang-org/packages/cuda_native"
+
+#ffi
+#errors
+
+pub fn available() bool {
+    if !ensure() { << false }
+    << device_count() > 0
+}
+
+pub fn has_nvrtc() bool {
+    if !ensure() { << false }
+    unsafe { << ffi.read_i64(blob(), OFF_NVRTC_OK) == 1 }
+}
+
+pub fn has_cublas() bool {
+    if !ensure() { << false }
+    unsafe { << ffi.read_i64(blob(), OFF_CUBLAS_OK) == 1 }
+}
+
+pub fn device_count() int {
+    if !ensure() { << 0 }
+    unsafe {
+        out := ffi.calloc(8)
+        if ffi.is_null(out) { << 0 }
+        rc := int(xc_cu_device_get_count(sym(SYM_CU_DEVICE_GET_COUNT), out))
+        cnt := int(ffi.read_i32(out, 0))
+        ffi.free(out)
+        if rc != 0 || cnt < 0 { << 0 }
+        << cnt
+    }
+}
+
+pub fn open(ordinal int) CudaDevice {
+    if !ensure() { >> errors.new("cuda_native: CUDA driver library unavailable") }
+    if ordinal < 0 { >> errors.new("cuda_native: negative device ordinal") }
+    unsafe {
+        dev_box := ffi.calloc(8)
+        ctx_box := ffi.calloc(8)
+        st_box := ffi.calloc(8)
+        cb_box := ffi.calloc(8)
+        tok := new_ctx_token()
+        if ffi.is_null(dev_box) || ffi.is_null(ctx_box) || ffi.is_null(st_box) || ffi.is_null(cb_box) || ffi.is_null(tok) {
+            if !ffi.is_null(dev_box) { ffi.free(dev_box) }
+            if !ffi.is_null(ctx_box) { ffi.free(ctx_box) }
+            if !ffi.is_null(st_box) { ffi.free(st_box) }
+            if !ffi.is_null(cb_box) { ffi.free(cb_box) }
+            if !ffi.is_null(tok) { release_ctx_token(tok) }
+            >> errors.new("cuda_native: host allocation failed")
+        }
+        rc1 := int(xc_cu_device_get(sym(SYM_CU_DEVICE_GET), dev_box, i32(ordinal)))
+        dev_handle := int(ffi.read_i32(dev_box, 0))
+        ffi.free(dev_box)
+        if rc1 != 0 {
+            ffi.free(ctx_box)
+            ffi.free(st_box)
+            ffi.free(cb_box)
+            release_ctx_token(tok)
+            _ := cu_err("cuDeviceGet", rc1) >>>
+        }
+
+        rc2 := int(xc_cu_ctx_create(sym(SYM_CU_CTX_CREATE), ctx_box, u32(0), i32(dev_handle)))
+        ctx := ffi.read_ptr(ctx_box, 0)
+        ffi.free(ctx_box)
+        if rc2 != 0 || ffi.is_null(ctx) {
+            ffi.free(st_box)
+            ffi.free(cb_box)
+            release_ctx_token(tok)
+            _ := cu_err("cuCtxCreate_v2", rc2) >>>
+        }
+
+        rc3 := int(xc_cu_stream_create(sym(SYM_CU_STREAM_CREATE), st_box, u32(0)))
+        stream := ffi.read_ptr(st_box, 0)
+        ffi.free(st_box)
+        if rc3 != 0 {
+            _ := xc_cu_ctx_destroy(sym(SYM_CU_CTX_DESTROY), ctx)
+            ffi.free(cb_box)
+            release_ctx_token(tok)
+            _ := cu_err("cuStreamCreate", rc3) >>>
+        }
+
+        $cublas := ffi.null()
+        if has_cublas() {
+            rc4 := int(xc_cublas_create(sym(SYM_CUBLAS_CREATE), cb_box))
+            if rc4 == 0 {
+                cublas = ffi.read_ptr(cb_box, 0)
+                if !ffi.is_null(cublas) && !ffi.is_null(stream) {
+                    rcs := int(xc_cublas_set_stream(sym(SYM_CUBLAS_SET_STREAM), cublas, stream))
+                    if rcs != 0 {
+                        _ := xc_cublas_destroy(sym(SYM_CUBLAS_DESTROY), cublas)
+                        cublas = ffi.null()
+                    }
+                }
+            }
+        }
+        ffi.free(cb_box)
+        inc_live_handle()
+
+        << CudaDevice{
+            ordinal: ordinal,
+            handle: dev_handle,
+            ctx: ctx,
+            ctx_token: tok,
+            stream: stream,
+            cublas: cublas,
+            llm_mod: ffi.null(),
+            fn_add_f32: ffi.null(),
+            fn_mul_f32: ffi.null(),
+            fn_scale_f32: ffi.null(),
+            fn_rmsnorm_f32: ffi.null(),
+            fn_softmax_f32: ffi.null(),
+            fn_swiglu_f32: ffi.null(),
+            fn_rope_f32: ffi.null(),
+            fn_gemm_f32: ffi.null(),
+            fn_gemm_f32_nt: ffi.null(),
+            fn_gemm_f32_tn: ffi.null(),
+            fn_gemv_q4_0_f32: ffi.null(),
+            fn_gemv_q8_0_f32: ffi.null(),
+            fn_gemv_q4_k_f32: ffi.null(),
+            fn_gemv_q5_k_f32: ffi.null(),
+            fn_gemv_q6_k_f32: ffi.null(),
+            closed: false
+        }
+    }
+}
+
+pub fn (d &CudaDevice) is_closed() bool {
+    << d.closed || !ctx_token_alive(d.ctx_token)
+}
+
+pub fn (d &CudaDevice) make_current() int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        rc := int(xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), d.ctx))
+        if rc != 0 { _ := cu_err("cuCtxSetCurrent", rc) >>> }
+        << 0
+    }
+}
+
+pub fn (d &CudaDevice) name() string {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        buf := ffi.calloc(256)
+        if ffi.is_null(buf) { >> errors.new("cuda_native: host alloc failed") }
+        rc := int(xc_cu_device_get_name(sym(SYM_CU_DEVICE_GET_NAME), buf, i32(256), i32(d.handle)))
+        if rc != 0 {
+            ffi.free(buf)
+            _ := cu_err("cuDeviceGetName", rc) >>>
+        }
+        s := ffi.string_from(buf)
+        ffi.free(buf)
+        << s
+    }
+}
+
+pub fn (d &CudaDevice) total_mem() int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        out := ffi.calloc(8)
+        if ffi.is_null(out) { >> errors.new("cuda_native: host alloc failed") }
+        rc := int(xc_cu_device_total_mem(sym(SYM_CU_DEVICE_TOTAL_MEM), out, i32(d.handle)))
+        sz := ffi.read_i64(out, 0)
+        ffi.free(out)
+        if rc != 0 { _ := cu_err("cuDeviceTotalMem_v2", rc) >>> }
+        << sz
+    }
+}
+
+fn (d &CudaDevice) attr(a int) int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        out := ffi.calloc(8)
+        if ffi.is_null(out) { >> errors.new("cuda_native: host alloc failed") }
+        rc := int(xc_cu_device_get_attr(sym(SYM_CU_DEVICE_GET_ATTR), out, i32(a), i32(d.handle)))
+        v := int(ffi.read_i32(out, 0))
+        ffi.free(out)
+        if rc != 0 { _ := cu_err("cuDeviceGetAttribute", rc) >>> }
+        << v
+    }
+}
+
+pub fn (d &CudaDevice) sm_count() int { << d.attr(CU_ATTR_MULTIPROCESSOR_COUNT) >>> }
+pub fn (d &CudaDevice) cc_major() int { << d.attr(CU_ATTR_COMPUTE_CAPABILITY_MAJOR) >>> }
+pub fn (d &CudaDevice) cc_minor() int { << d.attr(CU_ATTR_COMPUTE_CAPABILITY_MINOR) >>> }
+
+pub fn (d &CudaDevice) sync() int {
+    if d.closed || !ctx_token_alive(d.ctx_token) { >> errors.new("cuda_native: device closed") }
+    unsafe {
+        d.make_current() >>>
+        if !ffi.is_null(d.stream) {
+            rc := int(xc_cu_stream_synchronize(sym(SYM_CU_STREAM_SYNCHRONIZE), d.stream))
+            if rc != 0 { _ := cu_err("cuStreamSynchronize", rc) >>> }
+            << 0
+        }
+        rc2 := int(xc_cu_ctx_synchronize(sym(SYM_CU_CTX_SYNCHRONIZE)))
+        if rc2 != 0 { _ := cu_err("cuCtxSynchronize", rc2) >>> }
+        << 0
+    }
+}
+
+fn clear_device_kernel_ptrs(d $&CudaDevice) {
+    unsafe {
+        d.fn_add_f32 = ffi.null()
+        d.fn_mul_f32 = ffi.null()
+        d.fn_scale_f32 = ffi.null()
+        d.fn_rmsnorm_f32 = ffi.null()
+        d.fn_softmax_f32 = ffi.null()
+        d.fn_swiglu_f32 = ffi.null()
+        d.fn_rope_f32 = ffi.null()
+        d.fn_gemm_f32 = ffi.null()
+        d.fn_gemm_f32_nt = ffi.null()
+        d.fn_gemm_f32_tn = ffi.null()
+        d.fn_gemv_q4_0_f32 = ffi.null()
+        d.fn_gemv_q8_0_f32 = ffi.null()
+        d.fn_gemv_q4_k_f32 = ffi.null()
+        d.fn_gemv_q5_k_f32 = ffi.null()
+        d.fn_gemv_q6_k_f32 = ffi.null()
+    }
+}
+
+pub fn (d $&CudaDevice) close() int {
+    if d.closed { << 0 }
+    d.closed = true
+    unsafe {
+        had_tok := !ffi.is_null(d.ctx_token)
+        mark_ctx_token_dead(d.ctx_token)
+        if !ffi.is_null(d.ctx) {
+            _ := xc_cu_ctx_set_current(sym(SYM_CU_CTX_SET_CURRENT), d.ctx)
+        }
+        clear_device_kernel_ptrs(d)
+        if !ffi.is_null(d.llm_mod) {
+            _ := xc_cu_module_unload(sym(SYM_CU_MODULE_UNLOAD), d.llm_mod)
+            d.llm_mod = ffi.null()
+        }
+        if !ffi.is_null(d.cublas) {
+            _ := xc_cublas_destroy(sym(SYM_CUBLAS_DESTROY), d.cublas)
+            d.cublas = ffi.null()
+        }
+        if !ffi.is_null(d.stream) {
+            _ := xc_cu_stream_destroy(sym(SYM_CU_STREAM_DESTROY), d.stream)
+            d.stream = ffi.null()
+        }
+        if !ffi.is_null(d.ctx) {
+            _ := xc_cu_ctx_destroy(sym(SYM_CU_CTX_DESTROY), d.ctx)
+            d.ctx = ffi.null()
+        }
+        if had_tok {
+            release_ctx_token(d.ctx_token)
+            d.ctx_token = ffi.null()
+            dec_live_handle()
+        }
+    }
+    << 0
+}

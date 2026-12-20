@@ -1,0 +1,204 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+pub fn lookup_token_embeddings(m &MetalModel, ids &[]int) []f32 {
+    check_model_open(m) >>>
+    if ids.len <= 0 { << []f32{} }
+    check_token_ids(m, ids) >>>
+    pin_model(m) >>>
+    $dst := m.dev.matrix_f32(ids.len, m.cfg.dim) >>> (err) {
+        unpin_model(m)
+        >> err
+    }
+    $f := metal.embedding_f32($&dst, &m.embed_table, ids) >>> (err) {
+        mqclose_f32($&dst)
+        unpin_model(m)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        mqclose_fence($&f)
+        mqclose_f32($&dst)
+        unpin_model(m)
+        >> err
+    }
+    mqclose_fence($&f)
+    out := dst.to_f32() >>> (err) {
+        mqclose_f32($&dst)
+        unpin_model(m)
+        >> err
+    }
+    mqclose_f32($&dst)
+    unpin_model(m)
+    << out
+}
+
+fn encode_embed_prefill_layers(b $&metal.Batch, m &MetalModel, kv $&MetalKVCache, sc $&PrefillScratch) int {
+    scale := 1.0 / math.sqrt(f64(m.cfg.head_dim))
+    for l in 0:m.cfg.n_layers {
+        lw := &m.layers[l]
+        an_i := lw.attn_norm_idx
+        fn_i := lw.ffn_norm_idx
+        _ := b.rmsnorm_f32($&sc.pn1, &sc.px, &m.f32_mats[an_i], m.cfg.eps) >>>
+        _ := encode_attn_qkv_rope(b, m, lw, &sc.pn1, $&sc.pqr, $&sc.pqt, $&sc.pq, $&sc.pkr, $&sc.pkt, $&sc.pk, $&sc.pvt, $&sc.pv, 0) >>>
+        _ := b.kv_cache_append_f16($&kv.k_caches[l], &sc.pk, 0) >>>
+        _ := b.kv_cache_append_f16($&kv.v_caches[l], &sc.pv, 0) >>>
+        _ := b.f32_to_f16($&sc.pk16, &sc.pk) >>>
+        _ := b.f32_to_f16($&sc.pv16, &sc.pv) >>>
+        _ := b.causal_attention_f16($&sc.patt, &sc.pq, &sc.pk16, &sc.pv16, m.cfg.n_heads, m.cfg.n_kv_heads, scale) >>>
+        _ := batch_linear(b, $&sc.pop, &sc.patt, &lw.wo, m) >>>
+        _ := b.add_rmsnorm_f32($&sc.pn2, $&sc.pxn, &sc.px, &sc.pop, &m.f32_mats[fn_i], m.cfg.eps) >>>
+        _ := batch_linear(b, $&sc.pg, &sc.pn2, &lw.wg, m) >>>
+        _ := batch_linear(b, $&sc.pu, &sc.pn2, &lw.wu, m) >>>
+        _ := b.swiglu_f32($&sc.pa, &sc.pg, &sc.pu) >>>
+        _ := batch_linear(b, $&sc.pf, &sc.pa, &lw.wd, m) >>>
+        _ := b.add_f32($&sc.px, &sc.pxn, &sc.pf) >>>
+    }
+    nm_i := m.norm_idx
+    _ := b.rmsnorm_f32($&sc.pn1, &sc.px, &m.f32_mats[nm_i], m.cfg.eps) >>>
+    _ := batch_linear(b, $&sc.plog, &sc.pn1, &m.lm_head, m) >>>
+    << 0
+}
+
+fn encode_decode_layers_from_x(b $&metal.Batch, m &MetalModel, kv $&MetalKVCache) int {
+    if kv.closed { >> errors.new("llm_metal: KV cache is closed") }
+    if kv.pos >= kv.max_seq { >> errors.new("llm_metal: KV cache full") }
+    scale := 1.0 / math.sqrt(f64(m.cfg.head_dim))
+    for l in 0:m.cfg.n_layers {
+        lw := &m.layers[l]
+        an_i := lw.attn_norm_idx
+        fn_i := lw.ffn_norm_idx
+        _ := b.rmsnorm_f32($&kv.norm1, &kv.x, &m.f32_mats[an_i], m.cfg.eps) >>>
+        _ := encode_attn_qkv_rope(b, m, lw, &kv.norm1, $&kv.q_raw, $&kv.q_tmp, $&kv.q, $&kv.k_raw, $&kv.k_tmp, $&kv.k, $&kv.v_tmp, $&kv.v, kv.pos) >>>
+        _ := b.kv_cache_append_f16($&kv.k_caches[l], &kv.k, kv.pos) >>>
+        _ := b.kv_cache_append_f16($&kv.v_caches[l], &kv.v, kv.pos) >>>
+        _ := b.attention_decode_f16($&kv.att, &kv.q, &kv.k_caches[l], &kv.v_caches[l], kv.pos + 1, m.cfg.n_heads, m.cfg.n_kv_heads, scale) >>>
+        _ := batch_linear(b, $&kv.oproj, &kv.att, &lw.wo, m) >>>
+        _ := b.add_rmsnorm_f32($&kv.norm2, $&kv.x_next, &kv.x, &kv.oproj, &m.f32_mats[fn_i], m.cfg.eps) >>>
+        _ := batch_linear(b, $&kv.gate, &kv.norm2, &lw.wg, m) >>>
+        _ := batch_linear(b, $&kv.up, &kv.norm2, &lw.wu, m) >>>
+        _ := b.swiglu_f32($&kv.act, &kv.gate, &kv.up) >>>
+        _ := batch_linear(b, $&kv.ffn, &kv.act, &lw.wd, m) >>>
+        _ := b.add_f32($&kv.x, &kv.x_next, &kv.ffn) >>>
+    }
+    nm_i := m.norm_idx
+    _ := b.rmsnorm_f32($&kv.norm1, &kv.x, &m.f32_mats[nm_i], m.cfg.eps) >>>
+    _ := batch_linear(b, $&kv.logits, &kv.norm1, &m.lm_head, m) >>>
+    << 0
+}
+
+fn forward_one_embed_locked(m &MetalModel, kv $&MetalKVCache, row &[]f32) []f32 {
+    kx := $&kv.x
+    _ := kx.write_f32(row) >>>
+    $b := m.dev.begin_batch() >>>
+    _ := encode_decode_layers_from_x($&b, m, kv) >>> (err) {
+        mqclose_batch($&b)
+        >> err
+    }
+    $f := b.commit() >>> (err) {
+        mqclose_batch($&b)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        mqclose_fence($&f)
+        >> err
+    }
+    mqclose_fence($&f)
+    kv.pos += 1
+    << kv.logits.to_f32() >>>
+}
+
+fn run_embed_prefill_batch_locked(m &MetalModel, kv $&MetalKVCache, embeds_flat &[]f32, seq_len int) []f32 {
+    p := seq_len
+    dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
+    voc := m.cfg.vocab_size
+    $sc := alloc_prefill_scratch(&m.dev, p, dim, q_dim, m.cfg.kv_dim, m.cfg.hidden_dim, voc) >>>
+    pxr := $&sc.px
+    _ := pxr.write_f32(embeds_flat) >>> (err) {
+        close_prefill_scratch($&sc)
+        >> err
+    }
+    $b := m.dev.begin_batch() >>> (err) {
+        close_prefill_scratch($&sc)
+        >> err
+    }
+    _ := encode_embed_prefill_layers($&b, m, kv, $&sc) >>> (err) {
+        mqclose_batch($&b)
+        close_prefill_scratch($&sc)
+        >> err
+    }
+    $f := b.commit() >>> (err) {
+        mqclose_batch($&b)
+        close_prefill_scratch($&sc)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        mqclose_fence($&f)
+        close_prefill_scratch($&sc)
+        >> err
+    }
+    mqclose_fence($&f)
+    kv.pos = p
+    all := sc.plog.to_f32() >>> (err) {
+        close_prefill_scratch($&sc)
+        >> err
+    }
+    close_prefill_scratch($&sc)
+    off := (p - 1) * voc
+    $out := []f32{}
+    out.reserve(voc)
+    for i in 0:voc {
+        out.push(all[off + i])
+    }
+    << out
+}
+
+pub fn prefill_embeddings_logits(m &MetalModel, kv $&MetalKVCache, embeds_flat &[]f32, seq_len int) []f32 {
+    check_model_kv_open(m, kv) >>>
+    dim := m.cfg.dim
+    if seq_len <= 0 || embeds_flat.len != seq_len * dim {
+        >> errors.new("llm_metal: invalid embeddings shape")
+    }
+    _ := <-kv.mu_ch
+    if kv.closed {
+        kv.mu_ch <- 1
+        >> errors.new("llm_metal: KV cache is closed")
+    }
+    if kv.pos + seq_len > kv.max_seq {
+        kv.mu_ch <- 1
+        >> errors.new("llm_metal: KV cache capacity exceeded")
+    }
+    pin_model(m) >>> (err) {
+        kv.mu_ch <- 1
+        >> err
+    }
+    if kv.pos == 0 && seq_len > 1 {
+        out := run_embed_prefill_batch_locked(m, kv, embeds_flat, seq_len) >>> (err) {
+            unpin_model(m)
+            kv.mu_ch <- 1
+            >> err
+        }
+        unpin_model(m)
+        kv.mu_ch <- 1
+        << out
+    }
+    $last := []f32{}
+    $row := []f32{}
+    row.resize_zero(dim)
+    for t in 0:seq_len {
+        base := t * dim
+        for j in 0:dim { row[j] = embeds_flat[base + j] }
+        last = forward_one_embed_locked(m, kv, &row) >>> (err) {
+            unpin_model(m)
+            kv.mu_ch <- 1
+            >> err
+        }
+    }
+    unpin_model(m)
+    kv.mu_ch <- 1
+    << last
+}

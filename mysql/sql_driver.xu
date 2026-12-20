@@ -1,0 +1,434 @@
+@"github.com/xulang-org/packages/mysql"
+
+#database/sql/driver
+#context
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+fn (d MysqlDriver) open(name string) driver.Conn {
+    cfg := parse_dsn(name) >>> (err) {
+        << failed_conn(err.msg())
+    }
+    << new_conn(cfg)
+}
+
+fn (d MysqlDriver) connect(ctx &context.Context) driver.Conn {
+    cerr := mysql_ctx_err(ctx)
+    if cerr.len > 0 { << failed_conn(cerr) }
+    $cfg := parse_dsn(d.dsn) >>> (err) {
+        << failed_conn(err.msg())
+    }
+    if ctx.deadline_ns > 0 {
+        rem := ctx.deadline_ns - time.now()
+        if rem <= 0 { << failed_conn("context deadline exceeded") }
+        if cfg.connect_timeout_ns <= 0 || rem < cfg.connect_timeout_ns {
+            cfg.connect_timeout_ns = rem
+        }
+    }
+    << new_conn(cfg)
+}
+
+fn (d MysqlDriver) dup() driver.Driver { << driver.Driver(MysqlDriver{tag: d.tag, dsn: d.dsn}) }
+fn (d MysqlDriver) driver() driver.Driver { << driver.Driver(MysqlDriver{tag: d.tag, dsn: d.dsn}) }
+
+fn (c MysqlConn) dup() driver.Conn { << driver.Conn(MysqlConn{st: c.st}) }
+
+fn fail_exec(msg string) driver.ExecResult { << driver.exec_err(msg) }
+fn fail_rows(msg string) driver.RowsResult { << driver.rows_err(msg) }
+
+fn copy_strings(src &[]string) []string {
+    $out := []string{}
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn (c MysqlConn) ping() string {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err
+        put_st(&c, s)
+        << msg
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << "sql: connection is closed"
+    }
+    e := command_state($&s, 14)
+    if e.len > 0 {
+        abort_mysql_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    put_st(&c, s)
+    << ""
+}
+
+fn (c MysqlConn) close() string {
+    $s := take_st(&c)
+    if s.closed != 0 {
+        abort_mysql_state($&s)
+        put_st(&c, s)
+        << ""
+    }
+    fd := s.fd
+    s.closed = 1
+    s.fd = -1
+    s.tx = 0
+    if s.secure != 0 {
+        $tc := <-s.tc_chan
+        if !tc.closed {
+            _ := send_packet_tls($&tc, 0, string_from_byte(1))
+            close_tls_quiet($&tc)
+        }
+        s.tc_chan <- transport.closed_conn()
+    } else if fd >= 0 {
+        _ := send_packet_deadline(fd, 0, string_from_byte(1), 500000000, 0)
+        close_fd(fd)
+    }
+    put_st(&c, s)
+    << ""
+}
+
+fn (c MysqlConn) is_valid() bool {
+    $s := take_st(&c)
+    ok := s.closed == 0 && s.open_err.len == 0 && s.tx == 0
+    put_st(&c, s)
+    << ok
+}
+
+fn (c MysqlConn) reset_session(ctx &context.Context) string {
+    cerr := mysql_ctx_err(ctx)
+    if cerr.len > 0 { << cerr }
+    $s := take_st(&c)
+    if s.closed != 0 || s.open_err.len > 0 {
+        abort_mysql_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    if s.tx != 0 {
+        qr := query_state_with_deadline($&s, "ROLLBACK", []driver.NamedValue{}, ctx.deadline_ns)
+        if qr.err.len > 0 || (qr.status_flags & SERVER_STATUS_IN_TRANS) != 0 {
+            abort_mysql_state($&s)
+            put_st(&c, s)
+            << driver.err_bad_conn()
+        }
+        s.tx = 0
+    }
+    put_st(&c, s)
+    << ""
+}
+
+fn mysql_has_nul_byte(s &string) bool {
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 { << true }
+    }
+    << false
+}
+
+fn exec_mysql_conn(c &MysqlConn, q string, args []driver.NamedValue, ctx_deadline_ns int) driver.ExecResult {
+    if mysql_has_nul_byte(&q) {
+        << fail_exec("mysql: SQL contains NUL byte")
+    }
+    $s := take_st(c)
+    if s.open_err.len > 0 {
+        msg := s.open_err
+        put_st(c, s)
+        << fail_exec(msg)
+    }
+    if s.closed != 0 {
+        put_st(c, s)
+        << fail_exec("sql: connection is closed")
+    }
+    qr := query_state_with_deadline($&s, q, args, ctx_deadline_ns)
+    if qr.err.len > 0 {
+        if is_mysql_conn_err(&qr.err) || is_mysql_desync_err(&qr.err) {
+            abort_mysql_state($&s)
+            put_st(c, s)
+            << fail_exec(driver.err_bad_conn())
+        }
+        put_st(c, s)
+        << fail_exec(qr.err)
+    }
+    sync_mysql_tx_flag($&s, &qr)
+    put_st(c, s)
+    << driver.exec_ok(qr.last_id, qr.rows_affected)
+}
+
+fn (c MysqlConn) exec(q string, args []driver.NamedValue) driver.ExecResult {
+    << exec_mysql_conn(&c, q, args, 0)
+}
+
+fn (c MysqlConn) exec_context(ctx &context.Context, q string, args []driver.NamedValue) driver.ExecResult {
+    cerr := mysql_ctx_err(ctx)
+    if cerr.len > 0 { << fail_exec(cerr) }
+    << exec_mysql_conn(&c, q, args, ctx.deadline_ns)
+}
+
+fn query_mysql_conn(c &MysqlConn, q string, args []driver.NamedValue, ctx_deadline_ns int) driver.RowsResult {
+    if mysql_has_nul_byte(&q) {
+        << fail_rows("mysql: SQL contains NUL byte")
+    }
+    $s := take_st(c)
+    if s.open_err.len > 0 {
+        msg := s.open_err
+        put_st(c, s)
+        << fail_rows(msg)
+    }
+    if s.closed != 0 {
+        put_st(c, s)
+        << fail_rows("sql: connection is closed")
+    }
+    qr := query_state_with_deadline($&s, q, args, ctx_deadline_ns)
+    if qr.err.len > 0 {
+        if is_mysql_conn_err(&qr.err) || is_mysql_desync_err(&qr.err) {
+            abort_mysql_state($&s)
+            put_st(c, s)
+            << fail_rows(driver.err_bad_conn())
+        }
+        put_st(c, s)
+        << fail_rows(qr.err)
+    }
+    sync_mysql_tx_flag($&s, &qr)
+    cols := copy_strings(&qr.columns)
+    cells := copy_strings(&qr.cells)
+    ncols := qr.ncols
+    put_st(c, s)
+    << driver.rows_ok(cols, cells, ncols)
+}
+
+fn (c MysqlConn) query(q string, args []driver.NamedValue) driver.RowsResult {
+    << query_mysql_conn(&c, q, args, 0)
+}
+
+fn (c MysqlConn) query_context(ctx &context.Context, q string, args []driver.NamedValue) driver.RowsResult {
+    cerr := mysql_ctx_err(ctx)
+    if cerr.len > 0 { << fail_rows(cerr) }
+    << query_mysql_conn(&c, q, args, ctx.deadline_ns)
+}
+
+fn (c MysqlConn) last_error() string {
+    s := take_st(&c)
+    e := s.open_err + ""
+    put_st(&c, s)
+    << e
+}
+
+fn failed_stmt(conn_st chan MysqlState, msg string) driver.Stmt {
+    sst := chan MysqlStmtState{cap: 1}
+    sst <- MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: msg}
+    << driver.Stmt(MysqlStmt{st: conn_st, sst: sst})
+}
+
+fn prepare_mysql_state(s $&MysqlState, q &string) MysqlStmtState {
+    e := send_packet_state(s, 0, string_from_byte(22) + (*q))
+    if e.len > 0 {
+        abort_mysql_state(s)
+        << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: driver.err_bad_conn()}
+    }
+    p := recv_packet_state(s)
+    if p.err.len > 0 {
+        abort_mysql_state(s)
+        << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: driver.err_bad_conn()}
+    }
+    if p.payload.len == 0 {
+        abort_mysql_state(s)
+        << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: empty COM_STMT_PREPARE response"}
+    }
+    tag := p.payload[0] & 255
+    if tag == 255 {
+        << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: err_text(p.payload)}
+    }
+    if tag != 0 || p.payload.len < 12 {
+        abort_mysql_state(s)
+        << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: malformed COM_STMT_PREPARE response"}
+    }
+    stmt_id := le32_at(&p.payload, 1)
+    num_cols := le16_at(&p.payload, 5)
+    num_params := le16_at(&p.payload, 7)
+    if stmt_id <= 0 || num_cols < 0 || num_cols > 4096 || num_params < 0 {
+        abort_mysql_state(s)
+        << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: malformed COM_STMT_PREPARE counts"}
+    }
+    if num_params > 0 {
+        for _ in 0:num_params {
+            pp := recv_packet_state(s)
+            if pp.err.len > 0 {
+                abort_mysql_state(s)
+                << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: driver.err_bad_conn()}
+            }
+            if parse_coldef(pp.payload).kind < 0 {
+                abort_mysql_state(s)
+                << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: malformed prepared parameter definition"}
+            }
+        }
+        peof := recv_packet_state(s)
+        if peof.err.len > 0 {
+            abort_mysql_state(s)
+            << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: driver.err_bad_conn()}
+        }
+        if !is_eof(&peof.payload) {
+            abort_mysql_state(s)
+            << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: expected EOF packet after prepared parameters"}
+        }
+    }
+    if num_cols > 0 {
+        for _ in 0:num_cols {
+            cp := recv_packet_state(s)
+            if cp.err.len > 0 {
+                abort_mysql_state(s)
+                << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: driver.err_bad_conn()}
+            }
+            if parse_coldef(cp.payload).kind < 0 {
+                abort_mysql_state(s)
+                << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: malformed prepared column definition"}
+            }
+        }
+        ceof := recv_packet_state(s)
+        if ceof.err.len > 0 {
+            abort_mysql_state(s)
+            << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: driver.err_bad_conn()}
+        }
+        if !is_eof(&ceof.payload) {
+            abort_mysql_state(s)
+            << MysqlStmtState{stmt_id: 0, num_params: 0, num_cols: 0, closed: 1, prep_err: "mysql: expected EOF packet after prepared columns"}
+        }
+    }
+    << MysqlStmtState{stmt_id: stmt_id, num_params: num_params, num_cols: num_cols, closed: 0, prep_err: ""}
+}
+
+fn prepare_mysql_conn(c &MysqlConn, q string, ctx_deadline_ns int) driver.Stmt {
+    if mysql_has_nul_byte(&q) {
+        << failed_stmt(c.st, "mysql: prepared SQL contains NUL byte")
+    }
+    $s := take_st(c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(c, s)
+        << failed_stmt(c.st, msg)
+    }
+    if s.closed != 0 {
+        put_st(c, s)
+        << failed_stmt(c.st, "sql: connection is closed")
+    }
+    if q.len + 1 > MAX_PACKET_BYTES {
+        put_st(c, s)
+        << failed_stmt(c.st, "mysql: packet payload exceeds 16MiB-1 limit")
+    }
+    prev := begin_mysql_op_deadline($&s, ctx_deadline_ns)
+    ss_val := prepare_mysql_state($&s, &q)
+    end_mysql_op_deadline($&s, prev)
+    put_st(c, s)
+    sst := chan MysqlStmtState{cap: 1}
+    sst <- ss_val
+    << driver.Stmt(MysqlStmt{st: c.st, sst: sst})
+}
+
+fn (c MysqlConn) prepare(q string) driver.Stmt {
+    << prepare_mysql_conn(&c, q, 0)
+}
+
+fn (c MysqlConn) prepare_context(ctx &context.Context, q string) driver.Stmt {
+    cerr := mysql_ctx_err(ctx)
+    if cerr.len > 0 { << failed_stmt(c.st, cerr) }
+    << prepare_mysql_conn(&c, q, ctx.deadline_ns)
+}
+
+fn isolation_name(iso int) string {
+    if iso == 0 { << "" }
+    if iso == 1 { << "READ UNCOMMITTED" }
+    if iso == 2 { << "READ COMMITTED" }
+    if iso == 4 { << "REPEATABLE READ" }
+    if iso == 6 { << "SERIALIZABLE" }
+    << "__INVALID__"
+}
+
+fn (c MysqlConn) begin() driver.Tx { << c.begin_tx(0, false) }
+fn (c MysqlConn) begin_tx(iso int, ro bool) driver.Tx {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        e := s.open_err + ""
+        put_st(&c, s)
+        << driver.Tx(MysqlTx{st: c.st, err: e})
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << driver.Tx(MysqlTx{st: c.st, err: "sql: connection is closed"})
+    }
+    if s.tx != 0 {
+        put_st(&c, s)
+        << driver.Tx(MysqlTx{st: c.st, err: "mysql: transaction already active"})
+    }
+    iso_sql := isolation_name(iso)
+    if iso_sql == "__INVALID__" {
+        put_st(&c, s)
+        << driver.Tx(MysqlTx{st: c.st, err: "mysql: unsupported isolation level"})
+    }
+    if iso_sql.len > 0 {
+        iqr := query_state($&s, "SET TRANSACTION ISOLATION LEVEL " + iso_sql, []driver.NamedValue{})
+        if iqr.err.len > 0 {
+            $ierr := iqr.err + ""
+            if is_mysql_conn_err(&iqr.err) || is_mysql_desync_err(&iqr.err) {
+                abort_mysql_state($&s)
+                ierr = driver.err_bad_conn()
+            }
+            put_st(&c, s)
+            << driver.Tx(MysqlTx{st: c.st, err: ierr})
+        }
+    }
+    $q := "START TRANSACTION"
+    if ro { q = "START TRANSACTION READ ONLY" }
+    qr := query_state($&s, q, []driver.NamedValue{})
+    if qr.err.len > 0 {
+        $terr := qr.err + ""
+        if is_mysql_conn_err(&qr.err) || is_mysql_desync_err(&qr.err) {
+            abort_mysql_state($&s)
+            terr = driver.err_bad_conn()
+        }
+        put_st(&c, s)
+        << driver.Tx(MysqlTx{st: c.st, err: terr})
+    }
+    s.tx = 1
+    put_st(&c, s)
+    << driver.Tx(MysqlTx{st: c.st, err: ""})
+}
+
+fn (t MysqlTx) commit() string {
+    if t.err.len > 0 { << t.err + "" }
+    $c := MysqlConn{st: t.st}
+    $s := take_st(&c)
+    if s.closed != 0 {
+        put_st(&c, s)
+        << "sql: connection is closed"
+    }
+    qr := query_state($&s, "COMMIT", []driver.NamedValue{})
+    s.tx = 0
+    if qr.err.len > 0 && (is_mysql_conn_err(&qr.err) || is_mysql_desync_err(&qr.err)) {
+        abort_mysql_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    put_st(&c, s)
+    << qr.err
+}
+
+fn (t MysqlTx) rollback() string {
+    if t.err.len > 0 { << t.err + "" }
+    $c := MysqlConn{st: t.st}
+    $s := take_st(&c)
+    if s.closed != 0 {
+        put_st(&c, s)
+        << "sql: connection is closed"
+    }
+    qr := query_state($&s, "ROLLBACK", []driver.NamedValue{})
+    s.tx = 0
+    if qr.err.len > 0 && (is_mysql_conn_err(&qr.err) || is_mysql_desync_err(&qr.err)) {
+        abort_mysql_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    put_st(&c, s)
+    << qr.err
+}
+
+fn (t MysqlTx) last_error() string { << t.err + "" }

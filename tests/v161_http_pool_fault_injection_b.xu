@@ -1,0 +1,384 @@
+@main
+#compress/lz4
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+ch #"github.com/xulang-org/packages/clickhouse"
+etcd #"github.com/xulang-org/packages/etcd"
+gateway #"github.com/xulang-org/packages/gateway"
+memcached #"github.com/xulang-org/packages/memcached"
+transport #"github.com/xulang-org/packages/transport"
+ws #"github.com/xulang-org/packages/websocket"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v161_b: " + msg) }
+    << 0
+}
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn finish_http_body_len(buf &string) int {
+    sep := strings.index_of(buf, "\r\n\r\n")
+    if sep < 0 { << -1 }
+    hdrs := (*buf)[0:sep] + ""
+    cl := parse_int(transport.header_value(&hdrs, "content-length")) >>> (_) { << sep + 4 }
+    << sep + 4 + cl
+}
+fn read_full_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := net.conn_read(fd, 4096) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while buf.len < need {
+        c := net.conn_read(fd, need - buf.len) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    << buf
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn http_one_reply_peer(fd int, reply string, hits chan int) {
+    r := read_full_http_req_fd(fd)
+    if r.len == 0 {
+        close_fd_q(fd)
+        hits <- 0
+        <<
+    }
+    if reply.len > 0 { _ := write_all_fd(fd, reply) }
+    close_fd_q(fd)
+    hits <- 1
+}
+fn ws_corrupt_lz4_peer(fd int, hits chan int) {
+    cli := ws.new_client("ws://localhost:8080/ws")
+    m := cli.read_message(fd) >>> (_) {
+        close_fd_q(fd)
+        hits <- 0
+        <<
+    }
+    if m.opcode != ws.OPCODE_BINARY {
+        close_fd_q(fd)
+        hits <- 0
+        <<
+    }
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_BINARY, "bad-lz4", true, false))
+    close_fd_q(fd)
+    hits <- 1
+}
+fn mc_corrupt_lz4_peer(fd int, hits chan int) {
+    $cli := memcached.client_from_fd(fd, "local")
+    ln := cli.read_line() >>> (_) {
+        _ := cli.close()
+        hits <- 0
+        <<
+    }
+    if !strings.has_prefix(&ln, "get ") {
+        _ := cli.close()
+        hits <- 0
+        <<
+    }
+    trunc := string_from_byte(4) + string_from_byte(34) + string_from_byte(77) + string_from_byte(24) + string_from_byte(96)
+    _ := write_all_fd(fd, "VALUE k1 16 5\r\n" + trunc + "\r\nEND\r\n")
+    _ := cli.close()
+    hits <- 1
+}
+fn expect_cpool_post_lz4_err(p &transport.ConnPool, body &string, max_b int, needle string) bool {
+    eh := []string{}
+    _ := p.post_lz4_limit("/v1/mutate", "application/json", &eh, body, max_b) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_etcd_put_lz4_err(p &etcd.Pool, needle string) bool {
+    _ := p.put_lz4("/k", "v") >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_ch_query_lz4_err(p &ch.Pool, needle string) bool {
+    _ := p.query_lz4("SELECT 1") >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_ws_rt_lz4_err(p &ws.WsPool, needle string) bool {
+    _ := p.roundtrip_lz4_limit("ping-lz4", 4096) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_mc_get_lz4_err(p &memcached.Pool, needle string) bool {
+    _ := p.get_lz4_limit("k1", 4096) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn test_non_replay_on_corrupt_lz4_responses() int {
+    trunc_lz4 := string_from_byte(4) + string_from_byte(34) + string_from_byte(77) + string_from_byte(24) + string_from_byte(96) + string_from_byte(112)
+    trunc_resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\n" + trunc_lz4
+    ok_comp := lz4.compress(&"{\"ok\":true}")
+    ok_resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(ok_comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + ok_comp
+    pr_bad := make_pair() >>>
+    pr_stby := make_pair() >>>
+    h_bad := chan int{cap: 1}
+    h_stby := chan int{cap: 1}
+    xu http_one_reply_peer(pr_bad[1], trunc_resp + "", h_bad)
+    xu http_one_reply_peer(pr_stby[1], ok_resp + "", h_stby)
+    ep := transport.parse_endpoint("http://no-redial.invalid:8080", 80) >>>
+    $cpool := transport.new_conn_pool(ep, tls.new_config(""), 4, 2000000000)
+    _ := cpool.seed_conn(transport.from_fd(pr_bad[0]) >>>) >>>
+    _ := cpool.seed_conn(transport.from_fd(pr_stby[0]) >>>) >>>
+    req_body := "{\"op\":\"charge\"}"
+    _ := assert_ok(expect_cpool_post_lz4_err(&cpool, &req_body, 8192, "lz4") && (<-h_bad) == 1 && cpool.idle_count() == 1, "ConnPool truncated LZ4 evicts bad conn without replay") >>>
+    _ := cpool.close()
+    _ := assert_ok((<-h_stby) == 0, "ConnPool standby conn received 0 replayed requests") >>>
+    eb1 := make_pair() >>>
+    eb2 := make_pair() >>>
+    eh1 := chan int{cap: 1}
+    eh2 := chan int{cap: 1}
+    xu http_one_reply_peer(eb1[1], ok_resp + "", eh1)
+    xu http_one_reply_peer(eb2[1], trunc_resp + "", eh2)
+    $epool := etcd.new_pool("http://no-redial.invalid:2379", 4)
+    _ := epool.seed_fd(eb1[0]) >>>
+    _ := epool.seed_fd(eb2[0]) >>>
+    _ := assert_ok(expect_etcd_put_lz4_err(&epool, "lz4") && (<-eh2) == 1 && epool.idle_count() == 1, "etcd.Pool truncated LZ4 non-replay") >>>
+    epool.close()
+    _ := assert_ok((<-eh1) == 0, "etcd.Pool standby untouched") >>>
+    cb1 := make_pair() >>>
+    cb2 := make_pair() >>>
+    ch1 := chan int{cap: 1}
+    ch2 := chan int{cap: 1}
+    xu http_one_reply_peer(cb1[1], ok_resp, ch1)
+    xu http_one_reply_peer(cb2[1], trunc_resp, ch2)
+    $chpool := ch.new_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    _ := chpool.seed_fd(cb1[0]) >>>
+    _ := chpool.seed_fd(cb2[0]) >>>
+    _ := assert_ok(expect_ch_query_lz4_err(&chpool, "lz4") && (<-ch2) == 1 && chpool.idle_count() == 1, "clickhouse.Pool truncated LZ4 non-replay") >>>
+    chpool.close()
+    _ := assert_ok((<-ch1) == 0, "clickhouse.Pool standby untouched") >>>
+    wb1 := make_pair() >>>
+    wb2 := make_pair() >>>
+    wh1 := chan int{cap: 1}
+    wh2 := chan int{cap: 1}
+    xu ws_corrupt_lz4_peer(wb1[1], wh1)
+    xu ws_corrupt_lz4_peer(wb2[1], wh2)
+    $wsp := ws.open_pool("ws://no-redial.invalid:8080/ws", 4)
+    _ := wsp.seed_fd(wb1[0]) >>>
+    _ := wsp.seed_fd(wb2[0]) >>>
+    _ := assert_ok(expect_ws_rt_lz4_err(&wsp, "lz4") && (<-wh1) == 1 && wsp.idle_count() == 1, "WsPool corrupt LZ4 binary frame non-replay") >>>
+    wsp.close()
+    _ := assert_ok((<-wh2) == 0, "WsPool standby untouched") >>>
+    mb1 := make_pair() >>>
+    mb2 := make_pair() >>>
+    mh1 := chan int{cap: 1}
+    mh2 := chan int{cap: 1}
+    xu mc_corrupt_lz4_peer(mb1[1], mh1)
+    xu mc_corrupt_lz4_peer(mb2[1], mh2)
+    $mcp := memcached.new_pool("no-redial.invalid:11211", 4)
+    _ := mcp.seed_fd(mb1[0]) >>>
+    _ := mcp.seed_fd(mb2[0]) >>>
+    _ := assert_ok(expect_mc_get_lz4_err(&mcp, "lz4") && (<-mh1) == 1 && mcp.idle_count() == 2, "memcached.Pool truncated LZ4 non-replay keeps clean wire conn") >>>
+    mcp.close()
+    _ := assert_ok((<-mh2) == 0, "memcached.Pool standby untouched") >>>
+    << 0
+}
+fn gw_chaos_route(path &string, body &string) string {
+    _ := path
+    $tag := "short-ok"
+    if strings.contains(body, "make-bomb") {
+        pat := "gateway-lz4-oversize-stream-block-"
+        tag = strings.repeat(&pat, 40)
+    }
+    out := "{\"id\":\"c-161\",\"object\":\"chat.completion\",\"model\":\"qwen-chaos\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + tag + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":4,\"total_tokens\":8}}"
+    << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(out.len) + "\r\n\r\n" + out
+}
+fn gw_keepalive_peer(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+fn expect_cpool_bomb_worker(p &transport.ConnPool, wid int) bool {
+    eh := []string{}
+    bbody := "{\"model\":\"qwen-chaos\",\"messages\":[{\"role\":\"user\",\"content\":\"make-bomb-" + str(wid) + "\"}]}"
+    _ := p.post_lz4_limit("/v1/chat/completions", "application/json", &eh, &bbody, 256) >>> (err) {
+        em := err.msg()
+        << err_has(em + "", "exceeds limit") || err_has(em, "too large")
+    }
+    << false
+}
+fn cpool_chaos_worker(p transport.ConnPool, wid int, out chan int) {
+    if wid % 3 == 0 {
+        if expect_cpool_bomb_worker(&p, wid) { out <- 1 } else { out <- 0 }
+        <<
+    }
+    eh := []string{}
+    nbody := "{\"model\":\"qwen-chaos\",\"messages\":[{\"role\":\"user\",\"content\":\"normal-" + str(wid) + "\"}]}"
+    resp := p.post_lz4_limit("/v1/chat/completions", "application/json", &eh, &nbody, 16384) >>> (_) {
+        out <- 0
+        <<
+    }
+    if resp.status_code == 200 && strings.contains(&resp.body, "short-ok") { out <- 1 } else { out <- 0 }
+}
+fn cpool_sweeper(p transport.ConnPool, rounds int, done chan int) {
+    for _ in 0:rounds {
+        _ := p.evict_expired()
+        time.sleep(150000)
+    }
+    done <- 1
+}
+fn tls_lz4_echo_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        $mpc0 := pc
+        _ := mpc0.close()
+        done <- 0
+        <<
+    }
+    $sc := tls.server_pipe(pc, &scfg) >>> (_) {
+        $mpc1 := pc
+        _ := mpc1.close()
+        done <- 0
+        <<
+    }
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := sc.read(4096) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    need := finish_http_body_len(&buf)
+    while need > 0 && buf.len < need {
+        c := sc.read(4096) >>> (_) { <- }
+        if c.len == 0 { <- }
+        buf = buf + c
+    }
+    sep := strings.index_of(&buf, "\r\n\r\n")
+    $ok := false
+    if sep > 0 {
+        raw_b := buf[(sep + 4):buf.len] + ""
+        dec := transport.lz4_decompress_limit(&raw_b, 16384) >>> (_) { << }
+        if strings.contains(&dec, "mtls-worker") {
+            comp := lz4.compress(&("{\"ack\":" + dec + "}"))
+            rep := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+            _ := sc.write(&rep) >>> (_) { << }
+            ok = true
+        }
+    }
+    $mpc2 := pc
+    _ := mpc2.close()
+    if ok { done <- 1 } else { done <- 0 }
+}
+fn tls_cpool_worker(p transport.ConnPool, tc transport.Conn, wid int, done chan int) {
+    $mc := tc
+    eh := []string{}
+    body := "{\"mtls-worker\":" + str(wid) + "}"
+    raw := transport.build_http_request_lz4("POST", &p.ep, "/v1/echo", "application/json", &eh, &body, true, 16384) >>> (_) {
+        p.release(mc, false)
+        done <- 0
+        <<
+    }
+    _ := mc.write_all(raw) >>> (_) {
+        p.release(mc, false)
+        done <- 0
+        <<
+    }
+    resp := transport.read_response_limit($&mc, "POST", 16384) >>> (_) {
+        p.release(mc, false)
+        done <- 0
+        <<
+    }
+    ok := resp.status_code == 200 && strings.contains(&resp.body, "mtls-worker")
+    p.release(mc, ok)
+    if ok { done <- 1 } else { done <- 0 }
+}
+fn test_connpool_and_mtls_concurrent_fault_injection(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    $gw := gateway.new_gateway()
+    gw.add_local_raw_route("chaos", "qwen-chaos", gw_chaos_route, 1)
+    sg := gateway.share_gateway(~gw)
+    ep := transport.parse_endpoint("http://no-redial.invalid:18080", 80) >>>
+    $cpool := transport.new_conn_pool(ep, tls.new_config(""), 14, 2000000000)
+    gw_done := chan int{cap: 10}
+    for i in 0:10 {
+        if i == 0 || i == 5 {
+            _ := cpool.seed_conn(transport.from_fd(closed_local_fd() >>>) >>>) >>>
+        }
+        pr := make_pair() >>>
+        xu gw_keepalive_peer(sg.dup(), pr[1], gw_done)
+        _ := cpool.seed_conn(transport.from_fd(pr[0]) >>>) >>>
+    }
+    sw_done := chan int{cap: 1}
+    xu cpool_sweeper(cpool.dup(), 5, sw_done)
+    wk_out := chan int{cap: 8}
+    for w in 0:8 { xu cpool_chaos_worker(cpool.dup(), w, wk_out) }
+    for _ in 0:8 { _ := assert_ok((<-wk_out) == 1, "8-worker ConnPool <-> SharedGateway LZ4 chaos worker") >>> }
+    _ := <-sw_done
+    _ := cpool.close()
+    _ := sg.close()
+    for _ in 0:10 { _ := <-gw_done }
+    ep_tls := transport.parse_endpoint("https://localhost:9443", 443) >>>
+    $tpool := transport.new_conn_pool_pem(ep_tls, "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false, 2, 2000000000) >>>
+    tsrv := chan int{cap: 6}
+    twk := chan int{cap: 6}
+    for w in 0:6 {
+        pp := net.pipe()
+        xu tls_lz4_echo_srv(pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", tsrv)
+        tc := transport.from_tls(tls.client_pipe(pp.c1, ccfg) >>>)
+        xu tls_cpool_worker(tpool.dup(), tc, w, twk)
+    }
+    for _ in 0:6 { _ := assert_ok((<-twk) == 1 && (<-tsrv) == 1, "6-worker mTLS LZ4 oversubscribed ConnPool") >>> }
+    _ := assert_ok(tpool.idle_count() == 2, "mTLS ConnPool max_idle=2 enforced under 6-worker burst") >>>
+    _ := tpool.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_non_replay_on_corrupt_lz4_responses() >>>
+    _ := test_connpool_and_mtls_concurrent_fault_injection(&ccfg, ca, sc, sk, cc, ck) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v161_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v161_http_pool_fault_injection_b")
+    << 0
+}

@@ -1,0 +1,380 @@
+@"github.com/xulang-org/packages/influxdb"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#errors
+#os
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_WRITE_BODY_BYTES = 67108864
+
+pub struct Response {
+    pub status_code int
+    pub body string
+}
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub secure bool
+    pub token string
+    pub org string
+    pub bucket string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 {
+        << def
+    }
+    n := parse_int(s) >>> (err) {
+        << def
+    }
+    << n
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn influx_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        token: strings.clone(&c.token),
+        org: strings.clone(&c.org),
+        bucket: strings.clone(&c.bucket),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn influx_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("influxdb: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + influx_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn parse_endpoint(raw string) []string {
+    if strings.has_prefix(&raw, "https://") {
+        ep := transport.parse_endpoint(raw, 8086) >>> (err) { << ["127.0.0.1", "8086", "true"] }
+        << [ep.host, str(ep.port), "true"]
+    }
+    $ep := raw
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 8086
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 8086)
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+    << [host, str(port), "false"]
+}
+
+pub fn new_client(endpoint string, token string, org string, bucket string) Client {
+    ep_parts := parse_endpoint(endpoint)
+    host := ep_parts[0]
+    port := parse_int_def(ep_parts[1], 8086)
+    << Client{
+        host: host,
+        port: port,
+        secure: ep_parts[2] == "true",
+        token: token,
+        org: org,
+        bucket: bucket,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(8)
+    }
+}
+
+fn influx_try_tls_once(c &Client, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_timeout(ck, ep, cfg, *req + "", *method + "", wait) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn influx_try_plain_once(c $&Client, addr &string, method &string, path &string, body &string, ct &string, accept &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "influxdb: dial failed: " + err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    influx_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd(fd, (*method) + "", (*path) + "", (*body) + "", (*ct) + "", (*accept) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+fn influx_is_prewrite_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "read") || strings.contains(&low, "exceed") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "is closed") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor")
+}
+
+fn influx_should_retry_resp(status_code int, err_msg &string) bool {
+    if err_msg.len > 0 { << transport.sp_is_retriable_err(err_msg) }
+    << status_code == 429 || status_code >= 500
+}
+
+pub fn (c $&Client) request(method string, path string, body string, content_type string, accept string) Response {
+    if c.is_closed() { >> errors.new("influxdb: client is closed") }
+    if body.len > MAX_WRITE_BODY_BYTES { >> errors.new("influxdb: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+    _ := transport.validate_http_header_value(&content_type, "Content-Type") >>>
+    _ := transport.validate_http_header_value(&accept, "Accept") >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    if c.secure {
+        $p := path
+        if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+        $req := method + " " + p + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+        if c.token.len > 0 { req = req + "Authorization: Token " + c.token + "\r\n" }
+        if content_type.len > 0 { req = req + "Content-Type: " + content_type + "\r\n" }
+        if accept.len > 0 { req = req + "Accept: " + accept + "\r\n" }
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        if body.len > 0 { req = req + body }
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := influx_try_tls_once(c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body}
+            }
+            if attempt < max_r && influx_should_retry_resp(resp.status_code, &err_msg) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := influx_try_plain_once(c, &addr, &method, &path, &body, &content_type, &accept, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && influx_should_retry_resp(res.status_code, &err_msg) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+fn (c $&Client) request_at(fd int, method string, path string, body string, content_type string, accept string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request(method, path, body, content_type, accept) >>>
+    }
+    if fd < 0 { << c.request(method, path, body, content_type, accept) >>> }
+    << c.request_on_fd(fd, method, path, body, content_type, accept, reusable) >>>
+}
+
+fn (c $&Client) request_on_fd(fd int, method string, path string, body string, content_type string, accept string, reusable $&bool) Response {
+    << c.request_on_fd_limit(fd, method, path, body, content_type, "", accept, MAX_WRITE_BODY_BYTES, reusable) >>>
+}
+
+fn (c $&Client) request_on_fd_limit(fd int, method string, path string, body string, content_type string, content_encoding string, accept string, max_resp_bytes int, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("influxdb: client is closed") }
+    if body.len > MAX_WRITE_BODY_BYTES { >> errors.new("influxdb: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+    _ := transport.validate_http_header_value(&content_type, "Content-Type") >>>
+    _ := transport.validate_http_header_value(&accept, "Accept") >>>
+    if content_encoding.len > 0 {
+        _ := transport.validate_http_header_value(&content_encoding, "Content-Encoding") >>>
+    }
+    wait := c.effective_timeout_ns()
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    if method != "HEAD" { req = req + "Accept-Encoding: gzip, zstd, lz4\r\n" }
+    if c.token.len > 0 { req = req + "Authorization: Token " + c.token + "\r\n" }
+    if content_type.len > 0 { req = req + "Content-Type: " + content_type + "\r\n" }
+    if content_encoding.len > 0 { req = req + "Content-Encoding: " + content_encoding + "\r\n" }
+    if accept.len > 0 { req = req + "Accept: " + accept + "\r\n" }
+    if body.len > 0 || method != "HEAD" { req = req + "Content-Length: " + str(body.len) + "\r\n" }
+    req = req + "Connection: keep-alive\r\n\r\n"
+    _ := transport.validate_outbound_http_request_head(&req) >>>
+    if body.len > 0 { req = req + body }
+
+    $eff_max := max_resp_bytes
+    if method == "HEAD" { eff_max = 65536 }
+    else if eff_max <= 0 || eff_max > MAX_WRITE_BODY_BYTES { eff_max = MAX_WRITE_BODY_BYTES }
+    $fd_keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", eff_max, wait, $&fd_keep) >>>
+    *reusable = fd_keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+fn (c $&Client) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.request_on_fd(fd, "HEAD", "/ping", "", "", "", $&reusable) >>> (_) {
+        << false
+    }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
+}

@@ -1,0 +1,472 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+#time
+a2a #"github.com/xulang-org/packages/a2a"
+anthropic #"github.com/xulang-org/packages/anthropic"
+cohere #"github.com/xulang-org/packages/cohere"
+gemini #"github.com/xulang-org/packages/gemini"
+graphql #"github.com/xulang-org/packages/graphql"
+mcp #"github.com/xulang-org/packages/mcp"
+openai #"github.com/xulang-org/packages/openai"
+otel #"github.com/xulang-org/packages/otel"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn tls_sse_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, raw_reply string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) { done <- 0
+        << }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) { done <- 0
+        << }
+    _ := sconn.read(4096) >>> (_) { << }
+    _ := sconn.write(&raw_reply) >>> (_) { done <- 0
+        << }
+    done <- 1
+}
+
+fn spawn_sse_conn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string, raw_reply string, done chan int) transport.Conn {
+    pp := net.pipe()
+    xu tls_sse_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", raw_reply, done)
+    c := tls.client_pipe(pp.c1, ccfg) >>>
+    << transport.from_tls(c)
+}
+
+fn plain_trunc_sse_srv(ln net.Listener, raw_reply string, done chan int) {
+    $sc := ln.accept() >>> (_) { done <- 0
+        << }
+    sfd := sc.descriptor() >>> (_) { done <- 0
+        << }
+    _ := net.conn_read(sfd, 2048) >>> (_) { << }
+    _ := net.conn_write(sfd, &raw_reply) >>> (_) { << }
+    _ := sc.close() >>> (_) { << }
+    done <- 1
+}
+
+fn quiet_close_conn(c $&net.Conn) { _ := c.close() >>> (_) { << } }
+fn quiet_close_listener(ln $&net.Listener) { _ := ln.close() >>> (_) { << } }
+fn ctrl_tok() string { << "tok" + string_from_byte(10) + "x" }
+
+fn expect_oa_chat_err(c &openai.Client, req &openai.ChatRequest) bool {
+    _ := c.chat(req) >>> (_) { << true }
+    << false
+}
+fn expect_oa_stream_err(c &openai.Client, req &openai.ChatRequest) bool {
+    _ := c.chat_stream_chan(req, chan openai.StreamDelta{cap: 8}) >>> (_) { << true }
+    << false
+}
+fn capture_oa_resp_stream_err(c &openai.Client, req &openai.ResponsesRequest) string {
+    _ := c.responses_stream_chan(req, chan openai.ResponsesStreamEvent{cap: 8}) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_an_msg_err(c &anthropic.Client, req &anthropic.MessagesRequest) bool {
+    _ := c.messages(req) >>> (_) { << true }
+    << false
+}
+fn expect_an_stream_err(c &anthropic.Client, req &anthropic.MessagesRequest) bool {
+    _ := c.messages_stream_chan(req, chan anthropic.StreamEvent{cap: 8}) >>> (_) { << true }
+    << false
+}
+fn expect_gm_gen_err(c &gemini.Client, req &gemini.GenerateRequest) bool {
+    _ := c.generate(req) >>> (_) { << true }
+    << false
+}
+fn capture_gm_stream_err(c &gemini.Client, req &gemini.GenerateRequest) string {
+    _ := c.generate_stream_chan(req, chan gemini.StreamChunk{cap: 8}) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_co_chat_err(c &cohere.Client) bool {
+    req := cohere.chat_request("command-r", [cohere.message("user", "hi")])
+    _ := c.chat_with(&req) >>> (_) { << true }
+    << false
+}
+fn expect_mcp_tools_err(c $&mcp.Client) bool {
+    _ := c.list_tools() >>> (_) { << true }
+    << false
+}
+fn expect_mcp_stdio_err(c $&mcp.StdioClient) bool {
+    _ := c.list_tools() >>> (_) { << true }
+    << false
+}
+fn expect_a2a_send_err(c &a2a.Client) bool {
+    _ := c.send_task("t1", "hi") >>> (_) { << true }
+    << false
+}
+fn expect_a2a_stream_err(c &a2a.Client) bool {
+    _ := c.send_task_stream("t1", "run") >>> (_) { << true }
+    << false
+}
+fn expect_gql_query_err(c &graphql.Client, vars string) bool {
+    _ := c.query("{ ok }", vars) >>> (_) { << true }
+    << false
+}
+fn expect_gql_pool_sub_err(wsp &websocket.WsPool, init_j string, req &graphql.Request) bool {
+    _ := graphql.subscribe_on_pool(wsp, init_j, req) >>> (_) { << true }
+    << false
+}
+fn expect_otel_raw_err(ox &otel.OtlpExporter, payload string) bool {
+    _ := ox.export_raw_traces_json(payload) >>> (_) { << true }
+    << false
+}
+
+fn verify_ai_header_injection_guards() int {
+    bad := ctrl_tok()
+    $oa := openai.new_client("https://localhost:8443", "sk-ok")
+    oa.add_header("Bad Header", "1")
+    creq := openai.chat_request("gpt-4o-mini", [openai.message("user", "hi")])
+    oa_rej := expect_oa_chat_err(&oa, &creq)
+    _ := oa.close()
+    if !oa_rej { >> errors.new("openai failed to reject invalid header name") }
+
+    $an := anthropic.new_client_with_base("https://localhost:8443", bad + "")
+    areq := anthropic.messages_request("claude-3-7-sonnet", [anthropic.message("user", "hi")], 64)
+    an_rej := expect_an_msg_err(&an, &areq)
+    _ := an.close()
+    if !an_rej { >> errors.new("anthropic failed to reject control char in api_key") }
+
+    $gm := gemini.new_client_with_base("https://localhost:8443", bad + "")
+    greq := gemini.generate_request("gemini-2.5-flash", [gemini.user_text("hi")])
+    gm_rej := expect_gm_gen_err(&gm, &greq)
+    _ := gm.close()
+    if !gm_rej { >> errors.new("gemini failed to reject control char in api_key") }
+
+    $co := cohere.new_client_with_base("https://localhost:8443", bad + "")
+    co_rej := expect_co_chat_err(&co)
+    _ := co.close()
+    if !co_rej { >> errors.new("cohere failed to reject control char in api_key") }
+
+    $mc := mcp.new_http_client("https://localhost:8443/mcp")
+    mc.set_bearer_token(bad + "")
+    mc_rej := expect_mcp_tools_err($&mc)
+    _ := mc.close()
+    if !mc_rej { >> errors.new("mcp failed to reject control char in bearer token") }
+
+    $ac := a2a.new_client("https://localhost:8443")
+    ac.add_header("X-Test", bad + "")
+    ac_rej := expect_a2a_send_err(&ac)
+    _ := ac.close()
+    if !ac_rej { >> errors.new("a2a failed to reject control char in add_header") }
+
+    $gc := graphql.new_client("https://localhost:8443/graphql")
+    gc.add_header("Bad Name", "v")
+    gc_rej := expect_gql_query_err(&gc, "")
+    $gc2 := graphql.new_client("https://localhost:8443/graphql")
+    gc_var_rej := expect_gql_query_err(&gc2, "[1,2]")
+    _ := gc.close()
+    _ := gc2.close()
+    if !gc_rej || !gc_var_rej { >> errors.new("graphql failed to reject bad header or non-object variables_json") }
+
+    $ox := otel.new_exporter("https://localhost:8443")
+    ox.add_header("X-Otel", bad)
+    ox_hdr_rej := expect_otel_raw_err(&ox, "{}")
+    $ox2 := otel.new_exporter("https://localhost:8443")
+    $huge := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    while huge.len <= otel.MAX_EXPORT_PAYLOAD_BYTES { huge = huge + huge }
+    ox_size_rej := expect_otel_raw_err(&ox2, huge)
+    _ := ox.close()
+    _ := ox2.close()
+    if !ox_hdr_rej || !ox_size_rej { >> errors.new("otel failed to reject bad header or >10 MiB export payload") }
+    << 0
+}
+
+fn verify_openai_anthropic_gemini_cohere_a2a_sse(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $oa := openai.new_client("https://localhost:8443", "sk-oa")
+    oa.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    oa.set_max_retries(0)
+    creq := openai.chat_request("gpt-4o-mini", [openai.message("user", "hi")])
+
+    ml_sse := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\n" +
+              "data: \"delta\":{\"content\":\"multi-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+    d1 := chan int{cap: 1}
+    _ := oa.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + str(ml_sse.len) + "\r\n\r\n" + ml_sse, d1) >>>) >>>
+    dch := chan openai.StreamDelta{cap: 8}
+    cresp := oa.chat_stream_chan(&creq, dch) >>>
+    _ := <-d1
+    ev_a := <-dch
+    ev_b := <-dch
+    if cresp.content != "multi-ok" || ev_a.content != "multi-ok" || !ev_b.done {
+        >> errors.new("openai multi-line SSE or EOF-without-DONE terminal delta failed")
+    }
+
+    oom_sse := "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1000000,\"id\":\"tc\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n"
+    d2 := chan int{cap: 1}
+    _ := oa.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + str(oom_sse.len) + "\r\n\r\n" + oom_sse, d2) >>>) >>>
+    oa_oom_rej := expect_oa_stream_err(&oa, &creq)
+    _ := <-d2
+    if !oa_oom_rej { >> errors.new("openai failed to reject tool_calls index 1000000 OOM bomb") }
+
+    rf_sse := "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"resp_quota_hit\"}}}\n\n"
+    d3 := chan int{cap: 1}
+    _ := oa.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + str(rf_sse.len) + "\r\n\r\n" + rf_sse, d3) >>>) >>>
+    rreq := openai.new_responses_request("gpt-4.1-mini", "hi")
+    rf_err := capture_oa_resp_stream_err(&oa, &rreq)
+    _ := <-d3
+    _ := oa.close()
+    if !strings.contains(&rf_err, "resp_quota_hit") {
+        >> errors.new("openai responses_stream failed to propagate response.failed: " + rf_err)
+    }
+
+    $an := anthropic.new_client_with_base("https://localhost:8443", "ak-an")
+    an.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    an_oom := "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1000000,\"content_block\":{\"type\":\"text\",\"text\":\"x\"}}\n\n"
+    d4 := chan int{cap: 1}
+    _ := an.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + str(an_oom.len) + "\r\n\r\n" + an_oom, d4) >>>) >>>
+    areq := anthropic.messages_request("claude-3-7-sonnet", [anthropic.message("user", "hi")], 64)
+    an_oom_rej := expect_an_stream_err(&an, &areq)
+    _ := <-d4
+    _ := an.close()
+    if !an_oom_rej { >> errors.new("anthropic failed to reject content_block index 1000000 OOM bomb") }
+
+    $gm := gemini.new_client_with_base("https://localhost:8443", "gk-gm")
+    gm.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    gm_sse := "data: {\"error\":{\"code\":429,\"message\":\"gemini_stream_overloaded\"}}\n\n"
+    d5 := chan int{cap: 1}
+    _ := gm.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + str(gm_sse.len) + "\r\n\r\n" + gm_sse, d5) >>>) >>>
+    greq := gemini.generate_request("gemini-2.5-flash", [gemini.user_text("hi")])
+    gm_err := capture_gm_stream_err(&gm, &greq)
+    _ := <-d5
+    _ := gm.close()
+    if !strings.contains(&gm_err, "gemini_stream_overloaded") {
+        >> errors.new("gemini failed to propagate in-band SSE error: " + gm_err)
+    }
+
+    $co := cohere.new_client_with_base("https://localhost:8443", "ck-co")
+    co.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    co_bad := "data: {not-valid-json\n\n"
+    d6 := chan int{cap: 1}
+    _ := co.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + str(co_bad.len) + "\r\n\r\n" + co_bad, d6) >>>) >>>
+    coreq := cohere.chat_request("command-r", [cohere.message("user", "hi")])
+    co_ch := co.chat_stream_chan(&coreq)
+    co_ev := <-co_ch
+    _ := <-d6
+    _ := co.close()
+    if !co_ev.done || co_ev.err.len == 0 {
+        >> errors.new("cohere chat_stream_chan failed to emit terminal error event")
+    }
+
+    sp_a2a := "./v140_a2a_trunc.sock"
+    _ := os.remove(sp_a2a + "") >>> (_) { << 0 }
+    ln_a2a := net.listen_unix("unix", net.resolve_unix_addr("unix", sp_a2a + "") >>>) >>>
+    a2a_part := "data: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"id\":\"t1\",\"status\":{\"state\":\"working\"}}}\n\n"
+    hex_tab := "0123456789abcdef"
+    plen := a2a_part.len
+    chk_hex := string_from_byte(hex_tab[(plen >> 4) & 15] & 255) + string_from_byte(hex_tab[plen & 15] & 255)
+    a2a_trunc := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + chk_hex + "\r\n" + a2a_part + "\r\n"
+    d7 := chan int{cap: 1}
+    xu plain_trunc_sse_srv(ln_a2a, a2a_trunc, d7)
+    cli_a2a := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp_a2a + "") >>>) >>>
+    $ac := a2a.new_client("http://localhost:8080")
+    ac.set_max_retries(0)
+    _ := ac.seed_conn(transport.from_fd(cli_a2a.descriptor() >>>) >>>) >>>
+    a2a_trunc_err := expect_a2a_stream_err(&ac)
+    _ := <-d7
+    _ := ac.close()
+    _ := os.remove(sp_a2a) >>> (_) { << 0 }
+    if !a2a_trunc_err { >> errors.new("a2a send_task_stream swallowed premature chunked EOF") }
+    << 0
+}
+
+fn mcp_origin_srv_worker(srv mcp.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn verify_mcp_sse_id_origin_and_stdio(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $mc := mcp.new_http_client("https://localhost:8443/mcp")
+    mc.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    mcp_sse := ": stream open\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"ok\":true}}\n\n" +
+               "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"tools\":[{\"name\":\"wrong\"}]}}\n\n" +
+               "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\ndata: \"result\":{\"tools\":[{\"name\":\"matched_tool\",\"description\":\"ok\",\"inputSchema\":{}}]}}\n\n"
+    d1 := chan int{cap: 1}
+    _ := mc.seed_conn(spawn_sse_conn(ccfg, sc_txt, sk_txt, ca_txt, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sid-140\r\nContent-Length: " + str(mcp_sse.len) + "\r\n\r\n" + mcp_sse, d1) >>>) >>>
+    tools := mc.list_tools() >>>
+    _ := <-d1
+    _ := mc.close()
+    if tools.len != 1 || tools[0].name != "matched_tool" || mc.session_id != "sid-140" {
+        >> errors.new("mcp multi-line SSE notification skip / id match failed")
+    }
+
+    sp := "./v140_mcp_srv.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    $srv := mcp.new_server("s140", "1.0")
+    srv.set_allowed_origins(["*"])
+    $c_cli := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    c_srv := ln.accept() >>>
+    sdone := chan int{cap: 1}
+    xu mcp_origin_srv_worker(srv.dup(), c_srv.descriptor() >>>, sdone)
+    cfd := c_cli.descriptor() >>>
+    bad_orig := "POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://demo" + string_from_byte(127) + ".local\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    _ := net.conn_write(cfd, &bad_orig) >>>
+    rep := net.conn_read(cfd, 1024) >>>
+    _ := <-sdone
+    quiet_close_conn($&c_cli)
+    quiet_close_listener($&ln)
+    _ := srv.close()
+    _ := os.remove(sp) >>> (_) { << 0 }
+    if !strings.contains(&rep, "403 Forbidden") { >> errors.new("mcp.Server failed to reject control-char Origin with 403") }
+
+    $sc := mcp.connect_stdio("/usr/bin/python3", ["-c", "import sys; sys.stdout.write('A' * 10600000); sys.stdout.flush()"]) >>>
+    stdio_over := expect_mcp_stdio_err($&sc)
+    if !stdio_over || !sc.is_closed() {
+        _ := sc.close_nowait()
+        >> errors.new("mcp.StdioClient failed to enforce MAX_STDIO_LINE_BYTES and close pipes")
+    }
+    << 0
+}
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        ch := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        out = out + ch
+    }
+    << out
+}
+
+fn ws_read_fd(sfd int) websocket.Frame {
+    hdr := read_exact_fd(sfd, 2)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    masked := (b1 & 128) != 0
+    n := b1 & 127
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_fd(sfd, 4)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_fd(sfd, n)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: b0 & 15, masked: masked, payload: pl}
+}
+
+fn write_fd_all(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+
+fn gql_ws_flood_and_malformed_srv(ln net.Listener, flood_mode bool, done chan int) {
+    $sc := ln.accept() >>> (_) { done <- 0
+        << }
+    sfd := sc.descriptor() >>> (_) { done <- 0
+        << }
+    _ := ws_read_fd(sfd)
+    if !write_fd_all(sfd, websocket.build_frame(websocket.OPCODE_TEXT, "{\"type\":\"connection_ack\"}", true, false)) {
+        done <- 0
+        <<
+    }
+    _ := ws_read_fd(sfd)
+    if flood_mode {
+        pong_f := websocket.build_frame(websocket.OPCODE_TEXT, "{\"type\":\"pong\"}", true, false)
+        for _ in 0:(graphql.MAX_SUB_SKIP_FRAMES + 4) {
+            if !write_fd_all(sfd, pong_f + "") { <- }
+        }
+    } else {
+        _ := write_fd_all(sfd, websocket.build_frame(websocket.OPCODE_TEXT, "{corrupt-ws-json", true, false))
+    }
+    done <- 1
+    time.sleep(10000000)
+    _ := sc.close() >>> (_) { << }
+}
+
+fn verify_graphql_subscription_bounds() int {
+    sreq := graphql.new_request("subscription { tick }")
+    $wsp_bad := websocket.open_pool("ws://localhost:8080/graphql", 2)
+    init_rej := expect_gql_pool_sub_err(&wsp_bad, "[1,2]", &sreq)
+    wsp_bad.close()
+    if !init_rej { >> errors.new("graphql failed to reject non-object init_payload_json") }
+
+    sp1 := "./v140_gql_mal.sock"
+    _ := os.remove(sp1 + "") >>> (_) { << 0 }
+    ln1 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    d1 := chan int{cap: 1}
+    xu gql_ws_flood_and_malformed_srv(ln1, false, d1)
+    c1 := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    time.sleep(5000000)
+    $wsp1 := websocket.open_pool("ws://localhost:8080/graphql", 2)
+    _ := wsp1.seed_fd(c1.descriptor() >>>) >>>
+    $sub1 := graphql.subscribe_on_pool(&wsp1, "{}", &sreq) >>>
+    ev1 := sub1.next_event()
+    _ := <-d1
+    wsp1.close()
+    _ := os.remove(sp1) >>> (_) { << 0 }
+    if ev1.kind != "error" || !ev1.done || !sub1.is_closed() {
+        >> errors.new("graphql Subscription failed to reject malformed JSON frame and close")
+    }
+
+    sp2 := "./v140_gql_flood.sock"
+    _ := os.remove(sp2 + "") >>> (_) { << 0 }
+    ln2 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    d2 := chan int{cap: 1}
+    xu gql_ws_flood_and_malformed_srv(ln2, true, d2)
+    c2 := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    time.sleep(5000000)
+    $wsp2 := websocket.open_pool("ws://localhost:8080/graphql", 2)
+    _ := wsp2.seed_fd(c2.descriptor() >>>) >>>
+    $sub2 := graphql.subscribe_on_pool(&wsp2, "{}", &sreq) >>>
+    ev2 := sub2.next_event()
+    _ := <-d2
+    wsp2.close()
+    _ := os.remove(sp2) >>> (_) { << 0 }
+    if ev2.kind != "error" || !ev2.done || !sub2.is_closed() {
+        >> errors.new("graphql Subscription failed to abort >MAX_SUB_SKIP_FRAMES pong flood")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    _ := verify_ai_header_injection_guards() >>>
+    _ := verify_openai_anthropic_gemini_cohere_a2a_sse(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+    _ := verify_mcp_sse_id_origin_and_stdio(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+    _ := verify_graphql_subscription_bounds() >>>
+    println("V140_PART_C_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

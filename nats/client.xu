@@ -1,0 +1,469 @@
+@"github.com/xulang-org/packages/nats"
+
+#net
+#errors
+#strings
+
+pub struct Client {
+    pub fd int
+    pub buf string
+    pub addr string
+    pub next_sid int
+    pub server_info string
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.fd < 0
+}
+
+pub fn (c $&Client) close() int {
+    if c.fd >= 0 {
+        safe_close(c.fd)
+        c.fd = -1
+    }
+    << 0
+}
+
+fn (c $&Client) abort_conn() {
+    if c.fd >= 0 {
+        safe_close(c.fd)
+        c.fd = -1
+    }
+    c.buf = ""
+}
+
+fn (c $&Client) fill() int {
+    if c.fd < 0 { >> errors.new("nats: client is closed") }
+    chunk := net.conn_read(c.fd, 4096) >>> (err) {
+        c.abort_conn()
+        >> errors.new("nats: read error: " + err.msg())
+    }
+    if chunk.len == 0 {
+        c.abort_conn()
+        >> errors.new("nats: connection closed")
+    }
+    if c.buf.len + chunk.len > MAX_NATS_BUF_BYTES {
+        c.abort_conn()
+        >> errors.new("nats: buffer size limit exceeded")
+    }
+    c.buf = c.buf + chunk
+    << chunk.len
+}
+
+pub fn (c $&Client) read_line() string {
+    if c.fd < 0 && c.buf.len == 0 { >> errors.new("nats: client is closed") }
+    $scan_off := 0
+    while true {
+        idx := find_crlf_from(&c.buf, scan_off)
+        if idx >= 0 {
+            if idx > MAX_NATS_LINE_BYTES {
+                c.abort_conn()
+                >> errors.new("nats: protocol line exceeds limit")
+            }
+            line := c.buf[0:idx]
+            if idx + 2 < c.buf.len {
+                c.buf = c.buf[(idx + 2):c.buf.len]
+            } else {
+                c.buf = ""
+            }
+            << line
+        }
+        if c.buf.len > MAX_NATS_LINE_BYTES {
+            c.abort_conn()
+            >> errors.new("nats: protocol line exceeds limit")
+        }
+        scan_off = c.buf.len
+        c.fill() >>>
+    }
+    << ""
+}
+
+pub fn (c $&Client) read_bytes(n int) string {
+    if n < 0 || n > MAX_NATS_PAYLOAD_BYTES + 2 {
+        c.abort_conn()
+        >> errors.new("nats: read byte length out of bounds")
+    }
+    if n == 0 {
+        << ""
+    }
+    while c.buf.len < n {
+        c.fill() >>>
+    }
+    res := c.buf[0:n]
+    if n < c.buf.len {
+        c.buf = c.buf[n:c.buf.len]
+    } else {
+        c.buf = ""
+    }
+    << res
+}
+
+pub fn (c $&Client) write_raw(data string) int {
+    if c.fd < 0 { >> errors.new("nats: client is closed") }
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(c.fd, &part) >>> (err) {
+            c.abort_conn()
+            >> errors.new("nats: write failed: " + err.msg())
+        }
+        if n <= 0 {
+            c.abort_conn()
+            >> errors.new("nats: connection closed")
+        }
+        off = off + n
+    }
+    << 0
+}
+
+pub fn connect(addr string) Client {
+    << connect_options(addr, default_connect_options()) >>>
+}
+
+pub fn connect_auth(addr string, user string, pass string) Client {
+    $opts := default_connect_options()
+    opts.user = user
+    opts.pass = pass
+    << connect_options(addr, opts) >>>
+}
+
+pub fn connect_token(addr string, token string) Client {
+    $opts := default_connect_options()
+    opts.token = token
+    << connect_options(addr, opts) >>>
+}
+
+pub fn init_client_fd(fd int, addr string, opts ConnectOptions) Client {
+    if fd < 0 { >> errors.new("nats: invalid fd") }
+    $c := Client{
+        fd: fd,
+        buf: "",
+        addr: addr,
+        next_sid: 0,
+        server_info: ""
+    }
+    info_line := c.read_line() >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    if !strings.has_prefix(&info_line, "INFO ") && info_line != "INFO" {
+        c.abort_conn()
+        >> errors.new("nats: invalid server INFO greeting")
+    }
+    c.server_info = info_line
+    c.write_raw(build_nats_connect_cmd(&opts)) >>>
+    c.write_raw("PING\r\n") >>>
+    for _step in 0:16 {
+        pong_line := c.read_line() >>>
+        if pong_line == "PONG" { << c }
+        if pong_line == "+OK" || strings.has_prefix(&pong_line, "INFO ") { -> }
+        if pong_line == "PING" {
+            c.write_raw("PONG\r\n") >>>
+            ->
+        }
+        c.abort_conn()
+        >> errors.new("nats: unexpected handshake response: " + pong_line)
+    }
+    c.abort_conn()
+    >> errors.new("nats: handshake PONG timeout")
+}
+
+pub fn connect_options(addr string, opts ConnectOptions) Client {
+    fd := net.dial(strings.clone(&addr)) >>> (err) {
+        >> errors.new("nats: dial failed: " + err.msg())
+    }
+    << init_client_fd(fd, addr, opts) >>>
+}
+
+pub fn (c $&Client) ping() bool {
+    if c.fd < 0 { << false }
+    c.write_raw("PING\r\n") >>> (_) { << false }
+    for _step in 0:MAX_NATS_CTRL_LINES {
+        line := c.read_line() >>> (_) { << false }
+        if line == "PONG" { << true }
+        if line == "PING" {
+            c.write_raw("PONG\r\n") >>> (_) { << false }
+            ->
+        }
+        if line == "+OK" || strings.has_prefix(&line, "INFO ") { -> }
+        c.abort_conn()
+        << false
+    }
+    c.abort_conn()
+    << false
+}
+
+pub fn (c $&Client) flush() bool {
+    c.write_raw("PING\r\n") >>>
+    for _step in 0:MAX_NATS_CTRL_LINES {
+        line := c.read_line() >>>
+        if line == "PONG" { << true }
+        if line == "PING" {
+            c.write_raw("PONG\r\n") >>>
+            ->
+        }
+        if line == "+OK" || strings.has_prefix(&line, "INFO ") { -> }
+        if line.len >= 4 && line[0:4] == "-ERR" {
+            >> errors.new("nats error: " + line)
+        }
+        c.abort_conn()
+        >> errors.new("nats: unexpected response during flush: " + line)
+    }
+    c.abort_conn()
+    >> errors.new("nats: too many control frames during flush")
+}
+
+pub fn (c $&Client) publish(subject string, data string) int {
+    _ := validate_nats_token(&subject, "subject") >>>
+    if data.len > MAX_NATS_PAYLOAD_BYTES {
+        >> errors.new("nats: payload exceeds maximum size")
+    }
+    wire := "PUB " + subject + " " + str(data.len) + "\r\n" + data + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) publish_request(subject string, reply_to string, data string) int {
+    _ := validate_nats_token(&subject, "subject") >>>
+    _ := validate_nats_token(&reply_to, "reply_to") >>>
+    if data.len > MAX_NATS_PAYLOAD_BYTES {
+        >> errors.new("nats: payload exceeds maximum size")
+    }
+    wire := "PUB " + subject + " " + reply_to + " " + str(data.len) + "\r\n" + data + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) subscribe(subject string) Subscription {
+    _ := validate_nats_token(&subject, "subject") >>>
+    c.next_sid = c.next_sid + 1
+    sid := str(c.next_sid)
+    wire := "SUB " + subject + " " + sid + "\r\n"
+    c.write_raw(wire) >>>
+    << new_sub(sid, subject, "")
+}
+
+pub fn (c $&Client) queue_subscribe(subject string, queue_group string) Subscription {
+    _ := validate_nats_token(&subject, "subject") >>>
+    _ := validate_nats_token(&queue_group, "queue_group") >>>
+    c.next_sid = c.next_sid + 1
+    sid := str(c.next_sid)
+    wire := "SUB " + subject + " " + queue_group + " " + sid + "\r\n"
+    c.write_raw(wire) >>>
+    << new_sub(sid, subject, queue_group)
+}
+
+pub fn (c $&Client) unsubscribe(sub Subscription) int {
+    _ := validate_nats_token(&sub.sid, "sid") >>>
+    wire := "UNSUB " + sub.sid + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) unsubscribe_after(sub Subscription, max_msgs int) int {
+    _ := validate_nats_token(&sub.sid, "sid") >>>
+    if max_msgs <= 0 { >> errors.new("nats: invalid unsubscribe max_msgs") }
+    wire := "UNSUB " + sub.sid + " " + str(max_msgs) + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) publish_headers(subject string, reply_to string, headers map[string]string, data string) int {
+    _ := validate_nats_token(&subject, "subject") >>>
+    if reply_to.len > 0 { _ := validate_nats_token(&reply_to, "reply_to") >>> }
+    _ := validate_nats_headers(&headers) >>>
+    hdr_blob := format_nats_headers_blob(&headers)
+    total_len := hdr_blob.len + data.len
+    if total_len > MAX_NATS_PAYLOAD_BYTES {
+        >> errors.new("nats: header message payload exceeds maximum size")
+    }
+    $wire := "HPUB " + subject + " "
+    if reply_to.len > 0 { wire = wire + reply_to + " " }
+    wire = wire + str(hdr_blob.len) + " " + str(total_len) + "\r\n" + hdr_blob + data + "\r\n"
+    c.write_raw(wire) >>>
+    << 0
+}
+
+pub fn (c $&Client) next_header_msg() HeaderMessage {
+    $ctrl_skipped := 0
+    while true {
+        line := c.read_line() >>>
+        if line == "PING" {
+            ctrl_skipped += 1
+            if ctrl_skipped > MAX_NATS_CTRL_LINES {
+                c.abort_conn()
+                >> errors.new("nats: too many interleaved control lines")
+            }
+            c.write_raw("PONG\r\n") >>>
+            ->
+        }
+        if line == "+OK" || line == "PONG" || strings.has_prefix(&line, "INFO ") {
+            ctrl_skipped += 1
+            if ctrl_skipped > MAX_NATS_CTRL_LINES {
+                c.abort_conn()
+                >> errors.new("nats: too many interleaved control lines")
+            }
+            ->
+        }
+        if line.len >= 4 && line[0:4] == "-ERR" {
+            >> errors.new("nats error: " + line)
+        }
+        tokens := split_space_tokens(&line)
+        if tokens.len > 0 && tokens[0] == "MSG" {
+            if tokens.len != 4 && tokens.len != 5 {
+                c.abort_conn()
+                >> errors.new("nats: malformed MSG frame header")
+            }
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $len_tok := tokens[3]
+            if tokens.len == 5 {
+                reply_to = tokens[3]
+                len_tok = tokens[4]
+            }
+            bytes_count := parse_nats_nonneg_len(len_tok, MAX_NATS_PAYLOAD_BYTES, "MSG length") >>> (err) {
+                c.abort_conn()
+                >> err
+            }
+            body := c.read_bytes(bytes_count) >>>
+            tail := c.read_bytes(2) >>>
+            if tail != "\r\n" {
+                c.abort_conn()
+                >> errors.new("nats: missing CRLF after MSG payload")
+            }
+            << HeaderMessage{
+                subject: subj,
+                sid: sid,
+                reply_to: reply_to,
+                headers: map[string]string{},
+                status_code: "",
+                status_desc: "",
+                data: body
+            }
+        }
+        if tokens.len > 0 && tokens[0] == "HMSG" {
+            if tokens.len != 5 && tokens.len != 6 {
+                c.abort_conn()
+                >> errors.new("nats: malformed HMSG frame header")
+            }
+            subj := tokens[1]
+            sid := tokens[2]
+            $reply_to := ""
+            $hlen_tok := tokens[3]
+            $tlen_tok := tokens[4]
+            if tokens.len == 6 {
+                reply_to = tokens[3]
+                hlen_tok = tokens[4]
+                tlen_tok = tokens[5]
+            }
+            hdr_len := parse_nats_nonneg_len(hlen_tok, MAX_NATS_PAYLOAD_BYTES, "HMSG header length") >>> (err) {
+                c.abort_conn()
+                >> err
+            }
+            total_len := parse_nats_nonneg_len(tlen_tok, MAX_NATS_PAYLOAD_BYTES, "HMSG total length") >>> (err) {
+                c.abort_conn()
+                >> err
+            }
+            if hdr_len < 10 || hdr_len > total_len {
+                c.abort_conn()
+                >> errors.new("nats: invalid HMSG header/total byte bounds")
+            }
+            raw := c.read_bytes(total_len) >>>
+            tail := c.read_bytes(2) >>>
+            if tail != "\r\n" {
+                c.abort_conn()
+                >> errors.new("nats: missing CRLF after HMSG payload")
+            }
+            hdr_part := raw[0:hdr_len] + ""
+            if !strings.has_prefix(&hdr_part, "NATS/1.0") {
+                c.abort_conn()
+                >> errors.new("nats: malformed NATS/1.0 header block")
+            }
+            $payload := ""
+            if hdr_len < raw.len { payload = raw[hdr_len:raw.len] + "" }
+            parsed := parse_nats_headers_blob(&hdr_part)
+            << HeaderMessage{
+                subject: subj,
+                sid: sid,
+                reply_to: reply_to,
+                headers: clone_nats_headers(&parsed.headers),
+                status_code: parsed.status_code + "",
+                status_desc: parsed.status_desc + "",
+                data: payload
+            }
+        }
+        c.abort_conn()
+        >> errors.new("nats: unexpected protocol line: " + line)
+    }
+    << HeaderMessage{subject: "", sid: "", reply_to: "", headers: map[string]string{}, status_code: "", status_desc: "", data: ""}
+}
+
+pub fn (c $&Client) next_msg() Message {
+    hm := c.next_header_msg() >>>
+    << new_msg(hm.subject, hm.sid, hm.reply_to, hm.data)
+}
+
+pub fn (c $&Client) request(subject string, data string) Message {
+    _ := validate_nats_token(&subject, "subject") >>>
+    if data.len > MAX_NATS_PAYLOAD_BYTES {
+        >> errors.new("nats: payload exceeds maximum size")
+    }
+    c.next_sid = c.next_sid + 1
+    inbox := "_INBOX." + str(c.fd) + "." + str(c.next_sid)
+    sub := c.subscribe(inbox + "") >>>
+    c.unsubscribe_after(sub, 1) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    c.publish_request(subject, inbox + "", data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    for _step in 0:1024 {
+        msg := c.next_msg() >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if msg.subject == inbox {
+            << new_msg(msg.subject + "", msg.sid + "", msg.reply_to + "", msg.data + "")
+        }
+    }
+    c.abort_conn()
+    >> errors.new("nats: too many non-matching messages awaiting request reply")
+}
+
+pub fn (c $&Client) request_headers(subject string, headers map[string]string, data string) HeaderMessage {
+    _ := validate_nats_token(&subject, "subject") >>>
+    _ := validate_nats_headers(&headers) >>>
+    c.next_sid = c.next_sid + 1
+    inbox := "_INBOX." + str(c.fd) + "." + str(c.next_sid)
+    sub := c.subscribe(inbox + "") >>>
+    c.unsubscribe_after(sub, 1) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    c.publish_headers(subject, inbox + "", headers, data) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    for _step in 0:1024 {
+        hm := c.next_header_msg() >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if hm.subject == inbox {
+            << hm
+        }
+    }
+    c.abort_conn()
+    >> errors.new("nats: too many non-matching messages awaiting request reply")
+}

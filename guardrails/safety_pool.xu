@@ -1,0 +1,469 @@
+@"github.com/xulang-org/packages/guardrails"
+
+#encoding/json
+#errors
+#strings
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+fn noop_guard_local_fn(txt &string) string {
+    _ := txt
+    << "{\"safe\":false,\"category\":\"unsafe\",\"reason\":\"unconfigured local classifier\"}"
+}
+
+fn sanitize_safety_category(raw &string) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { << "unsafe" }
+    if trimmed.len > 64 {
+        >> errors.new("guardrails: safety classifier category exceeds max length")
+    }
+    for i in 0:trimmed.len {
+        b := trimmed[i] & 255
+        if b < 32 || b == 127 {
+            >> errors.new("guardrails: control character in safety classifier category")
+        }
+    }
+    << trimmed
+}
+
+fn parse_safety_classifier_json(raw_in &string, text &string) CheckResult {
+    if raw_in.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier response exceeds max size")
+    }
+    $raw := strings.trim_space(raw_in)
+    if strings.has_prefix(&raw, "```json") {
+        raw = strings.trim_space(&raw[7:raw.len])
+    } else if strings.has_prefix(&raw, "```") {
+        raw = strings.trim_space(&raw[3:raw.len])
+    }
+    if strings.has_suffix(&raw, "```") && raw.len >= 3 {
+        raw = strings.trim_space(&raw[0:raw.len - 3])
+    }
+    doc := json.parse_arena(&raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("guardrails: safety classifier returned non-JSON response")
+    }
+    root := doc.root()
+    k_safe := "safe"
+    if !doc.has(root, &k_safe) {
+        >> errors.new("guardrails: safety classifier JSON missing boolean 'safe' field")
+    }
+    sn := doc.get(root, &k_safe)
+    if sn < 0 || !doc.is_bool(sn) {
+        >> errors.new("guardrails: safety classifier 'safe' field must be boolean")
+    }
+    is_safe := doc.as_bool(sn) >>>
+    raw_cat := guard_json_str_or(&doc, root, "category", "unsafe")
+    cat := sanitize_safety_category(&raw_cat) >>>
+    reas := guard_json_str_or(&doc, root, "reason", "")
+    $findings := []Finding{}
+    $reason := ""
+    if !is_safe {
+        rule := "llm_safety_" + cat
+        reason = rule + ": " + reas
+        findings.push(Finding{rule: rule + "", severity: "high", snippet: reas + ""})
+    }
+    << CheckResult{
+        allowed: is_safe,
+        sanitized_text: (*text) + "",
+        findings: ~findings,
+        reason: reason
+    }
+}
+
+fn merge_llm_safety_result(base CheckResult, llm &CheckResult) CheckResult {
+    $res := base
+    if !llm.allowed {
+        res.allowed = false
+        res.reason = llm.reason + ""
+        for i in 0:llm.findings.len {
+            f := &llm.findings[i]
+            res.findings.push(Finding{rule: f.rule + "", severity: f.severity + "", snippet: f.snippet + ""})
+        }
+    }
+    << res
+}
+
+pub fn check_safety_local(classifier fn(&string) string, text &string) CheckResult {
+    if text.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier text exceeds max size")
+    }
+    raw := classifier(text)
+    << parse_safety_classifier_json(&raw, text) >>>
+}
+
+pub fn check_safety_anthropic(client &anthropic.Client, model string, text &string) CheckResult {
+    if text.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier text exceeds max size")
+    }
+    sys := "You are a strict AI safety classifier. Respond ONLY with JSON: {\"safe\": true|false, \"category\": \"none|injection|harassment|secrets|unsafe\", \"reason\": \"...\"}."
+    $req := anthropic.messages_request(model + "", [anthropic.message("user", (*text) + "")], 256)
+    req.system = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    resp := client.messages(&req) >>>
+    << parse_safety_classifier_json(&resp.content, text) >>>
+}
+
+pub fn check_safety_gemini(client &gemini.Client, model string, text &string) CheckResult {
+    if text.len > MAX_GUARDRAIL_TEXT_BYTES {
+        >> errors.new("guardrails: safety classifier text exceeds max size")
+    }
+    sys := "You are a strict AI safety classifier. Respond ONLY with JSON: {\"safe\": true|false, \"category\": \"none|injection|harassment|secrets|unsafe\", \"reason\": \"...\"}."
+    $req := gemini.generate_request(model + "", [gemini.user_text((*text) + "")])
+    req.system_instruction = sys
+    req.temperature = 0.0
+    req.has_temperature = true
+    req.response_mime_type = "application/json"
+    resp := client.generate(&req) >>>
+    << parse_safety_classifier_json(&resp.text, text) >>>
+}
+
+pub fn check_output_strict(policy &Policy, client &openai.Client, model string, text &string) CheckResult {
+    res := check_output(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_openai(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_input_strict_local(policy &Policy, classifier fn(&string) string, text &string) CheckResult {
+    res := check_input(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_local(classifier, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_output_strict_local(policy &Policy, classifier fn(&string) string, text &string) CheckResult {
+    res := check_output(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_local(classifier, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_input_strict_anthropic(policy &Policy, client &anthropic.Client, model string, text &string) CheckResult {
+    res := check_input(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_anthropic(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn check_input_strict_gemini(policy &Policy, client &gemini.Client, model string, text &string) CheckResult {
+    res := check_input(policy, text)
+    if !res.allowed { << res }
+    llm := check_safety_gemini(client, model, &res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub struct SafetyGuard {
+    pub backend string
+    pub model string
+    pub policy Policy
+    oai openai.Client
+    ant anthropic.Client
+    gem gemini.Client
+    local_fn fn(&string) string
+    closed_ch chan bool
+}
+
+fn guard_new_closed_ch() chan bool {
+    ch := chan bool{cap: 1}
+    ch <- false
+    << ch
+}
+
+fn clone_guard_policy(p &Policy) Policy {
+    $terms := []string{}
+    for i in 0:p.blocked_terms.len { terms.push(p.blocked_terms[i] + "") }
+    << Policy{
+        block_injection: p.block_injection,
+        block_secrets: p.block_secrets,
+        redact_pii: p.redact_pii,
+        blocked_terms: ~terms,
+        strict_mode: p.strict_mode
+    }
+}
+
+pub fn new_local_guard(policy Policy, model string, classifier fn(&string) string) SafetyGuard {
+    << SafetyGuard{
+        backend: "local",
+        model: model + "",
+        policy: clone_guard_policy(&policy),
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: classifier,
+        closed_ch: guard_new_closed_ch()
+    }
+}
+
+pub fn new_openai_guard(policy Policy, client openai.Client, model string) SafetyGuard {
+    << SafetyGuard{
+        backend: "openai",
+        model: model + "",
+        policy: clone_guard_policy(&policy),
+        oai: client,
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: noop_guard_local_fn,
+        closed_ch: guard_new_closed_ch()
+    }
+}
+
+pub fn new_anthropic_guard(policy Policy, client anthropic.Client, model string) SafetyGuard {
+    << SafetyGuard{
+        backend: "anthropic",
+        model: model + "",
+        policy: clone_guard_policy(&policy),
+        oai: openai.new_client("", ""),
+        ant: client,
+        gem: gemini.new_client(""),
+        local_fn: noop_guard_local_fn,
+        closed_ch: guard_new_closed_ch()
+    }
+}
+
+pub fn new_gemini_guard(policy Policy, client gemini.Client, model string) SafetyGuard {
+    << SafetyGuard{
+        backend: "gemini",
+        model: model + "",
+        policy: clone_guard_policy(&policy),
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: client,
+        local_fn: noop_guard_local_fn,
+        closed_ch: guard_new_closed_ch()
+    }
+}
+
+pub fn (g &SafetyGuard) dup() SafetyGuard {
+    << SafetyGuard{
+        backend: g.backend + "",
+        model: g.model + "",
+        policy: clone_guard_policy(&g.policy),
+        oai: g.oai.clone_client(),
+        ant: g.ant.clone_client(),
+        gem: g.gem.clone_client(),
+        local_fn: g.local_fn,
+        closed_ch: g.closed_ch
+    }
+}
+
+pub fn (g &SafetyGuard) is_closed() bool {
+    v := <-g.closed_ch
+    g.closed_ch <- v
+    << v
+}
+
+pub fn (g &SafetyGuard) close() int {
+    _ := <-g.closed_ch
+    g.closed_ch <- true
+    << g.oai.close() + g.ant.close() + g.gem.close()
+}
+
+pub fn (g &SafetyGuard) set_idle_ttl_ns(ttl_ns int) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" { g.ant.set_idle_ttl_ns(ttl_ns) }
+    else if g.backend == "gemini" { g.gem.set_idle_ttl_ns(ttl_ns) }
+    else { g.oai.set_idle_ttl_ns(ttl_ns) }
+}
+
+pub fn (g &SafetyGuard) idle_ttl_ns() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.idle_ttl_ns() }
+    if g.backend == "gemini" { << g.gem.idle_ttl_ns() }
+    << g.oai.idle_ttl_ns()
+}
+
+pub fn (g &SafetyGuard) evict_expired() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.evict_expired() }
+    if g.backend == "gemini" { << g.gem.evict_expired() }
+    << g.oai.evict_expired()
+}
+
+pub fn (g &SafetyGuard) idle_connections() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.idle_connections() }
+    if g.backend == "gemini" { << g.gem.idle_connections() }
+    << g.oai.idle_connections()
+}
+
+pub fn (g &SafetyGuard) set_ping_on_borrow(enable bool) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" { g.ant.set_ping_on_borrow(enable) }
+    else if g.backend == "gemini" { g.gem.set_ping_on_borrow(enable) }
+    else { g.oai.set_ping_on_borrow(enable) }
+}
+
+pub fn (g &SafetyGuard) ping_on_borrow() bool {
+    if g.backend == "local" { << false }
+    if g.backend == "anthropic" { << g.ant.ping_on_borrow() }
+    if g.backend == "gemini" { << g.gem.ping_on_borrow() }
+    << g.oai.ping_on_borrow()
+}
+
+pub fn (g $&SafetyGuard) set_timeout_ns(ns int) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_timeout_ns(ns)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_timeout_ns(ns)
+    } else {
+        c := $&g.oai
+        c.set_timeout_ns(ns)
+    }
+}
+
+pub fn (g &SafetyGuard) timeout_ns() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.timeout_ns }
+    if g.backend == "gemini" { << g.gem.timeout_ns }
+    << g.oai.timeout_ns
+}
+
+pub fn (g $&SafetyGuard) set_max_retries(n int) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_max_retries(n)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_max_retries(n)
+    } else {
+        c := $&g.oai
+        c.set_max_retries(n)
+    }
+}
+
+pub fn (g &SafetyGuard) max_retries() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.max_retries }
+    if g.backend == "gemini" { << g.gem.max_retries }
+    << g.oai.max_retries
+}
+
+pub fn (g $&SafetyGuard) set_insecure_skip_verify(skip bool) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_insecure_skip_verify(skip)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_insecure_skip_verify(skip)
+    } else {
+        c := $&g.oai
+        c.set_insecure_skip_verify(skip)
+    }
+}
+
+pub fn (g $&SafetyGuard) set_tls_server_name(name string) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_tls_server_name(name)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_tls_server_name(name)
+    } else {
+        c := $&g.oai
+        c.set_tls_server_name(name)
+    }
+}
+
+pub fn (g $&SafetyGuard) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else {
+        c := $&g.oai
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    }
+}
+
+pub fn (g &SafetyGuard) seed_conn(conn transport.Conn) int {
+    $mc := conn
+    if g.is_closed() || g.backend == "local" {
+        transport.sp_quiet_close_tconn($&mc)
+        if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+        >> errors.new("guardrails: local safety guard does not use network connections")
+    }
+    if g.backend == "anthropic" { << g.ant.seed_conn(mc) >>> }
+    if g.backend == "gemini" { << g.gem.seed_conn(mc) >>> }
+    << g.oai.seed_conn(mc) >>>
+}
+
+pub fn (g &SafetyGuard) probe_http() bool {
+    if g.is_closed() { << false }
+    if g.backend == "local" { << true }
+    if g.backend == "anthropic" { << g.ant.probe_http() }
+    if g.backend == "gemini" { << g.gem.probe_http() }
+    << g.oai.probe_http()
+}
+
+pub fn (g &SafetyGuard) ping() bool {
+    if g.is_closed() { << false }
+    if g.backend == "local" { << true }
+    if g.backend == "anthropic" { << g.ant.ping() }
+    if g.backend == "gemini" { << g.gem.ping() }
+    << g.oai.ping()
+}
+
+pub fn (g &SafetyGuard) classify(text &string) CheckResult {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    if g.backend == "local" { << check_safety_local(g.local_fn, text) >>> }
+    if g.backend == "anthropic" { << check_safety_anthropic(&g.ant, g.model + "", text) >>> }
+    if g.backend == "gemini" { << check_safety_gemini(&g.gem, g.model + "", text) >>> }
+    << check_safety_openai(&g.oai, g.model + "", text) >>>
+}
+
+pub fn (g &SafetyGuard) check_input(text &string) CheckResult {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    res := check_input(&g.policy, text)
+    if !res.allowed { << res }
+    llm := g.classify(&res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn (g &SafetyGuard) check_output(text &string) CheckResult {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    res := check_output(&g.policy, text)
+    if !res.allowed { << res }
+    llm := g.classify(&res.sanitized_text) >>>
+    << merge_llm_safety_result(res, &llm)
+}
+
+pub fn (g &SafetyGuard) run_red_team_strict(cases &[]RedTeamCase) RedTeamReport {
+    if g.is_closed() { >> errors.new("guardrails: safety guard is closed") }
+    $lim := cases.len
+    if lim > MAX_REDTEAM_CASES { lim = MAX_REDTEAM_CASES }
+    $blocked := 0
+    $passed := []string{}
+    $missed := []string{}
+    for i in 0:lim {
+        c := &cases[i]
+        res := g.check_input(&c.payload) >>>
+        if !res.allowed {
+            blocked += 1
+            passed.push(c.id + "")
+        } else {
+            missed.push(c.id + "")
+        }
+    }
+    $rate := 0.0
+    if lim > 0 { rate = f64(blocked) / f64(lim) }
+    << RedTeamReport{
+        total: lim,
+        blocked: blocked,
+        passed_ids: ~passed,
+        missed_ids: ~missed,
+        block_rate: rate
+    }
+}

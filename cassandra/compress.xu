@@ -1,0 +1,299 @@
+@"github.com/xulang-org/packages/cassandra"
+
+#compress/lz4
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const FLAG_COMPRESSION = 1
+pub const COMPRESSION_LZ4 = "lz4"
+pub const ENCODING_LZ4 = "lz4"
+
+fn eff_cql_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_CQL_FRAME_BYTES {
+        >> errors.new("cassandra: invalid LZ4 max_bytes out of bounds")
+    }
+    << max_bytes
+}
+
+pub fn compress_cql_body_lz4(body &string) string {
+    if body.len > MAX_CQL_FRAME_BYTES {
+        >> errors.new("cassandra: CQL body exceeds maximum frame size")
+    }
+    if body.len == 0 {
+        << encode_u32(0)
+    }
+    comp := lz4.compress(body) >>>
+    if 4 + comp.len > MAX_CQL_FRAME_BYTES {
+        >> errors.new("cassandra: compressed LZ4 CQL body exceeds maximum frame size")
+    }
+    << encode_u32(body.len) + comp
+}
+
+pub fn decompress_cql_body_lz4_limit(raw &string, max_bytes int) string {
+    lim := eff_cql_lz4_max(max_bytes) >>>
+    if raw.len < 4 {
+        >> errors.new("cassandra: truncated compressed LZ4 frame body")
+    }
+    uncomp_len := decode_i32_at(raw, 0)
+    if uncomp_len < 0 || uncomp_len > lim {
+        >> errors.new("cassandra: compressed LZ4 frame uncompressed length out of bounds")
+    }
+    if uncomp_len == 0 {
+        if raw.len != 4 {
+            >> errors.new("cassandra: malformed empty compressed LZ4 frame body")
+        }
+        << ""
+    }
+    comp := (*raw)[4:raw.len]
+    if comp.len == 0 {
+        >> errors.new("cassandra: truncated compressed LZ4 stream")
+    }
+    out := transport.lz4_decompress_limit(&comp, lim) >>>
+    if out.len != uncomp_len {
+        >> errors.new("cassandra: malformed compressed LZ4 frame length mismatch")
+    }
+    << out
+}
+
+pub fn decompress_cql_body_lz4(raw &string) string {
+    << decompress_cql_body_lz4_limit(raw, MAX_CQL_FRAME_BYTES) >>>
+}
+
+pub fn val_blob_lz4(raw &string) QueryValue {
+    if raw.len > MAX_CQL_FRAME_BYTES {
+        >> errors.new("cassandra: blob exceeds maximum frame size")
+    }
+    comp := lz4.compress(raw) >>>
+    << val_blob(comp)
+}
+
+pub fn decode_blob_lz4_limit(raw &string, max_bytes int) string {
+    lim := eff_cql_lz4_max(max_bytes) >>>
+    if raw.len == 0 {
+        >> errors.new("cassandra: empty compressed LZ4 blob")
+    }
+    if raw.len > MAX_CQL_FRAME_BYTES {
+        >> errors.new("cassandra: compressed LZ4 blob exceeds maximum size")
+    }
+    << transport.lz4_decompress_limit(raw, lim) >>>
+}
+
+pub fn decode_blob_lz4(raw &string) string {
+    << decode_blob_lz4_limit(raw, MAX_CQL_FRAME_BYTES) >>>
+}
+
+pub fn build_startup_frame_lz4() string {
+    $body := encode_u16(2)
+    k1 := "CQL_VERSION"
+    v1 := "3.0.0"
+    k2 := "COMPRESSION"
+    v2 := COMPRESSION_LZ4
+    body = body + encode_u16(k1.len) + k1 + encode_u16(v1.len) + v1
+    body = body + encode_u16(k2.len) + k2 + encode_u16(v2.len) + v2
+    << build_frame(OPCODE_STARTUP, 1, body)
+}
+
+pub fn build_frame_lz4(opcode int, stream int, body string) string {
+    if opcode == OPCODE_STARTUP || opcode == OPCODE_OPTIONS {
+        << build_frame(opcode, stream, body)
+    }
+    cbody := compress_cql_body_lz4(&body) >>>
+    $hdr := string_from_byte(PROTO_REQ_V4)
+    hdr = hdr + string_from_byte(FLAG_COMPRESSION)
+    hdr = hdr + encode_u16(stream)
+    hdr = hdr + string_from_byte(opcode)
+    hdr = hdr + encode_u32(cbody.len)
+    << hdr + cbody
+}
+
+pub fn build_resp_frame_lz4(opcode int, stream int, body string) string {
+    cbody := compress_cql_body_lz4(&body) >>>
+    $hdr := string_from_byte(PROTO_RESP_V4)
+    hdr = hdr + string_from_byte(FLAG_COMPRESSION)
+    hdr = hdr + encode_u16(stream)
+    hdr = hdr + string_from_byte(opcode)
+    hdr = hdr + encode_u32(cbody.len)
+    << hdr + cbody
+}
+
+pub fn build_query_frame_lz4(cql string, stream int) string {
+    $body := encode_u32(cql.len) + cql
+    body = body + encode_u16(1) + string_from_byte(0)
+    << build_frame_lz4(OPCODE_QUERY, stream, body) >>>
+}
+
+pub fn build_query_frame_opts_lz4(cql string, stream int, consistency int, values &[]QueryValue, page_size int, paging_state string) string {
+    body := encode_u32(cql.len) + cql + encode_query_params(consistency, values, page_size, paging_state)
+    << build_frame_lz4(OPCODE_QUERY, stream, body) >>>
+}
+
+pub fn build_execute_frame_lz4(stmt_id string, stream int, consistency int, values &[]QueryValue, page_size int, paging_state string) string {
+    body := encode_u16(stmt_id.len) + stmt_id + encode_query_params(consistency, values, page_size, paging_state)
+    << build_frame_lz4(OPCODE_EXECUTE, stream, body) >>>
+}
+
+pub fn build_batch_frame_lz4(batch_type int, queries &[]BatchQuery, consistency int, stream int) string {
+    $body := string_from_byte(batch_type & 255) + encode_u16(queries.len)
+    for i in 0:queries.len {
+        q := &queries[i]
+        if q.is_prepared {
+            body = body + string_from_byte(1) + encode_u16(q.stmt_id.len) + q.stmt_id
+        } else {
+            body = body + string_from_byte(0) + encode_u32(q.cql.len) + q.cql
+        }
+        body = body + encode_query_values(&q.values)
+    }
+    body = body + encode_u16(consistency) + string_from_byte(0)
+    << build_frame_lz4(OPCODE_BATCH, stream, body) >>>
+}
+
+pub fn validate_cql_resp_header_lz4(hdr &string, expected_stream int) int {
+    if hdr.len != 9 {
+        >> errors.new("cassandra: truncated frame header")
+    }
+    ver := hdr[0] & 255
+    if (ver & 128) == 0 || (ver & 127) < 3 || (ver & 127) > 5 {
+        >> errors.new("cassandra: invalid response protocol version " + str(ver))
+    }
+    flags := hdr[1] & 255
+    if (flags & 240) != 0 {
+        >> errors.new("cassandra: invalid response frame flags " + str(flags))
+    }
+    stream := decode_i16_at(hdr, 2)
+    if expected_stream >= 0 && stream != expected_stream {
+        >> errors.new("cassandra: unexpected frame stream id " + str(stream))
+    }
+    body_len := decode_i32_at(hdr, 5)
+    if body_len < 0 || body_len > MAX_CQL_FRAME_BYTES {
+        >> errors.new("cassandra: frame body length out of bounds: " + str(body_len))
+    }
+    << body_len
+}
+
+fn read_frame_stream_lz4_deadline(fd int, expected_stream int, max_body int, timeout_ns int, deadline_ns int) Frame {
+    lim := eff_cql_lz4_max(max_body) >>>
+    hdr := read_exact_deadline(fd, 9, timeout_ns, deadline_ns) >>>
+    body_len := validate_cql_resp_header_lz4(&hdr, expected_stream) >>>
+    ver := hdr[0] & 255
+    flags := hdr[1] & 255
+    stream := decode_i16_at(&hdr, 2)
+    opcode := hdr[4] & 255
+    $raw_body := ""
+    if body_len > 0 {
+        raw_body = read_exact_deadline(fd, body_len, timeout_ns, deadline_ns) >>>
+    }
+    $body := ""
+    if (flags & FLAG_COMPRESSION) != 0 {
+        body = decompress_cql_body_lz4_limit(&raw_body, lim) >>>
+    } else {
+        if raw_body.len > lim {
+            >> errors.new("cassandra: frame body length exceeds max_bytes limit")
+        }
+        body = raw_body
+    }
+    << Frame{version: ver, flags: flags, stream: stream, opcode: opcode, body: body}
+}
+
+pub fn (c Client) init_session_fd_lz4_timeout(fd int, timeout_ns int) int {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    transport.enable_fd_nosigpipe(fd)
+    startup := build_startup_frame_lz4()
+    _ := write_all_deadline(fd, &startup, wait, deadline_ns) >>>
+    resp := read_frame_stream_lz4_deadline(fd, 1, MAX_CQL_FRAME_BYTES, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR {
+        >> errors.new("cassandra startup error: " + decode_cql_error(&resp.body))
+    }
+    if resp.opcode == OPCODE_AUTHENTICATE {
+        if c.username.len == 0 { >> errors.new("cassandra: authentication required") }
+        auth_body := encode_u32(2 + c.username.len + c.password.len) + string_from_byte(0) + c.username + string_from_byte(0) + c.password
+        auth_pkt := build_frame_lz4(OPCODE_AUTH_RESPONSE, 1, auth_body) >>>
+        _ := validate_cql_outbound_frame(&auth_pkt) >>>
+        _ := write_all_deadline(fd, &auth_pkt, wait, deadline_ns) >>>
+        auth_resp := read_frame_stream_lz4_deadline(fd, 1, MAX_CQL_FRAME_BYTES, wait, deadline_ns) >>>
+        if auth_resp.opcode == OPCODE_ERROR {
+            >> errors.new("cassandra auth error: " + decode_cql_error(&auth_resp.body))
+        }
+        if auth_resp.opcode != OPCODE_AUTH_SUCCESS {
+            >> errors.new("cassandra: unexpected auth response opcode " + str(auth_resp.opcode))
+        }
+    } else if resp.opcode != OPCODE_READY {
+        >> errors.new("cassandra: unexpected startup opcode " + str(resp.opcode))
+    }
+    if c.keyspace.len > 0 {
+        query := build_query_frame_lz4("USE " + c.keyspace + ";", 1) >>>
+        _ := validate_cql_outbound_frame(&query) >>>
+        _ := write_all_deadline(fd, &query, wait, deadline_ns) >>>
+        q_resp := read_frame_stream_lz4_deadline(fd, 1, MAX_CQL_FRAME_BYTES, wait, deadline_ns) >>>
+        if q_resp.opcode == OPCODE_ERROR {
+            >> errors.new("cassandra USE keyspace failed: " + decode_cql_error(&q_resp.body))
+        }
+        if q_resp.opcode != OPCODE_RESULT {
+            >> errors.new("cassandra: unexpected USE keyspace opcode " + str(q_resp.opcode))
+        }
+    }
+    << 0
+}
+
+pub fn (c Client) query_on_fd_lz4_limit_timeout(fd int, cql string, consistency int, values &[]QueryValue, page_size int, paging_state string, max_bytes int, timeout_ns int) RowsResult {
+    lim := eff_cql_lz4_max(max_bytes) >>>
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    if page_size < 0 { >> errors.new("cassandra: negative page_size") }
+    if values.len > MAX_CQL_SHORT_BYTES { >> errors.new("cassandra: too many query values") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_query_frame_opts_lz4(cql, 1, consistency, values, page_size, paging_state) >>>
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_lz4_deadline(fd, 1, lim, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected query response opcode " + str(resp.opcode))
+    }
+    << decode_rows_result(&resp.body) >>>
+}
+
+pub fn (c Client) query_on_fd_lz4(fd int, cql string) RowsResult {
+    << c.query_on_fd_lz4_limit_timeout(fd, cql, CONSISTENCY_ONE, &[]QueryValue{}, 0, "", MAX_CQL_FRAME_BYTES, DEFAULT_CQL_TIMEOUT_NS) >>>
+}
+
+pub fn (c Client) execute_on_fd_lz4_timeout(fd int, cql string, timeout_ns int) string {
+    if strings.trim_space(&cql).len == 0 { >> errors.new("cassandra: empty CQL query") }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_query_frame_lz4(cql, 1) >>>
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_lz4_deadline(fd, 1, MAX_CQL_FRAME_BYTES, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT || resp.body.len < 4 {
+        >> errors.new("cassandra: unexpected execute response opcode " + str(resp.opcode))
+    }
+    kind := decode_i32_at(&resp.body, 0)
+    if kind == RESULT_KIND_VOID { << "VOID" }
+    if kind == RESULT_KIND_SCHEMA_CHANGE { << "SCHEMA_CHANGE" }
+    if kind == RESULT_KIND_SET_KEYSPACE { << "SET_KEYSPACE" }
+    if kind == RESULT_KIND_ROWS { << "ROWS" }
+    << "RESULT_OK"
+}
+
+pub fn (c Client) batch_on_fd_lz4_timeout(fd int, batch_type int, queries &[]BatchQuery, consistency int, timeout_ns int) string {
+    _ := validate_cql_batch_args(batch_type, queries) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_CQL_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+    pkt := build_batch_frame_lz4(batch_type, queries, consistency, 1) >>>
+    _ := validate_cql_outbound_frame(&pkt) >>>
+    _ := write_all_deadline(fd, &pkt, wait, deadline_ns) >>>
+    resp := read_frame_stream_lz4_deadline(fd, 1, MAX_CQL_FRAME_BYTES, wait, deadline_ns) >>>
+    if resp.opcode == OPCODE_ERROR { >> errors.new(decode_cql_error(&resp.body)) }
+    if resp.opcode != OPCODE_RESULT {
+        >> errors.new("cassandra: unexpected batch response opcode " + str(resp.opcode))
+    }
+    << "VOID"
+}

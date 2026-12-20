@@ -1,0 +1,376 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+#math
+mmap #os/mmap
+#tensor
+metal #"github.com/xulang-org/packages/metal"
+pub const WT_F32 = 0
+pub const WT_Q4_0 = 2
+pub const WT_Q5_0 = 6
+pub const WT_Q8_0 = 8
+pub const WT_Q4_K = 12
+pub const WT_Q5_K = 13
+pub const WT_Q6_K = 14
+
+pub struct MetalConfig {
+    pub arch string
+    pub dim int
+    pub hidden_dim int
+    pub n_layers int
+    pub n_heads int
+    pub n_kv_heads int
+    pub vocab_size int
+    pub max_seq_len int
+    pub head_dim int
+    pub q_dim int
+    pub kv_dim int
+    pub rope_theta f64
+    pub rope_interleaved bool
+    pub eps f64
+    pub tied_output bool
+    pub bos_id int
+    pub eos_id int
+    pub tok_model string
+    pub is_gpt2_tok bool
+    pub chat_template string
+    pub chat_template_kind int
+    pub eos_ids []int
+}
+
+pub struct GpuWeightRef {
+    pub kind int
+    pub idx int
+    pub rows int
+    pub cols int
+}
+
+pub struct MetalLayerWeights {
+    pub attn_norm_idx int
+    pub wq GpuWeightRef
+    pub wk GpuWeightRef
+    pub wv GpuWeightRef
+    pub wo GpuWeightRef
+    pub bq_idx int
+    pub bk_idx int
+    pub bv_idx int
+    pub q_norm_idx int
+    pub k_norm_idx int
+    pub ffn_norm_idx int
+    pub wg GpuWeightRef
+    pub wu GpuWeightRef
+    pub wd GpuWeightRef
+}
+
+pub struct MetalModel {
+    pub dev metal.Device
+    pub cfg MetalConfig
+    pub vocab []string
+    pub vocab_map map[string]int
+    pub bpe_merges map[string]int
+    pub embed_table metal.F32Matrix
+    pub norm_idx int
+    pub lm_head GpuWeightRef
+    pub layers []MetalLayerWeights
+    pub f32_mats []metal.F32Matrix
+    pub q4_mats []metal.Q4Matrix
+    pub q5_mats []metal.Q5Matrix
+    pub q8_mats []metal.Q8Matrix
+    pub q4k_mats []metal.Q4KMatrix
+    pub q5k_mats []metal.Q5KMatrix
+    pub q6k_mats []metal.Q6KMatrix
+    state_ch chan ModelState
+    drain_ch chan int
+    pub closed bool
+}
+
+struct GgufTensorMeta {
+    name string
+    dims []int
+    gtype int
+    n_elems int
+    offset int
+}
+
+struct StTensorMeta {
+    dtype string
+    shape []int
+    start int
+    end int
+}
+
+fn qclose_f32(x $&metal.F32Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_f16(x $&metal.F16Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_q4(x $&metal.Q4Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_q5(x $&metal.Q5Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_q8(x $&metal.Q8Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_q4k(x $&metal.Q4KMatrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_q5k(x $&metal.Q5KMatrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_q6k(x $&metal.Q6KMatrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn qclose_dev(d $&metal.Device) {
+    _ := d.retire() >>> (_) { << }
+}
+fn qclose_fence(f $&metal.Fence) {
+    _ := f.close() >>> (_) { << }
+}
+fn qclose_model(m $&MetalModel) {
+    _ := m.close()
+}
+fn qclose_mmap(mp $&mmap.Mapping) {
+    _ := mp.close() >>> (_) { << }
+}
+
+fn qadvise_seq(mp &mmap.Mapping) {
+    _ := mp.advise_sequential() >>> (_) { << }
+}
+
+fn mmap_has_gguf_magic(mp &mmap.Mapping) bool {
+    if mp.len() < 4 { << false }
+    magic := mp.string_at(0, 4) >>> (_) { << false }
+    << magic == "GGUF"
+}
+
+fn read_u16_le(s &string, off int) int {
+    << (s[off] & 255) | ((s[off + 1] & 255) << 8)
+}
+
+fn read_u32_le(s &string, off int) int {
+    << (s[off] & 255) | ((s[off + 1] & 255) << 8) | ((s[off + 2] & 255) << 16) | ((s[off + 3] & 255) << 24)
+}
+
+fn read_i32_le(s &string, off int) int {
+    u := read_u32_le(s, off)
+    if (u & 2147483648) != 0 {
+        << u - 4294967296
+    }
+    << u
+}
+
+fn read_u64_le(s &string, off int) int {
+    lo := read_u32_le(s, off)
+    hi := read_u32_le(s, off + 4)
+    << lo | (hi << 32)
+}
+
+fn upload_f32_bytes(dev &metal.Device, f32_mats $&[]metal.F32Matrix, bytes &string, rows int, cols int) int {
+    $mat := dev.matrix_f32(rows, cols) >>>
+    _ := mat.write_bytes(bytes) >>> (err) {
+        qclose_f32($&mat)
+        >> err
+    }
+    idx := f32_mats.len
+    f32_mats.push(mat)
+    << idx
+}
+
+fn upload_f16_bytes_as_f32(dev &metal.Device, f32_mats $&[]metal.F32Matrix, bytes &string, rows int, cols int) int {
+    $mf16 := dev.matrix_f16(rows, cols) >>>
+    _ := mf16.write_bytes(bytes) >>> (err) {
+        qclose_f16($&mf16)
+        >> err
+    }
+    $mf32 := dev.matrix_f32(rows, cols) >>> (err) {
+        qclose_f16($&mf16)
+        >> err
+    }
+    $f := metal.f16_to_f32($&mf32, &mf16) >>> (err) {
+        qclose_f16($&mf16)
+        qclose_f32($&mf32)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        qclose_fence($&f)
+        qclose_f16($&mf16)
+        qclose_f32($&mf32)
+        >> err
+    }
+    qclose_fence($&f)
+    qclose_f16($&mf16)
+    idx := f32_mats.len
+    f32_mats.push(mf32)
+    << idx
+}
+
+fn upload_bf16_bytes_as_f32(dev &metal.Device, f32_mats $&[]metal.F32Matrix, bytes &string, rows int, cols int) int {
+    n := rows * cols
+    if bytes.len != n * 2 { >> errors.new("llm_metal: BF16 byte length mismatch") }
+    $vals := []f32{}
+    vals.reserve(n)
+    for i in 0:n {
+        bf := u16(read_u16_le(bytes, i * 2))
+        vals.push((tensor.BF16{bits: bf}).to_f32())
+    }
+    $mf32 := dev.matrix_f32(rows, cols) >>>
+    _ := mf32.write_f32(&vals) >>> (err) {
+        qclose_f32($&mf32)
+        >> err
+    }
+    idx := f32_mats.len
+    f32_mats.push(mf32)
+    << idx
+}
+
+fn dequant_to_f32_mat(dev &metal.Device, raw &string, gtype int, rows int, cols int) metal.F32Matrix {
+    n := rows * cols
+    if gtype == 0 {
+        $m := dev.matrix_f32(rows, cols) >>>
+        _ := m.write_bytes(raw) >>> (err) { _ := m.close()
+        >> err }
+        << m
+    }
+    if gtype == 30 {
+        if (*raw).len != n * 2 { >> errors.new("llm_metal: BF16 byte length mismatch") }
+        $vals := []f32{}
+        vals.reserve(n)
+        for i in 0:n {
+            bf := u16(read_u16_le(raw, i * 2))
+            vals.push((tensor.BF16{bits: bf}).to_f32())
+        }
+        $m := dev.matrix_f32(rows, cols) >>>
+        _ := m.write_f32(&vals) >>> (err) { _ := m.close()
+        >> err }
+        << m
+    }
+    if gtype == 1 {
+        $mf16 := dev.matrix_f16(rows, cols) >>>
+        _ := mf16.write_bytes(raw) >>> (err) { _ := mf16.close()
+        >> err }
+        $mf32 := dev.matrix_f32(rows, cols) >>> (err) { _ := mf16.close()
+        >> err }
+        $f := metal.f16_to_f32($&mf32, &mf16) >>> (err) { _ := mf16.close()
+        qclose_f32($&mf32)
+        >> err }
+        _ := f.wait() >>> (err) { _ := f.close()
+        qclose_f16($&mf16)
+        qclose_f32($&mf32)
+        >> err }
+        qclose_fence($&f)
+        qclose_f16($&mf16)
+        << mf32
+    }
+    $vals := []f32{}
+    vals.reserve(n)
+    if gtype == WT_Q4_0 {
+        nb := n >> 5
+        for b in 0:nb {
+            blk := tensor.read_q4_0(raw, b * tensor.Q4_0_BYTES) >>>
+            blk.append_f32($&vals)
+        }
+    } else if gtype == WT_Q5_0 {
+        nb := n >> 5
+        for b in 0:nb {
+            blk := tensor.read_q5_0(raw, b * tensor.Q5_0_BYTES) >>>
+            blk.append_f32($&vals)
+        }
+    } else if gtype == WT_Q8_0 {
+        nb := n >> 5
+        for b in 0:nb {
+            blk := tensor.read_q8_0(raw, b * tensor.Q8_0_BYTES) >>>
+            blk.append_f32($&vals)
+        }
+    } else if gtype == WT_Q4_K {
+        nb := n >> 8
+        for b in 0:nb {
+            blk := tensor.read_q4_k(raw, b * tensor.Q4_K_BYTES) >>>
+            blk.append_f32($&vals)
+        }
+    } else if gtype == WT_Q5_K {
+        nb := n >> 8
+        for b in 0:nb {
+            blk := tensor.read_q5_k(raw, b * tensor.Q5_K_BYTES) >>>
+            blk.append_f32($&vals)
+        }
+    } else if gtype == WT_Q6_K {
+        nb := n >> 8
+        for b in 0:nb {
+            blk := tensor.read_q6_k(raw, b * tensor.Q6_K_BYTES) >>>
+            blk.append_f32($&vals)
+        }
+    } else {
+        >> errors.new("llm_metal: unsupported embedding dtype " + str(gtype))
+    }
+    $m := dev.matrix_f32(rows, cols) >>>
+    _ := m.write_f32(&vals) >>> (err) { _ := m.close()
+    >> err }
+    << m
+}
+
+fn upload_gguf_slice(m $&MetalModel, slice &string, gtype int, name &string, rows int, cols int) GpuWeightRef {
+    if gtype == 0 {
+        idx := upload_f32_bytes(&m.dev, $&m.f32_mats, slice, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == 1 {
+        idx := upload_f16_bytes_as_f32(&m.dev, $&m.f32_mats, slice, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == 30 {
+        idx := upload_bf16_bytes_as_f32(&m.dev, $&m.f32_mats, slice, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == WT_Q4_0 {
+        $mat := m.dev.matrix_q4_0(rows, cols) >>>
+        _ := mat.write_bytes(slice) >>> (err) { _ := mat.close()
+        >> err }
+        idx := m.q4_mats.len
+        m.q4_mats.push(mat)
+        << GpuWeightRef{kind: WT_Q4_0, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == WT_Q5_0 {
+        $mat := m.dev.matrix_q5_0(rows, cols) >>>
+        _ := mat.write_bytes(slice) >>> (err) { _ := mat.close()
+        >> err }
+        idx := m.q5_mats.len
+        m.q5_mats.push(mat)
+        << GpuWeightRef{kind: WT_Q5_0, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == WT_Q8_0 {
+        $mat := m.dev.matrix_q8_0(rows, cols) >>>
+        _ := mat.write_bytes(slice) >>> (err) { _ := mat.close()
+        >> err }
+        idx := m.q8_mats.len
+        m.q8_mats.push(mat)
+        << GpuWeightRef{kind: WT_Q8_0, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == WT_Q4_K {
+        $mat := m.dev.matrix_q4_k(rows, cols) >>>
+        _ := mat.write_bytes(slice) >>> (err) { _ := mat.close()
+        >> err }
+        idx := m.q4k_mats.len
+        m.q4k_mats.push(mat)
+        << GpuWeightRef{kind: WT_Q4_K, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == WT_Q5_K {
+        $mat := m.dev.matrix_q5_k(rows, cols) >>>
+        _ := mat.write_bytes(slice) >>> (err) { _ := mat.close()
+        >> err }
+        idx := m.q5k_mats.len
+        m.q5k_mats.push(mat)
+        << GpuWeightRef{kind: WT_Q5_K, idx: idx, rows: rows, cols: cols}
+    }
+    if gtype == WT_Q6_K {
+        $mat := m.dev.matrix_q6_k(rows, cols) >>>
+        _ := mat.write_bytes(slice) >>> (err) { _ := mat.close()
+        >> err }
+        idx := m.q6k_mats.len
+        m.q6k_mats.push(mat)
+        << GpuWeightRef{kind: WT_Q6_K, idx: idx, rows: rows, cols: cols}
+    }
+    >> errors.new("llm_metal: unsupported GGUF weight dtype " + str(gtype) + " for " + (*name))
+}

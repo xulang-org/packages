@@ -1,0 +1,465 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#strconv
+#strings
+
+pub const TEMPLATE_RAW = 0
+pub const TEMPLATE_CHATML = 1
+pub const TEMPLATE_LLAMA3 = 2
+pub const TEMPLATE_GEMMA = 3
+pub const TEMPLATE_MISTRAL = 4
+
+fn tok_starts_with(s &string, prefix string) bool {
+    if s.len < prefix.len { << false }
+    for i in 0:prefix.len {
+        if (*s)[i] != prefix[i] { << false }
+    }
+    << true
+}
+
+fn tok_match_at(text &string, off int, pat &string) bool {
+    if pat.len <= 0 || off + pat.len > text.len { << false }
+    for i in 0:pat.len {
+        if (*text)[off + i] != (*pat)[i] { << false }
+    }
+    << true
+}
+
+fn tok_find_substr(s &string, pat string) int {
+    if pat.len <= 0 || pat.len > s.len { << -1 }
+    limit := s.len - pat.len + 1
+    for i in 0:limit {
+        if tok_match_at(s, i, &pat) { << i }
+    }
+    << -1
+}
+
+fn push_unique_id(ids $&[]int, tid int) {
+    if tid < 0 { << }
+    for i in 0:ids.len {
+        if ids[i] == tid { << }
+    }
+    ids.push(tid)
+}
+
+fn detect_chat_template_kind(tmpl &string, vocab_map &map[string]int) int {
+    if tok_find_substr(tmpl, "<|start_header_id|>") >= 0 ||
+       (vocab_map.get_or("<|start_header_id|>", -1) >= 0 && vocab_map.get_or("<|eot_id|>", -1) >= 0) {
+        << TEMPLATE_LLAMA3
+    }
+    if tok_find_substr(tmpl, "<|im_start|>") >= 0 ||
+       (vocab_map.get_or("<|im_start|>", -1) >= 0 && vocab_map.get_or("<|im_end|>", -1) >= 0) {
+        << TEMPLATE_CHATML
+    }
+    if tok_find_substr(tmpl, "<start_of_turn>") >= 0 ||
+       (vocab_map.get_or("<start_of_turn>", -1) >= 0 && vocab_map.get_or("<end_of_turn>", -1) >= 0) {
+        << TEMPLATE_GEMMA
+    }
+    if tok_find_substr(tmpl, "[INST]") >= 0 ||
+       (vocab_map.get_or("[INST]", -1) >= 0 && vocab_map.get_or("[/INST]", -1) >= 0) {
+        << TEMPLATE_MISTRAL
+    }
+    << TEMPLATE_RAW
+}
+
+pub fn is_eos_token(m &MetalModel, tok int) bool {
+    if m.cfg.eos_id >= 0 && tok == m.cfg.eos_id { << true }
+    for i in 0:m.cfg.eos_ids.len {
+        if m.cfg.eos_ids[i] == tok { << true }
+    }
+    << false
+}
+
+fn push_byte_str(s $&string, b int) {
+    s.push_byte(b & 255)
+}
+
+fn utf8_char_step(s &string, off int) int {
+    b0 := (*s)[off] & 255
+    if (b0 & 0x80) == 0 { << 1 }
+    if (b0 & 0xE0) == 0xC0 && off + 1 < s.len { << 2 }
+    if (b0 & 0xF0) == 0xE0 && off + 2 < s.len { << 3 }
+    if (b0 & 0xF8) == 0xF0 && off + 3 < s.len { << 4 }
+    << 1
+}
+
+fn hex_digit_val(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn hex_byte_token(b int) string {
+    hex := "0123456789ABCDEF"
+    hi := (b >> 4) & 15
+    lo := b & 15
+    << "<0x" + hex[hi:hi + 1] + hex[lo:lo + 1] + ">"
+}
+
+fn gpt2_unicode_to_byte(cp int) int {
+    if (cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255) {
+        << cp
+    }
+    if cp >= 256 && cp <= 288 { << cp - 256 }
+    if cp >= 289 && cp <= 322 { << cp - 289 + 127 }
+    if cp == 323 { << 173 }
+    << -1
+}
+
+fn decode_gpt2_piece(piece &string) string {
+    $out := ""
+    $i := 0
+    n := piece.len
+    while i < n {
+        b0 := (*piece)[i] & 255
+        $cp := b0
+        $step := 1
+        if (b0 & 0x80) == 0 {
+            cp = b0
+            step = 1
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+            b1 := (*piece)[i + 1] & 255
+            cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            step = 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+            b1 := (*piece)[i + 1] & 255
+            b2 := (*piece)[i + 2] & 255
+            cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            step = 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+            b1 := (*piece)[i + 1] & 255
+            b2 := (*piece)[i + 2] & 255
+            b3 := (*piece)[i + 3] & 255
+            cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            step = 4
+        }
+        mapped := gpt2_unicode_to_byte(cp)
+        if mapped >= 0 {
+            push_byte_str($&out, mapped)
+        } else {
+            for k in 0:step { push_byte_str($&out, (*piece)[i + k] & 255) }
+        }
+        i += step
+    }
+    << out
+}
+
+fn encode_gpt2_piece(raw &string) string {
+    $out := ""
+    for i in 0:raw.len {
+        b := (*raw)[i] & 255
+        $cp := b
+        if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) {
+            cp = b
+        } else if b >= 0 && b <= 32 {
+            cp = 256 + b
+        } else if b >= 127 && b <= 160 {
+            cp = 289 + (b - 127)
+        } else {
+            cp = 323
+        }
+        if cp < 128 {
+            push_byte_str($&out, cp)
+        } else {
+            push_byte_str($&out, 0xC0 | ((cp >> 6) & 0x1F))
+            push_byte_str($&out, 0x80 | (cp & 0x3F))
+        }
+    }
+    << out
+}
+
+fn is_spm_tok(m &MetalModel) bool {
+    << m.cfg.tok_model == "llama" || m.cfg.tok_model == "spm"
+}
+
+fn spm_escape_spaces(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        if ((*s)[i] & 255) == 32 {
+            out = out + "▁"
+        } else {
+            out = out + (*s)[i:i + 1]
+        }
+    }
+    << out
+}
+
+fn spm_unescape_spaces(s &string) string {
+    if s.len == 6 && (*s)[0] == 60 && (*s)[1] == 48 && (*s)[2] == 120 && (*s)[5] == 62 {
+        hi := hex_digit_val((*s)[3])
+        lo := hex_digit_val((*s)[4])
+        if hi >= 0 && lo >= 0 {
+            $one := ""
+            push_byte_str($&one, (hi << 4) | lo)
+            << one
+        }
+    }
+    $out := ""
+    $i := 0
+    while i < s.len {
+        if i + 2 < s.len && ((*s)[i] & 255) == 0xe2 && ((*s)[i + 1] & 255) == 0x96 && ((*s)[i + 2] & 255) == 0x81 {
+            out = out + " "
+            i += 3
+        } else {
+            out = out + (*s)[i:i + 1]
+            i += 1
+        }
+    }
+    << out
+}
+
+fn is_ascii_letter(c int) bool {
+    << (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_ascii_digit(c int) bool {
+    << c >= 48 && c <= 57
+}
+
+fn pretokenize_gpt2_chunks(s &string) []string {
+    $chunks := []string{}
+    $i := 0
+    n := s.len
+    while i < n {
+        c := (*s)[i] & 255
+        if c == 10 || c == 13 {
+            $j := i + 1
+            while j < n && (((*s)[j] & 255) == 10 || ((*s)[j] & 255) == 13) { j += 1 }
+            chunks.push((*s)[i:j])
+            i = j
+        } else if c == 32 && i + 1 < n && is_ascii_letter((*s)[i + 1] & 255) {
+            $j := i + 2
+            while j < n && is_ascii_letter((*s)[j] & 255) { j += 1 }
+            chunks.push((*s)[i:j])
+            i = j
+        } else if is_ascii_letter(c) {
+            $j := i + 1
+            while j < n && is_ascii_letter((*s)[j] & 255) { j += 1 }
+            chunks.push((*s)[i:j])
+            i = j
+        } else if is_ascii_digit(c) {
+            $j := i + 1
+            while j < n && is_ascii_digit((*s)[j] & 255) { j += 1 }
+            chunks.push((*s)[i:j])
+            i = j
+        } else if c == 32 {
+            $j := i + 1
+            while j < n && ((*s)[j] & 255) == 32 { j += 1 }
+            chunks.push((*s)[i:j])
+            i = j
+        } else {
+            step := utf8_char_step(s, i)
+            chunks.push((*s)[i:i + step])
+            i += step
+        }
+    }
+    << chunks
+}
+
+fn push_greedy_vocab(m &MetalModel, src &string, ids $&[]int) {
+    spm := is_spm_tok(m)
+    $p := 0
+    while p < src.len {
+        $best_id := -1
+        $best_len := 0
+        for tid in 0:m.vocab.len {
+            if tok_match_at(src, p, &m.vocab[tid]) {
+                if m.vocab[tid].len > best_len {
+                    best_len = m.vocab[tid].len
+                    best_id = tid
+                }
+            }
+        }
+        if best_id >= 0 {
+            ids.push(best_id)
+            p += best_len
+        } else {
+            if spm {
+                bt := hex_byte_token((*src)[p] & 255)
+                bid := m.vocab_map.get_or(bt, -1)
+                if bid >= 0 { ids.push(bid) }
+            }
+            p += 1
+        }
+    }
+}
+
+fn bpe_merge_window(m &MetalModel, src &string, ids $&[]int) {
+    $pieces := []string{}
+    $off := 0
+    while off < src.len {
+        step := utf8_char_step(src, off)
+        pieces.push((*src)[off:off + step])
+        off += step
+    }
+    while pieces.len >= 2 {
+        $best_i := -1
+        $best_rank := 1000000000
+        for i in 0:(pieces.len - 1) {
+            pair := pieces[i] + " " + pieces[i + 1]
+            rank := m.bpe_merges.get_or(pair, -1)
+            if rank >= 0 && rank < best_rank {
+                best_rank = rank
+                best_i = i
+            }
+        }
+        if best_i < 0 { <- }
+        $next_pieces := []string{}
+        for i in 0:best_i { next_pieces.push(pieces[i]) }
+        next_pieces.push(pieces[best_i] + pieces[best_i + 1])
+        for i in (best_i + 2):pieces.len { next_pieces.push(pieces[i]) }
+        pieces = ~next_pieces
+    }
+    for i in 0:pieces.len {
+        tid := m.vocab_map.get_or(pieces[i], -1)
+        if tid >= 0 {
+            ids.push(tid)
+        } else {
+            push_greedy_vocab(m, &pieces[i], ids)
+        }
+    }
+}
+
+fn bpe_merge_chunk(m &MetalModel, src &string, ids $&[]int) {
+    if src.len <= 0 { << }
+    if m.bpe_merges.len() > 0 {
+        if src.len <= MAX_BPE_CHUNK_BYTES {
+            bpe_merge_window(m, src, ids)
+            <<
+        }
+        $pos := 0
+        while pos < src.len && ids.len < MAX_MODEL_SEQ_LEN {
+            $end := pos + MAX_BPE_CHUNK_BYTES
+            if end >= src.len {
+                end = src.len
+            } else {
+                while end > pos && (((*src)[end] & 255) & 192) == 128 { end -= 1 }
+                if end <= pos { end = pos + utf8_char_step(src, pos) }
+            }
+            sub := (*src)[pos:end]
+            bpe_merge_window(m, &sub, ids)
+            pos = end
+        }
+    } else {
+        push_greedy_vocab(m, src, ids)
+    }
+}
+
+fn encode_text_segment(m &MetalModel, seg &string, ids $&[]int, is_first bool) {
+    if seg.len <= 0 || m.vocab.len <= 0 || ids.len >= MAX_MODEL_SEQ_LEN { << }
+    if m.cfg.is_gpt2_tok {
+        if m.bpe_merges.len() > 0 {
+            chunks := pretokenize_gpt2_chunks(seg)
+            for ci in 0:chunks.len {
+                if ids.len >= MAX_MODEL_SEQ_LEN { <- }
+                enc := encode_gpt2_piece(&chunks[ci])
+                bpe_merge_chunk(m, &enc, ids)
+            }
+        } else {
+            enc := encode_gpt2_piece(seg)
+            push_greedy_vocab(m, &enc, ids)
+        }
+        <<
+    }
+    if is_spm_tok(m) {
+        $norm := spm_escape_spaces(seg)
+        if is_first && !tok_starts_with(&norm, "▁") {
+            norm = "▁" + norm
+        }
+        bpe_merge_chunk(m, &norm, ids)
+        <<
+    }
+    bpe_merge_chunk(m, seg, ids)
+}
+
+pub fn encode_text(m &MetalModel, input_raw &string) []int {
+    $ids := []int{}
+    if input_raw.len == 0 { << ids }
+    $src_str := ""
+    $input := input_raw
+    if input_raw.len > MAX_TOKENIZE_INPUT_BYTES {
+        $cut := MAX_TOKENIZE_INPUT_BYTES
+        while cut > 0 && (((*input_raw)[cut] & 255) & 192) == 128 { cut -= 1 }
+        src_str = (*input_raw)[0:cut]
+        input = &src_str
+    }
+    if tok_starts_with(input, "ids:") {
+        $start := 4
+        for i in 4:input.len + 1 {
+            if i == input.len || ((*input)[i] & 255) == 44 {
+                if i > start {
+                    if ids.len >= MAX_MODEL_SEQ_LEN { << ids }
+                    part := (*input)[start:i]
+                    v := strconv.atoi(&part) >>> (_) { << ids }
+                    if v < 0 || (m.cfg.vocab_size > 0 && v >= m.cfg.vocab_size) { << ids }
+                    ids.push(v)
+                }
+                start = i + 1
+            }
+        }
+        << ids
+    }
+
+    candidates := ["<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|end_of_text|>", "<start_of_turn>", "<end_of_turn>", "[INST]", "[/INST]", "</s>", "<|endoftext|>"]
+    $spec_toks := []string{}
+    $spec_ids := []int{}
+    for ci in 0:candidates.len {
+        tid := m.vocab_map.get_or(candidates[ci], -1)
+        if tid >= 0 {
+            spec_toks.push(candidates[ci])
+            spec_ids.push(tid)
+        }
+    }
+
+    if spec_toks.len > 0 {
+        $seg_start := 0
+        $p := 0
+        $first_seg := true
+        while p < input.len {
+            $matched := -1
+            for si in 0:spec_toks.len {
+                if tok_match_at(input, p, &spec_toks[si]) {
+                    matched = si
+                    <-
+                }
+            }
+            if matched >= 0 {
+                if p > seg_start {
+                    seg := (*input)[seg_start:p]
+                    encode_text_segment(m, &seg, $&ids, first_seg)
+                    first_seg = false
+                }
+                ids.push(spec_ids[matched])
+                p += spec_toks[matched].len
+                seg_start = p
+                first_seg = false
+            } else {
+                p += 1
+            }
+        }
+        if seg_start < input.len {
+            tail := (*input)[seg_start:input.len]
+            encode_text_segment(m, &tail, $&ids, first_seg)
+        }
+    } else {
+        encode_text_segment(m, input, $&ids, true)
+    }
+    << ids
+}
+
+pub fn decode_token_piece(m &MetalModel, tid int) string {
+    if tid < 0 || tid >= m.vocab.len { << "" }
+    raw := &m.vocab[tid]
+    if m.cfg.is_gpt2_tok { << decode_gpt2_piece(raw) }
+    if is_spm_tok(m) { << spm_unescape_spaces(raw) }
+    << spm_unescape_spaces(raw)
+}
+
+pub fn decode_tokens_text(m &MetalModel, ids &[]int) string {
+    $out := ""
+    for i in 0:ids.len {
+        out = out + decode_token_piece(m, ids[i])
+    }
+    << out
+}

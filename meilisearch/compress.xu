@@ -1,0 +1,192 @@
+@"github.com/xulang-org/packages/meilisearch"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#net/http
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_meili_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("meilisearch: unsupported content encoding: " + raw)
+}
+
+fn meili_is_prewrite_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe")
+}
+
+pub fn compress_documents_json(json_docs &string, encoding string) string {
+    valid_docs := validate_meili_docs_json(json_docs) >>>
+    if valid_docs.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("meilisearch: request body exceeds max size")
+    }
+    norm := normalize_meili_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(&valid_docs) >>> (err) {
+            >> errors.new("meilisearch: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(&valid_docs) >>> (err) {
+            >> errors.new("meilisearch: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(&valid_docs)
+}
+
+fn (c &MeiliClient) raw_request_on_fd_compressed(fd int, method string, path string, wire_body string, norm_enc string, reusable $&bool) http.Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("meilisearch: client is closed") }
+    if wire_body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("meilisearch: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.api_key, "api_key") >>>
+    _ := transport.validate_http_header_value(&norm_enc, "Content-Encoding") >>>
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    req = req + "Content-Type: application/json\r\n"
+    req = req + "Content-Encoding: " + norm_enc + "\r\n"
+    req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+    if c.api_key.len > 0 { req = req + "Authorization: Bearer " + c.api_key + "\r\n" }
+    req = req + "Connection: keep-alive\r\n\r\n" + wire_body
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << resp
+}
+
+fn (c MeiliClient) post_docs_wire_at(fd int, uid string, wire_body string, norm_enc string, reusable $&bool) int {
+    path := "/indexes/" + uid + "/documents"
+    if c.secure {
+        *reusable = false
+        if c.is_closed() { >> errors.new("meilisearch: client is closed") }
+        _ := transport.validate_http_header_value(&c.api_key, "api_key") >>>
+        _ := transport.validate_http_target(&path) >>>
+        $req := "POST " + path + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Encoding: " + norm_enc + "\r\n"
+        if c.api_key.len > 0 { req = req + "Authorization: Bearer " + c.api_key + "\r\n" }
+        req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        req = req + wire_body
+        ck := c.tls_cache_key()
+        $err_msg := ""
+        m := "POST"
+        resp := meili_try_tls_once(&c, &ck, &req, &m, c.effective_timeout_ns(), $&err_msg)
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        if resp.status_code < 200 || resp.status_code >= 300 {
+            >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body)
+        }
+        << parse_task_uid(resp.body) >>>
+    }
+    if fd < 0 {
+        dial_fd := c.connect() >>>
+        $tmp_keep := false
+        resp := c.raw_request_on_fd_compressed(dial_fd, "POST", path, wire_body, norm_enc, $&tmp_keep) >>> (err) {
+            safe_close(dial_fd)
+            >> err
+        }
+        safe_close(dial_fd)
+        if resp.status_code < 200 || resp.status_code >= 300 {
+            >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body)
+        }
+        << parse_task_uid(resp.body) >>>
+    }
+    resp := c.raw_request_on_fd_compressed(fd, "POST", path, wire_body, norm_enc, reusable) >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.new("meilisearch: HTTP status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << parse_task_uid(resp.body) >>> (err) {
+        *reusable = false
+        >> err
+    }
+}
+
+pub fn (c MeiliClient) add_documents_task_compressed(uid string, json_docs string, encoding string) int {
+    _ := transport.validate_url_path_segment(&uid, "index uid") >>>
+    norm := normalize_meili_encoding(encoding) >>>
+    wire_body := compress_documents_json(&json_docs, norm + "") >>>
+    $reusable := false
+    << c.post_docs_wire_at(-1, uid, wire_body, norm, $&reusable) >>>
+}
+
+pub fn (c MeiliClient) add_documents_task_lz4(uid string, json_docs string) int {
+    << c.add_documents_task_compressed(uid, json_docs, ENCODING_LZ4) >>>
+}
+
+pub fn (c MeiliClient) add_documents_compressed(uid string, json_docs string, encoding string) bool {
+    tuid := c.add_documents_task_compressed(uid, json_docs, encoding) >>>
+    << tuid >= 0
+}
+
+pub fn (c MeiliClient) add_documents_lz4(uid string, json_docs string) bool {
+    << c.add_documents_compressed(uid, json_docs, ENCODING_LZ4) >>>
+}
+
+pub fn (p &MeiliPool) add_documents_task_compressed(uid string, json_docs string, encoding string) int {
+    _ := transport.validate_url_path_segment(&uid, "index uid") >>>
+    norm := normalize_meili_encoding(encoding) >>>
+    wire_body := compress_documents_json(&json_docs, norm + "") >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.add_documents_task_compressed(uid, json_docs, norm) >>>
+    }
+    $reused := false
+    fd := p.get_conn_ex($&reused)
+    if fd < 0 { >> errors.new("meilisearch: pool closed or dial failed") }
+    $reusable := false
+    c := client_copy(p)
+    tuid := c.post_docs_wire_at(fd, uid + "", wire_body + "", norm + "", $&reusable) >>> (err) {
+        em := err.msg()
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && meili_is_prewrite_stale_err(&em) && !p.is_closed() {
+            fd2 := p.get_conn()
+            if fd2 < 0 { >> err }
+            $r2_keep := false
+            c2 := client_copy(p)
+            tuid2 := c2.post_docs_wire_at(fd2, uid, wire_body, norm, $&r2_keep) >>> (err2) {
+                if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+                >> err2
+            }
+            if r2_keep { p.put_conn(fd2) } else { p.discard_conn(fd2) }
+            << tuid2
+        }
+        >> err
+    }
+    if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+    << tuid
+}
+
+pub fn (p &MeiliPool) add_documents_task_lz4(uid string, json_docs string) int {
+    << p.add_documents_task_compressed(uid, json_docs, ENCODING_LZ4) >>>
+}
+
+pub fn (p &MeiliPool) add_documents_compressed(uid string, json_docs string, encoding string) bool {
+    tuid := p.add_documents_task_compressed(uid, json_docs, encoding) >>>
+    << tuid >= 0
+}
+
+pub fn (p &MeiliPool) add_documents_lz4(uid string, json_docs string) bool {
+    << p.add_documents_compressed(uid, json_docs, ENCODING_LZ4) >>>
+}

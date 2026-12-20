@@ -1,0 +1,437 @@
+@"github.com/xulang-org/packages/zookeeper"
+
+#crypto/tls
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct TlsClient {
+    pub conn transport.Conn
+    pub host string
+    pub port int
+    pub io_timeout_ns int
+}
+
+pub fn tls_connect(endpoint string, default_port int) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := tls.new_config(ep.host + "")
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_connect_config_timeout(endpoint string, default_port int, cfg tls.Config, timeout_ns int) TlsClient {
+    $ep := transport.parse_endpoint(endpoint, default_port) >>>
+    ep.scheme = "tls"
+    ep.secure = true
+    host := ep.host + ""
+    port := ep.port
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_ZK_IO_TIMEOUT_NS }
+    tc := transport.dial(ep, cfg, wait) >>>
+    << TlsClient{conn: tc, host: host, port: port, io_timeout_ns: wait}
+}
+
+pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+    << tls_connect_config_timeout(endpoint, default_port, cfg, DEFAULT_ZK_IO_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port, io_timeout_ns: DEFAULT_ZK_IO_TIMEOUT_NS}
+}
+
+pub fn (c $&TlsClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.io_timeout_ns = ns }
+}
+
+fn (c &TlsClient) effective_timeout_ns() int {
+    if c.io_timeout_ns <= 0 { << DEFAULT_ZK_IO_TIMEOUT_NS }
+    << c.io_timeout_ns
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
+    $tc := $&c.conn
+    _ := tc.close() >>> (_) { << }
+}
+
+fn (c $&TlsClient) apply_abs_deadline(deadline_ns int) {
+    if deadline_ns <= 0 || c.conn.closed { << }
+    if c.conn.secure {
+        $tc := $&c.conn
+        $tls_c := $&tc.tls_conn
+        _ := tls_c.set_deadline(deadline_ns) >>> (_) { << }
+    }
+}
+
+pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("zookeeper: TLS client is closed") }
+    $tc := $&c.conn
+    << tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> errors.new("zookeeper tls write failed: " + err.msg())
+    }
+}
+
+pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("zookeeper: TLS client is closed") }
+    $tc := $&c.conn
+    << tc.read(max) >>> (err) {
+        c.abort_conn()
+        >> errors.new("zookeeper tls read failed: " + err.msg())
+    }
+}
+
+pub fn (c $&TlsClient) read_exact(need int) string {
+    if c.conn.closed { >> errors.new("zookeeper: TLS client is closed") }
+    if need < 0 || need > MAX_ZK_FRAME_BYTES {
+        c.abort_conn()
+        >> errors.new("zookeeper: invalid TLS read length")
+    }
+    $out := ""
+    while out.len < need {
+        part := c.read(need - out.len) >>>
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("zookeeper: TLS connection closed (unexpected EOF)")
+        }
+        out = out + part
+    }
+    << out
+}
+
+pub fn (c $&TlsClient) close() int {
+    $tc := $&c.conn
+    << tc.close() >>>
+}
+
+pub fn (c $&TlsClient) set_deadline(t_ns int) int {
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    << tls_c.set_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) set_read_deadline(t_ns int) int {
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    << tls_c.set_read_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    << tls_c.set_write_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) exec_4lw(cmd string) string {
+    _ := validate_zk_4lw_cmd(&cmd) >>>
+    wait := c.effective_timeout_ns()
+    c.apply_abs_deadline(time.now() + wait)
+    payload := cmd + "\n"
+    c.write_all(payload) >>>
+    $out := ""
+    while true {
+        chunk := c.read(4096) >>> (err) {
+            c.abort_conn()
+            >> err
+        }
+        if chunk.len == 0 { <- }
+        if out.len + chunk.len > MAX_ZK_4LW_BYTES {
+            c.abort_conn()
+            >> errors.new("zookeeper tls: 4LW response exceeds maximum size")
+        }
+        out = out + chunk
+    }
+    << out
+}
+
+pub fn (c $&TlsClient) ruok() bool {
+    res := c.exec_4lw("ruok") >>> (err) { << false }
+    if res.len >= 4 && res[0:4] == "imok" { << true }
+    << false
+}
+
+pub struct TlsSession {
+    pub tls TlsClient
+    pub session_id int
+    pub timeout_ms int
+    pub password string
+    pub last_zxid int
+    pub next_xid int
+    pub events []WatchEvent
+}
+
+pub fn (s &TlsSession) is_closed() bool {
+    << s.tls.conn.closed
+}
+
+pub fn (s $&TlsSession) set_timeout_ns(ns int) {
+    $t := $&s.tls
+    t.set_timeout_ns(ns)
+}
+
+fn (s $&TlsSession) abort_conn() {
+    $t := $&s.tls
+    _ := t.close() >>> (_) { << }
+}
+
+fn (s $&TlsSession) read_frame_limit(max_frame int) string {
+    $t := $&s.tls
+    lhdr := t.read_exact(4) >>>
+    flen := zk_dec_i32(&lhdr, 0)
+    if flen <= 0 || flen > max_frame {
+        s.abort_conn()
+        >> errors.new("zookeeper tls: invalid frame length " + str(flen))
+    }
+    << t.read_exact(flen) >>>
+}
+
+fn quiet_close_zk_tls_sess(s $&TlsSession) {
+    s.abort_conn()
+}
+
+pub fn tls_session_from_client(tc TlsClient, timeout_ms int) TlsSession {
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 10000 }
+    wait := zk_timeout_ms_to_ns(tmo)
+    $sess := TlsSession{
+        tls: tc,
+        session_id: 0,
+        timeout_ms: tmo,
+        password: "",
+        last_zxid: 0,
+        next_xid: 1,
+        events: []WatchEvent{}
+    }
+    sess.set_timeout_ns(wait)
+    $zpass := ""
+    for _i in 0:16 { zpass.push_byte(0) }
+    $req := zk_enc_i32(0) + zk_enc_i64(0) + zk_enc_i32(tmo) + zk_enc_i64(0) + zk_enc_buf(zpass)
+    req.push_byte(0)
+    wire := zk_enc_i32(req.len) + req
+    $t := $&sess.tls
+    t.apply_abs_deadline(time.now() + wait)
+    t.write_all(wire) >>> (err) {
+        quiet_close_zk_tls_sess($&sess)
+        >> err
+    }
+    resp := sess.read_frame_limit(MAX_ZK_CONNECT_RESP_BYTES) >>> (err) {
+        quiet_close_zk_tls_sess($&sess)
+        >> err
+    }
+    if resp.len < 20 {
+        quiet_close_zk_tls_sess($&sess)
+        >> errors.new("zookeeper tls: invalid ConnectResponse")
+    }
+    neg_tmo := zk_dec_i32(&resp, 4)
+    sid := zk_dec_i64(&resp, 8)
+    pres := zk_dec_str(&resp, 16)
+    if !pres.ok || neg_tmo <= 0 || sid == 0 {
+        quiet_close_zk_tls_sess($&sess)
+        >> errors.new("zookeeper tls: rejected or malformed ConnectResponse")
+    }
+    sess.timeout_ms = neg_tmo
+    sess.session_id = sid
+    sess.password = pres.val
+    << sess
+}
+
+pub fn tls_session_from_conn(conn transport.Conn, host string, port int, timeout_ms int) TlsSession {
+    tc := tls_from_conn(conn, host, port)
+    << tls_session_from_client(tc, timeout_ms) >>>
+}
+
+pub fn tls_connect_session(endpoint string, timeout_ms int, cfg tls.Config) TlsSession {
+    wait := zk_timeout_ms_to_ns(timeout_ms)
+    tc := tls_connect_config_timeout(endpoint, 2281, cfg, wait) >>>
+    << tls_session_from_client(tc, timeout_ms) >>>
+}
+
+fn (s $&TlsSession) record_watch_event(ev WatchEvent) {
+    if s.events.len >= MAX_ZK_WATCH_EVENTS && s.events.len > 0 {
+        $kept := []WatchEvent{}
+        for i in 1:s.events.len {
+            kept.push(WatchEvent{
+                event_type: s.events[i].event_type,
+                state: s.events[i].state,
+                path: s.events[i].path + ""
+            })
+        }
+        s.events = ~kept
+    }
+    s.events.push(ev)
+}
+
+fn (s $&TlsSession) read_reply_for(expected_xid int) ZkReply {
+    $watch_skipped := 0
+    while true {
+        frame := s.read_frame_limit(MAX_ZK_FRAME_BYTES) >>>
+        if frame.len < 16 {
+            s.abort_conn()
+            >> errors.new("zookeeper tls: truncated ReplyHeader")
+        }
+        xid := zk_dec_i32(&frame, 0)
+        zxid := zk_dec_i64(&frame, 4)
+        err_code := zk_dec_i32(&frame, 12)
+        if zxid > 0 { s.last_zxid = zxid }
+        $body := ""
+        if frame.len > 16 { body = frame[16:frame.len] + "" }
+        if xid == -1 {
+            watch_skipped += 1
+            if watch_skipped > MAX_ZK_SKIP_WATCH_FRAMES {
+                s.abort_conn()
+                >> errors.new("zookeeper tls: too many interleaved watch notifications")
+            }
+            ev := decode_zk_watch_event(&body) >>> (err) {
+                s.abort_conn()
+                >> err
+            }
+            s.record_watch_event(ev)
+            ->
+        }
+        if xid != expected_xid {
+            s.abort_conn()
+            >> errors.new("zookeeper tls: unexpected reply xid " + str(xid))
+        }
+        if is_zk_fatal_session_err(err_code) {
+            s.abort_conn()
+        }
+        << ZkReply{err_code: err_code, body: body}
+    }
+    << ZkReply{err_code: -1, body: ""}
+}
+
+fn (s $&TlsSession) round_trip(opcode int, body string) ZkReply {
+    if s.tls.conn.closed { >> errors.new("zookeeper tls: session is closed") }
+    if body.len + 8 > MAX_ZK_FRAME_BYTES {
+        >> errors.new("zookeeper tls: request frame exceeds maximum size")
+    }
+    xid := s.next_xid
+    s.next_xid = s.next_xid + 1
+    payload := zk_enc_i32(xid) + zk_enc_i32(opcode) + body
+    wire := zk_enc_i32(payload.len) + payload
+    $t := $&s.tls
+    t.apply_abs_deadline(time.now() + t.effective_timeout_ns())
+    t.write_all(wire) >>>
+    << s.read_reply_for(xid) >>>
+}
+
+pub fn (s $&TlsSession) ping() bool {
+    if s.tls.conn.closed { << false }
+    payload := zk_enc_i32(-2) + zk_enc_i32(OP_PING)
+    wire := zk_enc_i32(payload.len) + payload
+    $t := $&s.tls
+    t.apply_abs_deadline(time.now() + t.effective_timeout_ns())
+    t.write_all(wire) >>> (_) { << false }
+    r := s.read_reply_for(-2) >>> (_) { << false }
+    if r.err_code != ERR_OK {
+        s.abort_conn()
+        << false
+    }
+    << true
+}
+
+pub fn (s $&TlsSession) create(path string, data string, mode int) string {
+    _ := validate_zk_path(&path) >>>
+    if data.len > MAX_ZK_FRAME_BYTES - 1024 {
+        >> errors.new("zookeeper tls: node data exceeds maximum size")
+    }
+    $body := zk_enc_str(path) + zk_enc_buf(data)
+    body = body + zk_enc_i32(1) + zk_enc_i32(31) + zk_enc_str("world") + zk_enc_str("anyone")
+    body = body + zk_enc_i32(mode)
+    r := s.round_trip(OP_CREATE, body) >>>
+    if r.err_code != ERR_OK { >> errors.new("zookeeper tls create failed (err=" + str(r.err_code) + ")") }
+    pres := zk_dec_str(&r.body, 0)
+    if !pres.ok {
+        s.abort_conn()
+        >> errors.new("zookeeper tls: truncated create reply")
+    }
+    << pres.val
+}
+
+pub fn (s $&TlsSession) get_data(path string, watch bool) NodeData {
+    _ := validate_zk_path(&path) >>>
+    $body := zk_enc_str(path)
+    if watch { body.push_byte(1) } else { body.push_byte(0) }
+    r := s.round_trip(OP_GET_DATA, body) >>>
+    if r.err_code != ERR_OK { >> errors.new("zookeeper tls get_data failed (err=" + str(r.err_code) + ")") }
+    dres := zk_dec_str(&r.body, 0)
+    if !dres.ok || dres.next + 68 > r.body.len {
+        s.abort_conn()
+        >> errors.new("zookeeper tls: truncated get_data reply")
+    }
+    st := zk_dec_stat(&r.body, dres.next)
+    << NodeData{data: dres.val, stat: st}
+}
+
+pub fn (s $&TlsSession) set_data(path string, data string, version int) Stat {
+    _ := validate_zk_path(&path) >>>
+    if data.len > MAX_ZK_FRAME_BYTES - 1024 {
+        >> errors.new("zookeeper tls: node data exceeds maximum size")
+    }
+    body := zk_enc_str(path) + zk_enc_buf(data) + zk_enc_i32(version)
+    r := s.round_trip(OP_SET_DATA, body) >>>
+    if r.err_code != ERR_OK { >> errors.new("zookeeper tls set_data failed (err=" + str(r.err_code) + ")") }
+    if r.body.len < 68 {
+        s.abort_conn()
+        >> errors.new("zookeeper tls: truncated set_data Stat reply")
+    }
+    << zk_dec_stat(&r.body, 0)
+}
+
+pub fn (s $&TlsSession) exists(path string, watch bool) bool {
+    _ := validate_zk_path(&path) >>>
+    $body := zk_enc_str(path)
+    if watch { body.push_byte(1) } else { body.push_byte(0) }
+    r := s.round_trip(OP_EXISTS, body) >>>
+    if r.err_code == ERR_NO_NODE { << false }
+    if r.err_code != ERR_OK { >> errors.new("zookeeper tls exists failed (err=" + str(r.err_code) + ")") }
+    << true
+}
+
+pub fn (s $&TlsSession) delete(path string, version int) bool {
+    _ := validate_zk_path(&path) >>>
+    body := zk_enc_str(path) + zk_enc_i32(version)
+    r := s.round_trip(OP_DELETE, body) >>>
+    if r.err_code != ERR_OK { >> errors.new("zookeeper tls delete failed (err=" + str(r.err_code) + ")") }
+    << true
+}
+
+pub fn (s $&TlsSession) get_children(path string, watch bool) []string {
+    _ := validate_zk_path(&path) >>>
+    $body := zk_enc_str(path)
+    if watch { body.push_byte(1) } else { body.push_byte(0) }
+    r := s.round_trip(OP_GET_CHILDREN, body) >>>
+    if r.err_code != ERR_OK { >> errors.new("zookeeper tls get_children failed (err=" + str(r.err_code) + ")") }
+    << decode_zk_children_body(&r.body) >>> (err) {
+        s.abort_conn()
+        >> err
+    }
+}
+
+fn zk_tls_try_send_close(t $&TlsClient, wire string) {
+    $w := t.effective_timeout_ns()
+    if w > CLOSE_ZK_IO_TIMEOUT_NS { w = CLOSE_ZK_IO_TIMEOUT_NS }
+    t.apply_abs_deadline(time.now() + w)
+    _ := t.write_all(wire) >>> (_) { << }
+}
+
+pub fn (s $&TlsSession) close() int {
+    $t := $&s.tls
+    if !t.conn.closed {
+        payload := zk_enc_i32(s.next_xid) + zk_enc_i32(OP_CLOSE)
+        s.next_xid = s.next_xid + 1
+        wire := zk_enc_i32(payload.len) + payload
+        zk_tls_try_send_close(t, wire)
+    }
+    << t.close() >>> (_) { << 0 }
+}

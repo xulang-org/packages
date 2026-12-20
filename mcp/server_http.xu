@@ -1,0 +1,394 @@
+@"github.com/xulang-org/packages/mcp"
+
+#encoding/json
+#errors
+#net
+#net/http
+#os
+#strings
+transport #github.com/xulang-org/packages/transport
+
+fn is_exit_doc(doc &json.ArenaDoc) bool {
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    method := json_str_or(doc, doc.root(), "method", "")
+    << method == "notifications/exit" || method == "exit"
+}
+
+pub fn (s $&Server) serve_stdio() int {
+    if s.is_closed() {
+        >> errors.new("mcp: server is closed")
+    }
+    $fin := os.open("/dev/stdin") >>>
+    $buf := ""
+    $scan_off := 0
+    $should_exit := false
+    $loop_doc := json.new_arena_doc(4096)
+    for {
+        if s.is_closed() { <- }
+        $consumed := 0
+        for {
+            $start_idx := consumed
+            if scan_off > start_idx { start_idx = scan_off }
+            $nl := -1
+            for i in start_idx:buf.len {
+                if (buf[i] & 255) == 10 {
+                    nl = i
+                    <-
+                }
+            }
+            if nl < 0 { <- }
+            if nl - consumed > MAX_STDIO_LINE_BYTES {
+                _ := close_file_quiet($&fin)
+                >> errors.new("mcp: stdio request line exceeds max size")
+            }
+            $line := buf[consumed:nl]
+            if line.len > 0 && (line[line.len - 1] & 255) == 13 {
+                line = line[0:line.len - 1]
+            }
+            consumed = nl + 1
+            trimmed := strings.trim_space(&line)
+            if trimmed.len == 0 { -> }
+            json.parse_arena_into($&loop_doc, &trimmed)
+            if is_exit_doc(&loop_doc) {
+                should_exit = true
+                <-
+            }
+            resp := s.handle_arena_doc(&loop_doc)
+            if resp.len > 0 {
+                println(resp)
+            }
+        }
+        if should_exit { <- }
+        if consumed > 0 {
+            buf = buf[consumed:buf.len]
+        }
+        if buf.len > MAX_STDIO_LINE_BYTES {
+            _ := close_file_quiet($&fin)
+            >> errors.new("mcp: stdio request line exceeds max size")
+        }
+        scan_off = buf.len
+        chunk := fin_read_or(&fin, 8192)
+        if chunk.len == 0 {
+            rem := strings.trim_space(&buf)
+            if rem.len > 0 {
+                json.parse_arena_into($&loop_doc, &rem)
+                if !is_exit_doc(&loop_doc) {
+                    resp := s.handle_arena_doc(&loop_doc)
+                    if resp.len > 0 {
+                        println(resp)
+                    }
+                }
+            }
+            <-
+        }
+        buf = buf + chunk
+    }
+    _ := close_file_quiet($&fin)
+    << 0
+}
+
+fn accept_fd_or(lfd int) int {
+    << net.accept(lfd) >>> (_) { << -1 }
+}
+
+fn is_initialize_body(body &string) bool {
+    doc := json.parse_arena(body)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    << json_str_or(&doc, doc.root(), "method", "") == "initialize"
+}
+
+fn is_rpc_error_response(resp &string) bool {
+    doc := json.parse_arena(resp)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << true }
+    << doc_has(&doc, doc.root(), "error")
+}
+
+fn is_safe_header_token_val(v &string, max_len int) bool {
+    if v.len > max_len { << false }
+    for i in 0:v.len {
+        b := (*v)[i] & 255
+        if b < 32 || b == 127 { << false }
+    }
+    << true
+}
+
+fn is_safe_origin_header(origin &string) bool {
+    << is_safe_header_token_val(origin, 2048)
+}
+
+fn is_origin_allowed(allowed &[]string, origin &string) bool {
+    if !is_safe_origin_header(origin) { << false }
+    if allowed.len == 0 || origin.len == 0 { << true }
+    for i in 0:allowed.len {
+        a := &allowed[i]
+        if *a == "*" || *a == *origin { << true }
+    }
+    << false
+}
+
+fn mcp_has_session(state_ch chan ServerState, sid &string) bool {
+    if sid.len == 0 { << false }
+    st := <-state_ch
+    $found := false
+    for i in 0:st.active_sessions.len {
+        if st.active_sessions[i] == *sid {
+            found = true
+            <-
+        }
+    }
+    state_ch <- st
+    << found
+}
+
+fn mcp_alloc_session(state_ch chan ServerState) string {
+    $st := <-state_ch
+    st.session_seq += 1
+    sid := "xu-mcp-" + str(st.session_seq)
+    if st.max_sessions > 0 && st.active_sessions.len >= st.max_sessions {
+        start := st.active_sessions.len - st.max_sessions + 1
+        $kept := []string{}
+        for i in start:st.active_sessions.len {
+            kept.push(st.active_sessions[i] + "")
+        }
+        st.active_sessions = ~kept
+    }
+    st.active_sessions.push(sid + "")
+    state_ch <- st
+    << sid
+}
+
+fn mcp_remove_session(state_ch chan ServerState, sid &string) bool {
+    $st := <-state_ch
+    $removed := false
+    $kept := []string{}
+    for i in 0:st.active_sessions.len {
+        if st.active_sessions[i] == *sid {
+            removed = true
+        } else {
+            kept.push(st.active_sessions[i] + "")
+        }
+    }
+    st.active_sessions = ~kept
+    state_ch <- st
+    << removed
+}
+
+pub fn (s &Server) set_max_concurrent_conns(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_CONCURRENT_CONNS }
+    if lim > MAX_CONCURRENT_CONNS_CAP { lim = MAX_CONCURRENT_CONNS_CAP }
+    $st := <-s.state_ch
+    st.max_conns = lim
+    s.state_ch <- st
+}
+
+pub fn (s &Server) max_concurrent_conns() int {
+    st := <-s.state_ch
+    lim := st.max_conns
+    s.state_ch <- st
+    << lim
+}
+
+pub fn (s &Server) active_connections() int {
+    st := <-s.state_ch
+    n := st.active_conns
+    s.state_ch <- st
+    << n
+}
+
+fn mcp_try_acquire_conn(state_ch chan ServerState) bool {
+    $st := <-state_ch
+    if st.closed || (st.max_conns > 0 && st.active_conns >= st.max_conns) {
+        state_ch <- st
+        << false
+    }
+    st.active_conns += 1
+    state_ch <- st
+    << true
+}
+
+fn mcp_release_conn(state_ch chan ServerState) {
+    $st := <-state_ch
+    if st.active_conns > 0 { st.active_conns -= 1 }
+    state_ch <- st
+}
+
+fn serve_mcp_conn_inner(s &Server, fd int) int {
+    $local_srv := s.dup()
+    $ic := transport.new_inbound_http_conn(fd)
+    for {
+        if local_srv.is_closed() {
+            _ := ic.close()
+            << 0
+        }
+        tout := local_srv.timeout_ns()
+        req := transport.read_inbound_http_request($&ic, tout,
+                                                   transport.MAX_INBOUND_HEADER_BYTES,
+                                                   local_srv.max_body_bytes())
+        if !req.ok {
+            if !req.clean_eof {
+                err_body := "{\"error\":" + json.quote(&req.err_msg) + "}"
+                _ := transport.write_inbound_http_response_timeout(fd, transport.inbound_status_line(req.err_status),
+                                                                   "", "application/json", &err_body, false, tout)
+            }
+            _ := ic.close()
+            << 0
+        }
+        keep_alive := req.keep_alive && !local_srv.is_closed()
+        origin := transport.inbound_header_value(&req.headers, "origin")
+        if !is_origin_allowed(&local_srv.allowed_origins, &origin) {
+            msg := "{\"error\":\"forbidden origin\"}"
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 403 Forbidden", "", "application/json", &msg, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        $allow_origin := "*"
+        if local_srv.allowed_origins.len > 0 && origin.len > 0 {
+            allow_origin = origin
+        }
+        method := req.method
+        cors := "Access-Control-Allow-Origin: " + allow_origin + "\r\nAccess-Control-Allow-Methods: POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Content-Encoding, Accept, Accept-Encoding, Mcp-Session-Id, Authorization\r\n"
+        if method == "OPTIONS" {
+            empty := ""
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 204 No Content", cors, "", &empty, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if method == "HEAD" {
+            empty := ""
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 200 OK", cors, "", &empty, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        req_sid := transport.inbound_header_value(&req.headers, "mcp-session-id")
+        if !is_safe_header_token_val(&req_sid, MAX_SESSION_ID_BYTES) {
+            msg := "{\"error\":\"invalid Mcp-Session-Id header\"}"
+            _ := transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 400 Bad Request", cors, "application/json", &msg, false, tout)
+            _ := ic.close()
+            << 0
+        }
+        if method == "DELETE" {
+            if req_sid.len > 0 && !mcp_remove_session(local_srv.state_ch, &req_sid) {
+                msg := "{\"error\":\"session not found\"}"
+                if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 404 Not Found", cors, "application/json", &msg, keep_alive, tout) == 0 || !keep_alive {
+                    _ := ic.close()
+                    << 0
+                }
+                ->
+            }
+            empty := ""
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 200 OK", cors, "", &empty, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        if method != "POST" {
+            msg := "{\"error\":\"method not allowed\"}"
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 405 Method Not Allowed", cors, "application/json", &msg, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        body := req.body
+        is_init := is_initialize_body(&body)
+        if !is_init && req_sid.len > 0 && !mcp_has_session(local_srv.state_ch, &req_sid) {
+            msg := "{\"error\":\"session not found\"}"
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 404 Not Found", cors, "application/json", &msg, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        resp := local_srv.handle_json_line(&body)
+        if resp.len == 0 {
+            empty := ""
+            if transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 202 Accepted", cors, "", &empty, keep_alive, tout) == 0 || !keep_alive {
+                _ := ic.close()
+                << 0
+            }
+            ->
+        }
+        $extra := cors + ""
+        if is_init && !is_rpc_error_response(&resp) {
+            new_sid := mcp_alloc_session(local_srv.state_ch)
+            extra = extra + "Mcp-Session-Id: " + new_sid + "\r\n"
+        }
+        accept_hdr := transport.inbound_header_value(&req.headers, "accept")
+        want_sse := strings.contains(&accept_hdr, "text/event-stream") && !strings.contains(&accept_hdr, "application/json")
+        $wrote := 0
+        if want_sse {
+            sse_body := transport.format_sse_data_frame("message", &resp)
+            wrote = transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 200 OK", extra, "text/event-stream", &sse_body, keep_alive, tout)
+        } else {
+            wrote = transport.write_inbound_http_response_lz4(fd, "HTTP/1.1 200 OK", extra, "application/json", &resp, &req.headers, keep_alive, tout)
+        }
+        if wrote == 0 || !keep_alive {
+            _ := ic.close()
+            << 0
+        }
+    }
+    << 0
+}
+
+pub fn (s &Server) serve_conn_fd(fd int) int {
+    if fd < 0 { << 0 }
+    if s.is_closed() {
+        _ := conn_close_quiet(fd)
+        << 0
+    }
+    if !mcp_try_acquire_conn(s.state_ch) {
+        busy := "{\"error\":\"server busy: max concurrent connections reached\"}"
+        _ := transport.write_inbound_http_response_timeout(fd, "HTTP/1.1 503 Service Unavailable", "", "application/json", &busy, false, transport.OVERLOAD_WRITE_TIMEOUT_NS)
+        _ := conn_close_quiet(fd)
+        << 0
+    }
+    rc := serve_mcp_conn_inner(s, fd)
+    mcp_release_conn(s.state_ch)
+    << rc
+}
+
+fn mcp_http_conn_worker(srv Server, fd int) {
+    _ := srv.serve_conn_fd(fd)
+}
+
+pub fn (s $&Server) serve_http_server(srv $&http.Server) int {
+    if s.is_closed() {
+        >> errors.new("mcp: server is closed")
+    }
+    if srv.lfd < 0 {
+        >> errors.new("mcp: HTTP server is not listening")
+    }
+    for {
+        if s.is_closed() { <- }
+        fd := accept_fd_or(srv.lfd)
+        if fd < 0 { <- }
+        if s.is_closed() {
+            _ := conn_close_quiet(fd)
+            <-
+        }
+        xu mcp_http_conn_worker(s.dup(), fd)
+    }
+    << 0
+}
+
+pub fn (s $&Server) serve_http(addr string) int {
+    if s.is_closed() {
+        >> errors.new("mcp: server is closed")
+    }
+    $srv := http.new_server()
+    _ := srv.listen(addr) >>>
+    rc := s.serve_http_server($&srv) >>> (err) {
+        _ := srv.close()
+        >> err
+    }
+    _ := srv.close()
+    << rc
+}

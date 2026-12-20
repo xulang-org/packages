@@ -1,0 +1,251 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+metal #"github.com/xulang-org/packages/metal"
+
+struct VaeConvLayer {
+    w metal.F32Matrix
+    b metal.F32Matrix
+    in_ch int
+    out_ch int
+    ksize int
+    stride int
+    pad_left int
+    dil int
+    groups int
+    crop_right int
+}
+
+struct VaeResUnit {
+    a0 metal.F32Matrix
+    c0 VaeConvLayer
+    a1 metal.F32Matrix
+    c1 VaeConvLayer
+}
+
+struct VaeEncBlock {
+    res []VaeResUnit
+    a_down metal.F32Matrix
+    c_down VaeConvLayer
+    rate int
+    in_ch int
+    out_ch int
+}
+
+struct VaeDecBlock {
+    a_up metal.F32Matrix
+    c_up VaeConvLayer
+    res []VaeResUnit
+    rate int
+    in_ch int
+    out_ch int
+}
+
+pub struct VoxCpmAudioVae {
+    enc_in VaeConvLayer
+    enc_blocks []VaeEncBlock
+    enc_mu VaeConvLayer
+    dec_in0 VaeConvLayer
+    dec_in1 VaeConvLayer
+    dec_blocks []VaeDecBlock
+    dec_out_a metal.F32Matrix
+    dec_out_c VaeConvLayer
+    pub sample_rate int
+    pub hop_length int
+    pub latent_dim int
+    pub closed bool
+}
+
+fn placeholder_conv(dev &metal.Device) VaeConvLayer {
+    $w := dev.matrix_f32(1, 1) >>>
+    b := dev.matrix_f32(1, 1) >>> (err) { qclose_f32($&w)
+        >> err }
+    << VaeConvLayer{w: w, b: b, in_ch: 1, out_ch: 1, ksize: 1, stride: 1, pad_left: 0, dil: 1, groups: 1, crop_right: 0}
+}
+
+fn load_conv_layer(dev &metal.Device, st &StReader, prefix string, in_ch int, out_ch int, ksize int,
+                   stride int, pad_left int, dil int, groups int, w_rows int, w_cols int, crop_right int) VaeConvLayer {
+    $w := st.upload_f32(dev, prefix + ".weight", w_rows, w_cols) >>>
+    $b := st.upload_f32(dev, prefix + ".bias", 1, out_ch) >>> (err) { qclose_f32($&w)
+        >> err }
+    << VaeConvLayer{w: w, b: b, in_ch: in_ch, out_ch: out_ch, ksize: ksize, stride: stride, pad_left: pad_left, dil: dil, groups: groups, crop_right: crop_right}
+}
+
+fn close_conv_layer(c $&VaeConvLayer) {
+    qclose_f32($&c.w)
+    qclose_f32($&c.b)
+}
+
+fn load_res_unit(dev &metal.Device, st &StReader, prefix string, ch int, dil int) VaeResUnit {
+    $a0 := st.upload_f32(dev, prefix + ".block.0.alpha", 1, ch) >>>
+    $c0 := load_conv_layer(dev, st, prefix + ".block.1", ch, ch, 7, 1, 6 * dil, dil, ch, ch, 7, 0) >>> (err) { qclose_f32($&a0)
+        >> err }
+    $a1 := st.upload_f32(dev, prefix + ".block.2.alpha", 1, ch) >>> (err) { qclose_f32($&a0)
+        close_conv_layer($&c0)
+        >> err }
+    $c1 := load_conv_layer(dev, st, prefix + ".block.3", ch, ch, 1, 1, 0, 1, 1, ch, ch, 0) >>> (err) { qclose_f32($&a0)
+        close_conv_layer($&c0)
+        qclose_f32($&a1)
+        >> err }
+    << VaeResUnit{a0: a0, c0: c0, a1: a1, c1: c1}
+}
+
+fn close_res_unit(r $&VaeResUnit) {
+    qclose_f32($&r.a0)
+    close_conv_layer($&r.c0)
+    qclose_f32($&r.a1)
+    close_conv_layer($&r.c1)
+}
+
+fn close_temps(mats $&[]metal.F32Matrix) {
+    for i in 0:mats.len { qclose_f32($&mats[i]) }
+}
+
+fn populate_voxcpm_vae(dev &metal.Device, st &StReader, vae $&VoxCpmAudioVae) int {
+    close_conv_layer($&vae.enc_in)
+    vae.enc_in = load_conv_layer(dev, st, "encoder.block.0", 1, 64, 7, 1, 6, 1, 1, 64, 7, 0) >>>
+    rates := [2, 3, 6, 7, 7]
+    dils := [1, 3, 9]
+    $c := 64
+    for bi in 0:5 {
+        r := rates[bi]
+        ep := "encoder.block." + str(bi + 1)
+        $res := []VaeResUnit{}
+        for ri in 0:3 {
+            ru := load_res_unit(dev, st, ep + ".block." + str(ri), c, dils[ri]) >>> (err) {
+                for j in 0:res.len { close_res_unit($&res[j]) }
+                >> err
+            }
+            res.push(ru)
+        }
+        $ad := st.upload_f32(dev, ep + ".block.3.alpha", 1, c) >>> (err) {
+            for j in 0:res.len { close_res_unit($&res[j]) }
+            >> err
+        }
+        pad_d := 2 * ((r + 1) / 2)
+        cd := load_conv_layer(dev, st, ep + ".block.4", c, c * 2, 2 * r, r, pad_d, 1, 1, c * 2, c * 2 * r, 0) >>> (err) {
+            qclose_f32($&ad)
+            for j in 0:res.len { close_res_unit($&res[j]) }
+            >> err
+        }
+        vae.enc_blocks.push(VaeEncBlock{res: res, a_down: ad, c_down: cd, rate: r, in_ch: c, out_ch: c * 2})
+        c = c * 2
+    }
+    close_conv_layer($&vae.enc_mu)
+    vae.enc_mu = load_conv_layer(dev, st, "encoder.fc_mu", 2048, 64, 3, 1, 2, 1, 1, 64, 2048 * 3, 0) >>>
+    close_conv_layer($&vae.dec_in0)
+    vae.dec_in0 = load_conv_layer(dev, st, "decoder.model.0", 64, 64, 7, 1, 6, 1, 64, 64, 7, 0) >>>
+    close_conv_layer($&vae.dec_in1)
+    vae.dec_in1 = load_conv_layer(dev, st, "decoder.model.1", 64, 2048, 1, 1, 0, 1, 1, 2048, 64, 0) >>>
+    dec_rates := [7, 7, 6, 3, 2]
+    $dc := 2048
+    for bi in 0:5 {
+        r := dec_rates[bi]
+        out_c := dc / 2
+        dp := "decoder.model." + str(bi + 2)
+        $au := st.upload_f32(dev, dp + ".block.0.alpha", 1, dc) >>>
+        $cu := load_conv_layer(dev, st, dp + ".block.1", dc, out_c, 2 * r, r, 0, 1, 1, dc, out_c * 2 * r, r) >>> (err) { qclose_f32($&au)
+            >> err }
+        $res := []VaeResUnit{}
+        for ri in 0:3 {
+            ru := load_res_unit(dev, st, dp + ".block." + str(ri + 2), out_c, dils[ri]) >>> (err) {
+                for j in 0:res.len { close_res_unit($&res[j]) }
+                close_conv_layer($&cu)
+                qclose_f32($&au)
+                >> err
+            }
+            res.push(ru)
+        }
+        vae.dec_blocks.push(VaeDecBlock{a_up: au, c_up: cu, res: res, rate: r, in_ch: dc, out_ch: out_c})
+        dc = out_c
+    }
+    qclose_f32($&vae.dec_out_a)
+    vae.dec_out_a = st.upload_f32(dev, "decoder.model.7.alpha", 1, 64) >>>
+    close_conv_layer($&vae.dec_out_c)
+    vae.dec_out_c = load_conv_layer(dev, st, "decoder.model.8", 64, 1, 7, 1, 6, 1, 1, 1, 64 * 7, 0) >>>
+    << 0
+}
+
+fn alloc_empty_voxcpm_vae(dev &metal.Device) VoxCpmAudioVae {
+    if dev.is_closed() { >> errors.new("voice_tts.voxcpm_vae: device closed") }
+    $c_enc_in := placeholder_conv(dev) >>>
+    $c_enc_mu := placeholder_conv(dev) >>> (err) {
+        close_conv_layer($&c_enc_in)
+        >> err
+    }
+    $c_dec_in0 := placeholder_conv(dev) >>> (err) {
+        close_conv_layer($&c_enc_mu)
+        close_conv_layer($&c_enc_in)
+        >> err
+    }
+    $c_dec_in1 := placeholder_conv(dev) >>> (err) {
+        close_conv_layer($&c_dec_in0)
+        close_conv_layer($&c_enc_mu)
+        close_conv_layer($&c_enc_in)
+        >> err
+    }
+    $dec_out_a := dev.matrix_f32(1, 1) >>> (err) {
+        close_conv_layer($&c_dec_in1)
+        close_conv_layer($&c_dec_in0)
+        close_conv_layer($&c_enc_mu)
+        close_conv_layer($&c_enc_in)
+        >> err
+    }
+    c_dec_out := placeholder_conv(dev) >>> (err) {
+        qclose_f32($&dec_out_a)
+        close_conv_layer($&c_dec_in1)
+        close_conv_layer($&c_dec_in0)
+        close_conv_layer($&c_enc_mu)
+        close_conv_layer($&c_enc_in)
+        >> err
+    }
+    << VoxCpmAudioVae{
+        enc_in: c_enc_in,
+        enc_blocks: []VaeEncBlock{},
+        enc_mu: c_enc_mu,
+        dec_in0: c_dec_in0,
+        dec_in1: c_dec_in1,
+        dec_blocks: []VaeDecBlock{},
+        dec_out_a: dec_out_a,
+        dec_out_c: c_dec_out,
+        sample_rate: 44100, hop_length: 1764, latent_dim: 64, closed: false
+    }
+}
+
+pub fn load_voxcpm_vae(dev &metal.Device, path string) VoxCpmAudioVae {
+    $st := open_st(path + "") >>>
+    $vae := alloc_empty_voxcpm_vae(dev) >>> (err) { st.close()
+        >> err }
+    _ := populate_voxcpm_vae(dev, &st, $&vae) >>> (err) {
+        vae.close()
+        st.close()
+        >> err
+    }
+    st.close()
+    << vae
+}
+
+pub fn (v &VoxCpmAudioVae) is_closed() bool { << v.closed }
+
+pub fn (v $&VoxCpmAudioVae) close() {
+    if v.closed { << }
+    v.closed = true
+    close_conv_layer($&v.enc_in)
+    for i in 0:v.enc_blocks.len {
+        for j in 0:v.enc_blocks[i].res.len { close_res_unit($&v.enc_blocks[i].res[j]) }
+        qclose_f32($&v.enc_blocks[i].a_down)
+        close_conv_layer($&v.enc_blocks[i].c_down)
+    }
+    close_conv_layer($&v.enc_mu)
+    close_conv_layer($&v.dec_in0)
+    close_conv_layer($&v.dec_in1)
+    for i in 0:v.dec_blocks.len {
+        qclose_f32($&v.dec_blocks[i].a_up)
+        close_conv_layer($&v.dec_blocks[i].c_up)
+        for j in 0:v.dec_blocks[i].res.len { close_res_unit($&v.dec_blocks[i].res[j]) }
+    }
+    qclose_f32($&v.dec_out_a)
+    close_conv_layer($&v.dec_out_c)
+}
+
+pub fn close_voxcpm_vae(v $&VoxCpmAudioVae) { v.close() }

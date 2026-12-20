@@ -1,0 +1,239 @@
+@"github.com/xulang-org/packages/agent"
+
+gemini #github.com/xulang-org/packages/gemini
+mcp #github.com/xulang-org/packages/mcp
+guardrails #github.com/xulang-org/packages/guardrails
+
+// ---------- GeminiAgent ----------
+
+pub struct GeminiAgent {
+    pub client gemini.Client
+    pub model string
+    pub system_prompt string
+    pub max_turns int
+    pub max_tokens int
+    pub max_total_tokens int
+    pub temperature f64
+    pub has_temperature bool
+    pub thinking_budget int
+    pub parallel_tools bool
+    pub context_max_tokens int
+    pub max_tool_output_chars int
+    pub progressive_skills bool
+    local_tools []LocalTool
+    skills []Skill
+    tool_hook fn(&string, &string) string
+    guard_policy guardrails.Policy
+    has_guardrails bool
+    trace_hook fn(TraceSpan)
+    has_trace_hook bool
+    approval_hook fn(&string, &string) bool
+    has_approval_hook bool
+    token_counter fn(&string) int
+    closed_ch chan bool
+}
+
+pub fn new_gemini_agent(client gemini.Client, model string) GeminiAgent {
+    << GeminiAgent{
+        client: ~client,
+        model: model,
+        system_prompt: "",
+        max_turns: 8,
+        max_tokens: 0,
+        max_total_tokens: 0,
+        temperature: 0.0,
+        has_temperature: false,
+        thinking_budget: -1,
+        parallel_tools: false,
+        context_max_tokens: 0,
+        max_tool_output_chars: 0,
+        progressive_skills: false,
+        local_tools: []LocalTool{},
+        skills: []Skill{},
+        tool_hook: default_tool_hook,
+        guard_policy: guardrails.default_policy(),
+        has_guardrails: false,
+        trace_hook: default_trace_hook,
+        has_trace_hook: false,
+        approval_hook: default_approval_hook,
+        has_approval_hook: false,
+        token_counter: estimate_tokens,
+        closed_ch: new_agent_closed_ch()
+    }
+}
+
+pub fn (a $&GeminiAgent) set_token_counter(counter fn(&string) int) {
+    a.token_counter = counter
+}
+
+pub fn (a $&GeminiAgent) set_tool_hook(hook fn(&string, &string) string) {
+    a.tool_hook = hook
+}
+
+pub fn (a $&GeminiAgent) add_skill(skill Skill) {
+    a.skills.push(~skill)
+}
+
+pub fn (a $&GeminiAgent) load_skills_dir(dir_path string) int {
+    found := discover_skills_dir(dir_path) >>>
+    for i in 0:found.len {
+        s := &found[i]
+        a.skills.push(Skill{name: s.name + "", description: s.description + "", body: s.body + "", path: s.path + ""})
+    }
+    << found.len
+}
+
+pub fn (a $&GeminiAgent) set_progressive_skills(enabled bool) {
+    a.progressive_skills = enabled
+}
+
+pub fn (a $&GeminiAgent) set_context_budget(max_tokens int, max_tool_output_chars int) {
+    a.context_max_tokens = max_tokens
+    a.max_tool_output_chars = max_tool_output_chars
+}
+
+pub fn (a $&GeminiAgent) set_guardrails_policy(policy guardrails.Policy) {
+    a.guard_policy = ~policy
+    a.has_guardrails = true
+}
+
+pub fn (a $&GeminiAgent) set_trace_hook(hook fn(TraceSpan)) {
+    a.trace_hook = hook
+    a.has_trace_hook = true
+}
+
+pub fn (a $&GeminiAgent) set_approval_hook(hook fn(&string, &string) bool) {
+    a.approval_hook = hook
+    a.has_approval_hook = true
+}
+
+pub fn (a $&GeminiAgent) set_system_prompt(prompt string) {
+    a.system_prompt = prompt + ""
+}
+
+pub fn (a $&GeminiAgent) set_max_turns(max_turns int) {
+    if max_turns > 0 { a.max_turns = max_turns }
+}
+
+pub fn (a $&GeminiAgent) set_max_tokens(n int) {
+    if n > 0 { a.max_tokens = n }
+}
+
+pub fn (a $&GeminiAgent) set_max_total_tokens(n int) {
+    if n >= 0 { a.max_total_tokens = n }
+}
+
+pub fn (a $&GeminiAgent) set_temperature(t f64) {
+    a.temperature = t
+    a.has_temperature = true
+}
+
+pub fn (a $&GeminiAgent) set_thinking_budget(tokens int) {
+    a.thinking_budget = tokens
+}
+
+pub fn (a $&GeminiAgent) set_parallel_tools(enabled bool) {
+    a.parallel_tools = enabled
+}
+
+pub fn (a $&GeminiAgent) add_tool(name string, description string, parameters_json string,
+                                   handler fn(&string) string) {
+    params := sanitize_tool_schema_json(&parameters_json)
+    a.local_tools.push(LocalTool{
+        name: name, description: description, parameters_json: params, handler: handler
+    })
+}
+
+pub fn from_mcp_gemini_tools(tools &[]mcp.ToolInfo) []gemini.FunctionDecl {
+    $out := []gemini.FunctionDecl{}
+    for i in 0:tools.len {
+        t := &tools[i]
+        schema := sanitize_tool_schema_json(&t.input_schema_json)
+        out.push(gemini.function_decl(t.name + "", t.description + "", schema))
+    }
+    << out
+}
+
+fn copy_gem_parts(src &[]gemini.Part) []gemini.Part {
+    $out := []gemini.Part{}
+    for i in 0:src.len {
+        p := &src[i]
+        out.push(gemini.Part{
+            kind: p.kind + "", text: p.text + "", mime_type: p.mime_type + "",
+            data: p.data + "", name: p.name + "", args_json: p.args_json + "",
+            response_json: p.response_json + "", thought: p.thought, thought_signature: p.thought_signature + ""
+        })
+    }
+    << out
+}
+
+fn copy_gem_contents(src &[]gemini.Content) []gemini.Content {
+    $out := []gemini.Content{}
+    for i in 0:src.len {
+        c := &src[i]
+        out.push(gemini.Content{role: c.role + "", parts: copy_gem_parts(&c.parts)})
+    }
+    << out
+}
+
+fn build_gem_tools_ex(local_tools &[]LocalTool, extra_tools &[]mcp.ToolInfo, include_load_skill bool) []gemini.FunctionDecl {
+    $out := []gemini.FunctionDecl{}
+    for i in 0:local_tools.len {
+        lt := &local_tools[i]
+        out.push(gemini.function_decl(lt.name + "", lt.description + "", lt.parameters_json + ""))
+    }
+    if include_load_skill {
+        out.push(gemini.function_decl("load_skill", "Load full instructions for a skill by name from available_skills.", load_skill_tool_schema()))
+    }
+    mtools := from_mcp_gemini_tools(extra_tools)
+    for i in 0:mtools.len {
+        mt := &mtools[i]
+        out.push(gemini.function_decl(mt.name + "", mt.description + "", mt.parameters_json + ""))
+    }
+    << out
+}
+
+fn estimate_gem_content_tokens(c &gemini.Content, counter fn(&string) int) int {
+    $t := 4
+    for i in 0:c.parts.len {
+        p := &c.parts[i]
+        t += counter(&p.text) + counter(&p.args_json) + counter(&p.response_json)
+    }
+    << t
+}
+
+pub fn compact_gemini_contents_with(contents &[]gemini.Content, max_tokens int, keep_recent int, counter fn(&string) int) []gemini.Content {
+    if max_tokens <= 0 || contents.len == 0 { << copy_gem_contents(contents) }
+    $kr := keep_recent
+    if kr < 1 { kr = 1 }
+    $total := 0
+    for i in 0:contents.len { total += estimate_gem_content_tokens(&contents[i], counter) }
+    if total <= max_tokens { << copy_gem_contents(contents) }
+    $start := contents.len - kr
+    if start < 0 { start = 0 }
+    $cur_toks := 0
+    for i in start:contents.len { cur_toks += estimate_gem_content_tokens(&contents[i], counter) }
+    while cur_toks > max_tokens && start < contents.len - 1 {
+        cur_toks -= estimate_gem_content_tokens(&contents[start], counter)
+        start += 1
+    }
+    $out := []gemini.Content{}
+    for i in start:contents.len {
+        c := &contents[i]
+        out.push(gemini.Content{role: c.role + "", parts: copy_gem_parts(&c.parts)})
+    }
+    if out.len == 1 && estimate_gem_content_tokens(&out[0], counter) > max_tokens {
+        $avail := max_tokens - 4
+        if avail < 1 { avail = 1 }
+        for pi in 0:out[0].parts.len {
+            if out[0].parts[pi].text.len > 0 {
+                out[0].parts[pi].text = truncate_str_to_token_budget(&out[0].parts[pi].text, avail, counter)
+            }
+        }
+    }
+    << out
+}
+
+pub fn compact_gemini_contents(contents &[]gemini.Content, max_tokens int, keep_recent int) []gemini.Content {
+    << compact_gemini_contents_with(contents, max_tokens, keep_recent, estimate_tokens)
+}

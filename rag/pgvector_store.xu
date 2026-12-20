@@ -1,0 +1,223 @@
+@"github.com/xulang-org/packages/rag"
+
+#database/sql/driver
+#errors
+#strconv
+#strings
+postgres #github.com/xulang-org/packages/postgres
+
+fn strip_driver_cell(cell &string) string {
+    if cell.len < 2 { << (*cell) + "" }
+    if (*cell)[0] == 110 && (*cell)[1] == 58 { << "" }
+    if (*cell)[1] == 58 { << (*cell)[2:cell.len] }
+    << (*cell) + ""
+}
+
+fn parse_driver_f64(cell &string) f64 {
+    s := strip_driver_cell(cell)
+    trimmed := strings.trim_space(&s)
+    if trimmed.len == 0 { << 0.0 }
+    v := strconv.parse_float(&trimmed) >>> (_) { << 0.0 }
+    if !rag_is_finite_f64(v) { << 0.0 }
+    << v
+}
+
+fn f32_to_f64_vec(src &[]f32) []f64 {
+    $out := []f64{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(f64(src[i])) }
+    << out
+}
+
+fn sql_temp_strings(vals []temp) []string {
+    $out := []string{}
+    for i in 0:vals.len {
+        if vals[i] is string {
+            s := vals[i] as string
+            out.push(s)
+        } else if vals[i] is f64 {
+            f := vals[i] as f64
+            if !rag_is_finite_f64(f) {
+                out.push("0.0")
+            } else {
+                fs := strconv.format_float(f, 103, -1) >>> (_) { << []string{} }
+                out.push(fs)
+            }
+        } else if vals[i] is int {
+            n := vals[i] as int
+            out.push(str(n))
+        } else if vals[i] is bool {
+            b := vals[i] as bool
+            if b { out.push("true") } else { out.push("false") }
+        } else {
+            out.push("")
+        }
+    }
+    << out
+}
+
+pub struct PgVectorClient {
+    pub store PgVectorStore
+    conn driver.Conn
+    pub closed bool
+}
+
+pub fn new_pgvector_client(conn driver.Conn, table string, dim int, metric string) PgVectorClient {
+    st := new_pgvector_store(table, dim, metric) >>>
+    << PgVectorClient{store: st, conn: conn, closed: false}
+}
+
+pub fn open_pgvector_client(dsn string, table string, dim int, metric string) PgVectorClient {
+    _ := new_pgvector_store(table + "", dim, metric + "") >>>
+    conn := postgres.open(dsn + "")
+    conn_err := conn.dup()
+    cli := new_pgvector_client(conn, table, dim, metric) >>> (err) {
+        _ := conn_err.close()
+        >> err
+    }
+    << cli
+}
+
+pub fn (c &PgVectorClient) is_closed() bool {
+    << c.closed
+}
+
+fn pg_table_ddl(table &string, dim int) string {
+    << "CREATE TABLE IF NOT EXISTS " + (*table) +
+       " (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, embedding vector(" +
+       str(dim) + ") NOT NULL)"
+}
+
+fn pg_upsert_param_sql(table &string) string {
+    << "INSERT INTO " + (*table) +
+       " (id, doc_id, text, source, metadata, embedding) VALUES ($1, $2, $3, $4, $5::jsonb, $6::vector) " +
+       "ON CONFLICT (id) DO UPDATE SET doc_id = EXCLUDED.doc_id, text = EXCLUDED.text, source = EXCLUDED.source, metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding"
+}
+
+fn pg_upsert_args(store &PgVectorStore, ch &Chunk) []driver.NamedValue {
+    if ch.embedding.len != store.dim {
+        >> errors.new("rag: pgvector chunk embedding dimension mismatch")
+    }
+    if !rag_is_finite_f32_vec(&ch.embedding) {
+        >> errors.new("rag: non-finite pgvector chunk embedding")
+    }
+    if ch.text.len > MAX_RAG_TEXT_BYTES || ch.metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: pgvector chunk text or metadata exceeds max size")
+    }
+    vec_lit := postgres.vector_encode_checked(&ch.embedding) >>>
+    $meta := ch.metadata_json + ""
+    if meta.len == 0 { meta = "{}" }
+    << [driver.NamedValue{name: "", ordinal: 1, value: ch.id + ""}, driver.NamedValue{name: "", ordinal: 2, value: ch.doc_id + ""}, driver.NamedValue{name: "", ordinal: 3, value: ch.text + ""}, driver.NamedValue{name: "", ordinal: 4, value: ch.source + ""}, driver.NamedValue{name: "", ordinal: 5, value: meta}, driver.NamedValue{name: "", ordinal: 6, value: vec_lit}]
+}
+
+fn pg_search_param_sql(store &PgVectorStore, top_k int, has_filter bool) string {
+    if top_k <= 0 {
+        >> errors.new("rag: pgvector top_k must be positive")
+    }
+    op := postgres.pgvector_distance_op(store.metric + "") >>>
+    $where_clause := ""
+    if has_filter {
+        where_clause = " WHERE doc_id = $2"
+    }
+    << "SELECT id, doc_id, text, source, metadata::text, (embedding " + op + " $1::vector) AS distance FROM " +
+       store.table + where_clause + " ORDER BY embedding " + op + " $1::vector LIMIT " + str(top_k)
+}
+
+fn pg_search_args(store &PgVectorStore, query_emb &[]f64, filter_doc_id &string) []driver.NamedValue {
+    if query_emb.len != store.dim {
+        >> errors.new("rag: pgvector query embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(query_emb) {
+        >> errors.new("rag: non-finite pgvector query embedding")
+    }
+    vec_lit := postgres.vector_encode_f64_checked(query_emb) >>>
+    if filter_doc_id.len > 0 {
+        << [driver.NamedValue{name: "", ordinal: 1, value: vec_lit}, driver.NamedValue{name: "", ordinal: 2, value: (*filter_doc_id) + ""}]
+    }
+    << [driver.NamedValue{name: "", ordinal: 1, value: vec_lit}]
+}
+
+pub fn (c $&PgVectorClient) ensure_table() int {
+    if c.closed { >> errors.new("rag: PgVectorClient is closed") }
+    r1 := c.conn.exec(postgres.pgvector_create_extension_sql(), []driver.NamedValue{})
+    if r1.err.len > 0 { >> errors.new("rag pgvector ensure extension failed: " + r1.err) }
+    ddl := pg_table_ddl(&c.store.table, c.store.dim)
+    r2 := c.conn.exec(ddl, []driver.NamedValue{})
+    if r2.err.len > 0 { >> errors.new("rag pgvector ensure table failed: " + r2.err) }
+    << 0
+}
+
+pub fn (c $&PgVectorClient) ensure_index(index_name string, method string) int {
+    if c.closed { >> errors.new("rag: PgVectorClient is closed") }
+    sql_txt := c.store.create_index_sql(index_name, method) >>>
+    res := c.conn.exec(sql_txt, []driver.NamedValue{})
+    if res.err.len > 0 { >> errors.new("rag pgvector ensure index failed: " + res.err) }
+    << 0
+}
+
+pub fn (c $&PgVectorClient) upsert_chunk(ch &Chunk) int {
+    if c.closed { >> errors.new("rag: PgVectorClient is closed") }
+    sql_txt := pg_upsert_param_sql(&c.store.table)
+    args := pg_upsert_args(&c.store, ch) >>>
+    res := c.conn.exec(sql_txt, args)
+    if res.err.len > 0 { >> errors.new("rag pgvector upsert failed: " + res.err) }
+    << res.rows_affected
+}
+
+pub fn (c $&PgVectorClient) delete_doc(doc_id string) int {
+    if c.closed { >> errors.new("rag: PgVectorClient is closed") }
+    sql_txt := "DELETE FROM " + c.store.table + " WHERE doc_id = $1"
+    args := [driver.NamedValue{name: "", ordinal: 1, value: doc_id + ""}]
+    res := c.conn.exec(sql_txt, args)
+    if res.err.len > 0 { >> errors.new("rag pgvector delete failed: " + res.err) }
+    << res.rows_affected
+}
+
+pub fn (c $&PgVectorClient) search(query_emb &[]f64, top_k int, filter_doc_id string) []SearchHit {
+    if c.closed { >> errors.new("rag: PgVectorClient is closed") }
+    sql_txt := pg_search_param_sql(&c.store, top_k, filter_doc_id.len > 0) >>>
+    args := pg_search_args(&c.store, query_emb, &filter_doc_id) >>>
+    rows := c.conn.query(sql_txt, args)
+    if rows.err.len > 0 { >> errors.new("rag pgvector search failed: " + rows.err) }
+    rcols := rows.ncols
+    if rcols <= 0 || rcols < 6 { << []SearchHit{} }
+    n_rows := rows.cells.len / rcols
+    $hits := []SearchHit{}
+    for ri in 0:n_rows {
+        base := ri * rcols
+        i1 := base + 1
+        i2 := base + 2
+        i3 := base + 3
+        i4 := base + 4
+        i5 := base + 5
+        cid := strip_driver_cell(&rows.cells[base])
+        did := strip_driver_cell(&rows.cells[i1])
+        txt := strip_driver_cell(&rows.cells[i2])
+        src := strip_driver_cell(&rows.cells[i3])
+        $meta := strip_driver_cell(&rows.cells[i4])
+        if meta.len == 0 { meta = "{}" }
+        dist := parse_driver_f64(&rows.cells[i5])
+        $score := -dist
+        if c.store.metric == "cosine" { score = 1.0 - dist }
+        hits.push(SearchHit{
+            chunk: Chunk{
+                id: cid,
+                doc_id: did,
+                text: txt,
+                source: src,
+                metadata_json: meta,
+                embedding: []f32{}
+            },
+            score: score
+        })
+    }
+    << hits
+}
+
+pub fn (c $&PgVectorClient) close() int {
+    if c.closed { << 0 }
+    c.closed = true
+    e := c.conn.close()
+    if e.len > 0 { >> errors.new("rag pgvector close failed: " + e) }
+    << 0
+}

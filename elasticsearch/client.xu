@@ -1,0 +1,440 @@
+@"github.com/xulang-org/packages/elasticsearch"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#encoding/base64
+#encoding/json
+#errors
+#os
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_REQUEST_BODY_BYTES = 67108864
+
+pub struct Response {
+    pub status_code int
+    pub body string
+}
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub secure bool
+    pub auth_header string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 {
+        << def
+    }
+    n := parse_int(s) >>> (err) {
+        << def
+    }
+    << n
+}
+
+fn es_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+        }
+    }
+}
+
+fn es_require_json_dict(raw &string, reusable $&bool, label string) int {
+    d := json.parse_arena(raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("elasticsearch: invalid " + label + " JSON object")
+    }
+    << 0
+}
+
+fn es_base_client(host string, port int, secure bool, max_idle int) Client {
+    << Client{
+        host: host,
+        port: port,
+        secure: secure,
+        auth_header: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        auth_header: strings.clone(&c.auth_header),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn es_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("elasticsearch: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + es_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn parse_endpoint(raw string) Client {
+    if strings.has_prefix(&raw, "https://") {
+        ep := transport.parse_endpoint(raw, 9200) >>> (err) {
+            << es_base_client("127.0.0.1", 9200, true, 8)
+        }
+        << es_base_client(ep.host, ep.port, true, 8)
+    }
+    $ep := raw
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 9200
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 9200)
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+    << es_base_client(host, port, false, 8)
+}
+
+pub fn new_client(endpoint string) Client {
+    << parse_endpoint(endpoint)
+}
+
+pub fn new_client_basic(endpoint string, username string, password string) Client {
+    $c := parse_endpoint(endpoint)
+    raw := username + ":" + password
+    c.auth_header = "Basic " + base64.encode_to_string(raw)
+    << c
+}
+
+pub fn new_client_api_key(endpoint string, api_key string) Client {
+    $c := parse_endpoint(endpoint)
+    c.auth_header = "ApiKey " + api_key
+    << c
+}
+
+pub fn (c $&Client) set_auth_header(header_val string) {
+    c.auth_header = header_val + ""
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn es_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn es_try_tls_once(c &Client, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_REQUEST_BODY_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn es_try_plain_once(c $&Client, addr &string, method &string, path &string, body &string, ct &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "elasticsearch: dial failed: " + err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    es_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd_ct(fd, (*method) + "", (*path) + "", (*body) + "", (*ct) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c $&Client) request_ct(method string, path string, body string, content_type string) Response {
+    if c.is_closed() { >> errors.new("elasticsearch: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("elasticsearch: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.auth_header, "Authorization") >>>
+    _ := transport.validate_http_header_value(&content_type, "Content-Type") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $ct := content_type
+    if ct.len == 0 { ct = "application/json" }
+    if c.secure {
+        $req := method + " " + p + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "User-Agent: xu-elasticsearch/1.0\r\n"
+        if c.auth_header.len > 0 { req = req + "Authorization: " + c.auth_header + "\r\n" }
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        req = req + "Content-Type: " + ct + "\r\n"
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        if body.len > 0 { req = req + body }
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := es_try_tls_once(c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body}
+            }
+            if attempt < max_r && es_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := es_try_plain_once(c, &addr, &method, &p, &body, &ct, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && es_should_retry_resp(&err_msg, res.status_code) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+pub fn (c $&Client) request(method string, path string, body string) Response {
+    << c.request_ct(method, path, body, "application/json") >>>
+}
+
+fn (c $&Client) request_at_ct(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request_ct(method, path, body, content_type) >>>
+    }
+    if fd < 0 { << c.request_ct(method, path, body, content_type) >>> }
+    << c.request_on_fd_ct(fd, method, path, body, content_type, reusable) >>>
+}
+
+fn (c $&Client) request_at(fd int, method string, path string, body string, reusable $&bool) Response {
+    << c.request_at_ct(fd, method, path, body, "application/json", reusable) >>>
+}
+
+fn (c $&Client) request_on_fd_ct(fd int, method string, path string, body string, content_type string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("elasticsearch: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("elasticsearch: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.auth_header, "Authorization") >>>
+    _ := transport.validate_http_header_value(&content_type, "Content-Type") >>>
+    $ct := content_type
+    if ct.len == 0 { ct = "application/json" }
+
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "User-Agent: xu-elasticsearch/1.0\r\n"
+    if c.auth_header.len > 0 {
+        req = req + "Authorization: " + c.auth_header + "\r\n"
+    }
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    req = req + "Content-Type: " + ct + "\r\n"
+    req = req + "Connection: keep-alive\r\n"
+    if body.len > 0 || method == "POST" || method == "PUT" {
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+    }
+    req = req + "\r\n"
+    if body.len > 0 { req = req + body }
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+fn (c $&Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
+    << c.request_on_fd_ct(fd, method, path, body, "application/json", reusable) >>>
+}
+
+pub fn (c $&Client) ping() bool {
+    $reusable := false
+    << c.ping_at(-1, $&reusable)
+}
+
+fn (c $&Client) ping_at(fd int, reusable $&bool) bool {
+    resp := c.request_at(fd, "GET", "/", "", reusable) >>> (err) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+fn (c $&Client) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.request_on_fd(fd, "HEAD", "/", "", $&reusable) >>> (_) {
+        << false
+    }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
+}
+
+pub fn (c $&Client) info() string {
+    $reusable := false
+    << c.info_at(-1, $&reusable) >>>
+}
+
+fn (c $&Client) info_at(fd int, reusable $&bool) string {
+    resp := c.request_at(fd, "GET", "/", "", reusable) >>>
+    if resp.status_code != 200 { >> errors.new("elasticsearch: info failed with status " + str(resp.status_code) + ": " + resp.body) }
+    _ := es_require_json_dict(&resp.body, reusable, "info") >>>
+    << resp.body
+}
+
+pub fn (c $&Client) cluster_health() string {
+    $reusable := false
+    << c.cluster_health_at(-1, $&reusable) >>>
+}
+
+fn (c $&Client) cluster_health_at(fd int, reusable $&bool) string {
+    resp := c.request_at(fd, "GET", "/_cluster/health", "", reusable) >>>
+    if resp.status_code != 200 { >> errors.new("elasticsearch: cluster_health failed with status " + str(resp.status_code) + ": " + resp.body) }
+    _ := es_require_json_dict(&resp.body, reusable, "cluster_health") >>>
+    << resp.body
+}

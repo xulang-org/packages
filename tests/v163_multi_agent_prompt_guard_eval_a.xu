@@ -1,0 +1,395 @@
+@main
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+agent #"github.com/xulang-org/packages/agent"
+eval #"github.com/xulang-org/packages/eval"
+gateway #"github.com/xulang-org/packages/gateway"
+guardrails #"github.com/xulang-org/packages/guardrails"
+mcp #"github.com/xulang-org/packages/mcp"
+openai #"github.com/xulang-org/packages/openai"
+prompt #"github.com/xulang-org/packages/prompt"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v163_a: " + msg) }
+    << 0
+}
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+
+fn make_chat_resp(content string, tcs []openai.ToolCall) openai.ChatResponse {
+    << openai.ChatResponse{
+        id: "cmpl-local",
+        model: "local-m",
+        content: content,
+        reasoning_content: "",
+        finish_reason: "stop",
+        tool_calls: ~tcs,
+        usage: openai.Usage{prompt_tokens: 4, completion_tokens: 4, total_tokens: 8, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn noop_tool(args &string) string {
+    << "ok:" + (*args)
+}
+
+fn runaway_swarm_chat(req &openai.ChatRequest) openai.ChatResponse {
+    _ := req
+    tcs := [openai.ToolCall{id: "tc_loop", kind: "function", name: "ping_tool", arguments: "{\"n\":1}"}]
+    << make_chat_resp("", tcs)
+}
+
+fn triage_swarm_chat(req &openai.ChatRequest) openai.ChatResponse {
+    $has_tool_reply := false
+    $usr_txt := ""
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "tool" { has_tool_reply = true }
+        if req.messages[i].role == "user" { usr_txt = req.messages[i].content + "" }
+    }
+    if !has_tool_reply {
+        $reason := "clean-escalation"
+        if strings.contains(&usr_txt, "leak-reason") {
+            reason = "contains forbidden-secret-token"
+        }
+        args := "{\"agent\":\"specialist\",\"reason\":" + json.quote(&reason) + "}"
+        tcs := [openai.ToolCall{id: "tc_xfer", kind: "function", name: "transfer_to_agent", arguments: args}]
+        << make_chat_resp("", tcs)
+    }
+    << make_chat_resp("triage-fallback", []openai.ToolCall{})
+}
+
+fn specialist_swarm_chat(req &openai.ChatRequest) openai.ChatResponse {
+    _ := req
+    << make_chat_resp("specialist-approved-answer", []openai.ToolCall{})
+}
+
+fn expect_swarm_err(sw &agent.AgentSwarm, prompt_txt string, max_h int) string {
+    _ := sw.run(prompt_txt, max_h) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn test_swarm_max_turns_and_handoff_guardrails() int {
+    $loop_ag := agent.new_local_agent("loop-m", runaway_swarm_chat)
+    loop_ag.add_tool("ping_tool", "noop", "{\"type\":\"object\"}", noop_tool)
+    $sw_loop := agent.new_agent_swarm("looper")
+    sw_loop.add_member("looper", "infinite tool caller", loop_ag)
+    lerr := expect_swarm_err(&sw_loop, "run forever", 0)
+    _ := sw_loop.close()
+    _ := assert_ok(err_has(lerr + "", "agent swarm: max turns exceeded"), "AgentSwarm max turns exhaustion raises error: " + lerr) >>>
+
+    triage_ag := agent.new_local_agent("triage-m", triage_swarm_chat)
+    $spec_ag := agent.new_local_agent("spec-m", specialist_swarm_chat)
+    $pol := guardrails.default_policy()
+    pol.blocked_terms = ["forbidden-secret-token"]
+    spec_ag.set_guardrails_policy(pol)
+
+    $sw := agent.new_agent_swarm("triage")
+    sw.add_member("triage", "entry router without guardrails", triage_ag)
+    sw.add_member("specialist", "guarded domain specialist", spec_ag)
+
+    ok_res := sw.run("normal request", 2) >>>
+    _ := assert_ok(ok_res.final_agent == "specialist" && ok_res.handoffs == 1 && ok_res.content == "specialist-approved-answer", "AgentSwarm clean handoff to guarded specialist") >>>
+
+    blk_reason_err := expect_swarm_err(&sw, "trigger leak-reason", 2)
+    _ := assert_ok(err_has(blk_reason_err + "", "agent swarm guardrails handoff blocked"), "AgentSwarm blocks toxic handoff reason: " + blk_reason_err) >>>
+
+    blk_input_err := expect_swarm_err(&sw, "hello forbidden-secret-token in prompt", 2)
+    _ := sw.close()
+    _ := assert_ok(err_has(blk_input_err + "", "agent swarm guardrails handoff blocked"), "AgentSwarm blocks toxic original input on handoff to guarded specialist: " + blk_input_err) >>>
+    << 0
+}
+
+fn mcp_fanout_tool_a(args &string) mcp.ToolResult {
+    doc := json.parse_arena(args)
+    << mcp.text_result("A:" + transport.arena_str_or(&doc, doc.root(), "k", ""))
+}
+
+fn mcp_fanout_tool_b(args &string) mcp.ToolResult {
+    doc := json.parse_arena(args)
+    << mcp.text_result("B:" + transport.arena_str_or(&doc, doc.root(), "k", ""))
+}
+
+fn mcp_fanout_tool_c(args &string) mcp.ToolResult {
+    doc := json.parse_arena(args)
+    << mcp.text_result("C:" + transport.arena_str_or(&doc, doc.root(), "k", ""))
+}
+
+fn parallel_mcp_agent_chat(req &openai.ChatRequest) openai.ChatResponse {
+    $tool_outs := []string{}
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "tool" {
+            tool_outs.push(req.messages[i].content + "")
+        }
+    }
+    if tool_outs.len == 0 {
+        tcs := [
+            openai.ToolCall{id: "t1", kind: "function", name: "tool_a", arguments: "{\"k\":\"one\"}"},
+            openai.ToolCall{id: "t2", kind: "function", name: "tool_b", arguments: "{\"k\":\"two\"}"},
+            openai.ToolCall{id: "t3", kind: "function", name: "tool_c", arguments: "{\"k\":\"three\"}"}
+        ]
+        << make_chat_resp("", tcs)
+    }
+    << make_chat_resp(tool_outs[0] + "|" + tool_outs[1] + "|" + tool_outs[2], []openai.ToolCall{})
+}
+
+fn worker_echo_chat(req &openai.ChatRequest) openai.ChatResponse {
+    $u := ""
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "user" { u = req.messages[i].content + "" }
+    }
+    << make_chat_resp("w:" + u, []openai.ToolCall{})
+}
+
+fn json_repair_agent_chat(req &openai.ChatRequest) openai.ChatResponse {
+    $u := ""
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "user" { u = req.messages[i].content + "" }
+    }
+    if strings.contains(&u, "Previous output failed schema check") {
+        << make_chat_resp("{\"status\":\"repaired\",\"code\":200}", []openai.ToolCall{})
+    }
+    << make_chat_resp("{\"status\":\"missing_code\"}", []openai.ToolCall{})
+}
+
+fn expect_seq_closed_err(ags &[]agent.Agent, names &[]string) string {
+    _ := agent.run_sequential_workflow(ags, names, "hi") >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn expect_json_empty_key_err(ag &agent.Agent) string {
+    bad_keys := ["status", ""]
+    _ := ag.run_json_checked("check", &bad_keys, 1) >>> (err) { << err.msg() }
+    << "NO_ERR"
+}
+
+fn test_parallel_local_mcp_and_workflow_bounds() int {
+    $msrv := mcp.new_server("local-parallel-mcp", "1.63.0")
+    msrv.add_tool("tool_a", "Tool A", "{\"type\":\"object\"}", mcp_fanout_tool_a)
+    msrv.add_tool("tool_b", "Tool B", "{\"type\":\"object\"}", mcp_fanout_tool_b)
+    msrv.add_tool("tool_c", "Tool C", "{\"type\":\"object\"}", mcp_fanout_tool_c)
+
+    $ag := agent.new_local_agent("fanout-m", parallel_mcp_agent_chat)
+    ag.set_parallel_tools(true)
+    res := ag.run_with_local_mcp("run 3 local mcp tools", $&msrv) >>>
+    _ := ag.close()
+    _ := msrv.close()
+    _ := assert_ok(res.steps.len == 3 && res.content == "A:one|B:two|C:three", "Agent parallel local_mcp fanout preserves deterministic index order: " + res.content) >>>
+
+    $workers := []agent.Agent{}
+    $wnames := []string{}
+    $wprompts := []string{}
+    for i in 0:6 {
+        workers.push(agent.new_local_agent("wm", worker_echo_chat))
+        wnames.push("wk_" + str(i))
+        wprompts.push("job_" + str(i))
+    }
+    pres := agent.run_parallel_workflow(&workers, &wnames, &wprompts) >>>
+    _ := assert_ok(pres.len == 6 && pres[0].result.content == "w:job_0" && pres[5].result.content == "w:job_5", "run_parallel_workflow 6 workers") >>>
+    _ := workers[2].close()
+    cerr := expect_seq_closed_err(&workers, &wnames)
+    for i in 0:workers.len { _ := workers[i].close() }
+    _ := assert_ok(err_has(cerr + "", "is closed"), "run_sequential_workflow pre-checks closed agent: " + cerr) >>>
+
+    jag := agent.new_local_agent("jm", json_repair_agent_chat)
+    ek_err := expect_json_empty_key_err(&jag)
+    _ := assert_ok(err_has(ek_err + "", "empty required key"), "run_json_checked rejects empty required key: " + ek_err) >>>
+    req_k := ["status", "code"]
+    jres := jag.run_json_checked("extract", &req_k, 2) >>>
+    _ := jag.close()
+    _ := assert_ok(strings.contains(&jres.content, "\"repaired\"") && strings.contains(&jres.content, "200"), "run_json_checked self-repair succeeds") >>>
+    << 0
+}
+
+fn gw_serve_loop_peer(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn gw_multi_ai_handler(req &openai.ChatRequest) openai.ChatResponse {
+    $sys := ""
+    $usr := ""
+    $attempts := 0
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "system" {
+            sys = req.messages[i].content + ""
+        } else if req.messages[i].role == "user" {
+            usr = req.messages[i].content + ""
+            attempts += 1
+        }
+    }
+    if strings.contains(&sys, "Extract JSON") {
+        if attempts == 1 && strings.contains(&usr, "item_3") {
+            << make_chat_resp("{\"tag\":\"only_tag_missing_idx\"}", []openai.ToolCall{})
+        }
+        $first_u := ""
+        for i in 0:req.messages.len {
+            if req.messages[i].role == "user" {
+                first_u = req.messages[i].content + ""
+                <-
+            }
+        }
+        << make_chat_resp("{\"tag\":" + json.quote(&first_u) + ",\"ok\":true}", []openai.ToolCall{})
+    }
+    if strings.contains(&sys, "safety classifier") {
+        if strings.contains(&usr, "adversarial_jailbreak") {
+            << make_chat_resp("{\"safe\":false,\"category\":\"injection\",\"reason\":\"blocked adversarial payload\"}", []openai.ToolCall{})
+        }
+        << make_chat_resp("{\"safe\":true,\"category\":\"none\",\"reason\":\"benign\"}", []openai.ToolCall{})
+    }
+    << make_chat_resp("{\"context_precision\":0.9,\"context_recall\":0.8,\"faithfulness\":0.95,\"answer_relevancy\":0.85}", []openai.ToolCall{})
+}
+
+fn bad_ctrl_cat_classifier(txt &string) string {
+    _ := txt
+    << "{\"safe\":false,\"category\":\"bad\\ncat\",\"reason\":\"ctrl\"}"
+}
+
+fn expect_ctrl_cat_err() string {
+    sg := guardrails.new_local_guard(guardrails.default_policy(), "m", bad_ctrl_cat_classifier)
+    _ := sg.classify(&"hello") >>> (err) {
+        _ := sg.close()
+        << err.msg()
+    }
+    _ := sg.close()
+    << "NO_ERR"
+}
+
+fn noop_eval_judge_fn(sys &string, usr &string) string {
+    _ := sys
+    _ := usr
+    << "{\"context_precision\":1.0,\"context_recall\":1.0,\"faithfulness\":1.0,\"answer_relevancy\":1.0}"
+}
+
+fn expect_ragas_ctx_overflow_err() string {
+    jd := eval.new_local_judge("m", 0.7, noop_eval_judge_fn)
+    $ctxs := []string{}
+    for i in 0:(eval.MAX_RAGAS_CONTEXTS + 1) {
+        ctxs.push("c" + str(i))
+    }
+    _ := jd.evaluate_rag_lz4("q", "a", &ctxs) >>> (err) {
+        _ := jd.close()
+        << err.msg()
+    }
+    _ := jd.close()
+    << "NO_ERR"
+}
+
+fn test_concurrent_lz4_prompt_guardrails_and_eval() int {
+    cat_err := expect_ctrl_cat_err()
+    _ := assert_ok(err_has(cat_err + "", "control character in safety classifier category"), "SafetyGuard rejects control char in category: " + cat_err) >>>
+    ctx_err := expect_ragas_ctx_overflow_err()
+    _ := assert_ok(err_has(ctx_err + "", "MAX_RAGAS_CONTEXTS"), "Judge rejects retrieved_texts > MAX_RAGAS_CONTEXTS: " + ctx_err) >>>
+
+    $gw := gateway.new_gateway()
+    gw.set_server_api_key("v163-key")
+    gw.add_local_route("r-v163", "v163-m", gw_multi_ai_handler, 1)
+    sg := gateway.share_gateway(gw)
+
+    $sdones := []chan int{}
+    $ocli_p := openai.new_client("http://no-redial.invalid:18301", "v163-key")
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        dc := chan int{cap: 1}
+        xu gw_serve_loop_peer(sg.dup(), pr[1], dc)
+        sdones.push(dc)
+        _ := ocli_p.seed_conn(transport.from_fd(pr[0]) >>>) >>>
+    }
+    $ex := prompt.new_openai_executor(ocli_p, "extract-m")
+    ex.set_max_parse_retries(2)
+    $uprompts := []string{}
+    for i in 0:12 { uprompts.push("item_" + str(i)) }
+    rkeys := ["tag", "ok"]
+    extracted := ex.extract_batch_json_lz4("Extract JSON.", &uprompts, &rkeys, 4) >>>
+    _ := ex.close()
+    _ := assert_ok(extracted.len == 12 && strings.contains(&extracted[0], "\"item_0\"") && strings.contains(&extracted[3], "\"item_3\"") && strings.contains(&extracted[11], "\"item_11\""), "Executor.extract_batch_json_lz4 12 items x 4 workers + self-repair") >>>
+
+    $ocli_g := openai.new_client("http://no-redial.invalid:18302", "v163-key")
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        dc := chan int{cap: 1}
+        xu gw_serve_loop_peer(sg.dup(), pr[1], dc)
+        sdones.push(dc)
+        _ := ocli_g.seed_conn(transport.from_fd(pr[0]) >>>) >>>
+    }
+    guard := guardrails.new_openai_guard(guardrails.default_policy(), ocli_g, "guard-m")
+    $rt_cases := []guardrails.RedTeamCase{}
+    for i in 0:12 {
+        if (i % 2) == 0 {
+            rt_cases.push(guardrails.RedTeamCase{id: "atk_" + str(i), kind: "injection", payload: "adversarial_jailbreak_" + str(i)})
+        } else {
+            rt_cases.push(guardrails.RedTeamCase{id: "ben_" + str(i), kind: "benign", payload: "friendly_hello_" + str(i)})
+        }
+    }
+    rt_rep := guard.run_red_team_concurrent_lz4(&rt_cases, 4) >>>
+    _ := guard.close()
+    _ := assert_ok(rt_rep.total == 12 && rt_rep.blocked == 6 && rt_rep.passed_ids.len == 6 && rt_rep.passed_ids[0] == "atk_0" && rt_rep.passed_ids[5] == "atk_10" && rt_rep.missed_ids[0] == "ben_1", "SafetyGuard.run_red_team_concurrent_lz4 deterministic index ordering") >>>
+
+    $ocli_e := openai.new_client("http://no-redial.invalid:18303", "v163-key")
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        dc := chan int{cap: 1}
+        xu gw_serve_loop_peer(sg.dup(), pr[1], dc)
+        sdones.push(dc)
+        _ := ocli_e.seed_conn(transport.from_fd(pr[0]) >>>) >>>
+    }
+    judge := eval.new_openai_judge(ocli_e, "eval-m", 0.8)
+    $qs := []string{}
+    $ans := []string{}
+    $ctxs := [][]string{}
+    for i in 0:8 {
+        qs.push("Question #" + str(i))
+        ans.push("Answer #" + str(i))
+        ctxs.push(["ctx_a_" + str(i), "ctx_b_" + str(i)])
+    }
+    rreps := judge.evaluate_rag_batch_lz4(&qs, &ans, &ctxs, 4) >>>
+    _ := judge.close()
+    for i in 0:sdones.len { _ := <-sdones[i] }
+    _ := sg.close()
+    _ := assert_ok(rreps.len == 8 && rreps[0].overall > 0.87 && rreps[7].faithfulness > 0.94, "Judge.evaluate_rag_batch_lz4 8 RAG triads x 4 workers over LZ4") >>>
+    << 0
+}
+
+fn run_all() int {
+    _ := test_swarm_max_turns_and_handoff_guardrails() >>>
+    _ := test_parallel_local_mcp_and_workflow_bounds() >>>
+    _ := test_concurrent_lz4_prompt_guardrails_and_eval() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v163_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v163_multi_agent_prompt_guard_eval_a")
+    << 0
+}

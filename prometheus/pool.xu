@@ -1,0 +1,271 @@
+@"github.com/xulang-org/packages/prometheus"
+
+#net/pool
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+// Connection Pool for Prometheus Pushgateway & Remote Exporters.
+// Manages reusable TCP/HTTP and HTTPS/TLS socket connections with idle TTL eviction.
+pub struct Pool {
+    pub host string
+    pub port int
+    pub secure bool
+    pub auth_header string
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub state chan pool.State
+    pub max_idle int
+    tls_pool transport.PoolCache
+    plain_meta chan transport.HttpPlainMeta
+}
+
+fn prom_make_pool(host string, port int, secure bool, max_idle int) Pool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    << Pool{
+        host: host,
+        port: port,
+        secure: secure,
+        auth_header: "",
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        state: pool.new_state(),
+        max_idle: cap_val,
+        tls_pool: transport.new_pool_cache(cap_val),
+        plain_meta: transport.new_http_plain_meta()
+    }
+}
+
+pub fn new_pool(endpoint string, max_idle int) Pool {
+    if strings.has_prefix(&endpoint, "https://") {
+        ep := transport.parse_endpoint(endpoint, 9091) >>> (err) {
+            << prom_make_pool("127.0.0.1", 9091, true, max_idle)
+        }
+        << prom_make_pool(ep.host, ep.port, true, max_idle)
+    }
+    $ep := endpoint
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 9091
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 9091)
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+    << prom_make_pool(host, port, false, max_idle)
+}
+
+pub fn open_pool(endpoint string, max_idle int) Pool {
+    << new_pool(endpoint, max_idle)
+}
+
+pub fn (p $&Pool) set_auth_header(header string) {
+    p.auth_header = header + ""
+}
+
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.tls_pool.idle_count()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.secure { << p.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.secure, "prometheus", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("prometheus: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("prometheus: pool is closed")
+    }
+    pusher := p.get_pusher("seed")
+    ep := transport.Endpoint{scheme: "https", host: pusher.host + "", port: pusher.port, path: "", secure: true}
+    cfg := pusher.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := pusher.tls_cache_key()
+    << p.tls_pool.seed_conn(&ck, ep, cfg, pusher.effective_timeout_ns(), mc) >>>
+}
+
+pub fn (p &Pool) get_pusher(job string) Pusher {
+    << Pusher{
+        host: p.host + "",
+        port: p.port,
+        secure: p.secure,
+        job: job + "",
+        auth_header: p.auth_header + "",
+        grouping_labels: []Label{},
+        timeout_ns: transport.sp_timeout_ns(p.plain_meta),
+        max_retries: transport.sp_max_retries(p.plain_meta),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_pool: p.tls_pool.dup()
+    }
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        host: strings.clone(&p.host),
+        port: p.port,
+        secure: p.secure,
+        auth_header: strings.clone(&p.auth_header),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&p.tls_server_name),
+        tls_root_ca_pem: strings.clone(&p.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&p.tls_cert_pem),
+        tls_key_pem: strings.clone(&p.tls_key_pem),
+        state: p.state,
+        max_idle: p.max_idle,
+        tls_pool: p.tls_pool.dup(),
+        plain_meta: p.plain_meta
+    }
+}
+
+pub fn (p &Pool) get_conn() int {
+    $reused := false
+    << p.get_conn_ex($&reused)
+}
+
+pub fn (p &Pool) put_conn(fd int) {
+    if p.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
+}
+
+pub fn (p &Pool) discard_conn(fd int) {
+    if p.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
+}
+
+fn (p &Pool) exec_pool_method(method string, job string, metrics_text string) bool {
+    if p.is_closed() || metrics_text.len > MAX_PUSH_BODY_BYTES { << false }
+    pusher := p.get_pusher(job)
+    if !pusher.has_valid_push_target() { << false }
+    _ := transport.validate_http_header_value(&pusher.auth_header, "Authorization") >>> (_) {
+        << false
+    }
+    if p.secure {
+        if method == "PUT" { << pusher.push_replace(metrics_text) }
+        if method == "DELETE" { << pusher.delete_job() }
+        << pusher.push(metrics_text)
+    }
+    target_path := pusher.build_path()
+    max_r := p.max_retries()
+    $attempt := 0
+    $stale_redials := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        $err_msg := ""
+        sc := pusher.send_path_status_on_fd_ex(fd, method + "", target_path + "", metrics_text + "", $&reusable, $&err_msg)
+        if err_msg.len == 0 && sc >= 200 && sc < 300 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << true
+        }
+        if err_msg.len == 0 && sc >= 300 && sc < 500 && sc != 429 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << false
+        }
+        p.discard_conn(fd)
+        if reused && stale_redials < 2 && err_msg.len > 0 && transport.sp_is_stale_conn_err(&err_msg) {
+            stale_redials += 1
+            ->
+        }
+        if attempt < max_r && prom_should_retry_resp(&err_msg, sc) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        << false
+    }
+    << false
+}
+
+pub fn (p &Pool) push_metrics(job string, metrics_text string) bool {
+    << p.exec_pool_method("POST", job, metrics_text)
+}
+
+pub fn (p &Pool) push_replace_metrics(job string, metrics_text string) bool {
+    << p.exec_pool_method("PUT", job, metrics_text)
+}
+
+pub fn (p &Pool) delete_job(job string) bool {
+    << p.exec_pool_method("DELETE", job, "")
+}
+
+pub fn (p &Pool) close() {
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.tls_pool.close()
+}

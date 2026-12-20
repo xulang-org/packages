@@ -1,0 +1,299 @@
+@"github.com/xulang-org/packages/etcd"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#encoding/base64
+#errors
+#net
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_etcd_encoding(raw &string) string {
+    t := strings.trim_space(raw)
+    low := strings.to_lower(&t)
+    if low.len == 0 || low == "identity" { << "" }
+    if low == "gzip" || low == "x-gzip" { << ENCODING_GZIP }
+    if low == "zstd" { << ENCODING_ZSTD }
+    if low == "lz4" || low == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("etcd: unsupported Content-Encoding: " + low)
+}
+
+pub fn compress_etcd_payload(plain_json &string, encoding string) string {
+    if plain_json.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("etcd: request body exceeds max size")
+    }
+    enc := normalize_etcd_encoding(&encoding) >>>
+    if enc.len == 0 || plain_json.len == 0 { << (*plain_json) + "" }
+    $out := ""
+    if enc == ENCODING_GZIP {
+        out = gzip.compress(plain_json) >>> (err) {
+            >> errors.new("etcd: gzip compress failed: " + err.msg())
+        }
+    } else if enc == ENCODING_ZSTD {
+        out = zstd.compress(plain_json) >>> (err) {
+            >> errors.new("etcd: zstd compress failed: " + err.msg())
+        }
+    } else {
+        out = lz4.compress(plain_json)
+    }
+    if out.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("etcd: compressed request body exceeds max size")
+    }
+    << out
+}
+
+fn etcd_is_prewrite_err(msg &string) bool {
+    if !transport.sp_is_stale_conn_err(msg) { << false }
+    low := strings.to_lower(msg)
+    << strings.contains(&low, "write") && !strings.contains(&low, "incomplete http")
+}
+
+fn build_etcd_compressed_http(c &Client, method &string, path &string, wire_body &string, enc &string) string {
+    $req := (*method) + " " + (*path) + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if c.token.len > 0 { req = req + "Authorization: " + c.token + "\r\n" }
+    if wire_body.len > 0 || (*method) == "POST" {
+        req = req + "Content-Type: application/json\r\n"
+        if enc.len > 0 && wire_body.len > 0 {
+            req = req + "Content-Encoding: " + (*enc) + "\r\n"
+        }
+        req = req + "Content-Length: " + str(wire_body.len) + "\r\n"
+    }
+    req = req + "Connection: keep-alive\r\n\r\n"
+    if wire_body.len > 0 { req = req + (*wire_body) }
+    << req
+}
+
+fn (c $&Client) request_compressed_on_fd(fd int, method string, path string, wire_body &string, enc &string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("etcd: client is closed") }
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    req := build_etcd_compressed_http(c, &method, &p, wire_body, enc)
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+fn etcd_try_plain_comp_once(c $&Client, addr &string, method &string, path &string, wire_body &string, enc &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "etcd: dial failed: " + err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    etcd_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_compressed_on_fd(fd, (*method) + "", (*path) + "", wire_body, enc, $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+pub fn (c $&Client) request_compressed(method string, path string, body_json string, encoding string) Response {
+    if c.is_closed() { >> errors.new("etcd: client is closed") }
+    enc := normalize_etcd_encoding(&encoding) >>>
+    wire := compress_etcd_payload(&body_json, enc + "") >>>
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    if c.secure {
+        req := build_etcd_compressed_http(c, &method, &p, &wire, &enc)
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := etcd_try_tls_once(c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body}
+            }
+            if attempt < max_r && etcd_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := etcd_try_plain_comp_once(c, &addr, &method, &p, &wire, &enc, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 { << res }
+        if attempt < max_r && etcd_should_retry_resp(&err_msg, res.status_code) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+pub fn (c $&Client) request_lz4(path string, body_json string) Response {
+    << c.request_compressed("POST", path, body_json, ENCODING_LZ4) >>>
+}
+
+fn etcd_build_put_json(key &string, value &string, lease_id int) string {
+    if key.len == 0 { >> errors.new("etcd: empty key") }
+    kb := base64.encode_to_string((*key) + "")
+    vb := base64.encode_to_string((*value) + "")
+    if lease_id > 0 {
+        << "{\"key\":\"" + kb + "\",\"value\":\"" + vb + "\",\"lease\":\"" + str(lease_id) + "\"}"
+    }
+    << "{\"key\":\"" + kb + "\",\"value\":\"" + vb + "\"}"
+}
+
+fn etcd_build_cas_json(key &string, expected_value &string, new_value &string) string {
+    if key.len == 0 { >> errors.new("etcd: empty key") }
+    kb := base64.encode_to_string((*key) + "")
+    eb := base64.encode_to_string((*expected_value) + "")
+    nb := base64.encode_to_string((*new_value) + "")
+    << "{\"compare\":[{\"result\":\"EQUAL\",\"target\":\"VALUE\",\"key\":\"" + kb + "\",\"value\":\"" + eb + "\"}],\"success\":[{\"requestPut\":{\"key\":\"" + kb + "\",\"value\":\"" + nb + "\"}}],\"failure\":[]}"
+}
+
+pub fn (c $&Client) put_compressed(key string, value string, encoding string) int {
+    body := etcd_build_put_json(&key, &value, 0) >>>
+    resp := c.request_compressed("POST", "/v3/kv/put", body, encoding) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: put_compressed failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
+}
+
+pub fn (c $&Client) put_lz4(key string, value string) int {
+    << c.put_compressed(key, value, ENCODING_LZ4) >>>
+}
+
+pub fn (c $&Client) put_with_lease_lz4(key string, value string, lease_id int) int {
+    if lease_id <= 0 { >> errors.new("etcd: lease_id must be positive") }
+    body := etcd_build_put_json(&key, &value, lease_id) >>>
+    resp := c.request_compressed("POST", "/v3/kv/put", body, ENCODING_LZ4) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: put_with_lease_lz4 failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
+}
+
+pub fn (c $&Client) txn_raw_lz4(txn_body_json string) string {
+    trimmed := strings.trim_space(&txn_body_json)
+    if trimmed.len == 0 { >> errors.new("etcd: empty txn_body_json") }
+    valid_txn := transport.validate_json_object_or_default(&trimmed, "{}", "etcd txn_body_json") >>>
+    resp := c.request_compressed("POST", "/v3/kv/txn", valid_txn, ENCODING_LZ4) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: txn_raw_lz4 failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (c $&Client) compare_and_swap_lz4(key string, expected_value string, new_value string) bool {
+    body := etcd_build_cas_json(&key, &expected_value, &new_value) >>>
+    raw := c.txn_raw_lz4(body) >>>
+    << parse_txn_succeeded(&raw) >>>
+}
+
+fn etcd_try_comp_fd(p &Pool, fd int, path &string, wire &string, enc &string, reusable $&bool, err_out $&string) Response {
+    *err_out = ""
+    $c := p.get()
+    << c.request_compressed_on_fd(fd, "POST", (*path) + "", wire, enc, reusable) >>> (err) {
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+}
+
+fn (p &Pool) pool_post_compressed(path string, plain_json &string, encoding string, idempotent bool) Response {
+    enc := normalize_etcd_encoding(&encoding) >>>
+    wire := compress_etcd_payload(plain_json, enc + "") >>>
+    _ := transport.validate_http_header_value(&p.token, "Authorization") >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        if !idempotent { c.max_retries = 0 }
+        << c.request_compressed("POST", path, (*plain_json) + "", enc) >>>
+    }
+    $stale_redials := 0
+    $last_err := ""
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 {
+            if last_err.len > 0 && !p.is_closed() { >> errors.new(last_err) }
+            >> errors.new("etcd: pool closed or dial failed")
+        }
+        $reusable := false
+        $err_msg := ""
+        resp := etcd_try_comp_fd(p, fd, &path, &wire, &enc, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << resp
+        }
+        p.discard_conn(fd)
+        last_err = err_msg + ""
+        can_failover := (idempotent && transport.sp_is_stale_conn_err(&err_msg)) || (!idempotent && etcd_is_prewrite_err(&err_msg))
+        if reused && stale_redials < 2 && can_failover {
+            stale_redials += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+pub fn (p &Pool) put_compressed(key string, value string, encoding string) int {
+    body := etcd_build_put_json(&key, &value, 0) >>>
+    resp := p.pool_post_compressed("/v3/kv/put", &body, encoding, true) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: put_compressed failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
+}
+
+pub fn (p &Pool) put_lz4(key string, value string) int {
+    << p.put_compressed(key, value, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) put_with_lease_lz4(key string, value string, lease_id int) int {
+    if lease_id <= 0 { >> errors.new("etcd: lease_id must be positive") }
+    body := etcd_build_put_json(&key, &value, lease_id) >>>
+    resp := p.pool_post_compressed("/v3/kv/put", &body, ENCODING_LZ4, true) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: put_with_lease_lz4 failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << 0
+}
+
+pub fn (p &Pool) txn_raw_lz4(txn_body_json string) string {
+    trimmed := strings.trim_space(&txn_body_json)
+    if trimmed.len == 0 { >> errors.new("etcd: empty txn_body_json") }
+    valid_txn := transport.validate_json_object_or_default(&trimmed, "{}", "etcd txn_body_json") >>>
+    resp := p.pool_post_compressed("/v3/kv/txn", &valid_txn, ENCODING_LZ4, false) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: txn_raw_lz4 failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    << resp.body
+}
+
+pub fn (p &Pool) compare_and_swap_lz4(key string, expected_value string, new_value string) bool {
+    body := etcd_build_cas_json(&key, &expected_value, &new_value) >>>
+    raw := p.txn_raw_lz4(body) >>>
+    << parse_txn_succeeded(&raw) >>>
+}

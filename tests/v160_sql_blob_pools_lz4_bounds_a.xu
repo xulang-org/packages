@@ -1,0 +1,320 @@
+@main
+#crypto/tls
+#crypto/x509
+#database/sql
+#database/sql/driver
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+sqlite #"github.com/xulang-org/packages/sqlite"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v160_a: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn be16_b(v int) string { << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn be32_b(v int) string { << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn le16_b(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) }
+fn le24_b(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) }
+fn pg_pkt(typ int, body string) string { << string_from_byte(typ & 255) + be32_b(body.len + 4) + body }
+fn pg_ready() string { << pg_pkt(90, "I") }
+fn pg_ok(tag string) string { << pg_pkt(67, tag + string_from_byte(0)) + pg_ready() }
+fn pg_bytea_reply(col string, wire_val string) string {
+    z := string_from_byte(0)
+    rd := be16_b(1) + col + z + be32_b(0) + be16_b(0) + be32_b(17) + be16_b(-1) + be32_b(-1) + be16_b(0)
+    dr := be16_b(1) + be32_b(wire_val.len) + wire_val
+    << pg_pkt(84, rd) + pg_pkt(68, dr) + pg_ok("SELECT 1")
+}
+fn my_pkt(seq int, payload string) string { << le24_b(payload.len) + string_from_byte(seq & 255) + payload }
+fn my_lstr(s string) string {
+    if s.len < 251 { << string_from_byte(s.len) + s }
+    << string_from_byte(252) + le16_b(s.len) + s
+}
+fn my_ok_pkt(seq int, aff int) string { << my_pkt(seq, string_from_byte(0) + string_from_byte(aff) + string_from_byte(0) + le16_b(2) + le16_b(0)) }
+fn my_eof_pkt(seq int) string { << my_pkt(seq, string_from_byte(254) + le16_b(0) + le16_b(2)) }
+fn my_blob_reply(col string, raw_val string) string {
+    cb := my_lstr("def") + my_lstr("") + my_lstr("") + my_lstr("") + my_lstr(col + "") + my_lstr(col) + string_from_byte(12) + le16_b(63) + le16_b(4096) + le16_b(0) + string_from_byte(252) + le16_b(128) + string_from_byte(0) + le16_b(0)
+    << my_pkt(1, string_from_byte(1)) + my_pkt(2, cb) + my_eof_pkt(3) + my_pkt(4, my_lstr(raw_val)) + my_eof_pkt(5)
+}
+fn steps_fd_peer(fd int, greet string, need_auth bool, auth_ok string, steps []string, out chan int) {
+    if greet.len > 0 {
+        if !write_all_fd(fd, greet) {
+            close_fd_q(fd)
+            out <- 0
+            <<
+        }
+        if need_auth {
+            if read_q_fd(fd, 4096).len == 0 || !write_all_fd(fd, auth_ok) {
+                close_fd_q(fd)
+                out <- 0
+                <<
+            }
+        }
+    } else {
+        if read_q_fd(fd, 4096).len == 0 || !write_all_fd(fd, auth_ok) {
+            close_fd_q(fd)
+            out <- 0
+            <<
+        }
+    }
+    $done_steps := 0
+    for i in 0:steps.len {
+        if read_q_fd(fd, 8192).len == 0 { <- }
+        done_steps += 1
+        if steps[i].len == 0 || !write_all_fd(fd, steps[i]) { <- }
+    }
+    _ := read_q_fd(fd, 64)
+    close_fd_q(fd)
+    out <- done_steps
+}
+fn pg_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, pg_hx string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $tc := postgres.tls_from_conn(transport.from_tls(tls.server_pipe(pc, &scfg) >>>), "localhost", 5432)
+    $ops := 0
+    while ops < 4 {
+        h := tc.read_exact(5) >>>
+        typ := h[0] & 255
+        blen := (((h[1] & 255) << 24) | ((h[2] & 255) << 16) | ((h[3] & 255) << 8) | (h[4] & 255)) - 4
+        body := tc.read_exact(blen) >>>
+        if typ == 83 {
+            ops += 1
+            if ops == 1 { _ := tc.write_all(pg_ok("INSERT 0 1")) >>> } else { _ := tc.write_all(pg_bytea_reply("v", pg_hx + "")) >>> }
+        } else if typ == 81 {
+            ops += 1
+            if strings.contains(&body, "FROM STDIN") {
+                _ := tc.write_all(pg_pkt(71, string_from_byte(0) + be16_b(1) + be16_b(0))) >>>
+                while true {
+                    ch := tc.read_exact(5) >>>
+                    ct := ch[0] & 255
+                    cl := (((ch[1] & 255) << 24) | ((ch[2] & 255) << 16) | ((ch[3] & 255) << 8) | (ch[4] & 255)) - 4
+                    if cl > 0 { _ := tc.read_exact(cl) >>> }
+                    if ct == 99 { <- }
+                }
+                _ := tc.write_all(pg_ok("COPY 1")) >>>
+            } else {
+                _ := tc.write_all(pg_pkt(72, string_from_byte(0) + be16_b(1) + be16_b(0)) + pg_pkt(100, "\\" + pg_hx + "\n") + pg_pkt(99, "") + pg_ok("COPY 1")) >>>
+            }
+        }
+    }
+    << ops
+}
+fn pg_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, pg_hx string, out chan int) {
+    rc := pg_tls_run(pc, sc_txt, sk_txt, ca_txt, pg_hx) >>> (_) {
+        out <- 0
+        <<
+    }
+    out <- rc
+}
+fn my_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, comp string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    r1 := sc.read(8192) >>>
+    if !strings.contains(&r1, "X'") { << 0 }
+    _ := sc.write(&my_ok_pkt(1, 1)) >>>
+    r2 := sc.read(4096) >>>
+    if r2.len == 0 { << 0 }
+    _ := sc.write(&my_blob_reply("v", comp)) >>>
+    << 2
+}
+fn my_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, comp string, out chan int) {
+    rc := my_tls_run(pc, sc_txt, sk_txt, ca_txt, comp) >>> (_) {
+        out <- 0
+        <<
+    }
+    out <- rc
+}
+fn expect_pg_dec_err(s string, lim int, needle string) bool {
+    _ := postgres.decode_bytea_hex_lz4_limit(&s, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_pg_wp_q_err(p &postgres.WirePool, q string, lim int, needle string) bool {
+    _ := p.query_bytea_lz4_limit(q, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_pg_wp_ex_err(p &postgres.WirePool, pre string, raw &string, needle string) bool {
+    _ := p.exec_bytea_sql_lz4(pre, raw, ")") >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_my_dec_err(s string, lim int, needle string) bool {
+    _ := mysql.decode_blob_hex_lz4_limit(&s, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_my_wp_q_err(p &mysql.WirePool, q string, lim int, needle string) bool {
+    _ := p.query_blob_lz4_limit(q, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_my_wp_ex_err(p &mysql.WirePool, pre string, raw &string) bool {
+    _ := p.exec_blob_sql_lz4(pre, raw, ")") >>> (_) { << true }
+    << false
+}
+fn test_pg_and_my_lz4(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    pat := "relational-sql-large-blob-lz4-payload-"
+    big := strings.repeat(&pat, 24)
+    pg_hx := postgres.encode_bytea_hex_lz4(&big) >>>
+    _ := assert_ok(pg_hx.len < big.len && (postgres.decode_bytea_hex_lz4(&pg_hx) >>>) == big && (postgres.decode_bytea_hex_lz4_limit(&("y:" + pg_hx[2:pg_hx.len]), 4096) >>>) == big, "pg bytea hex/cell roundtrip") >>>
+    _ := assert_ok(expect_pg_dec_err("n:", 1024, "NULL") && expect_pg_dec_err("\\xzz", 1024, "malformed") && expect_pg_dec_err(pg_hx + "", 48, "exceeds limit"), "pg decode bounds") >>>
+    pg_auth := pg_pkt(82, be32_b(0)) + pg_ready()
+    ppr := make_pair() >>>
+    pch := chan int{cap: 1}
+    xu steps_fd_peer(ppr[1], "", false, pg_auth + "", [pg_bytea_reply("v", pg_hx + ""), pg_bytea_reply("v", pg_hx + ""), pg_ok("INSERT 0 1")], pch)
+    $pp := postgres.new_wire_pool("postgres://postgres@no-redial.invalid:5432/app?sslmode=disable", 4)
+    pp.put_conn(closed_local_fd() >>>)
+    _ := pp.seed_fd(ppr[0]) >>>
+    _ := assert_ok(expect_pg_wp_q_err(&pp, "SELECT" + string_from_byte(0) + "1", 1024, "NUL") && expect_pg_wp_q_err(&pp, "SELECT 1", 0, "out of bounds") && expect_pg_wp_ex_err(&pp, "INSERT" + string_from_byte(0), &big, "NUL") && pp.idle_count() == 2, "pg WirePool pre-borrow checks") >>>
+    _ := assert_ok((pp.query_bytea_lz4("SELECT v FROM blobs WHERE id=1") >>>) == big && pp.idle_count() == 1, "pg WirePool.query_bytea_lz4 stale failover") >>>
+    _ := assert_ok(expect_pg_wp_q_err(&pp, "SELECT v FROM blobs WHERE id=1", 48, "exceeds limit") && pp.idle_count() == 1, "pg WirePool LZ4 bomb keeps clean socket") >>>
+    _ := assert_ok((pp.exec_bytea_sql_lz4("INSERT INTO blobs VALUES (2, ", &big, ")") >>>) == 1, "pg WirePool.exec_bytea_sql_lz4") >>>
+    pp.close()
+    _ := assert_ok((<-pch) == 3, "pg plain peer steps") >>>
+    pe1 := make_pair() >>>
+    pech := chan int{cap: 1}
+    xu steps_fd_peer(pe1[1], "", false, pg_auth, [""], pech)
+    $pp2 := postgres.new_wire_pool("postgres://postgres@no-redial.invalid:5432/app?sslmode=disable", 4)
+    _ := pp2.seed_fd(pe1[0]) >>>
+    pp2.put_conn(closed_local_fd() >>>)
+    _ := assert_ok(expect_pg_wp_ex_err(&pp2, "INSERT INTO blobs VALUES (9, ", &big, "connection") && (<-pech) == 1 && pp2.idle_count() == 1, "pg exec_bytea_sql_lz4 post-write EOF non-replay") >>>
+    pp2.close()
+    ptp := net.pipe()
+    ptch := chan int{cap: 1}
+    xu pg_tls_peer(ptp.c2, sc_txt + "", sk_txt + "", ca_txt + "", pg_hx, ptch)
+    pg_tc := postgres.conn_from_tls(transport.from_tls(tls.client_pipe(ptp.c1, ccfg) >>>), 2000000000) >>>
+    _ := assert_ok((pg_tc.exec_bytea_lz4("INSERT INTO blobs VALUES ($1, $2)", [driver.NamedValue{name: "", ordinal: 1, value: 1}], &big) >>>) == 1, "pg mTLS exec_bytea_lz4") >>>
+    _ := assert_ok((pg_tc.query_bytea_lz4_limit("SELECT v FROM blobs WHERE id=$1", [driver.NamedValue{name: "", ordinal: 1, value: 1}], 4096) >>>) == big, "pg mTLS query_bytea_lz4_limit") >>>
+    cp_rows := [big + ""]
+    _ := assert_ok((pg_tc.copy_from_bytea_lz4("COPY blobs(v) FROM STDIN", &cp_rows) >>>) == 1 && (pg_tc.copy_to_lz4_limit("COPY blobs(v) TO STDOUT", 4096) >>>) == big && (<-ptch) == 4, "pg mTLS COPY IN/OUT LZ4") >>>
+    _ := pg_tc.conn().close()
+
+    my_comp := mysql.compress_blob_lz4(&big) >>>
+    my_lit := mysql.blob_sql_literal_lz4(&big) >>>
+    _ := assert_ok((mysql.decode_blob_hex_lz4(&my_lit) >>>) == big && expect_my_dec_err("n:", 1024, "NULL") && expect_my_dec_err(my_lit + "", 48, "exceeds limit"), "mysql codec bounds") >>>
+    z := string_from_byte(0)
+    my_greet := my_pkt(0, string_from_byte(10) + "8.0.36" + z + le16_b(1) + le16_b(0) + "12345678" + z + le16_b(33288) + string_from_byte(45) + le16_b(2) + le16_b(0) + z + z + z + z + z + z + z + z + z + z + z)
+    mpr := make_pair() >>>
+    mch := chan int{cap: 1}
+    xu steps_fd_peer(mpr[1], my_greet + "", true, my_ok_pkt(2, 0), [my_blob_reply("v", my_comp + ""), my_blob_reply("v", my_comp + ""), my_ok_pkt(1, 1)], mch)
+    $mp := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/app?tls=false", 4)
+    mp.put_conn(closed_local_fd() >>>)
+    _ := mp.seed_fd(mpr[0]) >>>
+    _ := assert_ok(expect_my_wp_q_err(&mp, "SELECT" + z + "1", 1024, "NUL") && expect_my_wp_q_err(&mp, "SELECT 1", 0, "out of bounds") && mp.idle_count() == 2, "mysql WirePool pre-borrow checks") >>>
+    _ := assert_ok((mp.query_blob_lz4("SELECT v FROM blobs WHERE id=1") >>>) == big && mp.idle_count() == 1, "mysql WirePool.query_blob_lz4 stale failover") >>>
+    _ := assert_ok(expect_my_wp_q_err(&mp, "SELECT v FROM blobs WHERE id=1", 48, "exceeds limit") && (mp.exec_blob_sql_lz4("INSERT INTO blobs VALUES (2, ", &big, ")") >>>) == 1 && (<-mch) == 3, "mysql WirePool bomb + exec_blob_sql_lz4") >>>
+    mp.close()
+    me1 := make_pair() >>>
+    mech := chan int{cap: 1}
+    xu steps_fd_peer(me1[1], my_greet, true, my_ok_pkt(2, 0), [""], mech)
+    $mp2 := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/app?tls=false", 4)
+    _ := mp2.seed_fd(me1[0]) >>>
+    mp2.put_conn(closed_local_fd() >>>)
+    _ := assert_ok(expect_my_wp_ex_err(&mp2, "INSERT INTO blobs VALUES (9, ", &big) && (<-mech) == 1 && mp2.idle_count() == 1, "mysql exec_blob_sql_lz4 post-write EOF non-replay") >>>
+    mp2.close()
+    mtp := net.pipe()
+    mtch := chan int{cap: 1}
+    xu my_tls_peer(mtp.c2, sc_txt, sk_txt, ca_txt, my_comp, mtch)
+    my_tc := mysql.conn_from_tls(transport.from_tls(tls.client_pipe(mtp.c1, ccfg) >>>), 2000000000)
+    _ := assert_ok((mysql.conn_exec_blob_lz4(my_tc.dup(), "INSERT INTO blobs VALUES (?, ?)", [driver.NamedValue{name: "", ordinal: 1, value: 7}], &big) >>>) == 1 && (mysql.conn_query_blob_lz4_limit(my_tc.dup(), "SELECT v FROM blobs WHERE id=?", [driver.NamedValue{name: "", ordinal: 1, value: 7}], 4096) >>>) == big && (<-mtch) == 2, "mysql mTLS conn_exec/query_blob_lz4") >>>
+    _ := my_tc.close()
+    << 0
+}
+fn expect_sq_conn_err(c driver.Conn, tbl string, k string, lim int, needle string) bool {
+    _ := sqlite.conn_get_blob_lz4_limit(c, tbl, k, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_sq_tbl_err(c driver.Conn, tbl string, needle string) bool {
+    _ := sqlite.conn_init_lz4_table(c, tbl) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn expect_sq_pool_err(db $&sql.DB, tbl string, k string, lim int, needle string) bool {
+    _ := sqlite.pool_get_blob_lz4_limit(db, tbl, k, lim) >>> (err) { << err_has(err.msg(), needle) }
+    << false
+}
+fn test_sqlite_lz4() int {
+    quiet_rm("sq_v160.db")
+    quiet_rm("sq_v160.db-wal")
+    quiet_rm("sq_v160.db-shm")
+    pat := "sqlite-embedded-wal-blob-lz4-payload-"
+    bin_big := strings.repeat(&pat, 25) + string_from_byte(0) + "after-nul-byte"
+    c := sqlite.open("sq_v160.db?_journal_mode=WAL")
+    _ := assert_ok(expect_sq_tbl_err(c.dup(), "sqlite_bad", "reserved") && expect_sq_tbl_err(c.dup(), "bad;drop", "invalid") && expect_sq_conn_err(c.dup(), "kv_lz4", "k" + string_from_byte(0), 1024, "NUL"), "sqlite table/key guards") >>>
+    _ := sqlite.conn_init_lz4_table(c.dup(), "kv_lz4") >>>
+    _ := assert_ok((sqlite.conn_put_blob_lz4(c.dup(), "kv_lz4", "doc:1", &bin_big) >>>) == 1, "sqlite conn_put_blob_lz4") >>>
+    lr := c.query("SELECT length(v) FROM kv_lz4 WHERE k = 'doc:1'", []driver.NamedValue{})
+    _ := assert_ok(lr.err.len == 0 && lr.cells.len == 1 && lr.cells[0] != "i:0" && (sqlite.conn_get_blob_lz4_limit(c.dup(), "kv_lz4", "doc:1", 4096) >>>) == bin_big, "sqlite compressed on-disk + embedded-NUL roundtrip") >>>
+    _ := assert_ok(expect_sq_conn_err(c.dup(), "kv_lz4", "doc:1", 48, "exceeds limit") && (sqlite.conn_delete_blob_lz4(c.dup(), "kv_lz4", "doc:1") >>>) == 1, "sqlite conn LZ4 bomb + delete") >>>
+    _ := c.close()
+    $pdb := sqlite.open_low_memory_pool("sq_v160.db", 256, 2, 1)
+    _ := sqlite.pool_init_lz4_table($&pdb, "pool_kv") >>>
+    _ := sqlite.pool_put_blob_lz4($&pdb, "pool_kv", "pk1", &bin_big) >>>
+    upd := bin_big + "-v2"
+    _ := sqlite.pool_put_blob_lz4($&pdb, "pool_kv", "pk1", &upd) >>>
+    _ := assert_ok((sqlite.pool_get_blob_lz4_limit($&pdb, "pool_kv", "pk1", 4096) >>>) == upd && expect_sq_pool_err($&pdb, "pool_kv", "pk1", 48, "exceeds limit") && (sqlite.pool_delete_blob_lz4($&pdb, "pool_kv", "pk1") >>>) == 1, "sqlite pool upsert/get/bomb/delete") >>>
+    _ := pdb.close() >>>
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca + "", cc + "", ck + "", false) >>>
+    _ := test_pg_and_my_lz4(&ccfg, ca, sc, sk, cc, ck) >>>
+    _ := test_sqlite_lz4() >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v160_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v160_sql_blob_pools_lz4_bounds_a")
+    << 0
+}

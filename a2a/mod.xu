@@ -1,0 +1,440 @@
+@"github.com/xulang-org/packages/a2a"
+
+#database/sql/driver
+#encoding/json
+#errors
+#strings
+#time
+sqlite #github.com/xulang-org/packages/sqlite
+transport #github.com/xulang-org/packages/transport
+
+pub const DEFAULT_MAX_TASKS = 4096
+pub const MAX_TASK_ID_BYTES = 256
+pub const DEFAULT_MAX_HTTP_BODY_BYTES = 10485760
+pub const MAX_RPC_ID_BYTES = 1024
+pub const DEFAULT_MAX_CONCURRENT_CONNS = 256
+pub const MAX_CONCURRENT_CONNS_CAP = 4096
+
+pub struct AgentSkill {
+    pub id string
+    pub name string
+    pub description string
+}
+
+pub struct AgentCard {
+    pub name string
+    pub description string
+    pub url string
+    pub version string
+    pub skills []AgentSkill
+}
+
+pub struct TaskMessage {
+    pub role string
+    pub text string
+}
+
+pub struct TaskArtifact {
+    pub name string
+    pub mime_type string
+    pub text string
+}
+
+pub struct Task {
+    pub id string
+    pub state string
+    pub history []TaskMessage
+    pub output string
+    pub artifacts []TaskArtifact
+}
+
+pub struct StreamChunk {
+    pub text string
+    pub done bool
+}
+
+struct StoreState {
+    tasks []Task
+    next_id int
+    max_tasks int
+    max_conns int
+    active_conns int
+    sqlite_path string
+    timeout_ns int
+    max_body_bytes int
+    closed bool
+    persist_seq int
+}
+
+fn default_stream_handler(tid &string, inp &string, ch chan StreamChunk) string {
+    _ := tid
+    _ := inp
+    ch <- StreamChunk{text: "", done: true}
+    << ""
+}
+
+fn default_auth_hook(req_path &string, auth_header &string) bool {
+    _ := req_path
+    _ := auth_header
+    << true
+}
+
+pub struct Server {
+    pub card AgentCard
+    handler fn(&string, &string) string
+    stream_handler fn(&string, &string, chan StreamChunk) string
+    has_stream_handler bool
+    tasks []Task
+    next_id int
+    max_tasks int
+    sqlite_path string
+    api_key string
+    auth_hook fn(&string, &string) bool
+    has_auth_hook bool
+    store_ch chan StoreState
+    persist_ch chan int
+}
+
+pub struct Client {
+    pub base_url string
+    pub auth_token string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    extra_headers []string
+    local_card_fn fn() string
+    local_rpc_fn fn(&string) string
+    local_srv chan Server
+    local_mode int
+    pool transport.PoolCache
+}
+
+pub fn new_agent_card(name string, description string, url string, version string) AgentCard {
+    $ver := version + ""
+    if ver.len == 0 { ver = "1.0.0" }
+    << AgentCard{
+        name: name,
+        description: description,
+        url: url,
+        version: ver,
+        skills: []AgentSkill{}
+    }
+}
+
+pub fn (c $&AgentCard) add_skill(id string, name string, description string) {
+    c.skills.push(AgentSkill{id: id, name: name, description: description})
+}
+
+fn doc_has_key(doc &json.ArenaDoc, obj int, key string) bool {
+    << transport.arena_has(doc, obj, key)
+}
+
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn doc_at_or(doc &json.ArenaDoc, arr int, idx int) int {
+    << doc.at(arr, idx)
+}
+
+pub fn format_agent_card_json(c &AgentCard) string {
+    $out := "{\"name\":" + json.quote(&c.name) +
+            ",\"description\":" + json.quote(&c.description) +
+            ",\"url\":" + json.quote(&c.url) +
+            ",\"version\":" + json.quote(&c.version) +
+            ",\"capabilities\":{\"streaming\":true,\"pushNotifications\":false}" +
+            ",\"skills\":["
+    for i in 0:c.skills.len {
+        if i > 0 { out = out + "," }
+        sk := &c.skills[i]
+        out = out + "{\"id\":" + json.quote(&sk.id) +
+              ",\"name\":" + json.quote(&sk.name) +
+              ",\"description\":" + json.quote(&sk.description) + "}"
+    }
+    out = out + "]}"
+    << out
+}
+
+pub fn parse_agent_card_json(raw &string) AgentCard {
+    doc := json.parse_arena(raw)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("a2a: invalid AgentCard JSON")
+    }
+    root := doc.root()
+    $card := new_agent_card(
+        json_str_or(&doc, root, "name", ""),
+        json_str_or(&doc, root, "description", ""),
+        json_str_or(&doc, root, "url", ""),
+        json_str_or(&doc, root, "version", "1.0.0")
+    )
+    if doc_has_key(&doc, root, "skills") {
+        sarr := doc_get_or(&doc, root, "skills")
+        if sarr >= 0 && doc.is_list(sarr) {
+            cnt := doc.count(sarr)
+            for i in 0:cnt {
+                sn := doc_at_or(&doc, sarr, i)
+                if sn >= 0 && doc.is_dict(sn) {
+                    card.add_skill(
+                        json_str_or(&doc, sn, "id", ""),
+                        json_str_or(&doc, sn, "name", ""),
+                        json_str_or(&doc, sn, "description", "")
+                    )
+                }
+            }
+        }
+    }
+    << card
+}
+
+pub fn new_server(card AgentCard, handler fn(&string, &string) string) Server {
+    sch := chan StoreState{cap: 1}
+    sch <- StoreState{
+        tasks: []Task{},
+        next_id: 1,
+        max_tasks: DEFAULT_MAX_TASKS,
+        max_conns: DEFAULT_MAX_CONCURRENT_CONNS,
+        active_conns: 0,
+        sqlite_path: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+        closed: false,
+        persist_seq: time.now_time().unix_milli() * 1000
+    }
+    pch := chan int{cap: 1}
+    pch <- 0
+    << Server{
+        card: card,
+        handler: handler,
+        stream_handler: default_stream_handler,
+        has_stream_handler: false,
+        tasks: []Task{},
+        next_id: 1,
+        max_tasks: DEFAULT_MAX_TASKS,
+        sqlite_path: "",
+        api_key: "",
+        auth_hook: default_auth_hook,
+        has_auth_hook: false,
+        store_ch: sch,
+        persist_ch: pch
+    }
+}
+
+pub fn (s &Server) dup() Server {
+    << Server{
+        card: copy_agent_card(&s.card),
+        handler: s.handler,
+        stream_handler: s.stream_handler,
+        has_stream_handler: s.has_stream_handler,
+        tasks: copy_tasks_slice(&s.tasks),
+        next_id: s.next_id,
+        max_tasks: s.max_tasks,
+        sqlite_path: s.sqlite_path + "",
+        api_key: s.api_key + "",
+        auth_hook: s.auth_hook,
+        has_auth_hook: s.has_auth_hook,
+        store_ch: s.store_ch,
+        persist_ch: s.persist_ch
+    }
+}
+
+pub fn (s &Server) agent_card_json() string {
+    << format_agent_card_json(&s.card)
+}
+
+pub fn (s &Server) is_closed() bool {
+    << store_is_closed(s.store_ch)
+}
+
+pub fn (s &Server) close() int {
+    $st := <-s.store_ch
+    st.closed = true
+    s.store_ch <- st
+    << 0
+}
+
+pub fn (s &Server) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $st := <-s.store_ch
+    st.timeout_ns = ns
+    s.store_ch <- st
+}
+
+pub fn (s &Server) timeout_ns() int {
+    << store_timeout_ns(s.store_ch)
+}
+
+pub fn (s &Server) set_max_body_bytes(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_HTTP_BODY_BYTES }
+    $st := <-s.store_ch
+    st.max_body_bytes = lim
+    s.store_ch <- st
+}
+
+pub fn (s &Server) max_body_bytes() int {
+    << store_max_body_bytes(s.store_ch)
+}
+
+pub fn (s $&Server) set_stream_handler(handler fn(&string, &string, chan StreamChunk) string) {
+    s.stream_handler = handler
+    s.has_stream_handler = true
+}
+
+pub fn (s $&Server) set_max_tasks(limit int) {
+    $lim := limit
+    if lim < 0 { lim = 0 }
+    s.max_tasks = lim
+    $st := <-s.store_ch
+    st.max_tasks = lim
+    if lim > 0 && st.tasks.len > lim {
+        st.tasks = trim_tasks_tail(&st.tasks, lim)
+    }
+    s.store_ch <- st
+}
+
+pub fn (s $&Server) set_api_key(token string) {
+    s.api_key = token + ""
+}
+
+pub fn (s $&Server) set_auth_hook(hook fn(&string, &string) bool) {
+    s.auth_hook = hook
+    s.has_auth_hook = true
+}
+
+fn a2a_strip_cell(cell &string) string {
+    if cell.len >= 2 && (*cell)[1] == 58 {
+        if (*cell)[0] == 110 { << "" }
+        << (*cell)[2:cell.len]
+    }
+    << (*cell) + ""
+}
+
+fn a2a_persist_task_seq(persist_ch chan int, sqlite_path &string, t &Task, seq int) {
+    if sqlite_path.len == 0 { << }
+    _ := <-persist_ch
+    conn := sqlite.open((*sqlite_path) + "")
+    _ := conn.exec("PRAGMA busy_timeout=5000", []driver.NamedValue{})
+    tj := task_to_json(t)
+    args := [
+        driver.NamedValue{name: "", ordinal: 1, value: t.id + ""},
+        driver.NamedValue{name: "", ordinal: 2, value: t.state + ""},
+        driver.NamedValue{name: "", ordinal: 3, value: tj},
+        driver.NamedValue{name: "", ordinal: 4, value: seq}
+    ]
+    _ := conn.exec("INSERT INTO a2a_tasks (id, state, task_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, task_json=excluded.task_json, updated_at=excluded.updated_at WHERE excluded.updated_at >= a2a_tasks.updated_at", args)
+    _ := conn.close()
+    persist_ch <- seq
+}
+
+fn a2a_parse_int_or(s string, def int) int {
+    << parse_int(s) >>> (_) { << def }
+}
+
+pub fn (s $&Server) set_sqlite_store(path string) int {
+    if s.is_closed() {
+        >> errors.new("a2a: server is closed")
+    }
+    _ := <-s.persist_ch
+    conn := sqlite.open(path + "")
+    _ := conn.exec("PRAGMA busy_timeout=5000", []driver.NamedValue{})
+    _ := conn.exec("PRAGMA journal_mode=WAL", []driver.NamedValue{})
+    _ := conn.exec("PRAGMA synchronous=NORMAL", []driver.NamedValue{})
+    _ := sqlite.quick_check_conn(conn.dup()) >>> (err) {
+        _ := conn.close()
+        s.persist_ch <- 0
+        >> err
+    }
+    res := conn.exec("CREATE TABLE IF NOT EXISTS a2a_tasks (id TEXT PRIMARY KEY, state TEXT NOT NULL, task_json TEXT NOT NULL, updated_at INTEGER NOT NULL)", []driver.NamedValue{})
+    if res.err.len > 0 {
+        _ := conn.close()
+        s.persist_ch <- 0
+        >> errors.new("a2a: sqlite init failed: " + res.err)
+    }
+    $eff_max := s.max_tasks
+    if eff_max <= 0 { eff_max = DEFAULT_MAX_TASKS }
+    rows := conn.query("SELECT task_json, updated_at FROM a2a_tasks ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                       [driver.NamedValue{name: "", ordinal: 1, value: eff_max}])
+    if rows.err.len > 0 {
+        _ := conn.close()
+        s.persist_ch <- 0
+        >> errors.new("a2a: sqlite load failed: " + rows.err)
+    }
+    $rev_loaded := []Task{}
+    $max_num := 0
+    $max_seq := time.now_time().unix_milli() * 1000
+    $ri := 0
+    while ri + 1 < rows.cells.len {
+        ri_next := ri + 1
+        raw := a2a_strip_cell(&rows.cells[ri])
+        up_s := a2a_strip_cell(&rows.cells[ri_next])
+        up_v := a2a_parse_int_or(up_s, 0)
+        if up_v > max_seq { max_seq = up_v }
+        if raw.len <= DEFAULT_MAX_HTTP_BODY_BYTES {
+            doc := json.parse_arena(&raw)
+            if doc.ok() && doc.is_dict(doc.root()) {
+                t := parse_task_json(&doc, doc.root())
+                if strings.has_prefix(&t.id, "task_") {
+                    suf := t.id[5:t.id.len]
+                    n := a2a_parse_int_or(suf, 0)
+                    if n > max_num { max_num = n }
+                }
+                rev_loaded.push(t)
+            }
+        }
+        ri += 2
+    }
+    _ := conn.exec("DELETE FROM a2a_tasks WHERE id NOT IN (SELECT id FROM a2a_tasks ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+                   [driver.NamedValue{name: "", ordinal: 1, value: eff_max}])
+    _ := conn.close()
+    s.persist_ch <- max_seq
+
+    $loaded := []Task{}
+    loaded.reserve(rev_loaded.len)
+    $bi := rev_loaded.len - 1
+    while bi >= 0 {
+        loaded.push(copy_task(&rev_loaded[bi]))
+        bi -= 1
+    }
+
+    s.tasks = copy_tasks_slice(&loaded)
+    if max_num >= s.next_id {
+        s.next_id = max_num + 1
+    }
+    s.sqlite_path = path + ""
+
+    $st := <-s.store_ch
+    st.tasks = loaded
+    if max_num >= st.next_id {
+        st.next_id = max_num + 1
+    }
+    if max_seq > st.persist_seq {
+        st.persist_seq = max_seq
+    }
+    st.sqlite_path = path + ""
+    cnt := st.tasks.len
+    s.store_ch <- st
+    << cnt
+}
+
+pub fn (s &Server) checkpoint_sqlite_store() sqlite.WalCheckpointStats {
+    if s.is_closed() { >> errors.new("a2a: server is closed") }
+    st := <-s.store_ch
+    sp := st.sqlite_path + ""
+    s.store_ch <- st
+    if sp.len == 0 { >> errors.new("a2a: sqlite store is not configured") }
+    seq := <-s.persist_ch
+    stats := sqlite.recover_and_verify_path(sp) >>> (err) {
+        s.persist_ch <- seq
+        >> err
+    }
+    s.persist_ch <- seq
+    << stats
+}

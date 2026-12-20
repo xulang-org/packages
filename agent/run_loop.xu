@@ -1,0 +1,306 @@
+@"github.com/xulang-org/packages/agent"
+
+#errors
+#time
+openai #github.com/xulang-org/packages/openai
+mcp #github.com/xulang-org/packages/mcp
+guardrails #github.com/xulang-org/packages/guardrails
+
+fn clone_openai_client(src &openai.Client) openai.Client {
+    << src.clone_client()
+}
+
+fn empty_chat_resp() openai.ChatResponse {
+    << openai.ChatResponse{
+        id: "", model: "", content: "", reasoning_content: "", finish_reason: "",
+        tool_calls: []openai.ToolCall{},
+        usage: openai.Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+struct OpenaiStreamOutcome {
+    ok bool
+    err_msg string
+    resp openai.ChatResponse
+}
+
+fn openai_stream_worker(c openai.Client, req openai.ChatRequest, dch chan openai.StreamDelta, rch chan OpenaiStreamOutcome) {
+    resp := c.chat_stream_chan(&req, dch) >>> (err) {
+        dch <- openai.StreamDelta{
+            content: "", reasoning_content: "", finish_reason: "",
+            tool_calls: []openai.ToolCall{}, has_usage: false,
+            usage: openai.Usage{prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached_tokens: 0, reasoning_tokens: 0}, done: true
+        }
+        rch <- OpenaiStreamOutcome{ok: false, err_msg: err.msg(), resp: empty_chat_resp()}
+        <<
+    }
+    rch <- OpenaiStreamOutcome{ok: true, err_msg: "", resp: ~resp}
+}
+
+fn emit_agent_ev(on_event fn(AgentEvent) bool, ev AgentEvent) {
+    _ := on_event(ev)
+}
+
+fn ignore_agent_ev(ev AgentEvent) bool {
+    _ := ev
+    << true
+}
+
+fn bump_turn(box $&[]int) int {
+    box[0] = box[0] + 1
+    << box[0]
+}
+
+fn run_loop_history_all(a &Agent, history $&[]openai.Message, use_http_mcp bool, http_mc $&mcp.Client,
+                        use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                        use_local_mcp bool, local_srv $&mcp.Server,
+                        use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    if a.is_closed() {
+        >> errors.new("agent: agent is closed")
+    }
+    $limit := a.max_turns
+    if limit <= 0 {
+        >> errors.new("agent: max_turns must be positive")
+    }
+    if limit > MAX_AGENT_TURNS {
+        >> errors.new("agent: max_turns exceeds limit")
+    }
+    for hi in 0:history.len {
+        if history[hi].content.len > MAX_AGENT_INPUT_BYTES {
+            >> errors.new("agent: message content exceeds max size")
+        }
+    }
+    $extra_tools := []mcp.ToolInfo{}
+    if use_local_mcp {
+        extra_tools = list_local_mcp_tools(local_srv) >>>
+    } else if use_http_mcp {
+        extra_tools = http_mc.list_tools() >>>
+    } else if use_stdio_mcp {
+        extra_tools = stdio_mc.list_tools() >>>
+    }
+    $steps := []Step{}
+    $turn_box := [0]
+    $pt := 0
+    $ct := 0
+    $tt := 0
+    $last_content := ""
+    $all_reasoning := ""
+    $last_finish := ""
+    trace_id := "tr_" + str(time.now_time().unix_nano())
+    if a.has_guardrails {
+        $ui := -1
+        for hi in 0:history.len {
+            if history[hi].role == "user" { ui = hi }
+        }
+        if ui >= 0 {
+            g_in := guardrails.check_input(&a.guard_policy, &history[ui].content)
+            if !g_in.allowed {
+                >> errors.new("agent guardrails input blocked: " + g_in.reason)
+            }
+            history[ui].content = g_in.sanitized_text + ""
+        }
+    }
+    while turn_box[0] < limit {
+        turns := bump_turn($&turn_box)
+        req := make_turn_request(a, history, &extra_tools)
+        $resp := empty_chat_resp()
+        turn_t0 := time.now()
+        if a.has_local_chat {
+            lfn := a.local_chat_fn
+            resp = lfn(&req)
+            if use_stream {
+                if resp.reasoning_content.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "reasoning_delta", turn: turns, text_delta: "",
+                        reasoning_delta: resp.reasoning_content + "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if resp.content.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "text_delta", turn: turns, text_delta: resp.content + "",
+                        reasoning_delta: "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+            }
+        } else if use_stream {
+            dch := chan openai.StreamDelta{cap: 64}
+            rch := chan OpenaiStreamOutcome{cap: 1}
+            c_copy := clone_openai_client(&a.client)
+            xu openai_stream_worker(~c_copy, ~req, dch, rch)
+            for {
+                d := <-dch
+                if d.reasoning_content.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "reasoning_delta", turn: turns, text_delta: "",
+                        reasoning_delta: d.reasoning_content + "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if d.content.len > 0 {
+                    emit_agent_ev(on_event, AgentEvent{
+                        kind: "text_delta", turn: turns, text_delta: d.content + "",
+                        reasoning_delta: "", tool_name: "", arguments_json: "",
+                        tool_output: "", is_error: false, finish_reason: ""
+                    })
+                }
+                if d.done { <- }
+            }
+            outc := <-rch
+            if !outc.ok { >> errors.new(outc.err_msg) }
+            resp = ~outc.resp
+        } else {
+            resp = a.client.chat(&req) >>>
+        }
+        turn_ms := time.since(turn_t0) / 1000000
+        pt += resp.usage.prompt_tokens
+        ct += resp.usage.completion_tokens
+        tt += resp.usage.total_tokens
+        if a.has_trace_hook {
+            th := a.trace_hook
+            th(TraceSpan{
+                trace_id: trace_id + "", kind: "llm_turn", name: a.model + "",
+                turn: turns, duration_ms: turn_ms, tokens: resp.usage.total_tokens,
+                is_error: false, detail: resp.finish_reason + ""
+            })
+        }
+        if a.max_total_tokens > 0 && ((pt + ct) > a.max_total_tokens || tt > a.max_total_tokens) {
+            >> errors.new("agent: token budget exceeded")
+        }
+        if resp.reasoning_content.len > 0 {
+            if all_reasoning.len > 0 { all_reasoning.push_byte(10) }
+            all_reasoning.push_str(resp.reasoning_content)
+        }
+        last_content = resp.content + ""
+        last_finish = resp.finish_reason + ""
+        if resp.tool_calls.len == 0 {
+            if a.has_guardrails {
+                g_out := guardrails.check_output(&a.guard_policy, &last_content)
+                if !g_out.allowed {
+                    >> errors.new("agent guardrails output blocked: " + g_out.reason)
+                }
+                last_content = g_out.sanitized_text + ""
+            }
+            history.push(openai.message("assistant", last_content + ""))
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_finish + ""
+                })
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "done", turn: turns, text_delta: last_content + "", reasoning_delta: all_reasoning + "",
+                    tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                    finish_reason: last_finish + ""
+                })
+            }
+            << RunResult{
+                content: last_content,
+                reasoning_content: all_reasoning,
+                steps: ~steps,
+                turns: turns,
+                prompt_tokens: pt,
+                completion_tokens: ct,
+                total_tokens: tt,
+                finish_reason: last_finish
+            }
+        }
+        history.push(openai.Message{
+            role: "assistant",
+            content: resp.content + "",
+            parts: []openai.ContentPart{},
+            tool_call_id: "",
+            tool_calls: copy_tool_calls(&resp.tool_calls)
+        })
+        $specs := []ToolExecSpec{}
+        for ti in 0:resp.tool_calls.len {
+            tc := &resp.tool_calls[ti]
+            specs.push(ToolExecSpec{name: tc.name + "", arguments: tc.arguments + ""})
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_start", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: tc.name + "", arguments_json: tc.arguments + "",
+                    tool_output: "", is_error: false, finish_reason: ""
+                })
+            }
+        }
+        tool_t0 := time.now()
+        results := execute_agent_tools_all(&a.local_tools, &specs, a.parallel_tools, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_local_mcp, local_srv, a.tool_hook, a.has_approval_hook, a.approval_hook, &a.skills, a.progressive_skills)
+        tool_ms := time.since(tool_t0) / 1000000
+        for ti in 0:resp.tool_calls.len {
+            tc := &resp.tool_calls[ti]
+            res := &results[ti]
+            $tout := res.output + ""
+            $terr := res.is_error
+            if a.has_guardrails {
+                g_tool := guardrails.check_tool_output(&a.guard_policy, &tc.name, &tout)
+                if !g_tool.allowed {
+                    tout = "blocked by guardrails: " + g_tool.reason
+                    terr = true
+                } else {
+                    tout = g_tool.sanitized_text + ""
+                }
+            }
+            if a.max_tool_output_chars > 0 && tout.len > a.max_tool_output_chars {
+                tout = utf8_truncate_prefix(&tout, a.max_tool_output_chars) + "\n...[truncated]"
+            }
+            if a.has_trace_hook {
+                th := a.trace_hook
+                th(TraceSpan{
+                    trace_id: trace_id + "", kind: "tool_call", name: tc.name + "",
+                    turn: turns, duration_ms: tool_ms, tokens: 0,
+                    is_error: terr, detail: utf8_truncate_prefix(&tout, 64)
+                })
+            }
+            steps.push(Step{
+                turn: turns,
+                tool_name: tc.name + "",
+                arguments_json: tc.arguments + "",
+                output: tout + "",
+                is_error: terr
+            })
+            if use_stream {
+                emit_agent_ev(on_event, AgentEvent{
+                    kind: "tool_end", turn: turns, text_delta: "", reasoning_delta: "",
+                    tool_name: tc.name + "", arguments_json: tc.arguments + "",
+                    tool_output: tout + "", is_error: terr, finish_reason: ""
+                })
+            }
+            history.push(openai.tool_message(tc.id + "", tout + ""))
+        }
+        if use_stream {
+            emit_agent_ev(on_event, AgentEvent{
+                kind: "turn_end", turn: turns, text_delta: "", reasoning_delta: "",
+                tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+                finish_reason: last_finish + ""
+            })
+        }
+    }
+    final_turns := turn_box[0]
+    if use_stream {
+        emit_agent_ev(on_event, AgentEvent{
+            kind: "done", turn: final_turns, text_delta: last_content + "", reasoning_delta: all_reasoning + "",
+            tool_name: "", arguments_json: "", tool_output: "", is_error: false,
+            finish_reason: last_finish + ""
+        })
+    }
+    << RunResult{
+        content: last_content,
+        reasoning_content: all_reasoning,
+        steps: ~steps,
+        turns: final_turns,
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        total_tokens: tt,
+        finish_reason: last_finish
+    }
+}
+
+fn run_loop_history_impl(a &Agent, history $&[]openai.Message, use_http_mcp bool, http_mc $&mcp.Client,
+                         use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                         use_stream bool, on_event fn(AgentEvent) bool) RunResult {
+    $dummy_srv := mcp.new_server("noop", "0.0.0")
+    _ := dummy_srv.close()
+    << run_loop_history_all(a, history, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, false, $&dummy_srv, use_stream, on_event) >>>
+}

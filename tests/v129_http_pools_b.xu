@@ -1,0 +1,486 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strings
+#time
+chroma #"github.com/xulang-org/packages/chroma"
+clickhouse #"github.com/xulang-org/packages/clickhouse"
+consul #"github.com/xulang-org/packages/consul"
+elasticsearch #"github.com/xulang-org/packages/elasticsearch"
+etcd #"github.com/xulang-org/packages/etcd"
+influxdb #"github.com/xulang-org/packages/influxdb"
+meilisearch #"github.com/xulang-org/packages/meilisearch"
+milvus #"github.com/xulang-org/packages/milvus"
+nacos #"github.com/xulang-org/packages/nacos"
+neo4j #"github.com/xulang-org/packages/neo4j"
+prometheus #"github.com/xulang-org/packages/prometheus"
+qdrant #"github.com/xulang-org/packages/qdrant"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+
+struct OsFdPair {
+    r os.File
+    wfd int
+}
+
+fn make_os_fd_pair() OsFdPair {
+    $pp := os.pipe() >>>
+    w := $&pp.w
+    wfd := w.release_descriptor() >>>
+    r := $&pp.r
+    rf := r.take() >>>
+    << OsFdPair{r: rf, wfd: wfd}
+}
+
+fn pipe_closed_eof(r $&os.File) bool {
+    chunk := r.read(64) >>> (_) { << false }
+    << chunk.len == 0
+}
+
+fn parse_clen_line(ln &string) int {
+    v := strings.trim_space(&(*ln)[15:ln.len])
+    n := parse_int(v) >>> (_) { << 0 }
+    << n
+}
+
+fn http_mtls_keepalive_srv(pc net.PipeConn, req_count int, ctype string, body string, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    for _ in 0:req_count {
+        $req_buf := ""
+        while !strings.contains(&req_buf, "\r\n\r\n") {
+            ch := sconn.read(4096) >>> (_) {
+                done <- 0
+                <<
+            }
+            if ch.len == 0 {
+                done <- 0
+                <<
+            }
+            req_buf = req_buf + ch
+        }
+        hdr_end := strings.index_of(&req_buf, "\r\n\r\n")
+        $clen := 0
+        lines := strings.split(&req_buf[0:hdr_end], "\r\n")
+        for li in 0:lines.len {
+            ln := lines[li]
+            low := strings.to_lower(&ln)
+            if strings.has_prefix(&low, "content-length:") {
+                clen = parse_clen_line(&ln)
+            }
+        }
+        $have := req_buf.len - (hdr_end + 4)
+        while have < clen {
+            bch := sconn.read(4096) >>> (_) {
+                done <- 0
+                <<
+            }
+            if bch.len == 0 {
+                done <- 0
+                <<
+            }
+            have = have + bch.len
+        }
+        resp := "HTTP/1.1 200 OK\r\nContent-Type: " + ctype + "\r\nContent-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+        _ := sconn.write(&resp) >>> (_) {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn make_mtls_tconn(req_count int, ctype string, body string, ccfg &tls.Config, sc_txt string, sk_txt string, ca_txt string, done chan int) transport.Conn {
+    pp := net.pipe()
+    xu http_mtls_keepalive_srv(pp.c2, req_count, ctype, body, sc_txt, sk_txt, ca_txt, done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    << transport.Conn{fd: -1, tls_conn: cc, secure: true, closed: false, eof: false, buf: ""}
+}
+
+// Post-close error-message inspectors ensuring HTTPS calls fast-fail with "pool is closed" (zero PoolCache re-open!)
+fn etcd_closed_msg_ok(p &etcd.Pool) bool {
+    _ := p.get_key("k1") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn etcd_https_fd_err(p &etcd.Pool, fd int) bool {
+    _ := p.seed_fd(fd) >>> (_) { << true }
+    << false
+}
+fn consul_closed_msg_ok(p &consul.Pool) bool {
+    _ := p.get_kv("k1") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn consul_sess_closed_msg_ok(p &consul.Pool) bool {
+    _ := p.create_session("s", "15s", "release") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn nacos_closed_msg_ok(p &nacos.Pool) bool {
+    _ := p.get_config("a", "DEFAULT_GROUP") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn qdrant_closed_msg_ok(p &qdrant.Pool) bool {
+    _ := p.search("docs", ["0.1"], 1) >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn milvus_closed_msg_ok(p &milvus.MilvusPool) bool {
+    _ := p.search("col_a", ["0.1"], 1) >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn chroma_closed_msg_ok(p &chroma.Pool) bool {
+    _ := p.query_filtered("col1", "[[0.1]]", 1, "", "", "") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn ch_closed_msg_ok(p &clickhouse.Pool) bool {
+    _ := p.query_tsv("SELECT 1") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn influx_closed_msg_ok(p &influxdb.Pool) bool {
+    _ := p.write_line("cpu value=1") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn es_closed_msg_ok(p &elasticsearch.Pool) bool {
+    _ := p.search("logs", "{}") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn meili_closed_msg_ok(p &meilisearch.MeiliPool) bool {
+    _ := p.search("docs", "xu", 1) >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn neo_closed_msg_ok(p &neo4j.Pool) bool {
+    _ := p.query("RETURN 1", "") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn neo_tx_closed_msg_ok(p &neo4j.Pool) bool {
+    _ := p.begin_tx() >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+fn s3_closed_msg_ok(p &s3.Pool) bool {
+    _ := p.get_object("bkt", "k") >>> (err) {
+        m := err.msg()
+        << strings.contains(&m, "pool is closed")
+    }
+    << false
+}
+
+fn verify_https_part_1(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    // 1. etcd HTTPS Pool: 2 Keep-Alive requests on 1 seeded mTLS conn -> TTL evict_expired -> close -> post-close guard
+    $p1 := etcd.new_pool_token("https://localhost:2379", "etok", 4)
+    p1.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    $bad_fd := make_os_fd_pair() >>>
+    if !etcd_https_fd_err(&p1, bad_fd.wfd) || !pipe_closed_eof($&bad_fd.r) {
+        >> errors.new("etcd https seed_fd did not close rejected OS fd")
+    }
+    d1 := chan int{cap: 1}
+    tc1 := make_mtls_tconn(2, "application/json", "{\"header\":{\"revision\":\"5\"},\"kvs\":[{\"key\":\"azE=\",\"value\":\"djE=\"}],\"count\":\"1\"}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d1) >>>
+    _ := p1.seed_tls_conn(tc1) >>>
+    if p1.get_key("k1") >>> != "v1" || p1.dup().get_key("k1") >>> != "v1" || (<-d1) != 1 || p1.idle_count() != 1 {
+        >> errors.new("etcd https mTLS Keep-Alive reuse failed")
+    }
+    p1.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p1.evict_expired() != 1 || p1.idle_count() != 0 { >> errors.new("etcd https TTL eviction failed") }
+    p1.close()
+    if !p1.is_closed() || p1.exists("k1") || !etcd_closed_msg_ok(&p1) || p1.tls_idle_count() != 0 {
+        >> errors.new("etcd post-close https guard failed")
+    }
+
+    // 2. consul HTTPS Pool (exercises both consul/pool.xu AND split consul/pool_sessions_locks.xu!)
+    $p2 := consul.new_pool("https://localhost:8500", "ctok", 4)
+    p2.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d2 := chan int{cap: 1}
+    tc2 := make_mtls_tconn(2, "application/json", "{\"ID\":\"sess-v129\"}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d2) >>>
+    _ := p2.seed_tls_conn(tc2) >>>
+    if p2.create_session("lock1", "15s", "release") >>> != "sess-v129" || p2.dup().create_session("lock1", "15s", "release") >>> != "sess-v129" || (<-d2) != 1 || p2.idle_count() != 1 {
+        >> errors.new("consul split session mTLS reuse failed")
+    }
+    p2.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p2.evict_expired() != 1 || p2.idle_count() != 0 { >> errors.new("consul https TTL eviction failed") }
+    p2.close()
+    if !p2.is_closed() || p2.ping() || p2.renew_session("sess-v129") || !consul_closed_msg_ok(&p2) || !consul_sess_closed_msg_ok(&p2) || p2.tls_idle_count() != 0 {
+        >> errors.new("consul post-close https guard failed")
+    }
+
+    // 3. nacos HTTPS Pool
+    $p3 := nacos.new_pool_token("https://localhost:8848", "public", "ntok", 4)
+    p3.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d3 := chan int{cap: 1}
+    tc3 := make_mtls_tconn(2, "text/plain", "env=prod", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d3) >>>
+    _ := p3.seed_tls_conn(tc3) >>>
+    if p3.get_config("app.yaml", "DEFAULT_GROUP") >>> != "env=prod" || p3.get_config("app.yaml", "DEFAULT_GROUP") >>> != "env=prod" || (<-d3) != 1 || p3.idle_count() != 1 {
+        >> errors.new("nacos https reuse failed")
+    }
+    p3.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p3.evict_expired() != 1 || p3.idle_count() != 0 { >> errors.new("nacos https TTL eviction failed") }
+    p3.close()
+    if !p3.is_closed() || p3.publish_config("a", "DEFAULT_GROUP", "x") || !nacos_closed_msg_ok(&p3) || p3.tls_idle_count() != 0 {
+        >> errors.new("nacos post-close https guard failed")
+    }
+
+    // 4. qdrant HTTPS Pool (verifies Pool.search over HTTPS mTLS!)
+    $p4 := qdrant.new_pool("https://localhost:6333", "qkey", 4)
+    p4.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d4 := chan int{cap: 1}
+    tc4 := make_mtls_tconn(2, "application/json", "{\"result\":[{\"id\":7,\"score\":0.95,\"payload\":{\"k\":\"v\"}}],\"status\":\"ok\"}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d4) >>>
+    _ := p4.seed_tls_conn(tc4) >>>
+    qr1 := p4.search("docs", ["0.1", "0.2"], 1) >>>
+    qr2 := p4.search("docs", ["0.1", "0.2"], 1) >>>
+    if qr1.len != 1 || qr1[0].id != 7 || qr2.len != 1 || (<-d4) != 1 || p4.idle_count() != 1 {
+        >> errors.new("qdrant https Pool.search reuse failed")
+    }
+    p4.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p4.evict_expired() != 1 || p4.idle_count() != 0 { >> errors.new("qdrant https TTL eviction failed") }
+    p4.close()
+    if !p4.is_closed() || p4.ping() || !qdrant_closed_msg_ok(&p4) || p4.tls_idle_count() != 0 {
+        >> errors.new("qdrant post-close https guard failed")
+    }
+
+    // 5. milvus HTTPS Pool
+    $p5 := milvus.open_pool_auth("https://localhost:19530", "mtok", 4)
+    p5.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d5 := chan int{cap: 1}
+    tc5 := make_mtls_tconn(2, "application/json", "{\"code\":0,\"data\":[{\"id\":9,\"distance\":0.02,\"text\":\"mv-hit\"}]}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d5) >>>
+    _ := p5.seed_tls_conn(tc5) >>>
+    mr1 := p5.search("col_a", ["0.1"], 1) >>>
+    mr2 := p5.search("col_a", ["0.1"], 1) >>>
+    if mr1.hits.len != 1 || mr2.hits[0].text != "mv-hit" || (<-d5) != 1 || p5.idle_count() != 1 {
+        >> errors.new("milvus https reuse failed")
+    }
+    p5.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p5.evict_expired() != 1 || p5.idle_count() != 0 { >> errors.new("milvus https TTL eviction failed") }
+    p5.close()
+    if !p5.is_closed() || !milvus_closed_msg_ok(&p5) || p5.tls_idle_count() != 0 {
+        >> errors.new("milvus post-close https guard failed")
+    }
+
+    // 6. chroma HTTPS Pool
+    $p6 := chroma.new_pool_v2("https://localhost:8000", "t1", "d1", "tok", 4)
+    p6.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d6 := chan int{cap: 1}
+    tc6 := make_mtls_tconn(2, "application/json", "{\"ids\":[[\"c1\"]],\"distances\":[[0.1]],\"documents\":[[\"ch-doc\"]]}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d6) >>>
+    _ := p6.seed_tls_conn(tc6) >>>
+    cr1 := p6.query_filtered("col1", "[[0.1]]", 1, "", "", "") >>>
+    cr2 := p6.query_filtered("col1", "[[0.1]]", 1, "", "", "") >>>
+    if cr1.documents.len != 1 || cr2.documents[0][0] != "ch-doc" || (<-d6) != 1 || p6.idle_count() != 1 {
+        >> errors.new("chroma https reuse failed")
+    }
+    p6.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p6.evict_expired() != 1 || p6.idle_count() != 0 { >> errors.new("chroma https TTL eviction failed") }
+    p6.close()
+    if !p6.is_closed() || p6.heartbeat() || !chroma_closed_msg_ok(&p6) || p6.tls_idle_count() != 0 {
+        >> errors.new("chroma post-close https guard failed")
+    }
+    << 0
+}
+
+fn verify_https_part_2(ccfg &tls.Config, ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    // 7. clickhouse HTTPS Pool
+    $p7 := clickhouse.new_pool("https://localhost:8123", "default", "", "default", 4)
+    p7.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d7 := chan int{cap: 1}
+    tc7 := make_mtls_tconn(2, "text/tab-separated-values", "42\tch-mtls\n", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d7) >>>
+    _ := p7.seed_tls_conn(tc7) >>>
+    r7a := p7.query_tsv("SELECT 42, 'ch-mtls'") >>>
+    r7b := p7.query_tsv("SELECT 42, 'ch-mtls'") >>>
+    if r7a.len != 1 || r7b[0][1] != "ch-mtls" || (<-d7) != 1 || p7.idle_count() != 1 {
+        >> errors.new("clickhouse https reuse failed")
+    }
+    p7.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p7.evict_expired() != 1 || p7.idle_count() != 0 { >> errors.new("clickhouse https TTL eviction failed") }
+    p7.close()
+    if !p7.is_closed() || !ch_closed_msg_ok(&p7) || p7.tls_idle_count() != 0 {
+        >> errors.new("clickhouse post-close https guard failed")
+    }
+
+    // 8. influxdb HTTPS Pool
+    $p8 := influxdb.new_pool("https://localhost:8086", "tok", "org", "bkt", 4)
+    p8.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d8 := chan int{cap: 1}
+    tc8 := make_mtls_tconn(2, "text/plain", "", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d8) >>>
+    _ := p8.seed_tls_conn(tc8) >>>
+    if !(p8.write_line("cpu value=1") >>>) || !(p8.write_line("cpu value=2") >>>) || (<-d8) != 1 || p8.idle_count() != 1 {
+        >> errors.new("influxdb https reuse failed")
+    }
+    p8.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p8.evict_expired() != 1 || p8.idle_count() != 0 { >> errors.new("influxdb https TTL eviction failed") }
+    p8.close()
+    if !p8.is_closed() || !influx_closed_msg_ok(&p8) || p8.tls_idle_count() != 0 {
+        >> errors.new("influxdb post-close https guard failed")
+    }
+
+    // 9. elasticsearch HTTPS Pool (verifies Pool.search over HTTPS mTLS!)
+    $p9 := elasticsearch.new_pool_api_key("https://localhost:9200", "ek", 4)
+    p9.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d9 := chan int{cap: 1}
+    tc9 := make_mtls_tconn(2, "application/json", "{\"hits\":{\"total\":{\"value\":1},\"hits\":[{\"_id\":\"e1\",\"_score\":1.5,\"_source\":{\"k\":\"v\"}}]}}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d9) >>>
+    _ := p9.seed_tls_conn(tc9) >>>
+    es1 := p9.search("logs", "{}") >>>
+    es2 := p9.search("logs", "{}") >>>
+    if es1.hits.len != 1 || es2.hits[0].id != "e1" || (<-d9) != 1 || p9.idle_count() != 1 {
+        >> errors.new("elasticsearch https Pool.search reuse failed")
+    }
+    p9.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p9.evict_expired() != 1 || p9.idle_count() != 0 { >> errors.new("elasticsearch https TTL eviction failed") }
+    p9.close()
+    if !p9.is_closed() || p9.ping() || !es_closed_msg_ok(&p9) || p9.tls_idle_count() != 0 {
+        >> errors.new("elasticsearch post-close https guard failed")
+    }
+
+    // 10. meilisearch HTTPS Pool
+    $p10 := meilisearch.open_pool("https://localhost:7700", "mk", 4)
+    p10.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d10 := chan int{cap: 1}
+    tc10 := make_mtls_tconn(2, "application/json", "{\"hits\":[{\"id\":1,\"title\":\"meili-hit\"}],\"totalHits\":1}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d10) >>>
+    _ := p10.seed_tls_conn(tc10) >>>
+    ml1 := p10.search("docs", "xu", 1) >>>
+    ml2 := p10.search("docs", "xu", 1) >>>
+    if ml1.hits.len != 1 || ml2.hits[0].title != "meili-hit" || (<-d10) != 1 || p10.idle_count() != 1 {
+        >> errors.new("meilisearch https reuse failed")
+    }
+    p10.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p10.evict_expired() != 1 || p10.idle_count() != 0 { >> errors.new("meilisearch https TTL eviction failed") }
+    p10.close()
+    if !p10.is_closed() || p10.health() || !meili_closed_msg_ok(&p10) || p10.tls_idle_count() != 0 {
+        >> errors.new("meilisearch post-close https guard failed")
+    }
+
+    // 11. neo4j HTTPS Pool (including begin_tx post-close guard!)
+    $p11 := neo4j.new_pool("https://localhost:7474", "neo4j", "pw", "neo4j", 4)
+    p11.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d11 := chan int{cap: 1}
+    tc11 := make_mtls_tconn(2, "application/json", "{\"results\":[{\"columns\":[\"n\"],\"data\":[{\"row\":[\"neo-ok\"]}]}],\"errors\":[]}", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d11) >>>
+    _ := p11.seed_tls_conn(tc11) >>>
+    n1 := p11.query("RETURN 1 AS n", "") >>>
+    n2 := p11.query("RETURN 1 AS n", "") >>>
+    if n1.rows.len != 1 || n2.rows[0][0] != "neo-ok" || (<-d11) != 1 || p11.idle_count() != 1 {
+        >> errors.new("neo4j https reuse failed")
+    }
+    p11.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p11.evict_expired() != 1 || p11.idle_count() != 0 { >> errors.new("neo4j https TTL eviction failed") }
+    p11.close()
+    if !p11.is_closed() || !neo_closed_msg_ok(&p11) || !neo_tx_closed_msg_ok(&p11) || p11.tls_idle_count() != 0 {
+        >> errors.new("neo4j post-close https guard failed")
+    }
+
+    // 12. s3 HTTPS Pool
+    $p12 := s3.new_pool("https://localhost:9000", "ak", "sk", "us-east-1", 4)
+    p12.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d12 := chan int{cap: 1}
+    tc12 := make_mtls_tconn(2, "text/plain", "s3-mtls-body", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d12) >>>
+    _ := p12.seed_tls_conn(tc12) >>>
+    if p12.get_object("bkt", "a.txt") >>> != "s3-mtls-body" || p12.get_object("bkt", "a.txt") >>> != "s3-mtls-body" || (<-d12) != 1 || p12.idle_count() != 1 {
+        >> errors.new("s3 https reuse failed")
+    }
+    p12.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p12.evict_expired() != 1 || p12.idle_count() != 0 { >> errors.new("s3 https TTL eviction failed") }
+    p12.close()
+    if !p12.is_closed() || p12.bucket_exists("bkt") || !s3_closed_msg_ok(&p12) || p12.tls_idle_count() != 0 {
+        >> errors.new("s3 post-close https guard failed")
+    }
+
+    // 13. prometheus HTTPS Pool
+    $p13 := prometheus.new_pool("https://localhost:9091", 4)
+    p13.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    d13 := chan int{cap: 1}
+    tc13 := make_mtls_tconn(2, "text/plain", "", ccfg, sc_txt + "", sk_txt + "", ca_txt + "", d13) >>>
+    _ := p13.seed_tls_conn(tc13) >>>
+    if !p13.push_metrics("job_a", "up 1\n") || !p13.push_metrics("job_b", "up 1\n") || (<-d13) != 1 || p13.idle_count() != 1 {
+        >> errors.new("prometheus https reuse failed")
+    }
+    p13.set_idle_ttl_ns(1500000)
+    time.sleep(5000000)
+    if p13.evict_expired() != 1 || p13.idle_count() != 0 { >> errors.new("prometheus https TTL eviction failed") }
+    p13.close()
+    if !p13.is_closed() || p13.push_metrics("job_a", "up 1\n") || p13.tls_idle_count() != 0 {
+        >> errors.new("prometheus post-close https guard failed")
+    }
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    _ := verify_https_part_1(&ccfg, ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    _ := verify_https_part_2(&ccfg, ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    println("V129_HTTPS_MTLS_TTL_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

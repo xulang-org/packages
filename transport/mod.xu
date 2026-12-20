@@ -1,0 +1,276 @@
+@"github.com/xulang-org/packages/transport"
+
+#crypto/tls
+#errors
+#net
+#net/http
+#os
+#strings
+#time
+
+pub const DEFAULT_TIMEOUT_NS = 30000000000
+pub const MAX_HEADER_BYTES = 1048576
+pub const MAX_MESSAGE_BYTES = 10485760
+pub const MAX_LARGE_MESSAGE_BYTES = 67108864
+
+pub struct Endpoint {
+    pub scheme string
+    pub host string
+    pub port int
+    pub path string
+    pub secure bool
+}
+
+pub struct Conn {
+    pub fd int
+    pub tls_conn tls.Conn
+    pub secure bool
+    pub closed bool
+    pub eof bool
+    pub buf string
+}
+
+pub struct HttpStream {
+    pub conn Conn
+    pub status_code int
+    pub status string
+    pub headers string
+    pub chunked bool
+    pub content_length int
+    pub body_read int
+    pub chunk_rem int
+    pub chunk_need_crlf bool
+    pub eof bool
+    pub line_buf string
+    pub closed bool
+    pub timeout_ns int
+}
+
+pub struct StreamLine {
+    pub line string
+    pub ok bool
+}
+
+fn starts(s string, prefix string) bool {
+    << s.len >= prefix.len && s[0:prefix.len] == prefix
+}
+
+fn default_scheme(raw string) string {
+    if starts(raw, "https://") { << "https" }
+    if starts(raw, "http://") { << "http" }
+    if starts(raw, "tls://") { << "tls" }
+    if starts(raw, "tcp://") { << "tcp" }
+    << "tcp"
+}
+
+fn scheme_port(scheme string, fallback int) int {
+    if scheme == "https" { << 443 }
+    if scheme == "tls" { << fallback }
+    if scheme == "http" { << 80 }
+    << fallback
+}
+
+// parse_endpoint accepts scheme://host[:port][/path] and host[:port].
+// Rejects CR/LF/NUL/whitespace and host/target injection characters.
+pub fn parse_endpoint(raw string, fallback_port int) Endpoint {
+    _ := validate_no_crlf_nul(&raw, "endpoint") >>>
+    $rest := raw + ""
+    $scheme := default_scheme(rest + "")
+    marker := strings.index_of(&rest, "://")
+    if marker >= 0 {
+        scheme = strings.to_lower(&rest[0:marker])
+        rest = rest[marker + 3:rest.len]
+    }
+    $path := ""
+    slash := strings.index_of(&rest, "/")
+    qmark := strings.index_byte(&rest, 63)
+    if slash >= 0 && (qmark < 0 || slash < qmark) {
+        path = rest[slash:rest.len]
+        rest = rest[0:slash]
+    } else if qmark >= 0 {
+        path = "/" + rest[qmark:rest.len]
+        rest = rest[0:qmark]
+    }
+    $host := rest + ""
+    $port := scheme_port(scheme + "", fallback_port)
+    if host.len > 0 && (host[0] & 255) == 91 {
+        close := strings.index_of(&host, "]")
+        if close < 0 { >> errors.new("transport: invalid IPv6 endpoint") }
+        name := host[1:close]
+        if close + 1 < host.len {
+            if (host[close + 1] & 255) != 58 {
+                >> errors.new("transport: invalid IPv6 endpoint")
+            }
+            port = parse_int(host[close + 2:host.len]) >>> (_) { >> errors.new("transport: invalid port") }
+        }
+        host = name
+    } else {
+        colon := strings.last_index_byte(&host, 58)
+        if colon >= 0 {
+            p := host[colon + 1:host.len]
+            parsed := parse_int(p) >>> (_) { >> errors.new("transport: invalid port") }
+            port = parsed
+            host = host[0:colon]
+        }
+    }
+    _ := validate_http_host(&host) >>>
+    if path.len > 0 {
+        _ := validate_http_target(&path) >>>
+    }
+    if port <= 0 || port > 65535 { >> errors.new("transport: invalid port") }
+    if scheme != "http" && scheme != "https" && scheme != "tcp" && scheme != "tls" {
+        >> errors.new("transport: unsupported endpoint scheme")
+    }
+    << Endpoint{scheme: scheme + "", host: host + "", port: port, path: path + "", secure: scheme == "https" || scheme == "tls"}
+}
+
+pub fn secure_endpoint(ep Endpoint) bool { << ep.secure }
+
+pub fn dial(ep Endpoint, cfg tls.Config, timeout_ns int) Conn {
+    _ := validate_http_host(&ep.host) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    port_text := str(ep.port)
+    addr := net.join_host_port(&ep.host, &port_text)
+    if ep.secure {
+        $tc := cfg
+        if tc.server_name.len == 0 { tc.server_name = ep.host + "" }
+        d := tls.Dialer{timeout_ns: wait, config: tc}
+        conn := d.dial("tcp", addr) >>>
+        << Conn{fd: -1, tls_conn: conn, secure: true, closed: false, eof: false, buf: ""}
+    }
+    fd := net.dial_ns(addr, wait) >>>
+    enable_inbound_nosigpipe(fd)
+    << Conn{fd: fd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}
+}
+
+pub fn from_fd(fd int) Conn {
+    if fd < 0 { >> errors.new("transport: invalid file descriptor") }
+    enable_inbound_nosigpipe(fd)
+    << Conn{fd: fd, tls_conn: tls.closed_conn(), secure: false, closed: false, eof: false, buf: ""}
+}
+
+pub fn from_tls(tc tls.Conn) Conn {
+    << Conn{fd: -1, tls_conn: tc, secure: true, closed: false, eof: false, buf: ""}
+}
+
+pub fn closed_conn() Conn {
+    << Conn{fd: -1, tls_conn: tls.closed_conn(), secure: false, closed: true, eof: true, buf: ""}
+}
+
+fn raw_read(c $&Conn, max int) string {
+    if c.secure {
+        tc := $&c.tls_conn
+        s := tc.read(max) >>>
+        if s.len == 0 { c.eof = true }
+        << s
+    }
+    s := net.conn_read(c.fd, max) >>>
+    if s.len == 0 { c.eof = true }
+    << s
+}
+
+pub fn (c $&Conn) read(max int) string {
+    if c.closed { >> errors.new("transport: connection is closed") }
+    if c.buf.len > 0 {
+        if max <= 0 || c.buf.len <= max {
+            out := c.buf
+            c.buf = ""
+            << out
+        }
+        out := c.buf[0:max]
+        c.buf = c.buf[max:c.buf.len]
+        << out
+    }
+    << raw_read(c, max) >>>
+}
+
+pub fn (c $&Conn) write(data &string) int {
+    if c.closed { >> errors.new("transport: connection is closed") }
+    if c.secure {
+        tc := $&c.tls_conn
+        << tc.write(data) >>>
+    }
+    << net.conn_write(c.fd, data) >>>
+}
+
+pub fn (c $&Conn) write_all(data string) int {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := c.write(&part) >>>
+        if n <= 0 { >> errors.new("transport: connection closed during write") }
+        off = off + n
+    }
+    << 0
+}
+
+pub fn (c $&Conn) close() int {
+    if c.closed { << 0 }
+    c.closed = true
+    c.eof = true
+    if c.secure {
+        tc := $&c.tls_conn
+        tc.close() >>> (_) { << 0 }
+        << 0
+    }
+    if c.fd >= 0 {
+        fd := c.fd
+        c.fd = -1
+        net.conn_close(fd) >>> (_) { << 0 }
+    }
+    << 0
+}
+
+fn set_conn_timeouts(c $&Conn, timeout_ns int) {
+    if timeout_ns <= 0 { << }
+    if c.secure {
+        tc := $&c.tls_conn
+        _ := tc.set_deadline(time.now() + timeout_ns) >>> (_) { << }
+        <<
+    }
+    if c.fd >= 0 {
+        enable_inbound_nosigpipe(c.fd)
+        _ := os.set_sock_timeout(c.fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+// request_raw performs one HTTP request on a fresh connection.
+pub fn request_raw_with_limit(ep Endpoint, cfg tls.Config, request string, method string, timeout_ns int, max_bytes int) http.Response {
+    _ := validate_outbound_http_request_head(&request) >>>
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_TIMEOUT_NS }
+    $c := dial(ep, cfg, wait) >>>
+    deadline_ns := time.now() + wait
+    set_conn_timeouts($&c, wait)
+    if !c.secure && c.fd >= 0 {
+        _ := write_fd_deadline(c.fd, &request, wait, deadline_ns, "transport") >>> (err) {
+            c.close()
+            >> err
+        }
+        resp := read_response_limit_deadline($&c, method + "", max_bytes, wait, deadline_ns) >>> (err) {
+            c.close()
+            >> err
+        }
+        c.close()
+        << resp
+    }
+    c.write_all(request) >>> (err) {
+        c.close()
+        >> err
+    }
+    resp := read_response_limit($&c, method + "", max_bytes) >>> (err) {
+        c.close()
+        >> err
+    }
+    c.close()
+    << resp
+}
+
+pub fn request_raw_timeout(ep Endpoint, cfg tls.Config, request string, method string, timeout_ns int) http.Response {
+    << request_raw_with_limit(ep, cfg, request, method, timeout_ns, MAX_MESSAGE_BYTES) >>>
+}
+
+pub fn request_raw(ep Endpoint, cfg tls.Config, request string, method string) http.Response {
+    << request_raw_timeout(ep, cfg, request, method, DEFAULT_TIMEOUT_NS) >>>
+}

@@ -1,0 +1,148 @@
+@"github.com/xulang-org/packages/neo4j"
+
+#encoding/json
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+fn copy_cypher_result(src &CypherResult) CypherResult {
+    $cols := []string{}
+    for i in 0:src.columns.len { cols.push(src.columns[i] + "") }
+    $rows := [][]string{}
+    for r in 0:src.rows.len {
+        $row := []string{}
+        for c in 0:src.rows[r].len { row.push(src.rows[r][c] + "") }
+        rows.push(row)
+    }
+    << CypherResult{columns: cols, rows: rows, raw_json: src.raw_json + ""}
+}
+
+pub fn (c Neo4jClient) query(stmt string, params_json string) CypherResult {
+    body := c.execute_params(stmt, params_json) >>>
+    results := parse_cypher_results(&body) >>>
+    if results.len == 0 { << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: body} }
+    << copy_cypher_result(&results[0])
+}
+
+fn (c Neo4jClient) query_on_fd(fd int, stmt string, params_json string, keep_alive bool, reusable $&bool) CypherResult {
+    body := c.execute_params_on_fd(fd, stmt, params_json, keep_alive, reusable) >>>
+    results := parse_cypher_results(&body) >>> (err) {
+        *reusable = false
+        >> err
+    }
+    if results.len == 0 { << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: body} }
+    << copy_cypher_result(&results[0])
+}
+
+pub fn (c Neo4jClient) execute_batch(stmts []CypherStatement) []CypherResult {
+    _ := transport.validate_url_path_segment(&c.database, "database") >>>
+    payload := build_statements_payload(&stmts) >>>
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path("POST", path, payload) >>>
+    check_neo4j_errors(&resp.body) >>>
+    << parse_cypher_results(&resp.body) >>>
+}
+
+fn (c Neo4jClient) execute_batch_on_fd(fd int, stmts []CypherStatement, keep_alive bool, reusable $&bool) []CypherResult {
+    _ := transport.validate_url_path_segment(&c.database, "database") >>>
+    payload := build_statements_payload(&stmts) >>>
+    path := "/db/" + c.database + "/tx/commit"
+    resp := c.request_path_on_fd(fd, "POST", path, payload, keep_alive, reusable) >>>
+    check_neo4j_body(&resp.body, false, reusable) >>>
+    << parse_cypher_results(&resp.body) >>> (err) {
+        *reusable = false
+        >> err
+    }
+}
+
+fn extract_tx_id(location string, body &string) string {
+    $src := location + ""
+    if src.len == 0 && body.len > 0 {
+        d := json.parse_arena(body)
+        if d.ok() && d.is_dict(d.root()) {
+            src = transport.arena_str_or(&d, d.root(), "commit", "")
+        }
+    }
+    marker := "/tx/"
+    mlen := marker.len
+    idx := strings.index_of(&src, marker)
+    if idx < 0 { << "" }
+    rest := src[(idx + mlen):src.len] + ""
+    slash := strings.index_byte(&rest, 47)
+    if slash >= 0 { << rest[0:slash] + "" }
+    << rest
+}
+
+pub fn (c Neo4jClient) begin_tx() Transaction {
+    _ := transport.validate_url_path_segment(&c.database, "database") >>>
+    path := "/db/" + c.database + "/tx"
+    resp := c.request_path_retries("POST", path, "{\"statements\":[]}", 0) >>>
+    check_neo4j_errors(&resp.body) >>>
+    tx_id := extract_tx_id(resp.location, &resp.body)
+    if tx_id.len == 0 {
+        >> errors.new("neo4j: server did not return transaction id")
+    }
+    _ := transport.validate_url_path_segment(&tx_id, "tx_id") >>>
+    $tx_cli := c.clone_client()
+    tx_cli.max_retries = 0
+    << Transaction{client: tx_cli, tx_id: tx_id, closed: false}
+}
+
+pub fn (tx &Transaction) is_closed() bool {
+    << tx.closed
+}
+
+pub fn (tx $&Transaction) execute(stmt string, params_json string) CypherResult {
+    if tx.closed { >> errors.new("neo4j: transaction already closed") }
+    _ := transport.validate_url_path_segment(&tx.client.database, "database") >>>
+    _ := transport.validate_url_path_segment(&tx.tx_id, "tx_id") >>>
+    payload := build_statements_payload(&[CypherStatement{statement: stmt, params_json: params_json}]) >>>
+    path := "/db/" + tx.client.database + "/tx/" + tx.tx_id
+    resp := tx.client.request_path_retries("POST", path, payload, 0) >>> (err) {
+        em := err.msg()
+        if strings.contains(&em, "HTTP status 404") { tx.closed = true }
+        >> err
+    }
+    $keep := false
+    _ := check_neo4j_body(&resp.body, false, $&keep) >>> (err) {
+        tx.closed = true
+        >> err
+    }
+    results := parse_cypher_results(&resp.body) >>>
+    if results.len == 0 { << CypherResult{columns: []string{}, rows: [][]string{}, raw_json: resp.body} }
+    << copy_cypher_result(&results[0])
+}
+
+pub fn (tx $&Transaction) commit() bool {
+    if tx.closed { >> errors.new("neo4j: transaction already closed") }
+    _ := transport.validate_url_path_segment(&tx.client.database, "database") >>>
+    _ := transport.validate_url_path_segment(&tx.tx_id, "tx_id") >>>
+    path := "/db/" + tx.client.database + "/tx/" + tx.tx_id + "/commit"
+    resp := tx.client.request_path_retries("POST", path, "{\"statements\":[]}", 0) >>> (err) {
+        em := err.msg()
+        if strings.contains(&em, "HTTP status 404") { tx.closed = true }
+        >> err
+    }
+    tx.closed = true
+    check_neo4j_errors(&resp.body) >>>
+    << true
+}
+
+pub fn (tx $&Transaction) rollback() bool {
+    if tx.closed { << true }
+    _ := transport.validate_url_path_segment(&tx.client.database, "database") >>>
+    _ := transport.validate_url_path_segment(&tx.tx_id, "tx_id") >>>
+    path := "/db/" + tx.client.database + "/tx/" + tx.tx_id
+    $keep := false
+    resp := tx.client.request_path_retries("DELETE", path, "", 0) >>> (err) {
+        em := err.msg()
+        if strings.contains(&em, "HTTP status 404") {
+            tx.closed = true
+            << true
+        }
+        >> err
+    }
+    tx.closed = true
+    check_neo4j_body(&resp.body, true, $&keep) >>>
+    << true
+}

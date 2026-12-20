@@ -1,0 +1,488 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+consul #"github.com/xulang-org/packages/consul"
+dns #"github.com/xulang-org/packages/dns"
+etcd #"github.com/xulang-org/packages/etcd"
+nacos #"github.com/xulang-org/packages/nacos"
+smtp #"github.com/xulang-org/packages/smtp"
+transport #"github.com/xulang-org/packages/transport"
+zookeeper #"github.com/xulang-org/packages/zookeeper"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+        }
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v151_a: " + msg) }
+    << 0
+}
+fn read_quiet_fd(fd int, n int) string {
+    s := net.conn_read(fd, n) >>> (_) { << "" }
+    << s
+}
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        ch := read_quiet_fd(fd, need - out.len)
+        if ch.len == 0 { << "" }
+        out = out + ch
+    }
+    << out
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn read_http_req_fd(fd int) string {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        ch := read_quiet_fd(fd, 4096)
+        if ch.len == 0 { <- }
+        buf = buf + ch
+    }
+    << buf
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn zk_stat_bytes(dlen int) string {
+    b := zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(0)
+    << b + zookeeper.zk_enc_i64(0) + zookeeper.zk_enc_i32(dlen) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i64(1)
+}
+fn zk_hs_plain_peer(fd int, sid int, close_after_hs bool, drip_watches bool, post_write_eof bool, done chan int) {
+    lh := read_exact_fd(fd, 4)
+    if lh.len == 4 {
+        _ := read_exact_fd(fd, zookeeper.zk_dec_i32(&lh, 0))
+        cb := zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(999999999) + zookeeper.zk_enc_i64(sid) + zookeeper.zk_enc_str("0123456789abcdef")
+        _ := write_all_fd(fd, zookeeper.zk_enc_i32(cb.len) + cb)
+    }
+    if !close_after_hs {
+        rlh := read_exact_fd(fd, 4)
+        if rlh.len == 4 {
+            rf := read_exact_fd(fd, zookeeper.zk_dec_i32(&rlh, 0))
+            xid := zookeeper.zk_dec_i32(&rf, 0)
+            if !post_write_eof {
+                if drip_watches {
+                    for i in 0:8 {
+                        time.sleep(35000000)
+                        wb := zookeeper.zk_enc_i32(-1) + zookeeper.zk_enc_i64(1) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_i32(3) + zookeeper.zk_enc_i32(3) + zookeeper.zk_enc_str("/d" + str(i))
+                        if !write_all_fd(fd, zookeeper.zk_enc_i32(wb.len) + wb) { <- }
+                    }
+                } else {
+                    rb := zookeeper.zk_enc_i32(xid) + zookeeper.zk_enc_i64(5) + zookeeper.zk_enc_i32(0) + zookeeper.zk_enc_str("zk-ok-151") + zk_stat_bytes(9)
+                    _ := write_all_fd(fd, zookeeper.zk_enc_i32(rb.len) + rb)
+                    _ := read_quiet_fd(fd, 64)
+                }
+            }
+        }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_zk_fd(sid int, close_hs bool, drip bool, post_eof bool, done chan int) int {
+    pr := make_pair() >>>
+    xu zk_hs_plain_peer(pr[1], sid, close_hs, drip, post_eof, done)
+    << pr[0]
+}
+fn expect_zk_hs_err(fd int) string {
+    _ := zookeeper.session_from_fd(fd, "localhost", 2181, 500) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_zk_sess_get_err(s $&zookeeper.Session) string {
+    _ := s.get_data("/slow", false) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_zk_pool_create_err(p &zookeeper.Pool) string {
+    _ := p.create("/seq", "v", zookeeper.MODE_EPHEMERAL_SEQUENTIAL) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_zookeeper_bounds() int {
+    hp := make_pair() >>>
+    _ := write_all_fd(hp[1], zookeeper.zk_enc_i32(8192))
+    herr := expect_zk_hs_err(hp[0])
+    close_fd_q(hp[1])
+    assert_ok(strings.contains(&herr, "invalid frame length"), "oversize ConnectResponse must be rejected: " + herr) >>>
+    ddone := chan int{cap: 1}
+    $ds := zookeeper.session_from_fd(spawn_zk_fd(11, false, true, false, ddone) >>>, "localhost", 2181, 120) >>>
+    ds.set_timeout_ns(110000000)
+    t0 := time.now()
+    derr := expect_zk_sess_get_err($&ds)
+    elapsed := time.now() - t0
+    _ := <-ddone
+    assert_ok(derr.len > 0 && ds.is_closed() && elapsed < 1500000000, "interleaved watch drip must hit cumulative deadline: " + derr) >>>
+    dlive := chan int{cap: 1}
+    dstale := chan int{cap: 1}
+    $zpool := zookeeper.new_pool_timeout("no-redial.invalid:2181", 500, 4)
+    _ := zpool.seed_fd(spawn_zk_fd(22, true, false, false, dstale) >>>) >>>
+    _ := zpool.seed_fd(spawn_zk_fd(21, false, false, false, dlive) >>>) >>>
+    _ := <-dstale
+    nd := zpool.get_data("/cfg") >>>
+    assert_ok(nd.data == "zk-ok-151" && zpool.idle_count() == 1, "zookeeper.Pool half-open read failover failed") >>>
+    zpool.close()
+    _ := <-dlive
+    dfb := chan int{cap: 1}
+    deof := chan int{cap: 1}
+    $zpool2 := zookeeper.new_pool_timeout("no-redial.invalid:2181", 500, 4)
+    _ := zpool2.seed_fd(spawn_zk_fd(32, false, false, true, deof) >>>) >>>
+    _ := zpool2.seed_fd(spawn_zk_fd(31, true, false, false, dfb) >>>) >>>
+    _ := <-dfb
+    cerr := expect_zk_pool_create_err(&zpool2)
+    _ := <-deof
+    assert_ok(cerr.len > 0 && zpool2.idle_count() == 1, "post-write create EOF must not replay onto fallback session: " + cerr) >>>
+    zpool2.close()
+    << 0
+}
+fn dns_u16(v int) string { << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn expect_dns_parse_err(pkt string) string {
+    _ := dns.parse_response(pkt) >>> (err) { << err.msg() }
+    << ""
+}
+fn dns_live_peer(fd int, drip bool, done chan int) {
+    lh := read_exact_fd(fd, 2)
+    if lh.len == 2 {
+        qp := read_exact_fd(fd, ((lh[0] & 255) << 8) | (lh[1] & 255))
+        ans := string_from_byte(192) + string_from_byte(12) + dns_u16(1) + dns_u16(1) + dns_u16(0) + dns_u16(30) + dns_u16(4) + string_from_byte(10) + string_from_byte(51) + string_from_byte(0) + string_from_byte(9)
+        rp := qp[0:2] + dns_u16(33152) + dns_u16(1) + dns_u16(1) + dns_u16(0) + dns_u16(0) + qp[12:qp.len] + ans
+        if drip {
+            _ := write_all_fd(fd, dns_u16(rp.len))
+            for i in 0:8 {
+                time.sleep(35000000)
+                if !write_all_fd(fd, rp[i:i + 1]) { <- }
+            }
+        } else {
+            _ := write_all_fd(fd, dns_u16(rp.len) + rp)
+            _ := read_quiet_fd(fd, 16)
+        }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn dot_peer_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, stale bool) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    if stale {
+        $mpc := pc
+        _ := mpc.close()
+        << 1
+    }
+    lh := sc.read(2) >>>
+    qp := sc.read(((lh[0] & 255) << 8) | (lh[1] & 255)) >>>
+    ans := string_from_byte(192) + string_from_byte(12) + dns_u16(1) + dns_u16(1) + dns_u16(0) + dns_u16(30) + dns_u16(4) + string_from_byte(10) + string_from_byte(51) + string_from_byte(1) + string_from_byte(9)
+    rp := qp[0:2] + dns_u16(33152) + dns_u16(1) + dns_u16(1) + dns_u16(0) + dns_u16(0) + qp[12:qp.len] + ans
+    wire := dns_u16(rp.len) + rp
+    _ := sc.write(&wire) >>>
+    << 1
+}
+fn dot_peer_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, stale bool, done chan int) {
+    rc := dot_peer_run(pc, sc_txt, sk_txt, ca_txt, stale) >>> (_) { done <- 0
+        << }
+    done <- rc
+}
+fn expect_dns_fd_err(c dns.DnsClient, fd int) string {
+    _ := c.resolve_a_on_fd(fd, "drip.xu.local") >>> (err) { << err.msg() }
+    << ""
+}
+fn test_dns_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    bad_a := dns_u16(1) + dns_u16(33152) + dns_u16(0) + dns_u16(1) + dns_u16(0) + dns_u16(0) + string_from_byte(0) + dns_u16(1) + dns_u16(1) + dns_u16(0) + dns_u16(30) + dns_u16(3) + "abc"
+    bad_txt := dns_u16(1) + dns_u16(33152) + dns_u16(0) + dns_u16(1) + dns_u16(0) + dns_u16(0) + string_from_byte(0) + dns_u16(16) + dns_u16(1) + dns_u16(0) + dns_u16(30) + dns_u16(3) + string_from_byte(9) + "ab"
+    edns_ok := dns_u16(1) + dns_u16(33152) + dns_u16(0) + dns_u16(0) + dns_u16(0) + dns_u16(1) + string_from_byte(0) + dns_u16(41) + dns_u16(4096) + dns_u16(0) + dns_u16(0) + dns_u16(0)
+    assert_ok(strings.contains(&expect_dns_parse_err(bad_a), "malformed RR data") && strings.contains(&expect_dns_parse_err(bad_txt), "malformed RR data") && expect_dns_parse_err(edns_ok).len == 0, "DNS RDATA bounds vs EDNS0 OPT") >>>
+    dp := make_pair() >>>
+    dd := chan int{cap: 1}
+    xu dns_live_peer(dp[1], true, dd)
+    dcli := dns.new_client_timeout("127.0.0.1:53", 100000000)
+    t0 := time.now()
+    derr := expect_dns_fd_err(dcli, dp[0])
+    elapsed := time.now() - t0
+    close_fd_q(dp[0])
+    _ := <-dd
+    assert_ok(derr.len > 0 && elapsed < 1500000000, "DNS slow-drip packet must hit total deadline: " + derr) >>>
+    pl := make_pair() >>>
+    dl := chan int{cap: 1}
+    xu dns_live_peer(pl[1], false, dl)
+    $dpool := dns.new_pool("no-redial.invalid:53", 4)
+    _ := dpool.seed_fd(closed_local_fd() >>>) >>>
+    _ := dpool.seed_fd(pl[0]) >>>
+    ips := dpool.resolve_a("svc.xu.local") >>>
+    assert_ok(ips.len == 1 && ips[0] == "10.51.0.9" && dpool.idle_count() == 1, "DnsPool half-open failover failed") >>>
+    dpool.close()
+    _ := <-dl
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp_live := net.pipe()
+    tp_stale := net.pipe()
+    td_live := chan int{cap: 1}
+    td_stale := chan int{cap: 1}
+    xu dot_peer_srv(tp_live.c2, sc_txt + "", sk_txt + "", ca_txt + "", false, td_live)
+    xu dot_peer_srv(tp_stale.c2, sc_txt + "", sk_txt + "", ca_txt + "", true, td_stale)
+    tc_live := transport.from_tls(tls.client_pipe(tp_live.c1, &ccfg) >>>)
+    tc_stale := transport.from_tls(tls.client_pipe(tp_stale.c1, &ccfg) >>>)
+    _ := <-td_stale
+    $dtpool := dns.new_tls_pool("tls://localhost:853", 4)
+    _ := dtpool.seed_conn(tc_stale) >>>
+    _ := dtpool.seed_conn(tc_live) >>>
+    tips := dtpool.resolve_a("dot.xu.local") >>>
+    assert_ok(tips.len == 1 && tips[0] == "10.51.1.9" && dtpool.idle_count() == 1 && (<-td_live) == 1, "dns.TlsPool DoT half-open failover failed") >>>
+    _ := dtpool.close()
+    << 0
+}
+fn smtp_peer(fd int, mode int, done chan int) {
+    _ := write_all_fd(fd, "220 mx.xu.local ESMTP\r\n")
+    _ := read_quiet_fd(fd, 512)
+    _ := write_all_fd(fd, "250-mx.xu.local\r\n250 SIZE 1048576\r\n")
+    if mode != 1 {
+        _ := read_quiet_fd(fd, 512)
+        _ := write_all_fd(fd, "250 OK\r\n")
+        _ := read_quiet_fd(fd, 512)
+        if mode == 2 {
+            _ := write_all_fd(fd, "550 Denied\r\n")
+            _ := read_quiet_fd(fd, 512)
+            _ := write_all_fd(fd, "500 RSET broken\r\n")
+        } else {
+            _ := write_all_fd(fd, "250 OK\r\n")
+            _ := read_quiet_fd(fd, 512)
+            _ := write_all_fd(fd, "354 Go ahead\r\n")
+            _ := read_quiet_fd(fd, 4096)
+            if mode == 3 {
+                _ := write_all_fd(fd, "250 Delivered\r\n")
+                _ := read_quiet_fd(fd, 64)
+                _ := write_all_fd(fd, "221 Bye\r\n")
+            }
+        }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_smtp_fd(mode int, done chan int) int {
+    pr := make_pair() >>>
+    xu smtp_peer(pr[1], mode, done)
+    << pr[0]
+}
+fn expect_smtp_send_err(p &smtp.SmtpPool, m smtp.Message) string {
+    _ := p.send_mail(m) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_rich_mime_err(rm &smtp.RichMessage) string {
+    _ := smtp.build_mime_payload(rm) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_smtp_bounds() int {
+    empty_rm := smtp.default_rich_message("a@xu.local", []string{}, "subj", "hi")
+    assert_ok(strings.contains(&expect_rich_mime_err(&empty_rm), "at least one recipient"), "zero-recipient RichMessage must fail") >>>
+    $rm := smtp.default_rich_message("a@xu.local", ["b@xu.local"], "subj", "hi")
+    rm.attachments.push(smtp.Attachment{filename: "bad\"quote\\name.txt", content_type: "text/plain", data: "ok"})
+    mime_out := smtp.build_mime_payload(&rm) >>>
+    assert_ok(strings.contains(&mime_out, "filename=\"bad_quote_name.txt\""), "attachment quote/backslash escaping failed") >>>
+    drset := chan int{cap: 1}
+    $sp := smtp.open_pool("smtp://no-redial.invalid:1025", 4)
+    _ := sp.seed_fd(spawn_smtp_fd(2, drset) >>>) >>>
+    er := expect_smtp_send_err(&sp, smtp.Message{from: "a@xu.local", to: "d@xu.local", subject: "s", body: "b"})
+    _ := <-drset
+    assert_ok(strings.contains(&er, "RSET failed") && sp.idle_count() == 0, "failed RSET after 550 must evict dirty socket: " + er) >>>
+    dst := chan int{cap: 1}
+    dok := chan int{cap: 1}
+    _ := sp.seed_fd(spawn_smtp_fd(1, dst) >>>) >>>
+    _ := sp.seed_fd(spawn_smtp_fd(3, dok) >>>) >>>
+    _ := <-dst
+    sent := sp.send_mail(smtp.Message{from: "a@xu.local", to: "ok@xu.local", subject: "s", body: "hello"}) >>>
+    assert_ok(sent && sp.idle_count() == 1, "SmtpPool pre-DATA stale failover failed") >>>
+    sp.close()
+    _ := <-dok
+    dfb := chan int{cap: 1}
+    dpd := chan int{cap: 1}
+    $sp2 := smtp.open_pool("smtp://no-redial.invalid:1025", 4)
+    _ := sp2.seed_fd(spawn_smtp_fd(4, dpd) >>>) >>>
+    _ := sp2.seed_fd(spawn_smtp_fd(1, dfb) >>>) >>>
+    _ := <-dfb
+    epd := expect_smtp_send_err(&sp2, smtp.Message{from: "a@xu.local", to: "ok@xu.local", subject: "s", body: "once"})
+    _ := <-dpd
+    assert_ok(strings.contains(&epd, "post-DATA") && sp2.idle_count() == 1, "post-DATA EOF must never replay mail onto fallback conn: " + epd) >>>
+    sp2.close()
+    << 0
+}
+fn http_once_peer(fd int, resp string, drip_ms int, done chan int) {
+    _ := read_http_req_fd(fd)
+    if drip_ms > 0 {
+        for i in 0:resp.len {
+            time.sleep(drip_ms * 1000000)
+            if !write_all_fd(fd, resp[i:i + 1]) { <- }
+        }
+    } else {
+        _ := write_all_fd(fd, resp)
+        _ := read_quiet_fd(fd, 64)
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_http_fd(resp string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu http_once_peer(pr[1], resp, drip_ms, done)
+    << pr[0]
+}
+fn expect_etcd_put_err(p &etcd.Pool) string {
+    _ := p.put("k", "v") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_etcd_get_err(p &etcd.Pool) string {
+    _ := p.get_key("k") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_consul_list_err(p &consul.Pool) string {
+    _ := p.list_kv("app/") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_nacos_hdr_err(c nacos.Client) string {
+    _ := c.request_with_headers("GET", "/nacos/v1/cs/configs", "", "Content-Length: 0\r\n") >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_nacos_listen_err(p &nacos.Pool) string {
+    _ := p.listen_config("app.yaml", "", "d41d8cd98f00b204e9800998ecf8427e", 1000) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_nacos_inst_err(p &nacos.Pool) string {
+    _ := p.list_instances("svc-a", "", true) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_coord_etcd_consul_nacos_bounds() int {
+    ed1 := chan int{cap: 1}
+    $ep := etcd.new_pool("http://no-redial.invalid:2379", 4)
+    ep.set_max_retries(2)
+    _ := ep.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"result\":{\"TTL\":9}}", 0, ed1) >>>) >>>
+    _ := ep.seed_fd(closed_local_fd() >>>) >>>
+    assert_ok(ep.lease_keepalive(77) >>> == 0 && ep.idle_count() == 1, "etcd.Pool lease_keepalive stale failover failed") >>>
+    ep.close()
+    _ := <-ed1
+    ed2 := chan int{cap: 1}
+    $ep2 := etcd.new_pool("http://no-redial.invalid:2379", 4)
+    ep2.set_max_retries(2)
+    _ := ep2.seed_fd(closed_local_fd() >>>) >>>
+    _ := ep2.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nX-Part: 1", 0, ed2) >>>) >>>
+    eperr := expect_etcd_put_err(&ep2)
+    _ := <-ed2
+    assert_ok(strings.contains(&eperr, "partial response") && ep2.idle_count() == 1, "etcd.Pool partial response must not replay put: " + eperr) >>>
+    ep2.close()
+    ed3 := chan int{cap: 1}
+    $ep3 := etcd.new_pool("http://no-redial.invalid:2379", 4)
+    _ := ep3.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nContent-Length: 36\r\n\r\n{\"kvs\":[{\"key\":\"aw==\",\"value\":\"!\"}]}", 0, ed3) >>>) >>>
+    assert_ok(strings.contains(&expect_etcd_get_err(&ep3), "base64"), "etcd corrupt Base64 must return error") >>>
+    ep3.close()
+    _ := <-ed3
+    cd1 := chan int{cap: 1}
+    $cp := consul.new_pool("http://no-redial.invalid:8500", "", 4)
+    _ := cp.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfalse", 0, cd1) >>>) >>>
+    assert_ok(!cp.put_kv("cfg/a", "v") && cp.idle_count() == 1, "consul.Pool put_kv 'false' must keep socket without replay") >>>
+    cp.close()
+    _ := <-cd1
+    cd2 := chan int{cap: 1}
+    $cp2 := consul.new_pool("http://no-redial.invalid:8500", "", 4)
+    _ := cp2.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nnotjson", 0, cd2) >>>) >>>
+    assert_ok(strings.contains(&expect_consul_list_err(&cp2), "invalid kv JSON"), "consul list_kv corrupt JSON must error") >>>
+    cp2.close()
+    _ := <-cd2
+    ncli := nacos.new_client("http://no-redial.invalid:8848", "public")
+    assert_ok(strings.contains(&expect_nacos_hdr_err(ncli), "framing headers"), "nacos extra_headers framing override must fail") >>>
+    nd1 := chan int{cap: 1}
+    $np := nacos.new_pool("http://no-redial.invalid:8848", "public", 4)
+    np.set_timeout_ns(90000000)
+    _ := np.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nchanged%01\r\n", 25, nd1) >>>) >>>
+    nt0 := time.now()
+    nerr := expect_nacos_listen_err(&np)
+    nelapsed := time.now() - nt0
+    _ := <-nd1
+    assert_ok(nerr.len > 0 && nelapsed < 1500000000, "nacos.Pool listen_config must propagate wall-clock timeout: " + nerr) >>>
+    np.close()
+    nd2 := chan int{cap: 1}
+    $np2 := nacos.new_pool("http://no-redial.invalid:8848", "public", 4)
+    _ := np2.seed_fd(spawn_http_fd("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n[1,2]", 0, nd2) >>>) >>>
+    assert_ok(strings.contains(&expect_nacos_inst_err(&np2), "invalid list_instances JSON"), "nacos list_instances corrupt JSON must error") >>>
+    np2.close()
+    _ := <-nd2
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    _ := test_zookeeper_bounds() >>>
+    _ := test_dns_bounds(ca, sc, sk, cc, ck) >>>
+    _ := test_smtp_bounds() >>>
+    _ := test_coord_etcd_consul_nacos_bounds() >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v151_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v151_coord_dns_smtp_bounds_a")
+    << 0
+}

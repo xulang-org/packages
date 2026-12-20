@@ -1,0 +1,249 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+metal #"github.com/xulang-org/packages/metal"
+
+fn run_res_unit_batched(dev &metal.Device, bat $&metal.Batch, x_idx int, ru &VaeResUnit,
+                        temps $&[]metal.F32Matrix) metal.F32Matrix {
+    ch := ru.c0.out_ch
+    len := temps[x_idx].columns() >>>
+    t0 := dev.matrix_f32(ch, len) >>>
+    temps.push(t0)
+    t1 := dev.matrix_f32(ch, len) >>>
+    temps.push(t1)
+    t2 := dev.matrix_f32(ch, len) >>>
+    temps.push(t2)
+    t3 := dev.matrix_f32(ch, len) >>>
+    temps.push(t3)
+    $dst := dev.matrix_f32(ch, len) >>>
+    idx0 := temps.len - 4
+    idx1 := idx0 + 1
+    idx2 := idx0 + 2
+    idx3 := idx0 + 3
+    $sp0 := temps.split_mut(idx0)
+    _ := bat.snake_classic_f32($&sp0.right[0], &sp0.left[x_idx], &ru.a0) >>> (err) { qclose_f32($&dst)
+        >> err }
+    $sp1 := temps.split_mut(idx1)
+    _ := bat.conv1d_f32_asym($&sp1.right[0], &sp1.left[idx0], &ru.c0.w, &ru.c0.b, 7, 1, ru.c0.pad_left, 0, ru.c0.dil, ch) >>> (err) { qclose_f32($&dst)
+        >> err }
+    $sp2 := temps.split_mut(idx2)
+    _ := bat.snake_classic_f32($&sp2.right[0], &sp2.left[idx1], &ru.a1) >>> (err) { qclose_f32($&dst)
+        >> err }
+    $sp3 := temps.split_mut(idx3)
+    _ := bat.conv1d_f32_asym($&sp3.right[0], &sp3.left[idx2], &ru.c1.w, &ru.c1.b, 1, 1, 0, 0, 1, 1) >>> (err) { qclose_f32($&dst)
+        >> err }
+    _ := bat.add_f32($&dst, &temps[x_idx], &temps[idx3]) >>> (err) { qclose_f32($&dst)
+        >> err }
+    << dst
+}
+
+pub fn (v &VoxCpmAudioVae) encode(dev &metal.Device, pcm &[]f32) []f32 {
+    if v.closed { >> errors.new("voice_tts.voxcpm_vae: vae closed") }
+    hop := v.hop_length
+    if hop <= 0 || pcm.len <= 0 || pcm.len > MAX_AUDIO_SAMPLES || pcm.len % hop != 0 {
+        >> errors.new("voice_tts.voxcpm_vae: encode pcm len must be positive bounded multiple of 1764")
+    }
+    $temps := []metal.F32Matrix{}
+    temps.reserve(128)
+    $x := dev.matrix_f32(1, pcm.len) >>>
+    _ := x.write_f32(pcm) >>> (err) { qclose_f32($&x)
+        >> err }
+    temps.push(x)
+    $c0 := dev.matrix_f32(64, pcm.len) >>> (err) { close_temps($&temps)
+        >> err }
+    temps.push(c0)
+    $bat := dev.begin_batch() >>> (err) { close_temps($&temps)
+        >> err }
+    $sp01 := temps.split_mut(1)
+    _ := bat.conv1d_f32_asym($&sp01.right[0], &sp01.left[0], &v.enc_in.w, &v.enc_in.b, 7, 1, 6, 0, 1, 1) >>> (err) {
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err
+    }
+    $cur_idx := 1
+    $l := pcm.len
+    for bi in 0:v.enc_blocks.len {
+        for ri in 0:3 {
+            nxt := run_res_unit_batched(dev, $&bat, cur_idx, &v.enc_blocks[bi].res[ri], $&temps) >>> (err) {
+                qclose_batch($&bat)
+                close_temps($&temps)
+                >> err
+            }
+            temps.push(nxt)
+            cur_idx = temps.len - 1
+        }
+        $sn := dev.matrix_f32(v.enc_blocks[bi].in_ch, l) >>> (err) { qclose_batch($&bat)
+            close_temps($&temps)
+            >> err }
+        temps.push(sn)
+        sn_idx := temps.len - 1
+        $sp_sn := temps.split_mut(sn_idx)
+        _ := bat.snake_classic_f32($&sp_sn.right[0], &sp_sn.left[cur_idx], &v.enc_blocks[bi].a_down) >>> (err) {
+            qclose_batch($&bat)
+            close_temps($&temps)
+            >> err
+        }
+        r := v.enc_blocks[bi].rate
+        if r <= 0 || l < r {
+            qclose_batch($&bat)
+            close_temps($&temps)
+            >> errors.new("voice_tts.voxcpm_vae: invalid encoder downsample rate")
+        }
+        l_next := l / r
+        $dn := dev.matrix_f32(v.enc_blocks[bi].out_ch, l_next) >>> (err) { qclose_batch($&bat)
+            close_temps($&temps)
+            >> err }
+        temps.push(dn)
+        cur_idx = temps.len - 1
+        $sp_cur := temps.split_mut(cur_idx)
+        _ := bat.conv1d_f32_asym($&sp_cur.right[0], &sp_cur.left[sn_idx], &v.enc_blocks[bi].c_down.w, &v.enc_blocks[bi].c_down.b,
+                                 2 * r, r, v.enc_blocks[bi].c_down.pad_left, 0, 1, 1) >>> (err) {
+            qclose_batch($&bat)
+            close_temps($&temps)
+            >> err
+        }
+        l = l_next
+    }
+    $mu := dev.matrix_f32(64, l) >>> (err) { qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    _ := bat.conv1d_f32_asym($&mu, &temps[cur_idx], &v.enc_mu.w, &v.enc_mu.b, 3, 1, 2, 0, 1, 1) >>> (err) {
+        qclose_f32($&mu)
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err
+    }
+    $f := bat.commit() >>> (err) { qclose_f32($&mu)
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        qclose_f32($&mu)
+        close_temps($&temps)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    out := mat_to_f32(&mu) >>> (err) { qclose_f32($&mu)
+        close_temps($&temps)
+        >> err }
+    qclose_f32($&mu)
+    close_temps($&temps)
+    << out
+}
+
+pub fn (v &VoxCpmAudioVae) decode(dev &metal.Device, lat &[]f32, l_lat int) []f32 {
+    if v.closed { >> errors.new("voice_tts.voxcpm_vae: vae closed") }
+    if l_lat <= 0 || l_lat > MAX_AUDIO_SAMPLES / 1764 || lat.len != 64 * l_lat {
+        >> errors.new("voice_tts.voxcpm_vae: invalid latent shape")
+    }
+    $temps := []metal.F32Matrix{}
+    temps.reserve(128)
+    $x := dev.matrix_f32(64, l_lat) >>>
+    _ := x.write_f32(lat) >>> (err) { qclose_f32($&x)
+        >> err }
+    temps.push(x)
+    $h0 := dev.matrix_f32(64, l_lat) >>> (err) { close_temps($&temps)
+        >> err }
+    temps.push(h0)
+    $c0 := dev.matrix_f32(2048, l_lat) >>> (err) { close_temps($&temps)
+        >> err }
+    temps.push(c0)
+    $bat := dev.begin_batch() >>> (err) { close_temps($&temps)
+        >> err }
+    $sp01 := temps.split_mut(1)
+    _ := bat.conv1d_f32_asym($&sp01.right[0], &sp01.left[0], &v.dec_in0.w, &v.dec_in0.b, 7, 1, 6, 0, 1, 64) >>> (err) {
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err
+    }
+    $sp12 := temps.split_mut(2)
+    _ := bat.conv1d_f32_asym($&sp12.right[0], &sp12.left[1], &v.dec_in1.w, &v.dec_in1.b, 1, 1, 0, 0, 1, 1) >>> (err) {
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err
+    }
+    $cur_idx := 2
+    $l := l_lat
+    for bi in 0:v.dec_blocks.len {
+        $sn := dev.matrix_f32(v.dec_blocks[bi].in_ch, l) >>> (err) { qclose_batch($&bat)
+            close_temps($&temps)
+            >> err }
+        temps.push(sn)
+        sn_idx := temps.len - 1
+        $sp_sn := temps.split_mut(sn_idx)
+        _ := bat.snake_classic_f32($&sp_sn.right[0], &sp_sn.left[cur_idx], &v.dec_blocks[bi].a_up) >>> (err) {
+            qclose_batch($&bat)
+            close_temps($&temps)
+            >> err
+        }
+        r := v.dec_blocks[bi].rate
+        l_next := l * r
+        $up := dev.matrix_f32(v.dec_blocks[bi].out_ch, l_next) >>> (err) { qclose_batch($&bat)
+            close_temps($&temps)
+            >> err }
+        temps.push(up)
+        cur_idx = temps.len - 1
+        $sp_cur := temps.split_mut(cur_idx)
+        _ := bat.conv_transpose1d_f32_crop($&sp_cur.right[0], &sp_cur.left[sn_idx], &v.dec_blocks[bi].c_up.w, &v.dec_blocks[bi].c_up.b,
+                                           2 * r, r, 0, 0, 1, r) >>> (err) {
+            qclose_batch($&bat)
+            close_temps($&temps)
+            >> err
+        }
+        l = l_next
+        for ri in 0:3 {
+            nxt := run_res_unit_batched(dev, $&bat, cur_idx, &v.dec_blocks[bi].res[ri], $&temps) >>> (err) {
+                qclose_batch($&bat)
+                close_temps($&temps)
+                >> err
+            }
+            temps.push(nxt)
+            cur_idx = temps.len - 1
+        }
+    }
+    $sn_out := dev.matrix_f32(64, l) >>> (err) { qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    temps.push(sn_out)
+    sn_out_idx := temps.len - 1
+    $pre_th := dev.matrix_f32(1, l) >>> (err) { qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    temps.push(pre_th)
+    pre_idx := temps.len - 1
+    $wav := dev.matrix_f32(1, l) >>> (err) { qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    $sp_so := temps.split_mut(sn_out_idx)
+    _ := bat.snake_classic_f32($&sp_so.right[0], &sp_so.left[cur_idx], &v.dec_out_a) >>> (err) { qclose_f32($&wav)
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    $sp_pre := temps.split_mut(pre_idx)
+    _ := bat.conv1d_f32_asym($&sp_pre.right[0], &sp_pre.left[sn_out_idx], &v.dec_out_c.w, &v.dec_out_c.b, 7, 1, 6, 0, 1, 1) >>> (err) { qclose_f32($&wav)
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    _ := bat.tanh_f32($&wav, &temps[pre_idx]) >>> (err) { qclose_f32($&wav)
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    $f := bat.commit() >>> (err) { qclose_f32($&wav)
+        qclose_batch($&bat)
+        close_temps($&temps)
+        >> err }
+    _ := f.wait() >>> (err) { qclose_fence($&f)
+        qclose_batch($&bat)
+        qclose_f32($&wav)
+        close_temps($&temps)
+        >> err }
+    qclose_fence($&f)
+    qclose_batch($&bat)
+    out := mat_to_f32(&wav) >>> (err) { qclose_f32($&wav)
+        close_temps($&temps)
+        >> err }
+    qclose_f32($&wav)
+    close_temps($&temps)
+    << out
+}

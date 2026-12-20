@@ -1,0 +1,422 @@
+@"github.com/xulang-org/packages/etcd"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#errors
+#os
+#strings
+#time
+#encoding/json
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_REQUEST_BODY_BYTES = 16777216
+
+pub struct Response {
+    pub status_code int
+    pub body string
+}
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub secure bool
+    pub token string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 {
+        << def
+    }
+    n := parse_int(s) >>> (err) {
+        << def
+    }
+    << n
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn etcd_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+        }
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        token: strings.clone(&c.token),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn etcd_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("etcd: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + etcd_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn parse_endpoint(raw string) []string {
+    if strings.has_prefix(&raw, "https://") {
+        ep := transport.parse_endpoint(raw, 2379) >>> (err) { << ["127.0.0.1", "2379", "true"] }
+        << [ep.host, str(ep.port), "true"]
+    }
+    $ep := raw
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 2379
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 2379)
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+    << [host, str(port), "false"]
+}
+
+pub fn new_client(endpoint string) Client {
+    ep_parts := parse_endpoint(endpoint)
+    host := ep_parts[0]
+    port := parse_int_def(ep_parts[1], 2379)
+    << Client{
+        host: host,
+        port: port,
+        secure: ep_parts[2] == "true",
+        token: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(8)
+    }
+}
+
+pub fn new_client_token(endpoint string, token string) Client {
+    $c := new_client(endpoint)
+    c.token = token
+    << c
+}
+
+pub fn (c $&Client) set_token(token string) {
+    c.token = token
+}
+
+fn etcd_try_tls_once(c &Client, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_REQUEST_BODY_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn etcd_try_plain_once(c $&Client, addr &string, method &string, path &string, body &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "etcd: dial failed: " + err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    etcd_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_method_on_fd(fd, (*method) + "", (*path) + "", (*body) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+fn etcd_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn (c $&Client) request_method(method string, path string, body_json string) Response {
+    if c.is_closed() { >> errors.new("etcd: client is closed") }
+    if body_json.len > MAX_REQUEST_BODY_BYTES { >> errors.new("etcd: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    if c.secure {
+        $req := method + " " + p + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        if c.token.len > 0 { req = req + "Authorization: " + c.token + "\r\n" }
+        if body_json.len > 0 || method == "POST" {
+            req = req + "Content-Type: application/json\r\n"
+            req = req + "Content-Length: " + str(body_json.len) + "\r\n"
+        }
+        req = req + "Connection: keep-alive\r\n\r\n"
+        if body_json.len > 0 { req = req + body_json }
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := etcd_try_tls_once(c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, body: resp.body}
+            }
+            if attempt < max_r && etcd_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := etcd_try_plain_once(c, &addr, &method, &p, &body_json, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && etcd_should_retry_resp(&err_msg, res.status_code) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, body: ""}
+}
+
+pub fn (c $&Client) request(path string, body_json string) Response {
+    << c.request_method("POST", path, body_json) >>>
+}
+
+fn (c $&Client) request_at(fd int, path string, body_json string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request(path, body_json) >>>
+    }
+    if fd < 0 { << c.request(path, body_json) >>> }
+    << c.request_on_fd(fd, path, body_json, reusable) >>>
+}
+
+fn (c $&Client) request_method_on_fd(fd int, method string, path string, body_json string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("etcd: client is closed") }
+    if body_json.len > MAX_REQUEST_BODY_BYTES { >> errors.new("etcd: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "Authorization") >>>
+
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if c.token.len > 0 { req = req + "Authorization: " + c.token + "\r\n" }
+    if body_json.len > 0 || method == "POST" {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + str(body_json.len) + "\r\n"
+    }
+    req = req + "Connection: keep-alive\r\n\r\n"
+    if body_json.len > 0 { req = req + body_json }
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, body: resp.body}
+}
+
+fn (c $&Client) request_on_fd(fd int, path string, body_json string, reusable $&bool) Response {
+    << c.request_method_on_fd(fd, "POST", path, body_json, reusable) >>>
+}
+
+pub fn (c $&Client) ping() bool {
+    $reusable := false
+    << c.ping_at(-1, $&reusable)
+}
+
+fn (c $&Client) ping_at(fd int, reusable $&bool) bool {
+    if c.secure || fd < 0 {
+        resp := c.request_method("GET", "/health", "") >>> (_) { << false }
+        << resp.status_code >= 200 && resp.status_code < 300
+    }
+    resp := c.request_method_on_fd(fd, "GET", "/health", "", reusable) >>> (_) { << false }
+    << resp.status_code >= 200 && resp.status_code < 300
+}
+
+fn (c $&Client) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.request_method_on_fd(fd, "HEAD", "/health", "", $&reusable) >>> (_) {
+        << false
+    }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
+}
+
+pub fn (c $&Client) authenticate(username string, password string) string {
+    body := "{\"name\":" + json.quote(&username) + ",\"password\":" + json.quote(&password) + "}"
+    resp := c.request("/v3/auth/authenticate", body) >>>
+    if resp.status_code != 200 {
+        >> errors.new("etcd: authenticate failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    d := json.parse_arena(&resp.body)
+    if d.ok() && d.is_dict(d.root()) {
+        k_tok := "token"
+        tn := d.get(d.root(), &k_tok)
+        if tn >= 0 && d.is_string(tn) {
+            tok := d.as_string(tn) >>> (_) { << "" }
+            c.token = tok + ""
+            << tok
+        }
+    }
+    >> errors.new("etcd: missing auth token in response")
+}
+
+pub fn (c $&Client) member_list() string {
+    resp := c.request("/v3/cluster/member/list", "{}") >>>
+    if resp.status_code != 200 { >> errors.new("etcd: member_list failed (" + str(resp.status_code) + ")") }
+    << resp.body
+}
+
+pub fn (c $&Client) status() string {
+    resp := c.request("/v3/maintenance/status", "{}") >>>
+    if resp.status_code != 200 { >> errors.new("etcd: status failed (" + str(resp.status_code) + ")") }
+    << resp.body
+}
+
+pub fn (c $&Client) compact(revision int) bool {
+    body := "{\"revision\":\"" + str(revision) + "\"}"
+    resp := c.request("/v3/kv/compaction", body) >>> (err) { << false }
+    << resp.status_code == 200
+}

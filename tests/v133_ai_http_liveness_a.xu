@@ -1,0 +1,396 @@
+@main
+#errors
+#net
+#os
+#strconv
+#strings
+#time
+chroma #"github.com/xulang-org/packages/chroma"
+clickhouse #"github.com/xulang-org/packages/clickhouse"
+consul #"github.com/xulang-org/packages/consul"
+elasticsearch #"github.com/xulang-org/packages/elasticsearch"
+etcd #"github.com/xulang-org/packages/etcd"
+influxdb #"github.com/xulang-org/packages/influxdb"
+meilisearch #"github.com/xulang-org/packages/meilisearch"
+milvus #"github.com/xulang-org/packages/milvus"
+nacos #"github.com/xulang-org/packages/nacos"
+neo4j #"github.com/xulang-org/packages/neo4j"
+prometheus #"github.com/xulang-org/packages/prometheus"
+s3 #"github.com/xulang-org/packages/s3"
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn parse_clen_fd(hdrs &string) int {
+    lines := strings.split(hdrs, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "content-length:") {
+            raw := strings.trim_space(&ln[15:ln.len])
+            << strconv.atoi(&raw) >>> (_) { << 0 }
+        }
+    }
+    << 0
+}
+
+fn read_http_fd(sfd int, buf $&string) string {
+    while !strings.contains(buf, "\r\n\r\n") {
+        ch := net.conn_read(sfd, 2048) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    hend := strings.index_of(buf, "\r\n\r\n")
+    hdrs := (*buf)[0:hend] + ""
+    total := hend + 4 + parse_clen_fd(&hdrs)
+    while (*buf).len < total {
+        ch := net.conn_read(sfd, 2048) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    msg := (*buf)[0:total] + ""
+    if total < (*buf).len { *buf = (*buf)[total:(*buf).len] + "" } else { *buf = "" }
+    << msg
+}
+
+// Serves 3 connections on a Unix domain socket:
+// 1) dead_conn: closed immediately -> must be evicted by HEAD borrow probe (or stale redial)
+// 2) c503 (if with_503): answers HEAD probe -> 200 OK, then business req -> 503 Service Unavailable
+// 3) clive: answers HEAD probe (if expect_head) -> 200 OK, then business req -> ok_status + ok_body
+fn plain_pool_srv(ln net.Listener, expect_head bool, head_prefix string, req_substr string,
+                  with_503 bool, ok_status string, ok_body string, done chan int) {
+    $sc_dead := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sc_dead.close() >>> (_) { << }
+
+    hok := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    if with_503 {
+        $sc_503 := ln.accept() >>> (_) {
+            done <- 0
+            <<
+        }
+        fd5 := sc_503.descriptor() >>> (_) {
+            done <- 0
+            <<
+        }
+        $b5 := ""
+        if expect_head {
+            rh := read_http_fd(fd5, $&b5)
+            if !strings.has_prefix(&rh, head_prefix) || !write_all_fd(fd5, hok) {
+                done <- 0
+                <<
+            }
+        }
+        r5 := read_http_fd(fd5, $&b5)
+        if !strings.contains(&r5, req_substr) {
+            done <- 0
+            <<
+        }
+        _ := write_all_fd(fd5, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy")
+        time.sleep(5000000)
+        _ := sc_503.close() >>> (_) { << }
+    }
+
+    $sc_ok := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    fd_ok := sc_ok.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    $bok := ""
+    if expect_head {
+        rh2 := read_http_fd(fd_ok, $&bok)
+        if !strings.has_prefix(&rh2, head_prefix) || !write_all_fd(fd_ok, hok) {
+            done <- 0
+            <<
+        }
+    }
+    rok := read_http_fd(fd_ok, $&bok)
+    if !strings.contains(&rok, req_substr) {
+        done <- 0
+        <<
+    }
+    resp_ok := "HTTP/1.1 " + ok_status + "\r\nContent-Type: application/json\r\nContent-Length: " + str(ok_body.len) + "\r\nConnection: keep-alive\r\n\r\n" + ok_body
+    if !write_all_fd(fd_ok, resp_ok) {
+        done <- 0
+        <<
+    }
+    done <- 1
+    time.sleep(15000000)
+    _ := sc_ok.close() >>> (_) { << }
+}
+
+fn dial_unix_fds(sp &string, count int) []int {
+    $fds := []int{}
+    for _ in 0:count {
+        c := net.dial_unix("unix", net.resolve_unix_addr("unix", "") >>>, net.resolve_unix_addr("unix", (*sp) + "") >>>) >>>
+        fds.push(c.descriptor() >>>)
+    }
+    time.sleep(4000000)
+    << fds
+}
+
+fn verify_batch_1() int {
+    // 1. etcd.Pool: HEAD /health borrow probe + 503 backoff retry + stale-fd single-redial (ping_on_borrow=false, max_retries=0)
+    sp1 := "./v133_etcd.sock"
+    _ := os.remove(sp1 + "") >>> (_) { << 0 }
+    ln1 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp1 + "") >>>) >>>
+    d1 := chan int{cap: 1}
+    xu plain_pool_srv(ln1, true, "HEAD /health ", "/v3/kv/range", true, "200 OK", "{\"kvs\":[{\"key\":\"azE=\",\"value\":\"djEzMw==\"}]}", d1)
+    $p1 := etcd.open_pool("http://localhost:2379", 4)
+    p1.set_timeout_ns(3000000000)
+    p1.set_max_retries(1)
+    p1.set_ping_on_borrow(true)
+    if p1.timeout_ns() != 3000000000 || p1.max_retries() != 1 || !p1.ping_on_borrow() {
+        >> errors.new("etcd getter mismatch")
+    }
+    fds1 := dial_unix_fds(&sp1, 3) >>>
+    for i in 0:fds1.len { _ := p1.seed_fd(fds1[i]) >>> }
+    v1 := p1.dup().get_key("k1") >>>
+    if v1 != "v133" || (<-d1) != 1 || p1.idle_count() != 1 {
+        >> errors.new("etcd ping_on_borrow + 503 retry failed: " + v1)
+    }
+    p1.close()
+    _ := os.remove(sp1) >>> (_) { << 0 }
+
+    // Stale-fd single redial on etcd when ping_on_borrow == false and max_retries == 0
+    sp1b := "./v133_etcd_stale.sock"
+    _ := os.remove(sp1b + "") >>> (_) { << 0 }
+    ln1b := net.listen_unix("unix", net.resolve_unix_addr("unix", sp1b + "") >>>) >>>
+    d1b := chan int{cap: 1}
+    xu plain_pool_srv(ln1b, false, "", "/v3/kv/range", false, "200 OK", "{\"kvs\":[{\"key\":\"azE=\",\"value\":\"c3RhbGUtb2s=\"}]}", d1b)
+    $p1b := etcd.open_pool("http://localhost:2379", 4)
+    fds1b := dial_unix_fds(&sp1b, 2) >>>
+    for i in 0:fds1b.len { _ := p1b.seed_fd(fds1b[i]) >>> }
+    v1b := p1b.get_key("k1") >>>
+    if v1b != "stale-ok" || (<-d1b) != 1 {
+        >> errors.new("etcd stale-fd auto-redial failed: " + v1b)
+    }
+    p1b.close()
+    _ := os.remove(sp1b) >>> (_) { << 0 }
+
+    // 2. consul.Pool: HEAD /v1/status/leader + 503 retry on get_kv
+    sp2 := "./v133_consul.sock"
+    _ := os.remove(sp2 + "") >>> (_) { << 0 }
+    ln2 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp2 + "") >>>) >>>
+    d2 := chan int{cap: 1}
+    xu plain_pool_srv(ln2, true, "HEAD /v1/status/leader ", "GET /v1/kv/app/k ", true, "200 OK", "[{\"Key\":\"app/k\",\"Value\":\"Y29uc3VsLTEzMw==\"}]", d2)
+    $p2 := consul.open_pool("http://localhost:8500", "", 4)
+    p2.set_ping_on_borrow(true)
+    p2.set_max_retries(1)
+    fds2 := dial_unix_fds(&sp2, 3) >>>
+    for i in 0:fds2.len { _ := p2.seed_fd(fds2[i]) >>> }
+    if p2.get_kv("app/k") >>> != "consul-133" || (<-d2) != 1 {
+        >> errors.new("consul ping_on_borrow + 503 retry failed")
+    }
+    p2.close()
+    _ := os.remove(sp2) >>> (_) { << 0 }
+
+    // 3. nacos.Pool: HEAD /nacos/v1/console/health/liveness + 503 retry on get_config
+    sp3 := "./v133_nacos.sock"
+    _ := os.remove(sp3 + "") >>> (_) { << 0 }
+    ln3 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp3 + "") >>>) >>>
+    d3 := chan int{cap: 1}
+    xu plain_pool_srv(ln3, true, "HEAD /nacos/v1/console/health/liveness ", "/nacos/v1/cs/configs", true, "200 OK", "nacos-cfg-133", d3)
+    $p3 := nacos.open_pool("http://localhost:8848", "public", 4)
+    p3.set_ping_on_borrow(true)
+    p3.set_max_retries(1)
+    fds3 := dial_unix_fds(&sp3, 3) >>>
+    for i in 0:fds3.len { _ := p3.seed_fd(fds3[i]) >>> }
+    if p3.get_config("app.yaml", "DEFAULT_GROUP") >>> != "nacos-cfg-133" || (<-d3) != 1 {
+        >> errors.new("nacos ping_on_borrow + 503 retry failed")
+    }
+    p3.close()
+    _ := os.remove(sp3) >>> (_) { << 0 }
+
+    // 4. milvus.MilvusPool: HEAD /healthz + 503 retry on list_collections
+    sp4 := "./v133_milvus.sock"
+    _ := os.remove(sp4 + "") >>> (_) { << 0 }
+    ln4 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp4 + "") >>>) >>>
+    d4 := chan int{cap: 1}
+    xu plain_pool_srv(ln4, true, "HEAD /healthz ", "/v2/vectordb/collections/list", true, "200 OK", "{\"code\":0,\"data\":[\"col_133\"]}", d4)
+    $p4 := milvus.open_pool("http://localhost:19530", 4)
+    p4.set_ping_on_borrow(true)
+    p4.set_max_retries(1)
+    fds4 := dial_unix_fds(&sp4, 3) >>>
+    for i in 0:fds4.len { _ := p4.seed_fd(fds4[i]) >>> }
+    cols := p4.list_collections() >>>
+    if cols.len != 1 || cols[0] != "col_133" || (<-d4) != 1 {
+        >> errors.new("milvus ping_on_borrow + 503 retry failed")
+    }
+    p4.close()
+    _ := os.remove(sp4) >>> (_) { << 0 }
+
+    // 5. chroma.Pool: HEAD /api/v1/heartbeat + 503 retry on list_collections
+    sp5 := "./v133_chroma.sock"
+    _ := os.remove(sp5 + "") >>> (_) { << 0 }
+    ln5 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp5 + "") >>>) >>>
+    d5 := chan int{cap: 1}
+    xu plain_pool_srv(ln5, true, "HEAD /api/v1/heartbeat ", "/api/v1/collections", true, "200 OK", "[{\"id\":\"cid133\",\"name\":\"docs133\"}]", d5)
+    $p5 := chroma.open_pool("http://localhost:8000", 4)
+    p5.set_ping_on_borrow(true)
+    p5.set_max_retries(1)
+    fds5 := dial_unix_fds(&sp5, 3) >>>
+    for i in 0:fds5.len { _ := p5.seed_fd(fds5[i]) >>> }
+    ccols := p5.list_collections() >>>
+    if ccols.len != 1 || ccols[0].name != "docs133" || (<-d5) != 1 {
+        >> errors.new("chroma ping_on_borrow + 503 retry failed")
+    }
+    p5.close()
+    _ := os.remove(sp5) >>> (_) { << 0 }
+
+    // 6. clickhouse.Pool: HEAD /ping + 503 retry on query
+    sp6 := "./v133_ch.sock"
+    _ := os.remove(sp6 + "") >>> (_) { << 0 }
+    ln6 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp6 + "") >>>) >>>
+    d6 := chan int{cap: 1}
+    xu plain_pool_srv(ln6, true, "HEAD /ping ", "SELECT 133", true, "200 OK", "133\n", d6)
+    $p6 := clickhouse.open_pool("http://localhost:8123", "default", "", "default", 4)
+    p6.set_ping_on_borrow(true)
+    p6.set_max_retries(1)
+    fds6 := dial_unix_fds(&sp6, 3) >>>
+    for i in 0:fds6.len { _ := p6.seed_fd(fds6[i]) >>> }
+    if strings.trim_space(&(p6.query("SELECT 133") >>>)) != "133" || (<-d6) != 1 {
+        >> errors.new("clickhouse ping_on_borrow + 503 retry failed")
+    }
+    p6.close()
+    _ := os.remove(sp6) >>> (_) { << 0 }
+    << 0
+}
+
+fn verify_batch_2() int {
+    // 7. influxdb.Pool: HEAD /ping + 503 retry on write_line
+    sp7 := "./v133_influx.sock"
+    _ := os.remove(sp7 + "") >>> (_) { << 0 }
+    ln7 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp7 + "") >>>) >>>
+    d7 := chan int{cap: 1}
+    xu plain_pool_srv(ln7, true, "HEAD /ping ", "/api/v2/write", true, "204 No Content", "", d7)
+    $p7 := influxdb.open_pool("http://localhost:8086", "tok", "org", "bkt", 4)
+    p7.set_ping_on_borrow(true)
+    p7.set_max_retries(1)
+    fds7 := dial_unix_fds(&sp7, 3) >>>
+    for i in 0:fds7.len { _ := p7.seed_fd(fds7[i]) >>> }
+    _ := p7.write_line("cpu,host=h1 val=1i") >>>
+    if (<-d7) != 1 { >> errors.new("influxdb ping_on_borrow + 503 retry failed") }
+    p7.close()
+    _ := os.remove(sp7) >>> (_) { << 0 }
+
+    // 8. elasticsearch.Pool: HEAD / + 503 retry on get_doc
+    sp8 := "./v133_es.sock"
+    _ := os.remove(sp8 + "") >>> (_) { << 0 }
+    ln8 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp8 + "") >>>) >>>
+    d8 := chan int{cap: 1}
+    xu plain_pool_srv(ln8, true, "HEAD / ", "GET /idx/_doc/1 ", true, "200 OK", "{\"found\":true,\"_source\":{\"title\":\"es-133\"}}", d8)
+    $p8 := elasticsearch.open_pool("http://localhost:9200", 4)
+    p8.set_ping_on_borrow(true)
+    p8.set_max_retries(1)
+    fds8 := dial_unix_fds(&sp8, 3) >>>
+    for i in 0:fds8.len { _ := p8.seed_fd(fds8[i]) >>> }
+    edoc := p8.get_doc("idx", "1") >>>
+    if !strings.contains(&edoc, "es-133") || (<-d8) != 1 {
+        >> errors.new("elasticsearch ping_on_borrow + 503 retry failed: " + edoc)
+    }
+    p8.close()
+    _ := os.remove(sp8) >>> (_) { << 0 }
+
+    // 9. meilisearch.MeiliPool: HEAD /health + 503 retry on get_document
+    sp9 := "./v133_meili.sock"
+    _ := os.remove(sp9 + "") >>> (_) { << 0 }
+    ln9 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp9 + "") >>>) >>>
+    d9 := chan int{cap: 1}
+    xu plain_pool_srv(ln9, true, "HEAD /health ", "/indexes/movies/documents/1", true, "200 OK", "{\"id\":1,\"title\":\"meili-133\"}", d9)
+    $p9 := meilisearch.open_pool("http://localhost:7700", "mk", 4)
+    p9.set_ping_on_borrow(true)
+    p9.set_max_retries(1)
+    fds9 := dial_unix_fds(&sp9, 3) >>>
+    for i in 0:fds9.len { _ := p9.seed_fd(fds9[i]) >>> }
+    mdoc := p9.get_document("movies", "1") >>>
+    if !strings.contains(&mdoc, "meili-133") || (<-d9) != 1 {
+        >> errors.new("meilisearch ping_on_borrow + 503 retry failed: " + mdoc)
+    }
+    p9.close()
+    _ := os.remove(sp9) >>> (_) { << 0 }
+
+    // 10. neo4j.Pool: HEAD / + 503 retry on execute
+    sp10 := "./v133_neo4j.sock"
+    _ := os.remove(sp10 + "") >>> (_) { << 0 }
+    ln10 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp10 + "") >>>) >>>
+    d10 := chan int{cap: 1}
+    xu plain_pool_srv(ln10, true, "HEAD / ", "/db/neo4j/tx/commit", true, "200 OK", "{\"results\":[{\"columns\":[\"n\"],\"data\":[{\"row\":[133]}]}],\"errors\":[]}", d10)
+    $p10 := neo4j.open_pool("http://localhost:7474", "neo4j", "pw", "neo4j", 4)
+    p10.set_ping_on_borrow(true)
+    p10.set_max_retries(1)
+    fds10 := dial_unix_fds(&sp10, 3) >>>
+    for i in 0:fds10.len { _ := p10.seed_fd(fds10[i]) >>> }
+    nraw := p10.execute("RETURN 133 AS n") >>>
+    if !strings.contains(&nraw, "133") || (<-d10) != 1 {
+        >> errors.new("neo4j ping_on_borrow + 503 retry failed: " + nraw)
+    }
+    p10.close()
+    _ := os.remove(sp10) >>> (_) { << 0 }
+
+    // 11. s3.Pool: SigV4 signed HEAD / + 503 retry on get_object
+    sp11 := "./v133_s3.sock"
+    _ := os.remove(sp11 + "") >>> (_) { << 0 }
+    ln11 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp11 + "") >>>) >>>
+    d11 := chan int{cap: 1}
+    xu plain_pool_srv(ln11, true, "HEAD / ", "GET /b133/obj.txt ", true, "200 OK", "s3-payload-133", d11)
+    $p11 := s3.open_pool("http://localhost:9000", "ak", "sk", "us-east-1", 4)
+    p11.set_ping_on_borrow(true)
+    p11.set_max_retries(1)
+    fds11 := dial_unix_fds(&sp11, 3) >>>
+    for i in 0:fds11.len { _ := p11.seed_fd(fds11[i]) >>> }
+    sbody := p11.get_object("b133", "obj.txt") >>>
+    if sbody != "s3-payload-133" || (<-d11) != 1 {
+        >> errors.new("s3 ping_on_borrow + 503 retry failed: " + sbody)
+    }
+    p11.close()
+    _ := os.remove(sp11) >>> (_) { << 0 }
+
+    // 12. prometheus.Pool: HEAD /-/healthy + 503 retry on push_metrics
+    sp12 := "./v133_prom.sock"
+    _ := os.remove(sp12 + "") >>> (_) { << 0 }
+    ln12 := net.listen_unix("unix", net.resolve_unix_addr("unix", sp12 + "") >>>) >>>
+    d12 := chan int{cap: 1}
+    xu plain_pool_srv(ln12, true, "HEAD /-/healthy ", "POST /metrics/job/j133 ", true, "200 OK", "", d12)
+    $p12 := prometheus.open_pool("http://localhost:9091", 4)
+    p12.set_ping_on_borrow(true)
+    p12.set_max_retries(1)
+    fds12 := dial_unix_fds(&sp12, 3) >>>
+    for i in 0:fds12.len { _ := p12.seed_fd(fds12[i]) >>> }
+    if !p12.push_metrics("j133", "xu_up 1\n") || (<-d12) != 1 {
+        >> errors.new("prometheus ping_on_borrow + 503 retry failed")
+    }
+    p12.close()
+    if !p12.is_closed() || p12.push_metrics("j133", "xu_up 1\n") {
+        >> errors.new("prometheus post-close guard failed")
+    }
+    _ := os.remove(sp12) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_batch_1() >>>
+    _ := verify_batch_2() >>>
+    println("V133_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

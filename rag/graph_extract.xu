@@ -1,0 +1,174 @@
+@"github.com/xulang-org/packages/rag"
+
+#encoding/json
+#errors
+#strconv
+#strings
+openai #github.com/xulang-org/packages/openai
+
+fn rag_doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << doc.get(obj, &key)
+}
+
+fn rag_doc_at_or(doc &json.ArenaDoc, arr int, idx int) int {
+    << doc.at(arr, idx)
+}
+
+fn fmt_f64_7_or(v f64, def string) string {
+    if !rag_is_finite_f64(v) { << def }
+    << strconv.format_float(v, 103, 7) >>> (_) { << def }
+}
+
+fn rag_parse_f64_or(s &string, def f64) f64 {
+    v := strconv.parse_float(s) >>> (_) { << def }
+    if !rag_is_finite_f64(v) { << def }
+    << v
+}
+
+fn extract_json_array_or_raw(raw &string) string {
+    trimmed := strings.trim_space(raw)
+    $lbr := -1
+    $rbr := -1
+    for i in 0:trimmed.len {
+        if (trimmed[i] & 255) == 91 {
+            lbr = i
+            <-
+        }
+    }
+    $j := trimmed.len - 1
+    while j >= 0 {
+        if (trimmed[j] & 255) == 93 {
+            rbr = j
+            <-
+        }
+        j -= 1
+    }
+    if lbr >= 0 && rbr > lbr {
+        << trimmed[lbr:(rbr + 1)]
+    }
+    << trimmed
+}
+
+fn parse_extracted_triples_json(raw_resp &string, source &string) []Triple {
+    $out := []Triple{}
+    if raw_resp.len == 0 || raw_resp.len > MAX_RAG_TEXT_BYTES { << out }
+    $arr_node := -1
+    $doc := json.parse_arena(raw_resp)
+    k_triples := "triples"
+    if doc.ok() {
+        root := doc.root()
+        if doc.is_list(root) {
+            arr_node = root
+        } else if doc.is_dict(root) && doc.has(root, &k_triples) {
+            tn := rag_doc_get_or(&doc, root, "triples")
+            if tn >= 0 && doc.is_list(tn) { arr_node = tn }
+        }
+    }
+    if arr_node < 0 {
+        sliced := extract_json_array_or_raw(raw_resp)
+        json.parse_arena_into($&doc, &sliced)
+        if doc.ok() && doc.is_list(doc.root()) {
+            arr_node = doc.root()
+        }
+    }
+    if arr_node < 0 { << out }
+    cnt := doc.count(arr_node)
+    for i in 0:cnt {
+        if out.len >= MAX_GRAPH_TRIPLES { <- }
+        item := rag_doc_at_or(&doc, arr_node, i)
+        if item >= 0 && doc.is_dict(item) {
+            subj := json_str_or(&doc, item, "subject", "")
+            pred := json_str_or(&doc, item, "predicate", "")
+            obj := json_str_or(&doc, item, "object", "")
+            if subj.len > 0 && pred.len > 0 && obj.len > 0 {
+                out.push(Triple{
+                    subject: subj,
+                    predicate: pred,
+                    object: obj,
+                    source: (*source) + ""
+                })
+            }
+        }
+    }
+    << out
+}
+
+pub fn extract_triples_local(generator fn(&string, &string) string, text string, source string) []Triple {
+    if text.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: triple extraction text exceeds max size") }
+    sys := "Extract factual knowledge-graph triples from the text. Return ONLY a JSON array of objects with keys subject, predicate, object."
+    t := text + ""
+    raw := generator(&sys, &t)
+    << parse_extracted_triples_json(&raw, &source)
+}
+
+pub fn extract_triples_openai(client &openai.Client, model string, text string, source string) []Triple {
+    if text.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: triple extraction text exceeds max size") }
+    sys := "Extract factual knowledge-graph triples from the text. Return ONLY a JSON array of objects with keys subject, predicate, object."
+    req := openai.chat_request(model + "", [openai.message("system", sys), openai.message("user", text + "")])
+    resp := client.chat(&req) >>>
+    << parse_extracted_triples_json(&resp.content, &source)
+}
+
+fn ingest_triples_dedup(kg $&KnowledgeGraph, extracted &[]Triple) int {
+    $added := 0
+    for i in 0:extracted.len {
+        if kg.triples.len >= MAX_GRAPH_TRIPLES { <- }
+        cand := &extracted[i]
+        ls := rag_ascii_lower(&cand.subject)
+        lp := rag_ascii_lower(&cand.predicate)
+        lo := rag_ascii_lower(&cand.object)
+        $dup := false
+        for ti in 0:kg.triples.len {
+            ex := &kg.triples[ti]
+            if rag_ascii_lower(&ex.subject) == ls && rag_ascii_lower(&ex.predicate) == lp && rag_ascii_lower(&ex.object) == lo {
+                dup = true
+                <-
+            }
+        }
+        if !dup {
+            kg.add_triple(cand.subject + "", cand.predicate + "", cand.object + "", cand.source + "")
+            added += 1
+        }
+    }
+    << added
+}
+
+pub fn (kg $&KnowledgeGraph) ingest_text_local(generator fn(&string, &string) string,
+                                               text string, source string) int {
+    extracted := extract_triples_local(generator, text, source) >>>
+    << ingest_triples_dedup(kg, &extracted)
+}
+
+pub fn (kg $&KnowledgeGraph) ingest_text_openai(client &openai.Client, model string,
+                                                text string, source string) int {
+    extracted := extract_triples_openai(client, model, text, source) >>>
+    << ingest_triples_dedup(kg, &extracted)
+}
+
+pub fn (kg &KnowledgeGraph) match_entities(text &string) []string {
+    $seeds := []string{}
+    if text.len == 0 || kg.triples.len == 0 { << seeds }
+    lt := rag_ascii_lower(text)
+    $seen_low := []string{}
+    for i in 0:kg.triples.len {
+        tr := &kg.triples[i]
+        ls := rag_ascii_lower(&tr.subject)
+        if ls.len >= 2 && strings.contains(&lt, ls + "") && !rag_str_in_list(&seen_low, &ls) {
+            seen_low.push(ls)
+            seeds.push(tr.subject + "")
+        }
+        lo := rag_ascii_lower(&tr.object)
+        if lo.len >= 2 && strings.contains(&lt, lo + "") && !rag_str_in_list(&seen_low, &lo) {
+            seen_low.push(lo)
+            seeds.push(tr.object + "")
+        }
+    }
+    << seeds
+}
+
+pub fn hybrid_graph_vector_search_auto(store &MemoryStore, kg &KnowledgeGraph,
+                                       query string, query_emb &[]f64,
+                                       top_k int, graph_hops int) HybridGraphResult {
+    seeds := kg.match_entities(&query)
+    << hybrid_graph_vector_search(store, kg, query, query_emb, &seeds, top_k, graph_hops)
+}

@@ -1,0 +1,359 @@
+@"github.com/xulang-org/packages/oauth2"
+
+#crypto/tls
+#encoding/base64
+#encoding/json
+#errors
+#net/http
+#net/url
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub struct Config {
+    pub client_id string
+    pub client_secret string
+    pub auth_url string
+    pub token_url string
+    pub revoke_url string
+    pub introspect_url string
+    pub device_auth_url string
+    pub redirect_url string
+    pub scopes []string
+    pub use_basic_auth bool
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub tls_insecure_skip_verify bool
+    pool transport.PoolCache
+}
+
+pub struct Token {
+    pub access_token string
+    pub token_type string
+    pub refresh_token string
+    pub scope string
+    pub id_token string
+    pub expires_in int
+    pub expires_at_sec int
+}
+
+pub struct DeviceAuthResponse {
+    pub device_code string
+    pub user_code string
+    pub verification_uri string
+    pub verification_uri_complete string
+    pub expires_in int
+    pub interval int
+}
+
+pub struct IntrospectResult {
+    pub active bool
+    pub scope string
+    pub client_id string
+    pub username string
+    pub sub string
+    pub exp int
+    pub raw_json string
+}
+
+pub fn new_config(client_id string, client_secret string, token_url string) Config {
+    << Config{
+        client_id: client_id,
+        client_secret: client_secret,
+        auth_url: "",
+        token_url: token_url,
+        revoke_url: "",
+        introspect_url: "",
+        device_auth_url: "",
+        redirect_url: "",
+        scopes: []string{},
+        use_basic_auth: true,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        pool: transport.new_pool_cache(4)
+    }
+}
+
+pub fn (c $&Config) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Config) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+fn (c &Config) build_tls_cfg(host &string) tls.Config {
+    << transport.build_tls_config_pem(
+        *host + "", c.tls_server_name + "",
+        c.tls_root_ca_pem + "", c.tls_cert_pem + "", c.tls_key_pem + "",
+        c.tls_insecure_skip_verify
+    ) >>>
+}
+
+fn (c &Config) build_cache_key(ep &transport.Endpoint) string {
+    $sk := "0"
+    if c.tls_insecure_skip_verify { sk = "1" }
+    << ep.scheme + "://" + ep.host + ":" + str(ep.port) + "|" + sk + "|" + c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+pub fn (c &Config) idle_connections() int {
+    << c.pool.idle_count()
+}
+
+pub fn (c &Config) close() int {
+    << c.pool.close()
+}
+
+pub fn (t &Token) is_valid(skew_sec int) bool {
+    if t.access_token.len == 0 { << false }
+    if t.expires_at_sec <= 0 { << true }
+    now_sec := time.now_time().unix()
+    << now_sec + skew_sec < t.expires_at_sec
+}
+
+fn strip_ctl_oauth(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b >= 32 && b != 127 { out.push_byte(b) }
+    }
+    << out
+}
+
+pub fn (t &Token) auth_header() string {
+    safe_tok := strip_ctl_oauth(&t.access_token)
+    if t.token_type.len == 0 {
+        << "Bearer " + safe_tok
+    }
+    low := strings.to_lower(&t.token_type)
+    if low == "bearer" {
+        << "Bearer " + safe_tok
+    }
+    safe_tt := strip_ctl_oauth(&t.token_type)
+    if !transport.is_valid_http_token(&safe_tt) {
+        << "Bearer " + safe_tok
+    }
+    << safe_tt + " " + safe_tok
+}
+
+fn oa_json_str(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn oa_json_int(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
+}
+
+fn oa_json_bool(doc &json.ArenaDoc, obj int, key string, def bool) bool {
+    << transport.arena_bool_or(doc, obj, key, def)
+}
+
+fn oa_scopes_str(scopes &[]string) string {
+    $out := ""
+    for i in 0:scopes.len {
+        if i > 0 { out = out + " " }
+        out = out + scopes[i]
+    }
+    << out
+}
+
+fn oa_default_port(u &string) int {
+    if strings.has_prefix(u, "https://") { << 443 }
+    << 80
+}
+
+fn oa_form_append(buf $&string, key string, val string) {
+    if buf.len > 0 { buf.push_byte(38) }
+    kv := url.query_escape(&key) + "=" + url.query_escape(&val)
+    buf.push_str(kv)
+}
+
+fn oa_post_form_ex(cfg &Config, target_url &string, keys &[]string, vals &[]string, send_client_auth bool, allow_multi_retry bool) http.Response {
+    if cfg.is_closed() {
+        >> errors.new("oauth2: config is closed")
+    }
+    if target_url.len == 0 {
+        >> errors.new("oauth2: missing endpoint URL")
+    }
+    _ := transport.validate_no_crlf_nul(target_url, "endpoint URL") >>>
+    def_port := oa_default_port(target_url)
+    ep := transport.parse_endpoint((*target_url) + "", def_port) >>>
+    $path := ep.path + ""
+    if path.len == 0 { path = "/" }
+    $body := ""
+    for i in 0:keys.len {
+        oa_form_append($&body, keys[i], vals[i])
+    }
+    $auth_hdr := ""
+    if send_client_auth {
+        if cfg.use_basic_auth && cfg.client_id.len > 0 {
+            _ := transport.validate_no_crlf_nul(&cfg.client_id, "client_id") >>>
+            _ := transport.validate_no_crlf_nul(&cfg.client_secret, "client_secret") >>>
+            if strings.contains(&cfg.client_id, ":") {
+                >> errors.new("oauth2: Basic auth client_id must not contain ':'")
+            }
+            cred := cfg.client_id + ":" + cfg.client_secret
+            auth_hdr = "Authorization: Basic " + base64.encode_to_string(cred) + "\r\n"
+        } else {
+            if cfg.client_id.len > 0 {
+                oa_form_append($&body, "client_id", cfg.client_id + "")
+            }
+            if cfg.client_secret.len > 0 {
+                oa_form_append($&body, "client_secret", cfg.client_secret + "")
+            }
+        }
+    } else if cfg.client_id.len > 0 {
+        oa_form_append($&body, "client_id", cfg.client_id + "")
+    }
+    if body.len > MAX_OAUTH_BODY_BYTES {
+        >> errors.new("oauth2: form body exceeds MAX_OAUTH_BODY_BYTES")
+    }
+    $raw := "POST " + path + " HTTP/1.1\r\n"
+    raw = raw + "Host: " + ep.host + ":" + str(ep.port) + "\r\n"
+    raw = raw + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    raw = raw + "Content-Type: application/x-www-form-urlencoded\r\n"
+    raw = raw + auth_hdr
+    raw = raw + "Content-Length: " + str(body.len) + "\r\nConnection: keep-alive\r\n\r\n" + body
+    ck := cfg.build_cache_key(&ep)
+    << oa_request_pooled_retry_ex(cfg, &ck, &ep, &raw, "POST", MAX_OAUTH_BODY_BYTES, allow_multi_retry) >>>
+}
+
+fn oa_post_form(cfg &Config, target_url &string, keys &[]string, vals &[]string, send_client_auth bool) http.Response {
+    << oa_post_form_ex(cfg, target_url, keys, vals, send_client_auth, true) >>>
+}
+
+fn oa_check_error_json_doc(status int, doc &json.ArenaDoc) string {
+    if doc.ok() && doc.is_dict(doc.root()) {
+        root := doc.root()
+        ec := oa_json_str(doc, root, "error", "")
+        if ec.len > 0 {
+            desc := oa_json_str(doc, root, "error_description", "")
+            if desc.len > 0 { << ec + ": " + desc }
+            << ec
+        }
+    }
+    if status < 200 || status >= 300 {
+        << "oauth2: HTTP " + str(status)
+    }
+    << ""
+}
+
+fn oa_check_error_json(status int, body &string) string {
+    doc := json.parse_arena(body)
+    << oa_check_error_json_doc(status, &doc)
+}
+
+fn parse_token_resp(status int, body &string, fallback_refresh string) Token {
+    doc := json.parse_arena(body)
+    err_msg := oa_check_error_json_doc(status, &doc)
+    if err_msg.len > 0 {
+        >> errors.code(status, err_msg)
+    }
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("oauth2: invalid token JSON response")
+    }
+    root := doc.root()
+    at := oa_json_str(&doc, root, "access_token", "")
+    if at.len == 0 {
+        >> errors.new("oauth2: missing access_token in response")
+    }
+    if at.len > MAX_ID_TOKEN_BYTES {
+        >> errors.new("oauth2: access_token exceeds max size")
+    }
+    _ := transport.validate_no_crlf_nul(&at, "oauth2 access_token") >>>
+    $tt := oa_json_str(&doc, root, "token_type", "Bearer")
+    if tt.len == 0 { tt = "Bearer" }
+    if !transport.is_valid_http_token(&tt) {
+        >> errors.new("oauth2: invalid token_type in response")
+    }
+    $rt := oa_json_str(&doc, root, "refresh_token", "")
+    if rt.len == 0 && fallback_refresh.len > 0 { rt = fallback_refresh + "" }
+    if rt.len > MAX_ID_TOKEN_BYTES {
+        >> errors.new("oauth2: refresh_token exceeds max size")
+    }
+    _ := transport.validate_no_crlf_nul(&rt, "oauth2 refresh_token") >>>
+    idt := oa_json_str(&doc, root, "id_token", "")
+    if idt.len > MAX_ID_TOKEN_BYTES {
+        >> errors.new("oauth2: id_token exceeds max size")
+    }
+    _ := transport.validate_no_crlf_nul(&idt, "oauth2 id_token") >>>
+    exp_in := oa_json_int(&doc, root, "expires_in", 0)
+    if exp_in < 0 {
+        >> errors.new("oauth2: negative expires_in in response")
+    }
+    $exp_at := 0
+    if exp_in > 0 {
+        exp_at = time.now_time().unix() + exp_in
+    }
+    << Token{
+        access_token: at,
+        token_type: tt,
+        refresh_token: rt,
+        scope: oa_json_str(&doc, root, "scope", ""),
+        id_token: idt,
+        expires_in: exp_in,
+        expires_at_sec: exp_at
+    }
+}
+
+// Single-use authorization codes (RFC 6749 Section 4.1.2 / 10.5) must not be
+// replayed across multi-attempt HTTP 5xx / timeout retries once transmitted.
+pub fn exchange_code(cfg &Config, code string, code_verifier string) Token {
+    if code.len == 0 {
+        >> errors.new("oauth2: empty authorization code")
+    }
+    if code_verifier.len > 0 && !is_valid_pkce_verifier(&code_verifier) {
+        >> errors.new("oauth2: invalid PKCE code_verifier")
+    }
+    $keys := ["grant_type", "code"]
+    $vals := ["authorization_code", code]
+    if cfg.redirect_url.len > 0 {
+        keys.push("redirect_uri")
+        vals.push(cfg.redirect_url + "")
+    }
+    if code_verifier.len > 0 {
+        keys.push("code_verifier")
+        vals.push(code_verifier)
+    }
+    resp := oa_post_form_ex(cfg, &cfg.token_url, &keys, &vals, true, false) >>>
+    << parse_token_resp(resp.status_code, &resp.body, "") >>>
+}
+
+pub fn client_credentials(cfg &Config) Token {
+    $keys := ["grant_type"]
+    $vals := ["client_credentials"]
+    sc := oa_scopes_str(&cfg.scopes)
+    if sc.len > 0 {
+        keys.push("scope")
+        vals.push(sc)
+    }
+    resp := oa_post_form(cfg, &cfg.token_url, &keys, &vals, true) >>>
+    << parse_token_resp(resp.status_code, &resp.body, "") >>>
+}
+
+pub fn refresh_token(cfg &Config, refresh_tok string) Token {
+    if refresh_tok.len == 0 {
+        >> errors.new("oauth2: empty refresh_token")
+    }
+    $keys := ["grant_type", "refresh_token"]
+    $vals := ["refresh_token", refresh_tok + ""]
+    sc := oa_scopes_str(&cfg.scopes)
+    if sc.len > 0 {
+        keys.push("scope")
+        vals.push(sc)
+    }
+    resp := oa_post_form(cfg, &cfg.token_url, &keys, &vals, true) >>>
+    << parse_token_resp(resp.status_code, &resp.body, refresh_tok) >>>
+}

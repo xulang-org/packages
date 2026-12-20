@@ -1,0 +1,464 @@
+@main
+#compress/lz4
+#errors
+#ffi
+#net
+#os
+#strings
+clickhouse #"github.com/xulang-org/packages/clickhouse"
+graphql #"github.com/xulang-org/packages/graphql"
+grpc #"github.com/xulang-org/packages/grpc"
+influxdb #"github.com/xulang-org/packages/influxdb"
+mongodb #"github.com/xulang-org/packages/mongodb"
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+s3 #"github.com/xulang-org/packages/s3"
+transport #"github.com/xulang-org/packages/transport"
+ws #"github.com/xulang-org/packages/websocket"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v162_b: " + msg) }
+    << 0
+}
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        c := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        out = out + c
+    }
+    << out
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn hpack_lit(name string, val string) string { << string_from_byte(0) + string_from_byte(name.len) + name + string_from_byte(val.len) + val }
+
+fn h2_bidi_lz4_peer(fd int, done chan int) {
+    if read_exact_fd(fd, 24).len != 24 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    sh := read_exact_fd(fd, 9)
+    if sh.len != 9 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    sflen := ((sh[0] & 255) << 16) | ((sh[1] & 255) << 8) | (sh[2] & 255)
+    if sflen > 0 { _ := read_exact_fd(fd, sflen) }
+    _ := write_all_fd(fd, grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0) + grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0))
+    $sid := 1
+    $pl := ""
+    for {
+        fh := read_exact_fd(fd, 9)
+        if fh.len != 9 {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        flen := ((fh[0] & 255) << 16) | ((fh[1] & 255) << 8) | (fh[2] & 255)
+        $body := ""
+        if flen > 0 { body = read_exact_fd(fd, flen) }
+        ft := fh[3] & 255
+        fl := fh[4] & 255
+        if ft == grpc.FRAME_PING && (fl & grpc.FLAG_ACK) == 0 {
+            _ := write_all_fd(fd, grpc.encode_h2_header(body.len, grpc.FRAME_PING, grpc.FLAG_ACK, 0) + body)
+        } else if ft == grpc.FRAME_HEADERS {
+            sid = ((fh[5] & 127) << 24) | ((fh[6] & 255) << 16) | ((fh[7] & 255) << 8) | (fh[8] & 255)
+        } else if ft == grpc.FRAME_DATA {
+            pl = pl + body
+            if (fl & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+    }
+    $off := 0
+    $items := []string{}
+    while off + 5 <= pl.len {
+        mlen := ((pl[off + 1] & 255) << 24) | ((pl[off + 2] & 255) << 16) | ((pl[off + 3] & 255) << 8) | (pl[off + 4] & 255)
+        frame_slice := pl[off:(off + 5 + mlen)]
+        dec := grpc.decode_grpc_message_limit(frame_slice, "lz4", 16384) >>> (_) {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        items.push(grpc.get_string_field(dec, 1))
+        off += 5 + mlen
+    }
+    hblk := string_from_byte(136) + hpack_lit("content-type", "application/grpc") + hpack_lit("grpc-encoding", "lz4")
+    $wire := grpc.encode_h2_header(hblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + hblk
+    for i in 0:items.len {
+        gm := grpc.build_grpc_message_lz4(grpc.encode_string_field(1, "s:" + items[i])) >>> (_) {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        wire = wire + grpc.build_data_frame(sid, gm, false)
+    }
+    tblk := hpack_lit("grpc-status", "0")
+    wire = wire + grpc.encode_h2_header(tblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + tblk
+    _ := write_all_fd(fd, wire)
+    done <- items.len
+}
+
+fn gql_ws_sub_peer(fd int, done chan int) {
+    cli := ws.new_client("ws://localhost:8080/graphql")
+    // 1. connection_init (after WsPool ping_on_borrow probe handled inside read_text -> read_frame!)
+    init_m := cli.read_text(fd) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    if !strings.contains(&init_m, "connection_init") {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_TEXT, "{\"type\":\"connection_ack\"}", true, false))
+    sub_m := cli.read_text(fd) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    if !strings.contains(&sub_m, "subscribe") {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    // Extract sub id or send ping + 2 next + complete (note: graphql.subscribe_on_pool uses sub_1 or id from frame)
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_TEXT, "{\"type\":\"ping\"}", true, false))
+    pong_m := cli.read_text(fd) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    if !strings.contains(&pong_m, "pong") {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_TEXT, "{\"type\":\"next\",\"payload\":{\"data\":{\"tok\":\"alpha\"}}}", true, false))
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_TEXT, "{\"type\":\"next\",\"payload\":{\"data\":{\"tok\":\"beta\"}}}", true, false))
+    _ := write_all_fd(fd, ws.build_frame(ws.OPCODE_TEXT, "{\"type\":\"complete\"}", true, false))
+    _ := read_q_fd(fd, 64)
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn test_grpc_bidi_lz4_and_graphql_ws_stream() int {
+    $gp := grpc.new_pool("grpc://no-redial.invalid:19091", 4)
+    gp.set_ping_on_borrow(true)
+    gp.plain_pool.put(grpc.PlainSession{fd: closed_local_fd() >>>, next_stream_id: 1, closed: false})
+    gpr := make_pair() >>>
+    gdone := chan int{cap: 1}
+    xu h2_bidi_lz4_peer(gpr[1], gdone)
+    _ := gp.seed_fd(gpr[0]) >>>
+    reqs := [
+        grpc.encode_string_field(1, "tok-0"),
+        grpc.encode_string_field(1, "tok-1"),
+        grpc.encode_string_field(1, "tok-2")
+    ]
+    sresp := gp.call_bidi_stream("/v162.Infer/Bidi", reqs, grpc.lz4_call_options()) >>>
+    _ := assert_ok(sresp.status == 0 && sresp.messages.len == 3 && grpc.get_string_field(sresp.messages[2], 1) == "s:tok-2" && gp.idle_count() == 1, "grpc.Pool call_bidi_stream LZ4 + ping_on_borrow") >>>
+    gp.close()
+    _ := assert_ok((<-gdone) == 3, "grpc bidi peer decoded 3 LZ4 frames") >>>
+    close_fd_q(gpr[1])
+
+    $wsp := ws.open_pool("ws://no-redial.invalid:18085/graphql", 4)
+    wsp.set_ping_on_borrow(true)
+    _ := wsp.seed_fd(closed_local_fd() >>>) >>>
+    wpr := make_pair() >>>
+    wdone := chan int{cap: 1}
+    xu gql_ws_sub_peer(wpr[1], wdone)
+    _ := wsp.seed_fd(wpr[0]) >>>
+    greq := graphql.new_request("subscription { tok }")
+    $sub := graphql.subscribe_on_pool(&wsp, "{}", &greq) >>>
+    ev1 := sub.next_event()
+    ev2 := sub.next_event()
+    ev3 := sub.next_event()
+    sub.close()
+    wsp.close()
+    _ := assert_ok(ev1.kind == "next" && strings.contains(&ev1.data_json, "alpha") && ev2.kind == "next" && strings.contains(&ev2.data_json, "beta") && ev3.kind == "complete" && ev3.done && (<-wdone) == 1, "graphql.subscribe_on_pool over WsPool") >>>
+    << 0
+}
+
+fn keep_all_row(r []string) bool { << r.len > 0 }
+fn keep_all_flux(rec influxdb.FluxRecord) bool { << rec.values.len > 0 }
+fn stop_first_doc(doc string) bool { << doc.len < 0 }
+
+fn ch_lz4_stream_peer(fd int, comp_tsv string, done chan int) {
+    req := read_q_fd(fd, 4096)
+    if !strings.contains(&req, "Accept-Encoding: gzip, zstd, lz4") {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    resp := "HTTP/1.1 200 OK\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp_tsv.len) + "\r\n\r\n" + comp_tsv
+    ok := write_all_fd(fd, resp)
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    if ok { done <- 1 } else { done <- 0 }
+}
+
+fn influx_lz4_stream_peer(fd int, comp_csv string, done chan int) {
+    req1 := read_q_fd(fd, 4096)
+    if req1.len == 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    resp1 := "HTTP/1.1 200 OK\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp_csv.len) + "\r\n\r\n" + comp_csv
+    if !write_all_fd(fd, resp1) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    req2 := read_q_fd(fd, 4096)
+    if req2.len == 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    _ := write_all_fd(fd, resp1)
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn expect_influx_lz4_bomb(p &influxdb.Pool, lim int) bool {
+    _ := p.query_flux_stream("from(bucket:\"b\")", lim, 100, keep_all_flux) >>> (_) { << true }
+    << false
+}
+
+fn pg_be32(n int) string {
+    << string_from_byte((n >> 24) & 255) + string_from_byte((n >> 16) & 255) + string_from_byte((n >> 8) & 255) + string_from_byte(n & 255)
+}
+fn pg_pkt(typ int, body string) string { << string_from_byte(typ & 255) + pg_be32(body.len + 4) + body }
+
+fn pg_copy_lz4_peer(fd int, hx1 string, hx2 string, done chan int) {
+    if read_q_fd(fd, 1024).len == 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    $hb := ""
+    for _ in 0:5 { hb.push_byte(0) }
+    wire := pg_pkt(72, hb) + pg_pkt(100, hx1 + "\n") + pg_pkt(100, hx2 + "\n") + pg_pkt(99, "") + pg_pkt(67, "COPY 2" + string_from_byte(0)) + pg_pkt(90, "I")
+    ok := write_all_fd(fd, wire)
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    if ok { done <- 1 } else { done <- 0 }
+}
+
+fn mongo_lz4_stream_peer(fd int, done chan int) {
+    hdr1 := read_exact_fd(fd, 16)
+    if hdr1.len != 16 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    rid1 := mongodb.decode_i32(&hdr1, 4)
+    _ := read_exact_fd(fd, mongodb.decode_i32(&hdr1, 0) - 16)
+    d1 := mongodb.build_doc(mongodb.bson_string("k", "lz4-doc-1"))
+    cur := mongodb.build_doc(mongodb.bson_int64("id", 777) + mongodb.bson_string("ns", "app.docs") + mongodb.bson_array("firstBatch", mongodb.build_doc(mongodb.bson_doc("0", d1))))
+    rep1_doc := mongodb.build_doc(mongodb.bson_int32("ok", 1) + mongodb.bson_doc("cursor", cur))
+    rep1 := mongodb.encode_op_compressed_lz4(601, rid1, rep1_doc) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    if !write_all_fd(fd, rep1) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    hdr2 := read_exact_fd(fd, 16)
+    if hdr2.len != 16 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    rid2 := mongodb.decode_i32(&hdr2, 4)
+    rest2 := read_exact_fd(fd, mongodb.decode_i32(&hdr2, 0) - 16)
+    cmd2 := mongodb.decode_op_msg_doc(hdr2 + rest2) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    if mongodb.find_bson_string(cmd2, "killCursors") != "docs" {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    rep2 := mongodb.encode_op_compressed_lz4(602, rid2, mongodb.build_doc(mongodb.bson_int32("ok", 1))) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    ok := write_all_fd(fd, rep2)
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    if ok { done <- 1 } else { done <- 0 }
+}
+
+fn s3_range_lz4_peer(fd int, comp string, done chan int) {
+    if read_q_fd(fd, 4096).len == 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    _ := write_all_fd(fd, "HTTP/1.1 200 OK\r\nContent-Length: " + str(comp.len) + "\r\nETag: \"e1\"\r\n\r\n")
+    $off := 0
+    while off < comp.len {
+        if read_q_fd(fd, 4096).len == 0 {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        $end := off + 16
+        if end > comp.len { end = comp.len }
+        part := comp[off:end]
+        _ := write_all_fd(fd, "HTTP/1.1 206 Partial Content\r\nContent-Length: " + str(part.len) + "\r\n\r\n" + part)
+        off = end
+    }
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+fn read_or_empty(p string) string { << os.read(p) >>> (_) { << "" } }
+
+fn check_pg_copy_lz4_chunk(chunk string) bool {
+    trimmed := strings.trim_space(&chunk)
+    if trimmed.len == 0 { << false }
+    parts := strings.split(&trimmed, "\n")
+    for i in 0:parts.len {
+        ln := strings.trim_space(&parts[i])
+        dec := postgres.decode_bytea_hex_lz4_limit(&ln, 1024) >>> (_) { << false }
+        if dec != "pg-copy-stream-lz4-record-alpha" && dec != "pg-copy-stream-lz4-record-beta" {
+            << false
+        }
+    }
+    << true
+}
+
+fn append_s3_stream_chunk(c string) bool {
+    if c.len == 0 || c.len > 16 { << false }
+    prev := read_or_empty("v162_s3_stream.tmp")
+    _ := os.write("v162_s3_stream.tmp", prev + c) >>> (_) { << false }
+    << true
+}
+
+fn test_olap_sql_mongo_and_s3_lz4_cursor_streams() int {
+    tsv := "10\tedge-a\n20\tedge-b\n30\tedge-c\n"
+    comp_tsv := lz4.compress(&tsv)
+    cpr := make_pair() >>>
+    cdone := chan int{cap: 1}
+    xu ch_lz4_stream_peer(cpr[1], comp_tsv, cdone)
+    $chp := clickhouse.open_pool("http://no-redial.invalid:8123", "default", "", "default", 4)
+    _ := chp.seed_fd(cpr[0]) >>>
+    _ := chp.seed_fd(closed_local_fd() >>>) >>>
+    nrows := chp.query_tsv_stream("SELECT id, tag FROM t", 4096, 10, keep_all_row) >>>
+    chp.close()
+    _ := assert_ok(nrows == 3 && (<-cdone) == 1, "clickhouse.Pool query_tsv_stream over Content-Encoding: lz4") >>>
+
+    pat_csv := ",_result,0,42.5\r\n"
+    csv := ",result,table,_value\r\n" + strings.repeat(&pat_csv, 12)
+    comp_csv := lz4.compress(&csv)
+    ipr := make_pair() >>>
+    idone := chan int{cap: 1}
+    xu influx_lz4_stream_peer(ipr[1], comp_csv, idone)
+    $ifp := influxdb.open_pool("http://no-redial.invalid:8086", "tok", "org", "bkt", 4)
+    _ := ifp.seed_fd(ipr[0]) >>>
+    frows := ifp.query_flux_stream("from(bucket:\"b\")", 4096, 20, keep_all_flux) >>>
+    _ := assert_ok(frows == 12 && expect_influx_lz4_bomb(&ifp, 48) && (<-idone) == 1, "influxdb.Pool query_flux_stream LZ4 + bomb budget guard") >>>
+    ifp.close()
+
+    r1_plain := "pg-copy-stream-lz4-record-alpha"
+    r2_plain := "pg-copy-stream-lz4-record-beta"
+    hx1 := postgres.encode_bytea_hex_lz4(&r1_plain) >>>
+    hx2 := postgres.encode_bytea_hex_lz4(&r2_plain) >>>
+    ppr := make_pair() >>>
+    pdone := chan int{cap: 1}
+    xu pg_copy_lz4_peer(ppr[1], hx1 + "", hx2 + "", pdone)
+    pc := postgres.conn_from_fd(ppr[0]) >>>
+    n_copy := pc.copy_to_stream("COPY kv TO STDOUT", 4096, check_pg_copy_lz4_chunk) >>>
+    close_fd_q(ppr[0])
+    _ := assert_ok(n_copy == hx1.len + hx2.len + 2 && (<-pdone) == 1, "postgres copy_to_stream + BYTEA LZ4 decode") >>>
+
+    $mwp := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/db?tls=false", 2)
+    mwp.close()
+
+    mpr := make_pair() >>>
+    mdone := chan int{cap: 1}
+    xu mongo_lz4_stream_peer(mpr[1], mdone)
+    $mp := mongodb.new_pool("no-redial.invalid:27017", 4)
+    mp.put(mongodb.Client{fd: closed_local_fd() >>>, addr: "no-redial.invalid:27017", next_req_id: 1})
+    mp.put(mongodb.Client{fd: mpr[0], addr: "no-redial.invalid:27017", next_req_id: 1})
+    emitted := mp.find_stream("app", "docs", "", 1, 4096, stop_first_doc) >>>
+    mp.close()
+    _ := assert_ok(emitted == 1 && (<-mdone) == 1, "mongodb.Pool OP_COMPRESSED LZ4 find_stream + auto killCursors") >>>
+
+    quiet_rm("v162_s3_stream.tmp")
+    pat_s3 := "s3-range-streamed-lz4-object-chunk-"
+    s3_plain := strings.repeat(&pat_s3, 12)
+    s3_comp := lz4.compress(&s3_plain)
+    spr := make_pair() >>>
+    sdone := chan int{cap: 1}
+    xu s3_range_lz4_peer(spr[1], s3_comp + "", sdone)
+    $s3p := s3.open_pool("http://no-redial.invalid:9000", "ak", "sk", "us-east-1", 4)
+    _ := s3p.seed_fd(spr[0]) >>>
+    n_streamed := s3p.get_object_stream("bkt", "payload.lz4", 16, 4096, append_s3_stream_chunk) >>>
+    s3p.close()
+    s3_reassembled := os.read("v162_s3_stream.tmp") >>>
+    quiet_rm("v162_s3_stream.tmp")
+    s3_dec := s3.decompress_object_limit(&s3_reassembled, "lz4", 8192) >>>
+    _ := assert_ok(n_streamed == s3_comp.len && s3_dec == s3_plain && (<-sdone) == 1, "s3.Pool get_object_stream 206 range chunks -> decompress_object_limit") >>>
+    << 0
+}
+
+fn run_all() int {
+    _ := test_grpc_bidi_lz4_and_graphql_ws_stream() >>>
+    _ := test_olap_sql_mongo_and_s3_lz4_cursor_streams() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v162_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v162_proto_db_cursor_stream_b")
+    << 0
+}

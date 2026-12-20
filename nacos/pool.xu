@@ -1,0 +1,249 @@
+@"github.com/xulang-org/packages/nacos"
+
+#net/pool
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct Pool {
+    pub client Client
+    pub state chan pool.State
+    pub max_idle int
+    plain_meta chan transport.HttpPlainMeta
+}
+
+pub fn new_pool(endpoint string, namespace string, max_idle int) Pool {
+    << new_pool_token(endpoint, namespace, "", max_idle)
+}
+
+pub fn new_pool_token(endpoint string, namespace string, access_token string, max_idle int) Pool {
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    $cli := new_client_token(endpoint, namespace, access_token)
+    cli.tls_pool = transport.new_pool_cache(cap_val)
+    ch := pool.new_state()
+    pm := transport.new_http_plain_meta()
+    << Pool{
+        client: cli,
+        state: ch,
+        max_idle: cap_val,
+        plain_meta: pm
+    }
+}
+
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.client.tls_root_ca_pem = root_ca_pem + ""
+    p.client.tls_cert_pem = cert_pem + ""
+    p.client.tls_key_pem = key_pem + ""
+    p.client.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.client.idle_connections()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.client.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.client.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.client.secure { << p.client.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.client.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.client.secure, "nacos", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.client.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("nacos: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("nacos: pool is closed")
+    }
+    ep := transport.Endpoint{scheme: "https", host: p.client.host + "", port: p.client.port, path: "", secure: true}
+    cfg := p.client.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := p.client.tls_cache_key()
+    << p.client.tls_pool.seed_conn(&ck, ep, cfg, p.timeout_ns(), mc) >>>
+}
+
+pub fn (p &Pool) get() Client {
+    << client_copy(p)
+}
+
+fn client_copy(p &Pool) Client {
+    $c := p.client.clone_client()
+    c.timeout_ns = transport.sp_timeout_ns(p.plain_meta)
+    c.max_retries = transport.sp_max_retries(p.plain_meta)
+    << c
+}
+
+fn secure_client(p &Pool) Client {
+    if p.is_closed() { >> errors.new("nacos: pool is closed") }
+    << client_copy(p)
+}
+
+pub fn open_pool(endpoint string, namespace string, max_idle int) Pool {
+    << new_pool(endpoint, namespace, max_idle)
+}
+
+pub fn open_pool_token(endpoint string, namespace string, access_token string, max_idle int) Pool {
+    << new_pool_token(endpoint, namespace, access_token, max_idle)
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{client: client_copy(p), state: p.state, max_idle: p.max_idle, plain_meta: p.plain_meta}
+}
+
+pub fn (p &Pool) get_conn() int {
+    $reused := false
+    << p.get_conn_ex($&reused)
+}
+
+pub fn (p &Pool) put_conn(fd int) {
+    if p.client.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
+}
+
+pub fn (p &Pool) discard_conn(fd int) {
+    if p.client.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
+}
+
+pub fn (p &Pool) register_instance(service string, ip string, port int, group string) bool {
+    if port < 1 || port > 65535 { << false }
+    _ := validate_nacos_ident(&service, "service") >>> (_) { << false }
+    _ := validate_nacos_ident(&ip, "ip") >>> (_) { << false }
+    if p.client.secure {
+        if p.is_closed() { << false }
+        c := client_copy(p)
+        << c.register_instance(service, ip, port, group)
+    }
+    $stale_redials := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        c := client_copy(p)
+        result := c.register_instance_at(fd, service + "", ip + "", port, group + "", $&reusable)
+        if reusable {
+            p.put_conn(fd)
+            << result
+        }
+        p.discard_conn(fd)
+        if !result && reused && stale_redials < 2 {
+            stale_redials += 1
+            ->
+        }
+        << result
+    }
+    << false
+}
+
+pub fn (p &Pool) get_instances(service string, group string) string {
+    _ := validate_nacos_ident(&service, "service") >>>
+    if p.client.secure {
+        c := secure_client(p) >>>
+        << c.get_instances(service, group) >>>
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    $stale_redials := 0
+    $last_err := ""
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 {
+            if last_err.len > 0 && !p.is_closed() { >> errors.new(last_err) }
+            >> errors.new("nacos: pool closed or dial failed")
+        }
+        $reusable := false
+        $err_msg := ""
+        res := nacos_try_get_inst_fd(p, fd, &service, &group, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        p.discard_conn(fd)
+        last_err = err_msg + ""
+        if reused && stale_redials < 2 && transport.sp_is_stale_conn_err(&err_msg) {
+            stale_redials += 1
+            ->
+        }
+        if transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << ""
+}
+
+pub fn (p &Pool) deregister_instance(service string, ip string, port int, group string) bool {
+    if port < 1 || port > 65535 { << false }
+    _ := validate_nacos_ident(&service, "service") >>> (_) { << false }
+    _ := validate_nacos_ident(&ip, "ip") >>> (_) { << false }
+    if p.client.secure {
+        if p.is_closed() { << false }
+        c := client_copy(p)
+        << c.deregister_instance(service, ip, port, group)
+    }
+    $stale_redials := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        c := client_copy(p)
+        result := c.deregister_instance_at(fd, service + "", ip + "", port, group + "", $&reusable)
+        if reusable {
+            p.put_conn(fd)
+            << result
+        }
+        p.discard_conn(fd)
+        if !result && reused && stale_redials < 2 {
+            stale_redials += 1
+            ->
+        }
+        << result
+    }
+    << false
+}
+
+pub fn (p &Pool) close() {
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.client.close()
+}

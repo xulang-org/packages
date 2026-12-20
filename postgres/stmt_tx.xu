@@ -1,0 +1,489 @@
+@"github.com/xulang-org/packages/postgres"
+
+#database/sql/driver
+#context
+#strings
+
+fn failed_stmt(conn_st chan PgState, q string, msg string) driver.Stmt {
+    sst := chan PgStmtState{cap: 1}
+    sst <- PgStmtState{
+        name: "",
+        q: q + "",
+        num_params: count_params(q),
+        col_names: []string{},
+        col_oids: []int{},
+        closed: 1,
+        prep_err: msg
+    }
+    << driver.Stmt(PgStmt{st: conn_st, sst: sst})
+}
+
+fn prepare_pg_conn(c &PgConn, q string, ctx_deadline_ns int) driver.Stmt {
+    if pg_has_nul_byte(&q) {
+        << failed_stmt(c.st, q, "postgres: prepared SQL contains NUL byte")
+    }
+    $s := take_st(c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(c, s)
+        << failed_stmt(c.st, q, msg)
+    }
+    if s.closed != 0 {
+        put_st(c, s)
+        << failed_stmt(c.st, q, "sql: connection is closed")
+    }
+    prev := begin_pg_op_deadline($&s, ctx_deadline_ns)
+    s.next_stmt_id = s.next_stmt_id + 1
+    stmt_name := "xu_stmt_" + str(s.next_stmt_id)
+    $prep_err := ""
+    $e := send_state($&s, 80, stmt_name + string_from_byte(0) + q + string_from_byte(0) + be16(0))
+    if e.len == 0 {
+        e = send_state($&s, 68, string_from_byte(83) + stmt_name + string_from_byte(0))
+    }
+    if e.len == 0 {
+        e = send_state($&s, 83, "")
+    }
+    if e.len > 0 {
+        end_pg_op_deadline($&s, prev)
+        abort_pg_state($&s)
+        put_st(c, s)
+        << failed_stmt(c.st, q, driver.err_bad_conn())
+    }
+    $num_params := 0
+    $got_params := 0
+    $col_names := []string{}
+    $col_oids := []int{}
+    $done := 0
+    $desync := 0
+    while done == 0 {
+        p := recv_state($&s)
+        if p.err.len > 0 {
+            end_pg_op_deadline($&s, prev)
+            abort_pg_state($&s)
+            put_st(c, s)
+            << failed_stmt(c.st, q, driver.err_bad_conn())
+        }
+        if p.typ == 116 {
+            np := be16_at(&p.body, 0)
+            if np < 0 || p.body.len != 2 + np * 4 {
+                prep_err = "postgres: malformed ParameterDescription"
+                desync = 1
+            } else {
+                num_params = np
+                got_params = 1
+            }
+        } else if p.typ == 84 {
+            desc := parse_row_description(p.body + "")
+            if desc.err.len > 0 {
+                prep_err = desc.err
+                if desc.desync != 0 { desync = 1 }
+            } else {
+                col_names = copy_strings(&desc.columns)
+                col_oids = parse_row_oids(&p.body, desc.ncols)
+            }
+        } else if p.typ == 65 {
+            record_notification($&s, &p.body)
+        } else if p.typ == 69 {
+            pe := parse_pg_error(p.body + "")
+            if pe.severity == "FATAL" || pe.severity == "PANIC" { desync = 1 }
+            prep_err = error_text(p.body)
+        } else if p.typ == 90 {
+            sync_pg_ready_tx($&s, &p.body)
+            done = 1
+        }
+    }
+    end_pg_op_deadline($&s, prev)
+    if desync != 0 { abort_pg_state($&s) }
+    if got_params == 0 { num_params = count_params(q) }
+    $closed_flag := 0
+    if prep_err.len > 0 { closed_flag = 1 }
+    put_st(c, s)
+    sst := chan PgStmtState{cap: 1}
+    sst <- PgStmtState{
+        name: stmt_name,
+        q: q + "",
+        num_params: num_params,
+        col_names: col_names,
+        col_oids: col_oids,
+        closed: closed_flag,
+        prep_err: prep_err
+    }
+    << driver.Stmt(PgStmt{st: c.st, sst: sst})
+}
+
+fn (c PgConn) prepare(q string) driver.Stmt {
+    << prepare_pg_conn(&c, q, 0)
+}
+
+fn (c PgConn) prepare_context(ctx &context.Context, q string) driver.Stmt {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << failed_stmt(c.st, q, cerr) }
+    << prepare_pg_conn(&c, q, ctx.deadline_ns)
+}
+
+fn (c PgConn) begin() driver.Tx { << c.begin_tx(0, false) }
+fn (c PgConn) begin_tx(iso int, ro bool) driver.Tx {
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        e := s.open_err + ""
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: e})
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: "sql: connection is closed"})
+    }
+    if s.tx != 0 {
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: "postgres: transaction already active"})
+    }
+    $q := "BEGIN"
+    if iso == 1 { q = q + " ISOLATION LEVEL READ UNCOMMITTED" }
+    else if iso == 2 { q = q + " ISOLATION LEVEL READ COMMITTED" }
+    else if iso == 4 { q = q + " ISOLATION LEVEL REPEATABLE READ" }
+    else if iso == 6 { q = q + " ISOLATION LEVEL SERIALIZABLE" }
+    else if iso != 0 {
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: "postgres: unsupported isolation level"})
+    }
+    if ro { q = q + " READ ONLY" }
+    qr := query_state($&s, q, []driver.NamedValue{}, 0)
+    if qr.err.len > 0 {
+        $terr := qr.err + ""
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            terr = driver.err_bad_conn()
+        } else if qr.desync != 0 {
+            abort_pg_state($&s)
+        }
+        put_st(&c, s)
+        << driver.Tx(PgTx{st: c.st, err: terr})
+    }
+    s.tx = 1
+    put_st(&c, s)
+    << driver.Tx(PgTx{st: c.st, err: ""})
+}
+
+fn (t PgTx) commit() string {
+    if t.err.len > 0 { << t.err + "" }
+    $c := PgConn{st: t.st}
+    $s := take_st(&c)
+    if s.closed != 0 {
+        put_st(&c, s)
+        << "sql: connection is closed"
+    }
+    qr := query_state($&s, "COMMIT", []driver.NamedValue{}, 0)
+    s.tx = 0
+    if qr.err.len > 0 {
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            put_st(&c, s)
+            << driver.err_bad_conn()
+        }
+        if qr.desync != 0 { abort_pg_state($&s) }
+    }
+    put_st(&c, s)
+    << qr.err
+}
+
+fn (t PgTx) rollback() string {
+    if t.err.len > 0 { << t.err + "" }
+    $c := PgConn{st: t.st}
+    $s := take_st(&c)
+    if s.closed != 0 {
+        put_st(&c, s)
+        << "sql: connection is closed"
+    }
+    qr := query_state($&s, "ROLLBACK", []driver.NamedValue{}, 0)
+    s.tx = 0
+    if qr.err.len > 0 {
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            put_st(&c, s)
+            << driver.err_bad_conn()
+        }
+        if qr.desync != 0 { abort_pg_state($&s) }
+    }
+    put_st(&c, s)
+    << qr.err
+}
+
+fn (t PgTx) last_error() string { << t.err + "" }
+
+fn count_params(q string) int {
+    $maxn := 0
+    $i := 0
+    while i + 1 < q.len {
+        if (q[i] & 255) == 36 && (q[i + 1] & 255) >= 49 && (q[i + 1] & 255) <= 57 {
+            $j := i + 1
+            $n := 0
+            while j < q.len && (q[j] & 255) >= 48 && (q[j] & 255) <= 57 {
+                n = n * 10 + ((q[j] & 255) - 48)
+                j += 1
+            }
+            if n > maxn { maxn = n }
+            i = j
+        } else { i += 1 }
+    }
+    << maxn
+}
+
+fn exec_named_stmt_inner(s $&PgState, stmt_name string, col_names &[]string, col_oids &[]int, args []driver.NamedValue) QueryResult {
+    $qr := empty_query()
+    qr.columns = copy_strings(col_names)
+    qr.ncols = col_names.len
+    $types := copy_ints(col_oids)
+    n_args := args.len
+    if n_args > 65535 {
+        qr.err = "postgres: too many query parameters"
+        << qr
+    }
+    pargs := pg_args(args)
+    $e := send_state(s, 66, string_from_byte(0) + stmt_name + string_from_byte(0) + be16(0) + be16(n_args) + pargs + be16(0))
+    if e.len > 0 {
+        qr.err = e
+        if e != "postgres: outgoing packet exceeds maximum size" { qr.desync = 1 }
+        << qr
+    }
+    e = send_state(s, 69, string_from_byte(0) + be32(0))
+    if e.len == 0 {
+        e = send_state(s, 83, "")
+    }
+    if e.len > 0 {
+        qr.err = e
+        qr.desync = 1
+        << qr
+    }
+    $done := 0
+    $total_bytes := 0
+    $ready_body := ""
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            qr.err = p.err
+            qr.desync = 1
+            << qr
+        }
+        if p.typ == 84 {
+            total_bytes += p.body.len
+            if total_bytes > MAX_PG_RESULT_BYTES {
+                qr.err = "postgres: result set exceeds maximum size"
+                qr.desync = 1
+                << qr
+            }
+            desc := parse_row_description(p.body + "")
+            if desc.err.len > 0 {
+                qr.err = desc.err
+                qr.desync = 1
+                << qr
+            }
+            qr.columns = copy_strings(&desc.columns)
+            qr.ncols = desc.ncols
+            types = parse_row_oids(&p.body, qr.ncols)
+        } else if p.typ == 68 {
+            total_bytes += p.body.len
+            if total_bytes > MAX_PG_RESULT_BYTES {
+                qr.err = "postgres: result set exceeds maximum size"
+                qr.desync = 1
+                << qr
+            }
+            e2 := append_data_row($&qr, p.body, &types)
+            if e2.len > 0 {
+                qr.err = e2
+                qr.desync = 1
+                << qr
+            }
+        } else if p.typ == 67 {
+            tag := cstring(&p.body, 0)
+            if tag.err.len == 0 { qr.rows_affected = command_rows(tag.data) }
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            pe := parse_pg_error(p.body + "")
+            if pe.severity == "FATAL" || pe.severity == "PANIC" { qr.desync = 1 }
+            qr.err = error_text(p.body)
+        } else if p.typ == 90 {
+            ready_body = p.body + ""
+            if ready_body.len > 0 { qr.tx_status = ready_body[0] & 255 }
+            done = 1
+        }
+    }
+    if qr.desync == 0 {
+        sync_pg_ready_tx(s, &ready_body)
+    }
+    << qr
+}
+
+fn exec_named_stmt(s $&PgState, stmt_name string, col_names &[]string, col_oids &[]int, args []driver.NamedValue, ctx_deadline_ns int) QueryResult {
+    prev := begin_pg_op_deadline(s, ctx_deadline_ns)
+    qr := exec_named_stmt_inner(s, stmt_name, col_names, col_oids, args)
+    end_pg_op_deadline(s, prev)
+    << qr
+}
+
+fn (st PgStmt) num_input() int {
+    ss := <-st.sst
+    n := ss.num_params
+    st.sst <- ss
+    << n
+}
+
+fn run_pg_stmt_exec(st &PgStmt, args []driver.NamedValue, ctx_deadline_ns int) driver.ExecResult {
+    ss := <-st.sst
+    if ss.prep_err.len > 0 {
+        msg := ss.prep_err + ""
+        st.sst <- ss
+        << fail_exec(msg)
+    }
+    if ss.closed != 0 {
+        st.sst <- ss
+        << fail_exec("sql: statement is closed")
+    }
+    name := ss.name + ""
+    cnames := copy_strings(&ss.col_names)
+    coids := copy_ints(&ss.col_oids)
+    st.sst <- ss
+
+    c := PgConn{st: st.st}
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        << fail_exec(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << fail_exec("sql: connection is closed")
+    }
+    qr := exec_named_stmt($&s, name, &cnames, &coids, args, ctx_deadline_ns)
+    if qr.err.len > 0 {
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            put_st(&c, s)
+            << fail_exec(driver.err_bad_conn())
+        }
+        if qr.desync != 0 { abort_pg_state($&s) }
+        put_st(&c, s)
+        << fail_exec(qr.err)
+    }
+    put_st(&c, s)
+    << driver.exec_ok(qr.last_id, qr.rows_affected)
+}
+
+fn (st PgStmt) exec(args []driver.NamedValue) driver.ExecResult {
+    << run_pg_stmt_exec(&st, args, 0)
+}
+
+fn run_pg_stmt_query(st &PgStmt, args []driver.NamedValue, ctx_deadline_ns int) driver.RowsResult {
+    ss := <-st.sst
+    if ss.prep_err.len > 0 {
+        msg := ss.prep_err + ""
+        st.sst <- ss
+        << fail_rows(msg)
+    }
+    if ss.closed != 0 {
+        st.sst <- ss
+        << fail_rows("sql: statement is closed")
+    }
+    name := ss.name + ""
+    cnames := copy_strings(&ss.col_names)
+    coids := copy_ints(&ss.col_oids)
+    st.sst <- ss
+
+    c := PgConn{st: st.st}
+    $s := take_st(&c)
+    if s.open_err.len > 0 {
+        msg := s.open_err + ""
+        put_st(&c, s)
+        << fail_rows(msg)
+    }
+    if s.closed != 0 {
+        put_st(&c, s)
+        << fail_rows("sql: connection is closed")
+    }
+    qr := exec_named_stmt($&s, name, &cnames, &coids, args, ctx_deadline_ns)
+    if qr.err.len > 0 {
+        if is_pg_conn_err(&qr.err) {
+            abort_pg_state($&s)
+            put_st(&c, s)
+            << fail_rows(driver.err_bad_conn())
+        }
+        if qr.desync != 0 { abort_pg_state($&s) }
+        put_st(&c, s)
+        << fail_rows(qr.err)
+    }
+    cols := copy_strings(&qr.columns)
+    cells := copy_strings(&qr.cells)
+    ncols := qr.ncols
+    put_st(&c, s)
+    << driver.rows_ok(cols, cells, ncols)
+}
+
+fn (st PgStmt) query(args []driver.NamedValue) driver.RowsResult {
+    << run_pg_stmt_query(&st, args, 0)
+}
+
+fn (st PgStmt) exec_context(ctx &context.Context, args []driver.NamedValue) driver.ExecResult {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << fail_exec(cerr) }
+    << run_pg_stmt_exec(&st, args, ctx.deadline_ns)
+}
+
+fn (st PgStmt) query_context(ctx &context.Context, args []driver.NamedValue) driver.RowsResult {
+    cerr := pg_ctx_err(ctx)
+    if cerr.len > 0 { << fail_rows(cerr) }
+    << run_pg_stmt_query(&st, args, ctx.deadline_ns)
+}
+
+fn (st PgStmt) last_error() string {
+    ss := <-st.sst
+    e := ss.prep_err + ""
+    st.sst <- ss
+    << e
+}
+
+fn (st PgStmt) close() string {
+    $ss := <-st.sst
+    if ss.closed != 0 {
+        st.sst <- ss
+        << ""
+    }
+    name := ss.name + ""
+    ss.closed = 1
+    st.sst <- ss
+    if name.len == 0 { << "" }
+    c := PgConn{st: st.st}
+    $s := take_st(&c)
+    if s.closed != 0 {
+        put_st(&c, s)
+        << ""
+    }
+    prev := begin_pg_op_deadline($&s, 0)
+    e := send_state($&s, 67, string_from_byte(83) + name + string_from_byte(0))
+    if e.len > 0 {
+        end_pg_op_deadline($&s, prev)
+        abort_pg_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    e2 := send_state($&s, 83, "")
+    if e2.len > 0 {
+        end_pg_op_deadline($&s, prev)
+        abort_pg_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    derr := drain_to_ready($&s)
+    end_pg_op_deadline($&s, prev)
+    if derr.len > 0 && is_pg_conn_err(&derr) {
+        abort_pg_state($&s)
+        put_st(&c, s)
+        << driver.err_bad_conn()
+    }
+    put_st(&c, s)
+    << derr
+}
+
+pub fn (c PgConn) conn() driver.Conn {
+    << driver.Conn(PgConn{st: c.st})
+}

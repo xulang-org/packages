@@ -1,0 +1,476 @@
+@"github.com/xulang-org/packages/mcp"
+
+#encoding/json
+#net
+#os
+transport #github.com/xulang-org/packages/transport
+pub const PROTOCOL_VERSION = "2025-03-26"
+pub const DEFAULT_MAX_HTTP_BODY_BYTES = 10485760
+pub const MAX_RPC_ID_BYTES = 1024
+pub const MAX_SESSION_ID_BYTES = 256
+pub const DEFAULT_MAX_CONCURRENT_CONNS = 256
+pub const MAX_CONCURRENT_CONNS_CAP = 4096
+
+pub struct ToolAnnotations {
+    pub title string
+    pub read_only_hint bool
+    pub destructive_hint bool
+    pub idempotent_hint bool
+    pub open_world_hint bool
+    pub has_annotations bool
+}
+
+pub fn empty_tool_annotations() ToolAnnotations {
+    << ToolAnnotations{
+        title: "",
+        read_only_hint: false,
+        destructive_hint: false,
+        idempotent_hint: false,
+        open_world_hint: false,
+        has_annotations: false
+    }
+}
+
+pub struct ToolInfo {
+    pub name string
+    pub description string
+    pub input_schema_json string
+    pub annotations ToolAnnotations
+}
+
+pub struct ResourceInfo {
+    pub uri string
+    pub name string
+    pub description string
+    pub mime_type string
+}
+
+pub struct ResourceTemplateInfo {
+    pub uri_template string
+    pub name string
+    pub description string
+    pub mime_type string
+}
+
+pub struct PromptInfo {
+    pub name string
+    pub description string
+    pub arguments_json string
+}
+
+pub struct ContentItem {
+    pub kind string
+    pub text string
+    pub mime_type string
+    pub data string
+}
+
+pub struct ToolResult {
+    pub content []ContentItem
+    pub is_error bool
+    pub structured_content_json string
+}
+
+pub fn text_result(text string) ToolResult {
+    items := [ContentItem{kind: "text", text: text, mime_type: "", data: ""}]
+    << ToolResult{content: ~items, is_error: false, structured_content_json: ""}
+}
+
+pub fn error_result(text string) ToolResult {
+    items := [ContentItem{kind: "text", text: text, mime_type: "", data: ""}]
+    << ToolResult{content: ~items, is_error: true, structured_content_json: ""}
+}
+
+pub fn image_content(data string, mime_type string) ContentItem {
+    $mt := mime_type + ""
+    if mt.len == 0 { mt = "image/png" }
+    << ContentItem{kind: "image", text: "", mime_type: mt, data: data}
+}
+
+pub fn structured_result(content []ContentItem, structured_json string, is_error bool) ToolResult {
+    << ToolResult{content: content, is_error: is_error, structured_content_json: structured_json}
+}
+
+fn default_completion_handler(ref_json &string, arg_name &string, arg_value &string) []string {
+    << []string{}
+}
+
+struct ServerState {
+    closed bool
+    log_level string
+    timeout_ns int
+    max_body_bytes int
+    max_sessions int
+    max_conns int
+    active_conns int
+    session_seq int
+    active_sessions []string
+}
+
+pub struct Server {
+    pub name string
+    pub version string
+    pub log_level string
+    allowed_origins []string
+    tools []ToolInfo
+    tool_handlers []fn(&string) ToolResult
+    resources []ResourceInfo
+    res_handlers []fn(&string) string
+    templates []ResourceTemplateInfo
+    template_handlers []fn(&string, &string) string
+    has_template_handler []bool
+    prompts []PromptInfo
+    prompt_handlers []fn(&string) string
+    completion_handler fn(&string, &string, &string) []string
+    state_ch chan ServerState
+}
+
+fn default_template_handler(uri &string, vars_json &string) string {
+    << ""
+}
+
+pub fn new_server(name string, version string) Server {
+    sch := chan ServerState{cap: 1}
+    sch <- ServerState{
+        closed: false,
+        log_level: "info",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+        max_sessions: 1024,
+        max_conns: DEFAULT_MAX_CONCURRENT_CONNS,
+        active_conns: 0,
+        session_seq: 0,
+        active_sessions: []string{}
+    }
+    << Server{
+        name: name,
+        version: version,
+        log_level: "info",
+        allowed_origins: []string{},
+        tools: []ToolInfo{},
+        tool_handlers: []fn(&string) ToolResult{},
+        resources: []ResourceInfo{},
+        res_handlers: []fn(&string) string{},
+        templates: []ResourceTemplateInfo{},
+        template_handlers: []fn(&string, &string) string{},
+        has_template_handler: []bool{},
+        prompts: []PromptInfo{},
+        prompt_handlers: []fn(&string) string{},
+        completion_handler: default_completion_handler,
+        state_ch: sch
+    }
+}
+
+fn copy_tool_annotations(a &ToolAnnotations) ToolAnnotations {
+    << ToolAnnotations{
+        title: a.title + "",
+        read_only_hint: a.read_only_hint,
+        destructive_hint: a.destructive_hint,
+        idempotent_hint: a.idempotent_hint,
+        open_world_hint: a.open_world_hint,
+        has_annotations: a.has_annotations
+    }
+}
+
+pub fn (s &Server) dup() Server {
+    $origins := []string{}
+    for i in 0:s.allowed_origins.len { origins.push(s.allowed_origins[i] + "") }
+    $tls := []ToolInfo{}
+    $ths := []fn(&string) ToolResult{}
+    for i in 0:s.tools.len {
+        t := &s.tools[i]
+        tls.push(ToolInfo{name: t.name + "", description: t.description + "", input_schema_json: t.input_schema_json + "", annotations: copy_tool_annotations(&t.annotations)})
+        ths.push(s.tool_handlers[i])
+    }
+    $res := []ResourceInfo{}
+    $rhs := []fn(&string) string{}
+    for i in 0:s.resources.len {
+        r := &s.resources[i]
+        res.push(ResourceInfo{uri: r.uri + "", name: r.name + "", description: r.description + "", mime_type: r.mime_type + ""})
+        rhs.push(s.res_handlers[i])
+    }
+    $tmps := []ResourceTemplateInfo{}
+    $tmhs := []fn(&string, &string) string{}
+    $has_tm := []bool{}
+    for i in 0:s.templates.len {
+        rt := &s.templates[i]
+        tmps.push(ResourceTemplateInfo{uri_template: rt.uri_template + "", name: rt.name + "", description: rt.description + "", mime_type: rt.mime_type + ""})
+        tmhs.push(s.template_handlers[i])
+        has_tm.push(s.has_template_handler[i])
+    }
+    $prs := []PromptInfo{}
+    $phs := []fn(&string) string{}
+    for i in 0:s.prompts.len {
+        p := &s.prompts[i]
+        prs.push(PromptInfo{name: p.name + "", description: p.description + "", arguments_json: p.arguments_json + ""})
+        phs.push(s.prompt_handlers[i])
+    }
+    << Server{
+        name: s.name + "",
+        version: s.version + "",
+        log_level: s.log_level + "",
+        allowed_origins: origins,
+        tools: tls,
+        tool_handlers: ths,
+        resources: res,
+        res_handlers: rhs,
+        templates: tmps,
+        template_handlers: tmhs,
+        has_template_handler: has_tm,
+        prompts: prs,
+        prompt_handlers: phs,
+        completion_handler: s.completion_handler,
+        state_ch: s.state_ch
+    }
+}
+
+pub fn (s &Server) is_closed() bool {
+    st := <-s.state_ch
+    cl := st.closed
+    s.state_ch <- st
+    << cl
+}
+
+pub fn (s &Server) close() int {
+    $st := <-s.state_ch
+    st.closed = true
+    st.active_sessions = []string{}
+    s.state_ch <- st
+    << 0
+}
+
+pub fn (s &Server) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $st := <-s.state_ch
+    st.timeout_ns = ns
+    s.state_ch <- st
+}
+
+pub fn (s &Server) timeout_ns() int {
+    st := <-s.state_ch
+    ns := st.timeout_ns
+    s.state_ch <- st
+    << ns
+}
+
+pub fn (s &Server) set_max_body_bytes(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_HTTP_BODY_BYTES }
+    $st := <-s.state_ch
+    st.max_body_bytes = lim
+    s.state_ch <- st
+}
+
+pub fn (s &Server) max_body_bytes() int {
+    st := <-s.state_ch
+    lim := st.max_body_bytes
+    s.state_ch <- st
+    << lim
+}
+
+pub fn (s &Server) set_max_sessions(limit int) {
+    $lim := limit
+    if lim < 0 { lim = 0 }
+    $st := <-s.state_ch
+    st.max_sessions = lim
+    if lim > 0 && st.active_sessions.len > lim {
+        start := st.active_sessions.len - lim
+        $kept := []string{}
+        for i in start:st.active_sessions.len { kept.push(st.active_sessions[i] + "") }
+        st.active_sessions = ~kept
+    }
+    s.state_ch <- st
+}
+
+pub fn (s &Server) max_sessions() int {
+    st := <-s.state_ch
+    lim := st.max_sessions
+    s.state_ch <- st
+    << lim
+}
+
+pub fn (s &Server) active_session_count() int {
+    st := <-s.state_ch
+    n := st.active_sessions.len
+    s.state_ch <- st
+    << n
+}
+
+pub fn (s $&Server) set_allowed_origins(origins []string) {
+    s.allowed_origins = origins
+}
+
+fn add_tool_impl(s $&Server, name string, description string, input_schema_json string,
+                 annotations ToolAnnotations, handler fn(&string) ToolResult) {
+    $schema := input_schema_json + ""
+    if schema.len == 0 {
+        schema = "{\"type\":\"object\"}"
+    }
+    s.tools.push(ToolInfo{
+        name: name,
+        description: description,
+        input_schema_json: schema,
+        annotations: annotations
+    })
+    s.tool_handlers.push(handler)
+}
+
+pub fn (s $&Server) add_tool(name string, description string, input_schema_json string,
+                             handler fn(&string) ToolResult) {
+    add_tool_impl(s, name, description, input_schema_json, empty_tool_annotations(), handler)
+}
+
+pub fn (s $&Server) add_tool_annotated(name string, description string, input_schema_json string,
+                                       annotations ToolAnnotations, handler fn(&string) ToolResult) {
+    $ann := annotations
+    ann.has_annotations = true
+    add_tool_impl(s, name, description, input_schema_json, ann, handler)
+}
+
+pub fn (s $&Server) add_resource(uri string, name string, description string, mime_type string,
+                                 handler fn(&string) string) {
+    $mt := mime_type + ""
+    if mt.len == 0 { mt = "text/plain" }
+    s.resources.push(ResourceInfo{uri: uri, name: name, description: description, mime_type: mt})
+    s.res_handlers.push(handler)
+}
+
+pub fn (s $&Server) add_resource_template(uri_template string, name string, description string,
+                                          mime_type string) {
+    $mt := mime_type + ""
+    if mt.len == 0 { mt = "text/plain" }
+    s.templates.push(ResourceTemplateInfo{
+        uri_template: uri_template,
+        name: name,
+        description: description,
+        mime_type: mt
+    })
+    s.template_handlers.push(default_template_handler)
+    s.has_template_handler.push(false)
+}
+
+pub fn (s $&Server) add_resource_template_handler(uri_template string, name string, description string,
+                                                  mime_type string, handler fn(&string, &string) string) {
+    $mt := mime_type + ""
+    if mt.len == 0 { mt = "text/plain" }
+    s.templates.push(ResourceTemplateInfo{
+        uri_template: uri_template,
+        name: name,
+        description: description,
+        mime_type: mt
+    })
+    s.template_handlers.push(handler)
+    s.has_template_handler.push(true)
+}
+
+pub fn (s $&Server) add_prompt(name string, description string, arguments_json string,
+                               handler fn(&string) string) {
+    $args := arguments_json + ""
+    if args.len == 0 { args = "[]" }
+    s.prompts.push(PromptInfo{name: name, description: description, arguments_json: args})
+    s.prompt_handlers.push(handler)
+}
+
+pub fn (s $&Server) set_completion_handler(handler fn(&string, &string, &string) []string) {
+    s.completion_handler = handler
+}
+
+fn doc_has(doc &json.ArenaDoc, obj int, key string) bool {
+    << transport.arena_has(doc, obj, key)
+}
+
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn doc_encode_or(doc &json.ArenaDoc, node int, def string) string {
+    << transport.encode_arena_or(doc, node, def)
+}
+
+fn doc_bool_or(doc &json.ArenaDoc, node int, def bool) bool {
+    << doc.as_bool(node) >>> (_) { << def }
+}
+
+fn fin_read_or(fin &os.File, max int) string {
+    << fin.read(max) >>> (_) { << "" }
+}
+
+fn close_file_quiet(f $&os.File) int {
+    _ := f.close() >>> (_) { << 0 }
+    << 0
+}
+
+fn conn_close_quiet(fd int) int {
+    _ := net.conn_close(fd) >>> (_) { << 0 }
+    << 0
+}
+
+struct IdParse {
+    has_id bool
+    valid bool
+    id_json string
+}
+
+struct RpcResult {
+    doc json.ArenaDoc
+    node int
+}
+
+fn extract_id_json(doc &json.ArenaDoc, root int) IdParse {
+    if !doc_has(doc, root, "id") {
+        << IdParse{has_id: false, valid: true, id_json: "null"}
+    }
+    idn := doc_get_or(doc, root, "id")
+    if idn < 0 {
+        << IdParse{has_id: true, valid: false, id_json: "null"}
+    }
+    if doc.is_null(idn) {
+        << IdParse{has_id: true, valid: true, id_json: "null"}
+    }
+    if doc.is_dict(idn) || doc.is_list(idn) {
+        << IdParse{has_id: true, valid: false, id_json: "null"}
+    }
+    encoded := doc_encode_or(doc, idn, "")
+    if encoded.len == 0 || encoded.len > MAX_RPC_ID_BYTES || encoded == "true" || encoded == "false" {
+        << IdParse{has_id: true, valid: false, id_json: "null"}
+    }
+    << IdParse{has_id: true, valid: true, id_json: encoded}
+}
+
+fn rpc_ok(id_json &string, result_json string) string {
+    << "{\"jsonrpc\":\"2.0\",\"id\":" + *id_json + ",\"result\":" + result_json + "}"
+}
+
+fn rpc_err(id_json &string, code int, msg string) string {
+    << "{\"jsonrpc\":\"2.0\",\"id\":" + *id_json + ",\"error\":{\"code\":" + str(code) +
+       ",\"message\":" + json.quote(&msg) + "}}"
+}
+
+fn encode_tool_result(res &ToolResult) string {
+    $s := "{\"content\":["
+    for i in 0:res.content.len {
+        if i > 0 { s = s + "," }
+        c := &res.content[i]
+        $k := c.kind + ""
+        if k.len == 0 { k = "text" }
+        if k == "image" || c.data.len > 0 {
+            $mt := c.mime_type + ""
+            if mt.len == 0 { mt = "application/octet-stream" }
+            s = s + "{\"type\":" + json.quote(&k) + ",\"data\":" + json.quote(&c.data) + ",\"mimeType\":" + json.quote(&mt) + "}"
+        } else {
+            s = s + "{\"type\":" + json.quote(&k) + ",\"text\":" + json.quote(&c.text) + "}"
+        }
+    }
+    s = s + "]"
+    if res.structured_content_json.len > 0 {
+        s = s + ",\"structuredContent\":" + res.structured_content_json
+    }
+    if res.is_error {
+        s = s + ",\"isError\":true"
+    }
+    << s + "}"
+}

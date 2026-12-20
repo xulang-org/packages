@@ -1,0 +1,184 @@
+@"github.com/xulang-org/packages/prometheus"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub const ENCODING_GZIP = "gzip"
+pub const ENCODING_ZSTD = "zstd"
+pub const ENCODING_LZ4 = "lz4"
+
+fn normalize_prom_encoding(raw string) string {
+    trimmed := strings.trim_space(&raw)
+    enc := strings.to_lower(&trimmed)
+    if enc == "gzip" || enc == "x-gzip" { << ENCODING_GZIP }
+    if enc == "zstd" { << ENCODING_ZSTD }
+    if enc == "lz4" || enc == "x-lz4" { << ENCODING_LZ4 }
+    >> errors.new("prometheus: unsupported content encoding: " + raw)
+}
+
+pub fn compress_metrics_body(metrics_text &string, encoding string) string {
+    if strings.trim_space(metrics_text).len == 0 {
+        >> errors.new("prometheus: empty metrics push payload")
+    }
+    if metrics_text.len > MAX_PUSH_BODY_BYTES {
+        >> errors.new("prometheus: push body exceeds max size")
+    }
+    norm := normalize_prom_encoding(encoding) >>>
+    if norm == ENCODING_GZIP {
+        << gzip.compress(metrics_text) >>> (err) {
+            >> errors.new("prometheus: gzip compress failed: " + err.msg())
+        }
+    }
+    if norm == ENCODING_ZSTD {
+        << zstd.compress(metrics_text) >>> (err) {
+            >> errors.new("prometheus: zstd compress failed: " + err.msg())
+        }
+    }
+    << lz4.compress(metrics_text)
+}
+
+fn prom_is_prewrite_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "read") || strings.contains(&low, "exceed") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "is closed") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor")
+}
+
+fn (p &Pusher) build_compressed_req_path(method string, path string, comp_body &string, norm_enc string, conn_hdr string) string {
+    $req := method + " " + path + " HTTP/1.1\r\n"
+    req = req + "Host: " + p.host + ":" + str(p.port) + "\r\n"
+    req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    if p.auth_header.len > 0 {
+        req = req + "Authorization: " + p.auth_header + "\r\n"
+    }
+    req = req + "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+    req = req + "Content-Encoding: " + norm_enc + "\r\n"
+    req = req + "Content-Length: " + str(comp_body.len) + "\r\n"
+    req = req + "Connection: " + conn_hdr + "\r\n\r\n" + (*comp_body)
+    << req
+}
+
+fn (p &Pusher) send_compressed_on_fd(fd int, method string, path string, comp_body &string, norm_enc string, reusable $&bool) int {
+    *reusable = false
+    if p.is_closed() { >> errors.new("prometheus: pusher is closed") }
+    _ := transport.validate_http_header_value(&p.auth_header, "Authorization") >>>
+    req := p.build_compressed_req_path(method + "", path + "", comp_body, norm_enc, "keep-alive")
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", transport.MAX_MESSAGE_BYTES, p.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.new("prometheus: push failed with status " + str(resp.status_code))
+    }
+    << resp.status_code
+}
+
+fn (p &Pusher) send_compressed_method(method string, metrics_text string, encoding string) bool {
+    if p.is_closed() { >> errors.new("prometheus: pusher is closed") }
+    if !p.has_valid_push_target() { >> errors.new("prometheus: invalid push job or grouping label") }
+    _ := transport.validate_http_header_value(&p.auth_header, "Authorization") >>>
+    norm := normalize_prom_encoding(encoding) >>>
+    comp_body := compress_metrics_body(&metrics_text, norm + "") >>>
+    path := p.build_path()
+    wait := p.effective_timeout_ns()
+    if p.secure {
+        req := p.build_compressed_req_path(method + "", path, &comp_body, norm, "keep-alive")
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        ck := p.tls_cache_key()
+        $err_msg := ""
+        resp := prom_try_tls_once(p, &ck, &req, &method, wait, $&err_msg)
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        if resp.status_code < 200 || resp.status_code >= 300 {
+            >> errors.new("prometheus: push failed with status " + str(resp.status_code))
+        }
+        << true
+    }
+    addr := p.host + ":" + str(p.port)
+    fd := prom_dial_ns(&addr, wait)
+    if fd < 0 { >> errors.new("prometheus: dial failed") }
+    prom_apply_fd_timeout(fd, wait)
+    $reusable := false
+    _ := p.send_compressed_on_fd(fd, method, path, &comp_body, norm, $&reusable) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << true
+}
+
+pub fn (p &Pusher) push_compressed(metrics_text string, encoding string) bool {
+    << p.send_compressed_method("POST", metrics_text, encoding) >>>
+}
+
+pub fn (p &Pusher) push_lz4(metrics_text string) bool {
+    << p.push_compressed(metrics_text, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pusher) push_replace_compressed(metrics_text string, encoding string) bool {
+    << p.send_compressed_method("PUT", metrics_text, encoding) >>>
+}
+
+pub fn (p &Pusher) push_replace_lz4(metrics_text string) bool {
+    << p.push_replace_compressed(metrics_text, ENCODING_LZ4) >>>
+}
+
+fn (p &Pool) exec_pool_compressed(method string, job string, metrics_text string, encoding string) bool {
+    if p.is_closed() { >> errors.new("prometheus: pool is closed") }
+    pusher := p.get_pusher(job)
+    if !pusher.has_valid_push_target() { >> errors.new("prometheus: invalid push job or grouping label") }
+    _ := transport.validate_http_header_value(&pusher.auth_header, "Authorization") >>>
+    norm := normalize_prom_encoding(encoding) >>>
+    comp_body := compress_metrics_body(&metrics_text, norm + "") >>>
+    if p.secure {
+        << pusher.send_compressed_method(method, metrics_text, norm) >>>
+    }
+    idemp := method == "PUT"
+    target_path := pusher.build_path()
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("prometheus: pool closed or dial failed") }
+        $reusable := false
+        _ := pusher.send_compressed_on_fd(fd, method + "", target_path + "", &comp_body, norm + "", $&reusable) >>> (err) {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            em := err.msg()
+            can_stale := !reusable && reused && !stale_retried && !p.is_closed() &&
+                ((idemp && transport.sp_is_stale_conn_err(&em)) || prom_is_prewrite_stale_err(&em))
+            if can_stale {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(em)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << true
+    }
+    << false
+}
+
+pub fn (p &Pool) push_metrics_compressed(job string, metrics_text string, encoding string) bool {
+    << p.exec_pool_compressed("POST", job, metrics_text, encoding) >>>
+}
+
+pub fn (p &Pool) push_metrics_lz4(job string, metrics_text string) bool {
+    << p.push_metrics_compressed(job, metrics_text, ENCODING_LZ4) >>>
+}
+
+pub fn (p &Pool) push_replace_metrics_compressed(job string, metrics_text string, encoding string) bool {
+    << p.exec_pool_compressed("PUT", job, metrics_text, encoding) >>>
+}
+
+pub fn (p &Pool) push_replace_metrics_lz4(job string, metrics_text string) bool {
+    << p.push_replace_metrics_compressed(job, metrics_text, ENCODING_LZ4) >>>
+}

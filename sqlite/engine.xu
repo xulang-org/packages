@@ -1,0 +1,464 @@
+@"github.com/xulang-org/packages/sqlite"
+
+#database/sql/driver
+sqlite_native #"github.com/xulang-org/packages/sqlite_native"
+#time
+#strings
+
+// Native calls are synchronous. Connection state serializes its transaction.
+struct QueryReply {
+    pub err string
+    pub columns []string
+    pub cells []string
+    pub last_id int
+    pub affected int
+}
+
+fn native_buffer(text &string) int {
+    << sqlite_native.buffer_from_string(text)
+}
+
+fn native_blob(bytes &[]u8) int {
+    << sqlite_native.buffer_from_bytes(bytes)
+}
+
+fn native_bytes(handle int) []u8 {
+    << sqlite_native.buffer_take_bytes(handle)
+}
+
+fn native_text(handle int) string {
+    << sqlite_native.buffer_take_string(handle)
+}
+
+fn db_error_text(handle int) string {
+    message := native_text(sqlite_native.error(handle))
+    << "sqlite: " + message
+}
+
+fn stop_session(st $&SqliteState) string {
+    if st.closed != 0 || st.handle == 0 {
+        st.handle = 0
+        st.closed = 1
+        st.tx = 0
+        st.tx_query_only = false
+        << ""
+    }
+    if st.tx != 0 {
+        _ := session_command(st, "ROLLBACK")
+        st.tx = 0
+    }
+    st.tx_query_only = false
+    rc := sqlite_native.close(st.handle)
+    if rc != 0 { << db_error_text(st.handle) }
+    st.handle = 0
+    st.closed = 1
+    st.tx = 0
+    << ""
+}
+
+fn start_session_opts(path string, opts OpenOptions) SqliteState {
+    $bt := opts.busy_timeout_ms
+    if bt <= 0 { bt = 5000 }
+    $st := SqliteState{
+        path: path + "", closed: 0, tx: 0, tx_seq: 0, tx_err: "",
+        read_only: opts.read_only, tx_query_only: false, open_err: "", handle: 0, tx_mode: opts.tx_mode + "",
+        busy_timeout_ms: bt
+    }
+    if sqlite_has_nul_byte(&path) {
+        st.open_err = "sqlite: path contains NUL byte"
+        st.closed = 1
+        << st
+    }
+    buffer := native_buffer(&path)
+    if buffer == 0 {
+        st.open_err = "sqlite: path allocation failed or exceeds 16 MiB"
+        st.closed = 1
+        << st
+    }
+    $flags := 0x2 | 0x4 | 0x40 | 0x10000
+    if opts.read_only { flags = 0x1 | 0x40 | 0x10000 }
+    st.handle = sqlite_native.open_flags(buffer, flags, bt)
+    sqlite_native.buffer_free(buffer)
+    if st.handle == 0 { st.open_err = "sqlite: open failed: invalid path or allocation failure" }
+    else if sqlite_native.status(st.handle) != 0 { st.open_err = db_error_text(st.handle) }
+    if st.open_err.len == 0 && opts.wal_mode && !opts.read_only {
+        e := session_command($&st, "PRAGMA journal_mode=WAL")
+        if e.len > 0 { st.open_err = e }
+    }
+    if st.open_err.len == 0 && opts.foreign_keys {
+        e := session_command($&st, "PRAGMA foreign_keys=ON")
+        if e.len > 0 { st.open_err = e }
+    }
+    if st.open_err.len == 0 {
+        e := apply_constrained_pragmas($&st, &opts)
+        if e.len > 0 { st.open_err = e }
+    }
+    if st.open_err.len > 0 { stop_session($&st) }
+    << st
+}
+
+fn start_session(path string) SqliteState {
+    << start_session_opts(path, default_options())
+}
+
+struct BindArg {
+    kind int
+    value int
+    buffer int
+}
+
+fn bind_arg_int(v int) BindArg { << BindArg{kind: 1, value: v, buffer: 0} }
+
+fn bind_arg_bool(v bool) BindArg {
+    if v { << BindArg{kind: 1, value: 1, buffer: 0} }
+    << BindArg{kind: 1, value: 0, buffer: 0}
+}
+
+fn bind_arg_f64(v f64) BindArg {
+    if v != v { << BindArg{kind: 0, value: 0, buffer: 0} }
+    encoded := driver.encode_value(v)
+    text := encoded[2:encoded.len] + ""
+    << BindArg{kind: 2, value: 0, buffer: native_buffer(&text)}
+}
+
+fn bind_arg_bytes(bs []u8) BindArg { << BindArg{kind: 4, value: 0, buffer: native_blob(&bs)} }
+fn bind_arg_str(s string) BindArg { << BindArg{kind: 3, value: 0, buffer: native_buffer(&s)} }
+
+fn bind_arg_time(t time.Time) BindArg {
+    text := t.format_rfc3339()
+    << BindArg{kind: 3, value: 0, buffer: native_buffer(&text)}
+}
+
+fn prepare_all_bindings(args []driver.NamedValue) []BindArg {
+    $values := []BindArg{}
+    for i in 0:args.len {
+        if args[i].value is int { values.push(bind_arg_int(args[i].value as int)) }
+        else if args[i].value is bool { values.push(bind_arg_bool(args[i].value as bool)) }
+        else if args[i].value is f64 { values.push(bind_arg_f64(args[i].value as f64)) }
+        else if args[i].value is []u8 { values.push(bind_arg_bytes(args[i].value as []u8)) }
+        else if args[i].value is string { values.push(bind_arg_str(args[i].value as string)) }
+        else if args[i].value is time.Time { values.push(bind_arg_time(args[i].value as time.Time)) }
+        else { values.push(BindArg{kind: 0, value: 0, buffer: 0}) }
+    }
+    << values
+}
+
+fn bind_index(stmt int, index int, values &[]BindArg, i int) int {
+    kind := values[i].kind
+    if kind == 0 { << sqlite_native.bind_null(stmt, index) }
+    if kind == 1 { << sqlite_native.bind_int(stmt, index, values[i].value) }
+    if values[i].buffer == 0 { << 7 }
+    if kind == 2 { << sqlite_native.bind_float(stmt, index, values[i].buffer) }
+    if kind == 4 { << sqlite_native.bind_buffer(stmt, index, values[i].buffer, 1) }
+    << sqlite_native.bind_buffer(stmt, index, values[i].buffer, 0)
+}
+
+fn bind_parameters(stmt int, args []driver.NamedValue) string {
+    count := sqlite_native.parameter_count(stmt)
+    $names := []string{}
+    $named := 0
+    for i in 0:args.len {
+        nm := args[i].name + ""
+        if nm.len > 0 { named += 1 }
+        names.push(nm)
+    }
+    if named > 0 && named != args.len { << "sqlite: mixed named and positional parameters" }
+    if named == 0 && count != args.len { << "sqlite: incorrect parameter count" }
+    values := prepare_all_bindings(args)
+    result := bind_prepared(stmt, count, named > 0, &names, &values)
+    for i in 0:values.len { sqlite_native.buffer_free(values[i].buffer) }
+    << result
+}
+
+fn bind_prepared(stmt int, count int, named bool, names &[]string, values &[]BindArg) string {
+    if !named {
+        for i in 0:names.len {
+            if bind_index(stmt, i + 1, values, i) != 0 { << "sqlite: parameter binding failed" }
+        }
+        << ""
+    }
+    for index in 1:count + 1 {
+        token := sqlite_native.parameter_name(stmt, index)
+        if token == 0 { << "sqlite: named arguments require named SQL parameters" }
+        name := native_text(token)
+        key := name[1:name.len] + ""
+        $found := -1
+        for i in 0:names.len { if names[i] == key { found = i } }
+        if found < 0 { << "sqlite: missing named parameter: " + key }
+        if bind_index(stmt, index, values, found) != 0 { << "sqlite: parameter binding failed" }
+    }
+    << ""
+}
+
+fn column_value(stmt int, column int) string {
+    kind := sqlite_native.column_type(stmt, column)
+    if kind == 1 { << driver.encode_value(sqlite_native.column_int(stmt, column)) }
+    if kind == 2 {
+        buffer := sqlite_native.column_float(stmt, column)
+        if buffer == 0 { << "" }
+        text := native_text(buffer)
+        << "f:" + text
+    }
+    if kind == 3 {
+        buffer := sqlite_native.column_buffer(stmt, column, 0)
+        if buffer == 0 { << "" }
+        value := native_text(buffer)
+        << driver.encode_value(value)
+    }
+    if kind == 4 {
+        buffer := sqlite_native.column_buffer(stmt, column, 1)
+        if buffer == 0 { << "" }
+        value := native_bytes(buffer)
+        << driver.encode_value(value)
+    }
+    if kind == 5 { << "n:" }
+    << ""
+}
+
+struct PrepareReply {
+    pub stmt int
+    pub err string
+}
+
+fn session_prepare(st $&SqliteState, query string) PrepareReply {
+    if sqlite_has_nul_byte(&query) {
+        << PrepareReply{stmt: 0, err: "sqlite: SQL contains NUL byte"}
+    }
+    buffer := native_buffer(&query)
+    if buffer == 0 { << PrepareReply{stmt: 0, err: "sqlite: SQL allocation failed or exceeds 16 MiB"} }
+    stmt := sqlite_native.prepare(st.handle, buffer)
+    sqlite_native.buffer_free(buffer)
+    if stmt == 0 {
+        if sqlite_native.status(st.handle) != 0 { << PrepareReply{stmt: 0, err: db_error_text(st.handle)} }
+        << PrepareReply{stmt: 0, err: ""}
+    }
+    << PrepareReply{stmt: stmt, err: ""}
+}
+
+fn sqlite_skip_ws_comments(sql &string, start int) int {
+    $i := start
+    while i < sql.len {
+        b := sql[i] & 255
+        if b <= 32 {
+            i += 1
+            ->
+        }
+        if b == 45 && i + 1 < sql.len && (sql[i + 1] & 255) == 45 {
+            i += 2
+            while i < sql.len && (sql[i] & 255) != 10 { i += 1 }
+            ->
+        }
+        if b == 47 && i + 1 < sql.len && (sql[i + 1] & 255) == 42 {
+            i += 2
+            while i + 1 < sql.len {
+                if (sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47 {
+                    i += 2
+                    <-
+                }
+                i += 1
+            }
+            ->
+        }
+        <-
+    }
+    << i
+}
+
+fn sqlite_first_kw_upper(sql &string) string {
+    start := sqlite_skip_ws_comments(sql, 0)
+    if start >= sql.len { << "" }
+    $end := start
+    while end < sql.len {
+        b := sql[end] & 255
+        is_alpha := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !is_alpha { <- }
+        end += 1
+    }
+    if end <= start { << "" }
+    raw := (*sql)[start:end]
+    << strings.to_upper(&raw)
+}
+
+fn track_raw_sqlite_tx_kw(st $&SqliteState, sql &string) {
+    kw := sqlite_first_kw_upper(sql)
+    if kw == "BEGIN" {
+        if st.tx == 0 { st.tx = -2 }
+        <<
+    }
+    if kw == "COMMIT" || kw == "END" {
+        if st.tx == -2 { st.tx = 0 }
+        <<
+    }
+    if kw == "ROLLBACK" {
+        up := strings.to_upper(sql)
+        if st.tx == -2 && !strings.contains(&up, " TO ") && !strings.contains(&up, "\tTO ") && !strings.contains(&up, "\nTO ") {
+            st.tx = 0
+        }
+    }
+}
+
+fn split_sqlite_top_stmts(sql &string) []string {
+    $out := []string{}
+    $start := 0
+    $i := 0
+    $quote := 0
+    while i < sql.len {
+        c := sql[i] & 255
+        if quote != 0 {
+            if quote == 91 {
+                if c == 93 { quote = 0 }
+                i += 1
+                ->
+            }
+            if c == quote {
+                if i + 1 < sql.len && (sql[i + 1] & 255) == quote {
+                    i += 2
+                    ->
+                }
+                quote = 0
+            }
+            i += 1
+            ->
+        }
+        if c == 39 || c == 34 || c == 96 || c == 91 {
+            quote = c
+            i += 1
+            ->
+        }
+        if c == 45 && i + 1 < sql.len && (sql[i + 1] & 255) == 45 {
+            i += 2
+            while i < sql.len && (sql[i] & 255) != 10 { i += 1 }
+            ->
+        }
+        if c == 47 && i + 1 < sql.len && (sql[i + 1] & 255) == 42 {
+            i += 2
+            while i + 1 < sql.len {
+                if (sql[i] & 255) == 42 && (sql[i + 1] & 255) == 47 {
+                    i += 2
+                    <-
+                }
+                i += 1
+            }
+            ->
+        }
+        if c == 59 {
+            out.push((*sql)[start:i] + "")
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < sql.len {
+        out.push((*sql)[start:sql.len] + "")
+    }
+    << out
+}
+
+fn session_exec_script(st $&SqliteState, sql string) string {
+    if sqlite_has_nul_byte(&sql) {
+        << "sqlite: SQL contains NUL byte"
+    }
+    buffer := native_buffer(&sql)
+    if buffer == 0 { << "sqlite: SQL allocation failed or exceeds 16 MiB" }
+    rc := sqlite_native.exec_script(st.handle, buffer)
+    sqlite_native.buffer_free(buffer)
+    stmts := split_sqlite_top_stmts(&sql)
+    if rc == 0 {
+        for i in 0:stmts.len {
+            s_i := stmts[i]
+            track_raw_sqlite_tx_kw(st, &s_i)
+        }
+        << ""
+    }
+    for i in 0:stmts.len {
+        s_i := stmts[i]
+        if sqlite_first_kw_upper(&s_i) == "BEGIN" && st.tx == 0 {
+            st.tx = -2
+            <-
+        }
+    }
+    << db_error_text(st.handle)
+}
+
+fn session_query(st $&SqliteState, query string, args []driver.NamedValue) QueryReply {
+    if sqlite_has_nul_byte(&query) {
+        << query_error("sqlite: SQL contains NUL byte")
+    }
+    arg_count := args.len
+    buffer := native_buffer(&query)
+    if buffer == 0 { << query_error("sqlite: SQL allocation failed or exceeds 16 MiB") }
+    stmt := sqlite_native.prepare(st.handle, buffer)
+    sqlite_native.buffer_free(buffer)
+    if stmt == 0 {
+        if sqlite_native.status(st.handle) != 0 { << query_error(db_error_text(st.handle)) }
+        if arg_count > 0 { << query_error("sqlite: incorrect parameter count") }
+        << QueryReply{err: "", columns: []string{}, cells: []string{}, last_id: 0, affected: 0}
+    }
+    reply := read_statement(st, stmt, args)
+    sqlite_native.finalize(stmt)
+    if reply.err.len == 0 {
+        track_raw_sqlite_tx_kw(st, &query)
+    }
+    << reply
+}
+
+fn read_statement(st $&SqliteState, stmt int, args []driver.NamedValue) QueryReply {
+    bound := bind_parameters(stmt, args)
+    if bound.len > 0 { << query_error(bound) }
+    $columns := []string{}
+    $cells := []string{}
+    $size := 0
+    count := sqlite_native.column_count(stmt)
+    for i in 0:count {
+        buffer := sqlite_native.column_name(stmt, i)
+        if buffer == 0 { << query_error("sqlite: column name allocation failed") }
+        name := native_text(buffer)
+        size += name.len
+        columns.push(name)
+    }
+    before := sqlite_native.total_changes(st.handle)
+    $rc := sqlite_native.step(stmt)
+    while rc == 100 {
+        for i in 0:count {
+            cell := column_value(stmt, i)
+            if cell.len == 0 { << query_error("sqlite: invalid column or result buffer exceeds 16 MiB") }
+            size += cell.len
+            if size > 16777216 { << query_error("sqlite: result snapshot exceeds 16 MiB") }
+            cells.push(cell)
+        }
+        rc = sqlite_native.step(stmt)
+    }
+    if rc != 101 { << query_error(db_error_text(st.handle)) }
+    $affected := 0
+    if sqlite_native.total_changes(st.handle) > before { affected = sqlite_native.changes(st.handle) }
+    << QueryReply{err: "", columns: columns, cells: cells, last_id: sqlite_native.last_id(st.handle), affected: affected}
+}
+
+fn query_error(message string) QueryReply {
+    stable := strings.clone(&message)
+    << QueryReply{err: stable, columns: []string{}, cells: []string{}, last_id: 0, affected: 0}
+}
+
+fn session_reply_safe(st $&SqliteState, query string, args []driver.NamedValue) QueryReply {
+    << session_query(st, query, args)
+}
+
+fn session_command(st $&SqliteState, query string) string {
+    args := []driver.NamedValue{}
+    reply := session_reply_safe(st, query, args)
+    << strings.clone(&reply.err)
+}
+
+fn parse_exec_reply(d &QueryReply) driver.ExecResult {
+    if d.err.len > 0 { << driver.exec_err(d.err + "") }
+    << driver.exec_ok(d.last_id, d.affected)
+}
+
+fn parse_rows_reply(d &QueryReply) driver.RowsResult {
+    if d.err.len > 0 { << driver.rows_err(d.err + "") }
+    $cols := []string{}
+    $cells := []string{}
+    for i in 0:d.columns.len { cols.push(d.columns[i] + "") }
+    for i in 0:d.cells.len { cells.push(d.cells[i] + "") }
+    ncols := cols.len
+    << driver.rows_ok(cols, cells, ncols)
+}

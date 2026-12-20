@@ -1,0 +1,440 @@
+@"github.com/xulang-org/packages/smtp"
+
+#net
+#strings
+#encoding/base64
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct Message {
+    pub from string
+    pub to string
+    pub subject string
+    pub body string
+}
+
+pub struct Attachment {
+    pub filename string
+    pub content_type string
+    pub data string
+}
+
+pub struct RichMessage {
+    pub from string
+    pub to []string
+    pub cc []string
+    pub bcc []string
+    pub reply_to string
+    pub subject string
+    pub text_body string
+    pub html_body string
+    pub headers map[string]string
+    pub attachments []Attachment
+}
+
+pub fn default_rich_message(from string, to []string, subject string, text_body string) RichMessage {
+    << RichMessage{
+        from: from,
+        to: to,
+        cc: []string{},
+        bcc: []string{},
+        reply_to: "",
+        subject: subject,
+        text_body: text_body,
+        html_body: "",
+        headers: map[string]string{},
+        attachments: []Attachment{}
+    }
+}
+
+pub struct SmtpClient {
+    pub host string
+    pub port int
+    pub username string
+    pub password string
+    pub timeout_ns int
+}
+
+pub struct SmtpResponse {
+    pub code int
+    pub text string
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn write_all_deadline(fd int, data string, timeout_ns int, deadline_ns int) bool {
+    if fd < 0 { >> errors.new("smtp: invalid fd") }
+    _ := transport.write_fd_deadline(fd, &data, timeout_ns, deadline_ns, "smtp") >>>
+    << true
+}
+
+fn write_cmd_deadline(fd int, cmd string, timeout_ns int, deadline_ns int) bool {
+    _ := validate_header_val(&cmd) >>>
+    line := cmd + "\r\n"
+    << write_all_deadline(fd, line, timeout_ns, deadline_ns) >>>
+}
+
+pub fn read_response_deadline(fd int, timeout_ns int, deadline_ns int) SmtpResponse {
+    if fd < 0 { >> errors.new("smtp: invalid fd") }
+    $lines := ""
+    $last_code := 0
+    $line_cnt := 0
+
+    while true {
+        line := transport.read_fd_crlf_line_deadline(fd, MAX_SMTP_LINE_BYTES, timeout_ns, deadline_ns, "smtp") >>>
+        line_cnt += 1
+        if line_cnt > MAX_SMTP_RESP_LINES {
+            >> errors.new("smtp: multiline response exceeds line limit")
+        }
+        code := parse_smtp_status_line(&line, last_code) >>>
+        last_code = code
+        lines = lines + line
+
+        if !(line.len >= 4 && (line[3] & 255) == 45) {
+            <-
+        }
+    }
+
+    << SmtpResponse{
+        code: last_code,
+        text: lines
+    }
+}
+
+pub fn read_response(fd int) SmtpResponse {
+    wait := DEFAULT_SMTP_TIMEOUT_NS
+    << read_response_deadline(fd, wait, time.now() + wait) >>>
+}
+
+pub fn new_client(endpoint string) SmtpClient {
+    $ep := endpoint
+    prefix_smtp := "smtp://"
+    if ep.len >= prefix_smtp.len && ep[0:prefix_smtp.len] == prefix_smtp {
+        ep = ep[prefix_smtp.len:ep.len]
+    }
+
+    $host := "127.0.0.1"
+    $port := 1025
+    colon := strings.index_of(&ep, ":")
+    if colon >= 0 {
+        host = ep[0:colon]
+        port_str := ep[(colon + 1):ep.len]
+        p_val := parse_int(port_str) >>> (err) {
+            << SmtpClient{host: host, port: 1025, username: "", password: "", timeout_ns: DEFAULT_SMTP_TIMEOUT_NS}
+        }
+        port = p_val
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+
+    << SmtpClient{
+        host: host,
+        port: port,
+        username: "",
+        password: "",
+        timeout_ns: DEFAULT_SMTP_TIMEOUT_NS
+    }
+}
+
+pub fn new_client_auth(endpoint string, username string, password string) SmtpClient {
+    $c := new_client(endpoint)
+    c.username = username
+    c.password = password
+    << c
+}
+
+pub fn (c $&SmtpClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+fn (c &SmtpClient) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << DEFAULT_SMTP_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c SmtpClient) auth_plain_on_fd(fd int, username string, password string) bool {
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    << c.auth_plain_deadline(fd, username, password, wait, deadline_ns) >>>
+}
+
+fn (c SmtpClient) auth_plain_deadline(fd int, username string, password string, wait int, deadline_ns int) bool {
+    raw := string_from_byte(0) + username + string_from_byte(0) + password
+    b64 := base64.encode_to_string(raw)
+    write_cmd_deadline(fd, "AUTH PLAIN " + b64, wait, deadline_ns) >>>
+    resp := read_response_deadline(fd, wait, deadline_ns) >>>
+    if resp.code != 235 {
+        >> errors.new("smtp AUTH PLAIN failed: " + str(resp.code))
+    }
+    << true
+}
+
+pub fn (c SmtpClient) connect() int {
+    addr := c.host + ":" + str(c.port)
+    wait := c.effective_timeout_ns()
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("smtp dial failed: " + err.msg())
+    }
+    transport.enable_fd_nosigpipe(fd)
+    _ := c.init_session_fd(fd) >>>
+    << fd
+}
+
+pub fn (c SmtpClient) init_session_fd(fd int) int {
+    transport.enable_fd_nosigpipe(fd)
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    greet := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    if greet.code != 220 {
+        safe_close(fd)
+        >> errors.new("smtp invalid greeting code: " + str(greet.code))
+    }
+
+    write_cmd_deadline(fd, "EHLO xu.local", wait, deadline_ns) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    ehlo_resp := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    if ehlo_resp.code != 250 {
+        safe_close(fd)
+        >> errors.new("smtp EHLO rejected: " + str(ehlo_resp.code))
+    }
+
+    if c.username.len > 0 {
+        ehlo_low := strings.to_lower(&ehlo_resp.text)
+        if strings.contains(&ehlo_low, "plain") && !strings.contains(&ehlo_low, "login") {
+            _ := c.auth_plain_deadline(fd, c.username + "", c.password + "", wait, deadline_ns) >>> (err) {
+                safe_close(fd)
+                >> err
+            }
+            << fd
+        }
+        write_cmd_deadline(fd, "AUTH LOGIN", wait, deadline_ns) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        auth_resp := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        if auth_resp.code != 334 {
+            safe_close(fd)
+            >> errors.new("smtp AUTH LOGIN rejected: " + str(auth_resp.code))
+        }
+
+        u_b64 := base64.encode_to_string(c.username + "")
+        write_cmd_deadline(fd, u_b64, wait, deadline_ns) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        u_resp := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        if u_resp.code != 334 {
+            safe_close(fd)
+            >> errors.new("smtp username rejected: " + str(u_resp.code))
+        }
+
+        p_b64 := base64.encode_to_string(c.password + "")
+        write_cmd_deadline(fd, p_b64, wait, deadline_ns) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        p_resp := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+            safe_close(fd)
+            >> err
+        }
+        if p_resp.code != 235 {
+            safe_close(fd)
+            >> errors.new("smtp password authentication failed: " + str(p_resp.code))
+        }
+    }
+
+    << fd
+}
+
+fn try_rset_plain(c &SmtpClient, fd int, code int) bool {
+    if code == 421 { << false }
+    << c.rset_on_fd(fd) >>> (_) { << false }
+}
+
+fn format_reject_with_rset(prefix string, code int, rset_ok bool) string {
+    if rset_ok || code == 421 {
+        << prefix + str(code)
+    }
+    << prefix + str(code) + " (RSET failed)"
+}
+
+pub fn (c SmtpClient) send_mail_on_fd(fd int, msg Message) bool {
+    _ := validate_plain_message(&msg) >>>
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+
+    from_cmd := "MAIL FROM:<" + msg.from + ">"
+    write_cmd_deadline(fd, from_cmd, wait, deadline_ns) >>>
+    r1 := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r1.code != 250 {
+        >> errors.new("smtp MAIL FROM rejected: " + str(r1.code))
+    }
+
+    to_cmd := "RCPT TO:<" + msg.to + ">"
+    write_cmd_deadline(fd, to_cmd, wait, deadline_ns) >>>
+    r2 := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r2.code != 250 && r2.code != 251 {
+        rok := try_rset_plain(&c, fd, r2.code)
+        >> errors.new(format_reject_with_rset("smtp RCPT TO rejected: ", r2.code, rok))
+    }
+
+    write_cmd_deadline(fd, "DATA", wait, deadline_ns) >>>
+    r3 := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r3.code != 354 {
+        rok := try_rset_plain(&c, fd, r3.code)
+        >> errors.new(format_reject_with_rset("smtp DATA command rejected: ", r3.code, rok))
+    }
+
+    $content := "From: " + msg.from + "\r\n"
+    content = content + "To: " + msg.to + "\r\n"
+    content = content + "Subject: " + msg.subject + "\r\n"
+    content = content + "MIME-Version: 1.0\r\n"
+    content = content + "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+    content = content + dot_stuff(&msg.body) + "\r\n.\r\n"
+
+    write_all_deadline(fd, content, wait, deadline_ns) >>> (err) {
+        >> errors.new("smtp post-DATA write failed: " + err.msg())
+    }
+    r4 := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+        >> errors.new("smtp post-DATA read failed: " + err.msg())
+    }
+    if r4.code != 250 {
+        >> errors.new("smtp message delivery rejected: " + str(r4.code))
+    }
+
+    << true
+}
+
+pub fn (c SmtpClient) noop_on_fd(fd int) bool {
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    write_cmd_deadline(fd, "NOOP", wait, deadline_ns) >>>
+    r := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r.code != 250 { >> errors.new("smtp NOOP rejected: " + str(r.code)) }
+    << true
+}
+
+pub fn (c SmtpClient) rset_on_fd(fd int) bool {
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    write_cmd_deadline(fd, "RSET", wait, deadline_ns) >>>
+    r := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r.code != 250 { >> errors.new("smtp RSET rejected: " + str(r.code)) }
+    << true
+}
+
+pub fn (c SmtpClient) send_mail(msg Message) bool {
+    _ := validate_plain_message(&msg) >>>
+    fd := c.connect() >>>
+    ok := c.send_mail_on_fd(fd, msg) >>> (err) {
+        c.close_conn(fd)
+        >> err
+    }
+    c.close_conn(fd)
+    << ok
+}
+
+pub fn (c SmtpClient) send_rich_mail_on_fd(fd int, msg RichMessage) bool {
+    payload := build_mime_payload(&msg) >>>
+    << c.send_rich_payload_on_fd(fd, &msg, &payload) >>>
+}
+
+fn (c SmtpClient) send_rich_payload_on_fd(fd int, msg &RichMessage, payload &string) bool {
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    write_cmd_deadline(fd, "MAIL FROM:<" + msg.from + ">", wait, deadline_ns) >>>
+    r1 := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r1.code != 250 { >> errors.new("smtp MAIL FROM rejected: " + str(r1.code)) }
+
+    for i in 0:msg.to.len {
+        write_cmd_deadline(fd, "RCPT TO:<" + msg.to[i] + ">", wait, deadline_ns) >>>
+        rr := read_response_deadline(fd, wait, deadline_ns) >>>
+        if rr.code != 250 && rr.code != 251 {
+            rok := try_rset_plain(&c, fd, rr.code)
+            >> errors.new(format_reject_with_rset("smtp RCPT TO rejected: ", rr.code, rok))
+        }
+    }
+    for i in 0:msg.cc.len {
+        write_cmd_deadline(fd, "RCPT TO:<" + msg.cc[i] + ">", wait, deadline_ns) >>>
+        rr := read_response_deadline(fd, wait, deadline_ns) >>>
+        if rr.code != 250 && rr.code != 251 {
+            rok := try_rset_plain(&c, fd, rr.code)
+            >> errors.new(format_reject_with_rset("smtp RCPT TO rejected: ", rr.code, rok))
+        }
+    }
+    for i in 0:msg.bcc.len {
+        write_cmd_deadline(fd, "RCPT TO:<" + msg.bcc[i] + ">", wait, deadline_ns) >>>
+        rr := read_response_deadline(fd, wait, deadline_ns) >>>
+        if rr.code != 250 && rr.code != 251 {
+            rok := try_rset_plain(&c, fd, rr.code)
+            >> errors.new(format_reject_with_rset("smtp RCPT TO rejected: ", rr.code, rok))
+        }
+    }
+
+    write_cmd_deadline(fd, "DATA", wait, deadline_ns) >>>
+    r3 := read_response_deadline(fd, wait, deadline_ns) >>>
+    if r3.code != 354 {
+        rok := try_rset_plain(&c, fd, r3.code)
+        >> errors.new(format_reject_with_rset("smtp DATA rejected: ", r3.code, rok))
+    }
+
+    write_all_deadline(fd, (*payload) + "", wait, deadline_ns) >>> (err) {
+        >> errors.new("smtp post-DATA write failed: " + err.msg())
+    }
+    r4 := read_response_deadline(fd, wait, deadline_ns) >>> (err) {
+        >> errors.new("smtp post-DATA read failed: " + err.msg())
+    }
+    if r4.code != 250 { >> errors.new("smtp delivery rejected: " + str(r4.code)) }
+    << true
+}
+
+pub fn (c SmtpClient) send_rich_mail(msg RichMessage) bool {
+    payload := build_mime_payload(&msg) >>>
+    fd := c.connect() >>>
+    ok := c.send_rich_payload_on_fd(fd, &msg, &payload) >>> (err) {
+        c.close_conn(fd)
+        >> err
+    }
+    c.close_conn(fd)
+    << ok
+}
+
+pub fn (c SmtpClient) close_conn(fd int) {
+    if fd >= 0 {
+        $w := c.effective_timeout_ns()
+        if w > CLOSE_SMTP_TIMEOUT_NS { w = CLOSE_SMTP_TIMEOUT_NS }
+        dl := time.now() + w
+        write_cmd_deadline(fd, "QUIT", w, dl) >>> (_) {
+            safe_close(fd)
+            <<
+        }
+        _ := read_response_deadline(fd, w, dl) >>> (_) {
+            safe_close(fd)
+            <<
+        }
+        safe_close(fd)
+    }
+}

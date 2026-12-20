@@ -1,0 +1,266 @@
+@"github.com/xulang-org/packages/qdrant"
+
+#net/pool
+#encoding/json
+#errors
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct Pool {
+    pub host string
+    pub port int
+    pub secure bool
+    pub api_key string
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub state chan pool.State
+    pub max_idle int
+    tls_pool transport.PoolCache
+    plain_meta chan transport.HttpPlainMeta
+}
+
+pub fn new_pool(endpoint string, api_key string, max_idle int) Pool {
+    c := new_client(endpoint + "", api_key + "")
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    ch := pool.new_state()
+    pm := transport.new_http_plain_meta()
+    << Pool{
+        host: c.host,
+        port: c.port,
+        secure: c.secure,
+        api_key: api_key + "",
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        state: ch,
+        max_idle: cap_val,
+        tls_pool: transport.new_pool_cache(cap_val),
+        plain_meta: pm
+    }
+}
+
+pub fn open_pool(endpoint string, api_key string, max_idle int) Pool {
+    << new_pool(endpoint, api_key, max_idle)
+}
+
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.tls_pool.idle_count()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.secure { << p.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.secure, "qdrant", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("qdrant: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("qdrant: pool is closed")
+    }
+    c := p.get()
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := qd_tls_cache_key(&c)
+    << p.tls_pool.seed_conn(&ck, ep, cfg, c.effective_timeout_ns(), mc) >>>
+}
+
+pub fn (p &Pool) get() Client {
+    << Client{
+        host: p.host + "",
+        port: p.port,
+        secure: p.secure,
+        api_key: p.api_key + "",
+        timeout_ns: transport.sp_timeout_ns(p.plain_meta),
+        max_retries: transport.sp_max_retries(p.plain_meta),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_pool: p.tls_pool.dup()
+    }
+}
+
+fn (p &Pool) secure_client() Client {
+    if p.is_closed() { >> errors.new("qdrant: pool is closed") }
+    << p.get()
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        host: strings.clone(&p.host),
+        port: p.port,
+        secure: p.secure,
+        api_key: strings.clone(&p.api_key),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&p.tls_server_name),
+        tls_root_ca_pem: strings.clone(&p.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&p.tls_cert_pem),
+        tls_key_pem: strings.clone(&p.tls_key_pem),
+        state: p.state,
+        max_idle: p.max_idle,
+        tls_pool: p.tls_pool.dup(),
+        plain_meta: p.plain_meta
+    }
+}
+
+pub fn (p &Pool) get_conn() int {
+    $reused := false
+    << p.get_conn_ex($&reused)
+}
+
+pub fn (p &Pool) put_conn(fd int) {
+    if p.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
+}
+
+pub fn (p &Pool) discard_conn(fd int) {
+    if p.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
+}
+
+fn qd_try_req_fd(c $&Client, fd int, method string, path string, body string, reusable $&bool, err_out $&string) Response {
+    *err_out = ""
+    << c.request_on_fd(fd, method, path, body, reusable) >>> (err) {
+        *err_out = err.msg()
+        << Response{status_code: 0, body: ""}
+    }
+}
+
+fn qd_pool_bool_retry(p &Pool, method string, path string, body string) bool {
+    max_r := p.max_retries()
+    $attempt := 0
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        $c := p.get()
+        $err_msg := ""
+        resp := qd_try_req_fd($&c, fd, method + "", path + "", body + "", $&reusable, $&err_msg)
+        if err_msg.len == 0 && resp.status_code == 200 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << true
+        }
+        if err_msg.len == 0 && reusable && resp.status_code < 500 && resp.status_code != 429 {
+            p.put_conn(fd)
+            << false
+        }
+        p.discard_conn(fd)
+        if err_msg.len == 0 && resp.status_code < 500 && resp.status_code != 429 {
+            << false
+        }
+        if reused && err_msg.len > 0 && transport.sp_is_stale_conn_err(&err_msg) {
+            ->
+        }
+        if attempt < max_r && qd_should_retry_resp(&err_msg, resp.status_code) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        << false
+    }
+    << false
+}
+
+pub fn (p &Pool) create_collection(name string, vector_size int, distance string) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&name, "collection") >>> (_) { << false }
+    if vector_size <= 0 || vector_size > MAX_VECTOR_DIM { << false }
+    if p.secure {
+        $c := p.get()
+        << c.create_collection(name, vector_size, distance)
+    }
+    $dist := distance
+    if dist.len == 0 { dist = "Cosine" }
+    body := "{\"vectors\":{\"size\":" + str(vector_size) + ",\"distance\":" + json.quote(&dist) + "}}"
+    << qd_pool_bool_retry(p, "PUT", "/collections/" + name, body)
+}
+
+pub fn (p &Pool) collection_exists(name string) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&name, "collection") >>> (_) { << false }
+    if p.secure {
+        $c := p.get()
+        << c.collection_exists(name)
+    }
+    << qd_pool_bool_retry(p, "GET", "/collections/" + name, "")
+}
+
+pub fn (p &Pool) delete_collection(name string) bool {
+    if p.is_closed() { << false }
+    _ := transport.validate_url_path_segment(&name, "collection") >>> (_) { << false }
+    if p.secure {
+        $c := p.get()
+        << c.delete_collection(name)
+    }
+    << qd_pool_bool_retry(p, "DELETE", "/collections/" + name, "")
+}
+
+pub fn (p &Pool) ping() bool {
+    if p.is_closed() { << false }
+    if p.secure {
+        $c := p.get()
+        << c.ping()
+    }
+    << qd_pool_bool_retry(p, "GET", "/healthz", "")
+}
+
+pub fn (p &Pool) close() {
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.tls_pool.close()
+}

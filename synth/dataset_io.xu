@@ -1,0 +1,254 @@
+@"github.com/xulang-org/packages/synth"
+
+#encoding/json
+#errors
+#os
+#strings
+transport #"github.com/xulang-org/packages/transport"
+
+pub fn generate_sft_local(handler fn(&string, &string) string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 {
+        usr = usr + "\nTarget system persona: " + system_hint
+    }
+    raw := handler(&sys, &usr)
+    << parse_sft_examples_from_raw(&raw, system_hint) >>>
+}
+
+pub fn generate_dpo_pair_local(strong_fn fn(&string, &string) string, weak_fn fn(&string, &string) string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    sys := ""
+    c := strong_fn(&sys, &prompt_txt)
+    r := weak_fn(&sys, &prompt_txt)
+    if c.len > MAX_SYNTH_TEXT_BYTES || r.len > MAX_SYNTH_TEXT_BYTES {
+        >> errors.new("synth: local DPO candidate exceeds max size")
+    }
+    << DpoPair{
+        prompt: prompt_txt + "",
+        chosen: strings.trim_space(&c),
+        rejected: strings.trim_space(&r)
+    }
+}
+
+pub fn distill_dataset_local(teacher_fn fn(&string, &string) string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: prompts count exceeds max examples")
+    }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        raw := teacher_fn(&system_prompt, &prompts[i])
+        if raw.len > MAX_SYNTH_TEXT_BYTES {
+            >> errors.new("synth: distilled output exceeds max size")
+        }
+        out.push(SftExample{
+            instruction: prompts[i] + "",
+            input: "",
+            output: strings.trim_space(&raw),
+            system: system_prompt + ""
+        })
+    }
+    << out
+}
+
+fn build_evol_prompt(seed_instruction &string, strategy &string) string {
+    $st := strings.trim_space(strategy)
+    if st.len == 0 { st = "deepen" }
+    << "Rewrite the following instruction using strategy '" + st + "' (add concrete constraints, edge cases, or multi-step reasoning while keeping it solvable). Output ONLY the evolved instruction text.\n\nSeed Instruction:\n" + (*seed_instruction)
+}
+
+pub fn evolve_instruction_local(handler fn(&string, &string) string, seed_instruction string, strategy string) string {
+    _ := validate_synth_prompt_size(&seed_instruction, "seed_instruction") >>>
+    _ := validate_synth_prompt_size(&strategy, "strategy") >>>
+    sys := "You are an Evol-Instruct prompt synthesizer."
+    usr := build_evol_prompt(&seed_instruction, &strategy)
+    out := handler(&sys, &usr)
+    if out.len > MAX_SYNTH_TEXT_BYTES {
+        >> errors.new("synth: evolved instruction exceeds max size")
+    }
+    << strings.trim_space(&out)
+}
+
+pub fn format_sft_jsonl(examples &[]SftExample) string {
+    if examples.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: SFT examples count exceeds max limit")
+    }
+    $out := ""
+    for i in 0:examples.len {
+        ex := &examples[i]
+        $usr := ex.instruction + ""
+        if ex.input.len > 0 {
+            if usr.len > 0 { usr = usr + "\n" + ex.input }
+            else { usr = ex.input + "" }
+        }
+        out.push_str("{\"messages\":[")
+        if ex.system.len > 0 {
+            out.push_str("{\"role\":\"system\",\"content\":" + json.quote(&ex.system) + "},")
+        }
+        out.push_str("{\"role\":\"user\",\"content\":" + json.quote(&usr) + "},{\"role\":\"assistant\",\"content\":" + json.quote(&ex.output) + "}]}\n")
+        if out.len > MAX_SYNTH_DATASET_BYTES {
+            >> errors.new("synth: formatted SFT JSONL exceeds max dataset bytes")
+        }
+    }
+    << out
+}
+
+pub fn parse_sft_jsonl(jsonl &string) []SftExample {
+    if jsonl.len > MAX_SYNTH_DATASET_BYTES {
+        >> errors.new("synth: SFT JSONL exceeds max dataset bytes")
+    }
+    lines := strings.split(jsonl, "\n")
+    $out := []SftExample{}
+    $doc := json.new_arena_doc(4096)
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if out.len >= MAX_SYNTH_EXAMPLES {
+            >> errors.new("synth: SFT JSONL example count exceeds max limit")
+        }
+        json.parse_arena_into($&doc, &ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("synth: invalid JSONL line " + str(i + 1))
+        }
+        root := doc.root()
+        $sys := ""
+        $inst := ""
+        $inp := ""
+        $resp := ""
+        if transport.arena_has(&doc, root, "messages") {
+            msgs := transport.arena_get(&doc, root, "messages")
+            if msgs < 0 || !doc.is_list(msgs) {
+                >> errors.new("synth: 'messages' must be JSON array at line " + str(i + 1))
+            }
+            cnt := doc.count(msgs)
+            for mi in 0:cnt {
+                m := doc.at(msgs, mi)
+                if !doc.is_dict(m) { -> }
+                role := synth_json_str_or(&doc, m, "role", "")
+                content := synth_json_str_or(&doc, m, "content", "")
+                if role == "system" { sys = content }
+                else if role == "user" {
+                    if inst.len == 0 { inst = content }
+                    else { inp = content }
+                } else if role == "assistant" {
+                    resp = content
+                }
+            }
+        } else {
+            sys = synth_json_str_or(&doc, root, "system", "")
+            inst = synth_json_str_or(&doc, root, "instruction", "")
+            inp = synth_json_str_or(&doc, root, "input", "")
+            resp = synth_json_str_or(&doc, root, "output", "")
+        }
+        out.push(SftExample{instruction: inst, input: inp, output: resp, system: sys})
+    }
+    << out
+}
+
+pub fn format_dpo_jsonl(pairs &[]DpoPair) string {
+    if pairs.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: DPO pairs count exceeds max limit")
+    }
+    $out := ""
+    for i in 0:pairs.len {
+        p := &pairs[i]
+        out.push_str("{\"prompt\":" + json.quote(&p.prompt) +
+              ",\"chosen\":" + json.quote(&p.chosen) +
+              ",\"rejected\":" + json.quote(&p.rejected) + "}\n")
+        if out.len > MAX_SYNTH_DATASET_BYTES {
+            >> errors.new("synth: formatted DPO JSONL exceeds max dataset bytes")
+        }
+    }
+    << out
+}
+
+pub fn parse_dpo_jsonl(jsonl &string) []DpoPair {
+    if jsonl.len > MAX_SYNTH_DATASET_BYTES {
+        >> errors.new("synth: DPO JSONL exceeds max dataset bytes")
+    }
+    lines := strings.split(jsonl, "\n")
+    $out := []DpoPair{}
+    $doc := json.new_arena_doc(4096)
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if out.len >= MAX_SYNTH_EXAMPLES {
+            >> errors.new("synth: DPO JSONL pair count exceeds max limit")
+        }
+        json.parse_arena_into($&doc, &ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("synth: invalid DPO JSONL line " + str(i + 1))
+        }
+        root := doc.root()
+        out.push(DpoPair{
+            prompt: synth_json_str_or(&doc, root, "prompt", ""),
+            chosen: synth_json_str_or(&doc, root, "chosen", ""),
+            rejected: synth_json_str_or(&doc, root, "rejected", "")
+        })
+    }
+    << out
+}
+
+pub fn format_rlvr_jsonl(tasks &[]RlvrTask) string {
+    if tasks.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: RLVR tasks count exceeds max limit")
+    }
+    $out := ""
+    for i in 0:tasks.len {
+        t := &tasks[i]
+        out.push_str("{\"id\":" + json.quote(&t.id) +
+              ",\"prompt\":" + json.quote(&t.prompt) +
+              ",\"expected\":" + json.quote(&t.expected) +
+              ",\"verifier\":" + json.quote(&t.verifier) + "}\n")
+        if out.len > MAX_SYNTH_DATASET_BYTES {
+            >> errors.new("synth: formatted RLVR JSONL exceeds max dataset bytes")
+        }
+    }
+    << out
+}
+
+pub fn parse_rlvr_jsonl(jsonl &string) []RlvrTask {
+    if jsonl.len > MAX_SYNTH_DATASET_BYTES {
+        >> errors.new("synth: RLVR JSONL exceeds max dataset bytes")
+    }
+    lines := strings.split(jsonl, "\n")
+    $out := []RlvrTask{}
+    $doc := json.new_arena_doc(4096)
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if out.len >= MAX_SYNTH_EXAMPLES {
+            >> errors.new("synth: RLVR JSONL task count exceeds max limit")
+        }
+        json.parse_arena_into($&doc, &ln)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            >> errors.new("synth: invalid RLVR JSONL line " + str(i + 1))
+        }
+        root := doc.root()
+        out.push(RlvrTask{
+            id: synth_json_str_or(&doc, root, "id", ""),
+            prompt: synth_json_str_or(&doc, root, "prompt", ""),
+            expected: synth_json_str_or(&doc, root, "expected", ""),
+            verifier: synth_json_str_or(&doc, root, "verifier", "")
+        })
+    }
+    << out
+}
+
+pub fn save_jsonl(path string, content &string) int {
+    if content.len > MAX_SYNTH_DATASET_BYTES {
+        >> errors.new("synth: JSONL content exceeds max dataset bytes")
+    }
+    _ := os.write(path + "", (*content) + "") >>>
+    lines := strings.split(content, "\n")
+    $cnt := 0
+    for i in 0:lines.len {
+        if strings.trim_space(&lines[i]).len > 0 { cnt += 1 }
+    }
+    << cnt
+}

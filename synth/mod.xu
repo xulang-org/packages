@@ -1,0 +1,399 @@
+@"github.com/xulang-org/packages/synth"
+
+#encoding/json
+#errors
+#strings
+openai #"github.com/xulang-org/packages/openai"
+prompt #"github.com/xulang-org/packages/prompt"
+transport #"github.com/xulang-org/packages/transport"
+
+pub const MAX_SYNTH_TEXT_BYTES = 4194304
+pub const MAX_SYNTH_DATASET_BYTES = 67108864
+pub const MAX_SYNTH_EXAMPLES = 100000
+pub const MAX_SYNTH_BATCH_COUNT = 256
+pub const MAX_RLVR_ATTEMPTS = 64
+pub const MAX_NGRAM_TOKENS = 8192
+
+pub struct SftExample {
+    pub instruction string
+    pub input string
+    pub output string
+    pub system string
+}
+
+pub struct DpoPair {
+    pub prompt string
+    pub chosen string
+    pub rejected string
+}
+
+pub struct RlvrTask {
+    pub id string
+    pub prompt string
+    pub expected string
+    pub verifier string
+}
+
+pub struct FilterStats {
+    pub total_input int
+    pub kept int
+    pub dropped_empty int
+    pub dropped_duplicate int
+}
+
+fn synth_ascii_lower_byte(ch int) int {
+    if ch >= 65 && ch <= 90 { << ch + 32 }
+    << ch
+}
+
+fn synth_tokens(s &string) []string {
+    $out := []string{}
+    $lim := s.len
+    if lim > MAX_SYNTH_TEXT_BYTES { lim = MAX_SYNTH_TEXT_BYTES }
+    $cur := ""
+    $i := 0
+    while i < lim && out.len < MAX_NGRAM_TOKENS {
+        b0 := (*s)[i] & 255
+        if b0 < 128 {
+            ch := synth_ascii_lower_byte(b0)
+            is_alnum := (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+            if is_alnum {
+                cur.push_byte(ch)
+            } else if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            i += 1
+        } else {
+            if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            $clen := 2
+            if b0 >= 240 { clen = 4 }
+            else if b0 >= 224 { clen = 3 }
+            if i + clen > lim { clen = lim - i }
+            out.push((*s)[i:(i + clen)])
+            i += clen
+        }
+    }
+    if cur.len > 0 && out.len < MAX_NGRAM_TOKENS { out.push(cur) }
+    << out
+}
+
+fn synth_ngram_set(s &string, n int) []string {
+    toks := synth_tokens(s)
+    $ng := []string{}
+    if toks.len == 0 { << ng }
+    $k := n
+    if k <= 0 { k = 2 }
+    if k > 16 { k = 16 }
+    if toks.len < k {
+        $joined := ""
+        for i in 0:toks.len {
+            if i > 0 { joined.push_byte(32) }
+            joined.push_str(toks[i])
+        }
+        ng.push(joined)
+        << ng
+    }
+    $seen := map[string]bool{}
+    for i in 0:(toks.len - k + 1) {
+        $g := ""
+        for j in 0:k {
+            if j > 0 { g.push_byte(31) }
+            g.push_str(toks[i + j])
+        }
+        if !seen.get_or(g + "", false) {
+            seen[g + ""] = true
+            ng.push(g)
+        }
+    }
+    << ng
+}
+
+pub fn jaccard_ngram_similarity(a &string, b &string, n int) f64 {
+    sa := synth_ngram_set(a, n)
+    sb := synth_ngram_set(b, n)
+    if sa.len == 0 && sb.len == 0 { << 1.0 }
+    if sa.len == 0 || sb.len == 0 { << 0.0 }
+    $set_b := map[string]bool{}
+    for j in 0:sb.len {
+        set_b[sb[j] + ""] = true
+    }
+    $inter := 0
+    for i in 0:sa.len {
+        if set_b.get_or(sa[i] + "", false) {
+            inter += 1
+        }
+    }
+    union_cnt := sa.len + sb.len - inter
+    if union_cnt <= 0 { << 0.0 }
+    << f64(inter) / f64(union_cnt)
+}
+
+fn synth_json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn strip_code_fences(raw &string) string {
+    $s := strings.trim_space(raw)
+    if strings.has_prefix(&s, "```json") {
+        s = strings.trim_space(&s[7:s.len])
+    } else if strings.has_prefix(&s, "```") {
+        s = strings.trim_space(&s[3:s.len])
+    }
+    if strings.has_suffix(&s, "```") && s.len >= 3 {
+        s = strings.trim_space(&s[0:s.len - 3])
+    }
+    << s
+}
+
+fn try_extract_synth_json(raw &string) string {
+    << prompt.extract_json_block(raw) >>> (_) { << "" }
+}
+
+pub fn dedup_exact(items &[]string) []string {
+    $seen := map[string]bool{}
+    $out := []string{}
+    $lim := items.len
+    if lim > MAX_SYNTH_EXAMPLES { lim = MAX_SYNTH_EXAMPLES }
+    for i in 0:lim {
+        s := items[i] + ""
+        if !seen.get_or(s, false) {
+            seen[s] = true
+            out.push(s)
+        }
+    }
+    << out
+}
+
+pub fn dedup_near_jaccard(items &[]string, ngram int, threshold f64) []string {
+    $out := []string{}
+    $th := threshold
+    if !(th == th && th - th == 0.0) || th <= 0.0 || th > 1.0 {
+        << dedup_exact(items)
+    }
+    $lim := items.len
+    if lim > MAX_SYNTH_EXAMPLES { lim = MAX_SYNTH_EXAMPLES }
+    for i in 0:lim {
+        cand := &items[i]
+        $dup := false
+        for j in 0:out.len {
+            if jaccard_ngram_similarity(cand, &out[j], ngram) >= th {
+                dup = true
+                <-
+            }
+        }
+        if !dup { out.push((*cand) + "") }
+    }
+    << out
+}
+
+pub fn filter_sft_quality(examples &[]SftExample, min_output_chars int, dedup_jaccard f64, stats_out $&FilterStats) []SftExample {
+    $out := []SftExample{}
+    $keys := []string{}
+    $seen_exact := map[string]bool{}
+    $dropped_empty := 0
+    $dropped_dup := 0
+    use_near := (dedup_jaccard == dedup_jaccard && dedup_jaccard - dedup_jaccard == 0.0) && dedup_jaccard > 0.0 && dedup_jaccard <= 1.0
+    $lim := examples.len
+    if lim > MAX_SYNTH_EXAMPLES { lim = MAX_SYNTH_EXAMPLES }
+    for i in 0:lim {
+        ex := &examples[i]
+        inst_t := strings.trim_space(&ex.instruction)
+        out_t := strings.trim_space(&ex.output)
+        if inst_t.len == 0 || out_t.len < min_output_chars {
+            dropped_empty += 1
+            ->
+        }
+        key := inst_t + "\n" + out_t
+        $dup := seen_exact.get_or(key + "", false)
+        if !dup && use_near {
+            for j in 0:keys.len {
+                if jaccard_ngram_similarity(&key, &keys[j], 2) >= dedup_jaccard {
+                    dup = true
+                    <-
+                }
+            }
+        }
+        if dup {
+            dropped_dup += 1
+            ->
+        }
+        seen_exact[key + ""] = true
+        keys.push(key)
+        out.push(SftExample{
+            instruction: ex.instruction + "",
+            input: ex.input + "",
+            output: ex.output + "",
+            system: ex.system + ""
+        })
+    }
+    stats_out.total_input = lim
+    stats_out.kept = out.len
+    stats_out.dropped_empty = dropped_empty
+    stats_out.dropped_duplicate = dropped_dup
+    << out
+}
+
+fn clamp_synth_batch_count(count int) int {
+    if count <= 0 { << 3 }
+    if count > MAX_SYNTH_BATCH_COUNT { << MAX_SYNTH_BATCH_COUNT }
+    << count
+}
+
+fn clamp_rlvr_attempts(max_attempts int) int {
+    if max_attempts <= 0 { << 1 }
+    if max_attempts > MAX_RLVR_ATTEMPTS { << MAX_RLVR_ATTEMPTS }
+    << max_attempts
+}
+
+fn validate_synth_prompt_size(s &string, label string) int {
+    if s.len > MAX_SYNTH_TEXT_BYTES {
+        >> errors.new("synth: " + label + " exceeds max size")
+    }
+    << 0
+}
+
+pub fn generate_sft_openai(client &openai.Client, model string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 {
+        usr = usr + "\nTarget system persona: " + system_hint
+    }
+    req := openai.chat_request(model + "", [openai.message("system", sys), openai.message("user", usr)])
+    resp := client.chat(&req) >>>
+    << parse_sft_examples_from_raw(&resp.content, system_hint) >>>
+}
+
+pub fn generate_dpo_pair_openai(client &openai.Client, strong_model string, weak_model string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    req_c := openai.chat_request(strong_model + "", [openai.message("user", prompt_txt + "")])
+    resp_c := client.chat(&req_c) >>>
+    req_r := openai.chat_request(weak_model + "", [openai.message("user", prompt_txt + "")])
+    resp_r := client.chat(&req_r) >>>
+    << DpoPair{
+        prompt: prompt_txt + "",
+        chosen: strings.trim_space(&resp_c.content),
+        rejected: strings.trim_space(&resp_r.content)
+    }
+}
+
+pub fn distill_dataset_openai(teacher &openai.Client, teacher_model string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: prompts count exceeds max examples")
+    }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        $msgs := []openai.Message{}
+        if system_prompt.len > 0 {
+            msgs.push(openai.message("system", system_prompt + ""))
+        }
+        msgs.push(openai.message("user", prompts[i] + ""))
+        req := openai.chat_request(teacher_model + "", ~msgs)
+        resp := teacher.chat(&req) >>>
+        out.push(SftExample{
+            instruction: prompts[i] + "",
+            input: "",
+            output: strings.trim_space(&resp.content),
+            system: system_prompt + ""
+        })
+    }
+    << out
+}
+
+fn parse_sft_examples_from_raw(raw_content &string, system_hint string) []SftExample {
+    if raw_content.len > MAX_SYNTH_TEXT_BYTES {
+        >> errors.new("synth: generator response exceeds max size")
+    }
+    $raw := strip_code_fences(raw_content)
+    $doc := json.parse_arena(&raw)
+    if !doc.ok() {
+        extracted := try_extract_synth_json(raw_content)
+        if extracted.len > 0 {
+            doc = json.parse_arena(&extracted)
+        }
+    }
+    if !doc.ok() {
+        >> errors.new("synth: invalid JSON response from SFT generator")
+    }
+    $arr := doc.root()
+    if doc.is_dict(arr) && transport.arena_has(&doc, arr, "examples") {
+        arr = transport.arena_get(&doc, arr, "examples")
+    }
+    if !doc.is_list(arr) {
+        >> errors.new("synth: expected JSON array of SftExample")
+    }
+    $out := []SftExample{}
+    $cnt := doc.count(arr)
+    if cnt > MAX_SYNTH_EXAMPLES { cnt = MAX_SYNTH_EXAMPLES }
+    for i in 0:cnt {
+        item := doc.at(arr, i)
+        if !doc.is_dict(item) { -> }
+        out.push(SftExample{
+            instruction: synth_json_str_or(&doc, item, "instruction", ""),
+            input: synth_json_str_or(&doc, item, "input", ""),
+            output: synth_json_str_or(&doc, item, "output", ""),
+            system: synth_json_str_or(&doc, item, "system", system_hint + "")
+        })
+    }
+    << out
+}
+
+pub fn generate_sft_with(gen fn(&string) string, topic string, count int, system_prompt string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    n := clamp_synth_batch_count(count)
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples as a JSON array with keys instruction, input, output."
+    if system_prompt.len > 0 {
+        usr = usr + "\nTarget system persona: " + system_prompt
+    }
+    raw := gen(&usr)
+    << parse_sft_examples_from_raw(&raw, system_prompt) >>>
+}
+
+pub fn generate_dpo_with(gen_chosen fn(&string) string, gen_rejected fn(&string) string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    c := gen_chosen(&prompt_txt)
+    r := gen_rejected(&prompt_txt)
+    if c.len > MAX_SYNTH_TEXT_BYTES || r.len > MAX_SYNTH_TEXT_BYTES {
+        >> errors.new("synth: DPO candidate output exceeds max size")
+    }
+    << DpoPair{
+        prompt: prompt_txt + "",
+        chosen: strings.trim_space(&c),
+        rejected: strings.trim_space(&r)
+    }
+}
+
+pub fn generate_rlvr_with(gen fn(&string, int) string, verify fn(&string, &string) bool,
+                          tasks &[]RlvrTask, max_attempts int) []SftExample {
+    if tasks.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: RLVR tasks count exceeds max limit")
+    }
+    attempts := clamp_rlvr_attempts(max_attempts)
+    $out := []SftExample{}
+    for ti in 0:tasks.len {
+        t := &tasks[ti]
+        if t.prompt.len > MAX_SYNTH_TEXT_BYTES { -> }
+        for a in 0:attempts {
+            cand := gen(&t.prompt, a)
+            if cand.len <= MAX_SYNTH_TEXT_BYTES && verify(&cand, &t.expected) {
+                out.push(SftExample{
+                    instruction: t.prompt + "",
+                    input: "",
+                    output: strings.trim_space(&cand),
+                    system: ""
+                })
+                <-
+            }
+        }
+    }
+    << out
+}

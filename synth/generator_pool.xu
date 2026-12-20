@@ -1,0 +1,440 @@
+@"github.com/xulang-org/packages/synth"
+
+#errors
+#strings
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+fn noop_synth_local_fn(sys &string, usr &string) string {
+    _ := sys
+    _ := usr
+    << "[]"
+}
+
+pub fn generate_sft_anthropic(client &anthropic.Client, model string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 {
+        usr = usr + "\nTarget system persona: " + system_hint
+    }
+    $req := anthropic.messages_request(model + "", [anthropic.message("user", usr)], 1024)
+    req.system = sys
+    resp := client.messages(&req) >>>
+    << parse_sft_examples_from_raw(&resp.content, system_hint) >>>
+}
+
+pub fn generate_sft_gemini(client &gemini.Client, model string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 {
+        usr = usr + "\nTarget system persona: " + system_hint
+    }
+    $req := gemini.generate_request(model + "", [gemini.user_text(usr)])
+    req.system_instruction = sys
+    req.response_mime_type = "application/json"
+    resp := client.generate(&req) >>>
+    << parse_sft_examples_from_raw(&resp.text, system_hint) >>>
+}
+
+pub fn generate_dpo_pair_anthropic(client &anthropic.Client, strong_model string, weak_model string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    req_c := anthropic.messages_request(strong_model + "", [anthropic.message("user", prompt_txt + "")], 1024)
+    resp_c := client.messages(&req_c) >>>
+    req_r := anthropic.messages_request(weak_model + "", [anthropic.message("user", prompt_txt + "")], 1024)
+    resp_r := client.messages(&req_r) >>>
+    << DpoPair{
+        prompt: prompt_txt + "",
+        chosen: strings.trim_space(&resp_c.content),
+        rejected: strings.trim_space(&resp_r.content)
+    }
+}
+
+pub fn generate_dpo_pair_gemini(client &gemini.Client, strong_model string, weak_model string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    req_c := gemini.generate_request(strong_model + "", [gemini.user_text(prompt_txt + "")])
+    resp_c := client.generate(&req_c) >>>
+    req_r := gemini.generate_request(weak_model + "", [gemini.user_text(prompt_txt + "")])
+    resp_r := client.generate(&req_r) >>>
+    << DpoPair{
+        prompt: prompt_txt + "",
+        chosen: strings.trim_space(&resp_c.text),
+        rejected: strings.trim_space(&resp_r.text)
+    }
+}
+
+pub fn distill_dataset_anthropic(teacher &anthropic.Client, teacher_model string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: prompts count exceeds max examples")
+    }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        $req := anthropic.messages_request(teacher_model + "", [anthropic.message("user", prompts[i] + "")], 1024)
+        if system_prompt.len > 0 { req.system = system_prompt + "" }
+        resp := teacher.messages(&req) >>>
+        out.push(SftExample{
+            instruction: prompts[i] + "",
+            input: "",
+            output: strings.trim_space(&resp.content),
+            system: system_prompt + ""
+        })
+    }
+    << out
+}
+
+pub fn distill_dataset_gemini(teacher &gemini.Client, teacher_model string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: prompts count exceeds max examples")
+    }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        $req := gemini.generate_request(teacher_model + "", [gemini.user_text(prompts[i] + "")])
+        if system_prompt.len > 0 { req.system_instruction = system_prompt + "" }
+        resp := teacher.generate(&req) >>>
+        out.push(SftExample{
+            instruction: prompts[i] + "",
+            input: "",
+            output: strings.trim_space(&resp.text),
+            system: system_prompt + ""
+        })
+    }
+    << out
+}
+
+pub struct Generator {
+    pub backend string
+    pub model string
+    oai openai.Client
+    ant anthropic.Client
+    gem gemini.Client
+    local_fn fn(&string, &string) string
+    closed_ch chan bool
+}
+
+fn synth_new_closed_ch() chan bool {
+    ch := chan bool{cap: 1}
+    ch <- false
+    << ch
+}
+
+pub fn new_local_generator(model string, handler fn(&string, &string) string) Generator {
+    << Generator{
+        backend: "local",
+        model: model + "",
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: handler,
+        closed_ch: synth_new_closed_ch()
+    }
+}
+
+pub fn new_openai_generator(client openai.Client, model string) Generator {
+    << Generator{
+        backend: "openai",
+        model: model + "",
+        oai: client,
+        ant: anthropic.new_client(""),
+        gem: gemini.new_client(""),
+        local_fn: noop_synth_local_fn,
+        closed_ch: synth_new_closed_ch()
+    }
+}
+
+pub fn new_anthropic_generator(client anthropic.Client, model string) Generator {
+    << Generator{
+        backend: "anthropic",
+        model: model + "",
+        oai: openai.new_client("", ""),
+        ant: client,
+        gem: gemini.new_client(""),
+        local_fn: noop_synth_local_fn,
+        closed_ch: synth_new_closed_ch()
+    }
+}
+
+pub fn new_gemini_generator(client gemini.Client, model string) Generator {
+    << Generator{
+        backend: "gemini",
+        model: model + "",
+        oai: openai.new_client("", ""),
+        ant: anthropic.new_client(""),
+        gem: client,
+        local_fn: noop_synth_local_fn,
+        closed_ch: synth_new_closed_ch()
+    }
+}
+
+pub fn (g &Generator) dup() Generator {
+    << Generator{
+        backend: g.backend + "",
+        model: g.model + "",
+        oai: g.oai.clone_client(),
+        ant: g.ant.clone_client(),
+        gem: g.gem.clone_client(),
+        local_fn: g.local_fn,
+        closed_ch: g.closed_ch
+    }
+}
+
+pub fn (g &Generator) is_closed() bool {
+    v := <-g.closed_ch
+    g.closed_ch <- v
+    << v
+}
+
+pub fn (g &Generator) close() int {
+    _ := <-g.closed_ch
+    g.closed_ch <- true
+    << g.oai.close() + g.ant.close() + g.gem.close()
+}
+
+pub fn (g &Generator) set_idle_ttl_ns(ttl_ns int) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" { g.ant.set_idle_ttl_ns(ttl_ns) }
+    else if g.backend == "gemini" { g.gem.set_idle_ttl_ns(ttl_ns) }
+    else { g.oai.set_idle_ttl_ns(ttl_ns) }
+}
+
+pub fn (g &Generator) idle_ttl_ns() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.idle_ttl_ns() }
+    if g.backend == "gemini" { << g.gem.idle_ttl_ns() }
+    << g.oai.idle_ttl_ns()
+}
+
+pub fn (g &Generator) evict_expired() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.evict_expired() }
+    if g.backend == "gemini" { << g.gem.evict_expired() }
+    << g.oai.evict_expired()
+}
+
+pub fn (g &Generator) idle_connections() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.idle_connections() }
+    if g.backend == "gemini" { << g.gem.idle_connections() }
+    << g.oai.idle_connections()
+}
+
+pub fn (g &Generator) set_ping_on_borrow(enable bool) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" { g.ant.set_ping_on_borrow(enable) }
+    else if g.backend == "gemini" { g.gem.set_ping_on_borrow(enable) }
+    else { g.oai.set_ping_on_borrow(enable) }
+}
+
+pub fn (g &Generator) ping_on_borrow() bool {
+    if g.backend == "local" { << false }
+    if g.backend == "anthropic" { << g.ant.ping_on_borrow() }
+    if g.backend == "gemini" { << g.gem.ping_on_borrow() }
+    << g.oai.ping_on_borrow()
+}
+
+pub fn (g $&Generator) set_timeout_ns(ns int) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_timeout_ns(ns)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_timeout_ns(ns)
+    } else {
+        c := $&g.oai
+        c.set_timeout_ns(ns)
+    }
+}
+
+pub fn (g &Generator) timeout_ns() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.timeout_ns }
+    if g.backend == "gemini" { << g.gem.timeout_ns }
+    << g.oai.timeout_ns
+}
+
+pub fn (g $&Generator) set_max_retries(n int) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_max_retries(n)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_max_retries(n)
+    } else {
+        c := $&g.oai
+        c.set_max_retries(n)
+    }
+}
+
+pub fn (g &Generator) max_retries() int {
+    if g.backend == "local" { << 0 }
+    if g.backend == "anthropic" { << g.ant.max_retries }
+    if g.backend == "gemini" { << g.gem.max_retries }
+    << g.oai.max_retries
+}
+
+pub fn (g $&Generator) set_insecure_skip_verify(skip bool) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_insecure_skip_verify(skip)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_insecure_skip_verify(skip)
+    } else {
+        c := $&g.oai
+        c.set_insecure_skip_verify(skip)
+    }
+}
+
+pub fn (g $&Generator) set_tls_server_name(name string) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_tls_server_name(name)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_tls_server_name(name)
+    } else {
+        c := $&g.oai
+        c.set_tls_server_name(name)
+    }
+}
+
+pub fn (g $&Generator) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    if g.backend == "local" { << }
+    if g.backend == "anthropic" {
+        c := $&g.ant
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else if g.backend == "gemini" {
+        c := $&g.gem
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else {
+        c := $&g.oai
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    }
+}
+
+pub fn (g &Generator) seed_conn(conn transport.Conn) int {
+    $mc := conn
+    if g.is_closed() || g.backend == "local" {
+        transport.sp_quiet_close_tconn($&mc)
+        if g.is_closed() { >> errors.new("synth: generator is closed") }
+        >> errors.new("synth: local generator does not use network connections")
+    }
+    if g.backend == "anthropic" { << g.ant.seed_conn(mc) >>> }
+    if g.backend == "gemini" { << g.gem.seed_conn(mc) >>> }
+    << g.oai.seed_conn(mc) >>>
+}
+
+pub fn (g &Generator) probe_http() bool {
+    if g.is_closed() { << false }
+    if g.backend == "local" { << true }
+    if g.backend == "anthropic" { << g.ant.probe_http() }
+    if g.backend == "gemini" { << g.gem.probe_http() }
+    << g.oai.probe_http()
+}
+
+pub fn (g &Generator) ping() bool {
+    if g.is_closed() { << false }
+    if g.backend == "local" { << true }
+    if g.backend == "anthropic" { << g.ant.ping() }
+    if g.backend == "gemini" { << g.gem.ping() }
+    << g.oai.ping()
+}
+
+pub fn (g &Generator) generate_sft(topic string, count int, system_hint string) []SftExample {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << generate_sft_local(g.local_fn, topic, count, system_hint) >>> }
+    if g.backend == "anthropic" { << generate_sft_anthropic(&g.ant, g.model + "", topic, count, system_hint) >>> }
+    if g.backend == "gemini" { << generate_sft_gemini(&g.gem, g.model + "", topic, count, system_hint) >>> }
+    << generate_sft_openai(&g.oai, g.model + "", topic, count, system_hint) >>>
+}
+
+pub fn (g &Generator) generate_dpo_pair(weak_model string, prompt_txt string) DpoPair {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << generate_dpo_pair_local(g.local_fn, g.local_fn, prompt_txt) >>> }
+    if g.backend == "anthropic" { << generate_dpo_pair_anthropic(&g.ant, g.model + "", weak_model, prompt_txt) >>> }
+    if g.backend == "gemini" { << generate_dpo_pair_gemini(&g.gem, g.model + "", weak_model, prompt_txt) >>> }
+    << generate_dpo_pair_openai(&g.oai, g.model + "", weak_model, prompt_txt) >>>
+}
+
+pub fn (g &Generator) distill_dataset(prompts &[]string, system_prompt string) []SftExample {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << distill_dataset_local(g.local_fn, prompts, system_prompt) >>> }
+    if g.backend == "anthropic" { << distill_dataset_anthropic(&g.ant, g.model + "", prompts, system_prompt) >>> }
+    if g.backend == "gemini" { << distill_dataset_gemini(&g.gem, g.model + "", prompts, system_prompt) >>> }
+    << distill_dataset_openai(&g.oai, g.model + "", prompts, system_prompt) >>>
+}
+
+fn (g &Generator) prompt_once(prompt_txt &string) string {
+    _ := validate_synth_prompt_size(prompt_txt, "prompt") >>>
+    if g.backend == "local" {
+        sys := ""
+        h := g.local_fn
+        out := h(&sys, prompt_txt)
+        if out.len > MAX_SYNTH_TEXT_BYTES {
+            >> errors.new("synth: local RLVR output exceeds max size")
+        }
+        << out
+    }
+    if g.backend == "anthropic" {
+        req := anthropic.messages_request(g.model + "", [anthropic.message("user", (*prompt_txt) + "")], 1024)
+        resp := g.ant.messages(&req) >>>
+        << resp.content
+    }
+    if g.backend == "gemini" {
+        req := gemini.generate_request(g.model + "", [gemini.user_text((*prompt_txt) + "")])
+        resp := g.gem.generate(&req) >>>
+        << resp.text
+    }
+    req := openai.chat_request(g.model + "", [openai.message("user", (*prompt_txt) + "")])
+    resp := g.oai.chat(&req) >>>
+    << resp.content
+}
+
+pub fn (g &Generator) evolve_instruction(seed_instruction string, strategy string) string {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << evolve_instruction_local(g.local_fn, seed_instruction, strategy) >>> }
+    _ := validate_synth_prompt_size(&seed_instruction, "seed_instruction") >>>
+    _ := validate_synth_prompt_size(&strategy, "strategy") >>>
+    usr := build_evol_prompt(&seed_instruction, &strategy)
+    out := g.prompt_once(&usr) >>>
+    << strings.trim_space(&out)
+}
+
+pub fn (g &Generator) generate_rlvr(tasks &[]RlvrTask, verify fn(&string, &string) bool, max_attempts int) []SftExample {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if tasks.len > MAX_SYNTH_EXAMPLES {
+        >> errors.new("synth: RLVR tasks count exceeds max limit")
+    }
+    attempts := clamp_rlvr_attempts(max_attempts)
+    $out := []SftExample{}
+    for ti in 0:tasks.len {
+        t := &tasks[ti]
+        for _ in 0:attempts {
+            cand := g.prompt_once(&t.prompt) >>>
+            if verify(&cand, &t.expected) {
+                out.push(SftExample{
+                    instruction: t.prompt + "",
+                    input: "",
+                    output: strings.trim_space(&cand),
+                    system: ""
+                })
+                <-
+            }
+        }
+    }
+    << out
+}

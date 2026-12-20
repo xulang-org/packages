@@ -1,0 +1,287 @@
+@"github.com/xulang-org/packages/rag"
+
+#encoding/json
+#errors
+#strings
+#tensor
+openai #github.com/xulang-org/packages/openai
+
+pub fn rerank_hits(hits &[]SearchHit, scores &[]f64, top_k int) []SearchHit {
+    $out := []SearchHit{}
+    if top_k <= 0 || hits.len == 0 || scores.len < hits.len { << out }
+    $sc_f32 := []f32{}
+    sc_f32.reserve(hits.len)
+    for i in 0:hits.len {
+        $sv := scores[i]
+        if !rag_is_finite_f64(sv) { sv = -1000000000.0 }
+        sc_f32.push(f32(sv))
+    }
+    $lim := top_k
+    if lim > hits.len { lim = hits.len }
+    $t_idx := []int{}
+    $t_val := []f32{}
+    for _ in 0:lim {
+        t_idx.push(0)
+        t_val.push(f32(0))
+    }
+    picked := tensor.topk_f32(&sc_f32, sc_f32.len, lim, $&t_idx, $&t_val)
+    for r in 0:picked {
+        idx := t_idx[r]
+        if idx >= 0 && idx < hits.len {
+            out.push(SearchHit{chunk: copy_chunk(&hits[idx].chunk), score: f64(t_val[r])})
+        }
+    }
+    << out
+}
+
+pub fn rerank_with_fn(hits &[]SearchHit, query string,
+                      scorer fn(&string, &string) f64, top_k int) []SearchHit {
+    if top_k <= 0 || hits.len == 0 { << []SearchHit{} }
+    q := query + ""
+    $scores := []f64{}
+    scores.reserve(hits.len)
+    for i in 0:hits.len {
+        sc := scorer(&q, &hits[i].chunk.text)
+        if rag_is_finite_f64(sc) {
+            scores.push(sc)
+        } else {
+            scores.push(-1000000000.0)
+        }
+    }
+    << rerank_hits(hits, &scores, top_k)
+}
+
+pub fn rerank_with_api(client &openai.Client, model string, query string,
+                       hits &[]SearchHit, top_k int) []SearchHit {
+    if top_k <= 0 || hits.len == 0 { << []SearchHit{} }
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: rerank query exceeds max size") }
+    $docs := []string{}
+    for i in 0:hits.len {
+        docs.push(hits[i].chunk.text + "")
+    }
+    res := client.rerank(model, query, &docs, top_k) >>>
+    $out := []SearchHit{}
+    for i in 0:res.len {
+        r := &res[i]
+        hidx := r.index
+        if hidx >= 0 && hidx < hits.len {
+            $sc := r.relevance_score
+            if !rag_is_finite_f64(sc) { sc = 0.0 }
+            out.push(SearchHit{chunk: copy_chunk(&hits[hidx].chunk), score: sc})
+        }
+    }
+    << out
+}
+
+pub fn chunk_parent_child(doc_id string, source string, text string,
+                          parent_chars int, child_chars int, overlap int) ParentChildDoc {
+    ptexts := chunk_recursive(text, parent_chars, overlap)
+    $parents := []Chunk{}
+    $children := []Chunk{}
+    for pi in 0:ptexts.len {
+        if parents.len >= MAX_RAG_CHUNKS || children.len >= MAX_RAG_CHUNKS { <- }
+        pid := doc_id + "#p" + str(pi)
+        parents.push(Chunk{
+            id: pid + "",
+            doc_id: doc_id + "",
+            text: ptexts[pi] + "",
+            source: source + "",
+            metadata_json: "{}",
+            embedding: []f32{}
+        })
+        ctexts := chunk_recursive(ptexts[pi] + "", child_chars, overlap)
+        meta := "{\"parent_id\":" + json.quote(&pid) + "}"
+        for ci in 0:ctexts.len {
+            if children.len >= MAX_RAG_CHUNKS { <- }
+            children.push(Chunk{
+                id: pid + "#c" + str(ci),
+                doc_id: doc_id + "",
+                text: ctexts[ci] + "",
+                source: source + "",
+                metadata_json: meta + "",
+                embedding: []f32{}
+            })
+        }
+    }
+    << ParentChildDoc{parents: ~parents, children: ~children}
+}
+
+pub fn expand_to_parents(child_hits &[]SearchHit, parents &[]Chunk) []SearchHit {
+    $out := []SearchHit{}
+    $seen_pids := map[string]bool{}
+    $parent_idx := map[string]int{}
+    for pi in 0:parents.len {
+        parent_idx[parents[pi].id + ""] = pi
+    }
+    $doc := json.new_arena_doc(1024)
+    for i in 0:child_hits.len {
+        ch := &child_hits[i].chunk
+        $pid := ""
+        json.parse_arena_into($&doc, &ch.metadata_json)
+        if doc.ok() && doc.is_dict(doc.root()) {
+            pid = json_str_or(&doc, doc.root(), "parent_id", "")
+        }
+        if pid.len == 0 {
+            out.push(SearchHit{chunk: copy_chunk(ch), score: child_hits[i].score})
+            ->
+        }
+        if seen_pids.get_or(pid + "", false) { -> }
+        pi := parent_idx.get_or(pid + "", -1)
+        if pi >= 0 && pi < parents.len {
+            seen_pids[pid + ""] = true
+            out.push(SearchHit{chunk: copy_chunk(&parents[pi]), score: child_hits[i].score})
+        }
+    }
+    << out
+}
+
+fn parse_expanded_query_lines(query &string, raw_resp &string, cnt int) []string {
+    $out := []string{}
+    out.push((*query) + "")
+    lines := strings.split(raw_resp, "\n")
+    for i in 0:lines.len {
+        if out.len >= cnt + 1 { <- }
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        $dup := false
+        for j in 0:out.len {
+            if out[j] == ln {
+                dup = true
+                <-
+            }
+        }
+        if !dup { out.push(ln) }
+    }
+    << out
+}
+
+pub fn expand_queries_local(generator fn(&string, &string) string, query string, n int) []string {
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: query exceeds max text size") }
+    $cnt := n
+    if cnt <= 0 { cnt = 3 }
+    if cnt > 32 { cnt = 32 }
+    sys := "Generate " + str(cnt) + " alternative search queries for the user question. Output one query per line, no numbering."
+    q := query + ""
+    raw := generator(&sys, &q)
+    << parse_expanded_query_lines(&query, &raw, cnt)
+}
+
+pub fn expand_queries_openai(client &openai.Client, model string, query string, n int) []string {
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: query exceeds max text size") }
+    $cnt := n
+    if cnt <= 0 { cnt = 3 }
+    if cnt > 32 { cnt = 32 }
+    sys := "Generate " + str(cnt) + " alternative search queries for the user question. Output one query per line, no numbering."
+    $qmsgs := []openai.Message{}
+    qmsgs.push(openai.message("system", sys))
+    qmsgs.push(openai.message("user", query + ""))
+    req := openai.chat_request(model, ~qmsgs)
+    resp := client.chat(&req) >>>
+    << parse_expanded_query_lines(&query, &resp.content, cnt)
+}
+
+pub fn hyde_document_local(generator fn(&string, &string) string, query string) string {
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: query exceeds max text size") }
+    sys := "Write a concise factual passage (2-4 sentences) that directly answers the user's question for hypothetical document retrieval."
+    q := query + ""
+    raw := generator(&sys, &q)
+    << strings.trim_space(&raw)
+}
+
+pub fn hyde_document_openai(client &openai.Client, model string, query string) string {
+    if query.len > MAX_RAG_TEXT_BYTES { >> errors.new("rag: query exceeds max text size") }
+    sys := "Write a concise factual passage (2-4 sentences) that directly answers the user's question for hypothetical document retrieval."
+    req := openai.chat_request(model, [openai.message("system", sys), openai.message("user", query)])
+    resp := client.chat(&req) >>>
+    << strings.trim_space(&resp.content)
+}
+
+pub fn compress_context(query &string, hits &[]SearchHit, max_sentences_per_hit int) []SearchHit {
+    $keep_n := max_sentences_per_hit
+    if keep_n <= 0 { keep_n = 2 }
+    qterms := tokenize_terms(query)
+    $qset := map[string]bool{}
+    for qi in 0:qterms.len { qset[qterms[qi] + ""] = true }
+    $out := []SearchHit{}
+    for hi in 0:hits.len {
+        h := &hits[hi]
+        $sents := []string{}
+        $start := 0
+        txt := &h.chunk.text
+        $tlim := txt.len
+        if tlim > MAX_RAG_TEXT_BYTES { tlim = utf8_floor(txt, MAX_RAG_TEXT_BYTES) }
+        for i in 0:(tlim + 1) {
+            $is_end := i == tlim
+            if !is_end {
+                ch := (*txt)[i] & 255
+                is_end = ch == 46 || ch == 33 || ch == 63 || ch == 10
+            }
+            if is_end {
+                $end := i
+                if end < tlim && ((*txt)[end] & 255) != 10 { end += 1 }
+                if end > start {
+                    raw_pc := (*txt)[start:end]
+                    pc := strings.trim_space(&raw_pc)
+                    if pc.len > 0 { sents.push(pc) }
+                }
+                start = end
+                if end == i { start = i + 1 }
+            }
+        }
+        if sents.len <= keep_n {
+            out.push(SearchHit{chunk: copy_chunk(&h.chunk), score: h.score})
+            ->
+        }
+        $scores := []f32{}
+        for si in 0:sents.len {
+            sterms := tokenize_terms(&sents[si])
+            $ov := 0
+            $s_seen := map[string]bool{}
+            for ti in 0:sterms.len {
+                tk := sterms[ti] + ""
+                if !s_seen.get_or(tk, false) && qset.get_or(tk, false) {
+                    s_seen[tk] = true
+                    ov += 1
+                }
+            }
+            scores.push(f32(ov))
+        }
+        $selected := []bool{}
+        for _ in 0:sents.len { selected.push(false) }
+        for _ in 0:keep_n {
+            $bi := -1
+            $bs := f32(-1.0)
+            for si in 0:sents.len {
+                if !selected[si] && scores[si] > bs {
+                    bs = scores[si]
+                    bi = si
+                }
+            }
+            if bi >= 0 { selected[bi] = true }
+        }
+        $comp := ""
+        for si in 0:sents.len {
+            if selected[si] {
+                if comp.len > 0 { comp.push_byte(32) }
+                comp.push_str(sents[si])
+            }
+        }
+        $nc := copy_chunk(&h.chunk)
+        nc.text = comp
+        out.push(SearchHit{chunk: ~nc, score: h.score})
+    }
+    << out
+}
+
+pub fn format_context_cited(hits &[]SearchHit) string {
+    $out := ""
+    for i in 0:hits.len {
+        if i > 0 { out.push_str("\n\n") }
+        c := &hits[i].chunk
+        $lbl := c.source + ""
+        if lbl.len > 0 && c.id.len > 0 { lbl = lbl + "#" + c.id }
+        else if c.id.len > 0 { lbl = c.id + "" }
+        out.push_str("[" + str(i + 1) + "] (" + lbl + ")\n" + c.text)
+    }
+    << out
+}

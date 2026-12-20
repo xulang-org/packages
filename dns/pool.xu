@@ -1,0 +1,394 @@
+@"github.com/xulang-org/packages/dns"
+
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+const DEFAULT_DNS_POOL_IDLE_TTL_NS = 60000000000
+
+struct DnsPlainPoolMeta {
+    closed bool
+    max_idle int
+    count int
+    idle_ttl_ns int
+    io_timeout_ns int
+    ping_on_borrow bool
+}
+
+pub struct DnsPool {
+    pub client DnsClient
+    pub idle chan int
+    pub max_idle int
+    meta chan DnsPlainPoolMeta
+    idle_fds chan int
+    idle_since chan int
+}
+
+pub fn new_pool(endpoint string, max_idle int) DnsPool {
+    c := new_client(endpoint)
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    ch := chan int{cap: cap_val}
+    mch := chan DnsPlainPoolMeta{cap: 1}
+    mch <- DnsPlainPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        count: 0,
+        idle_ttl_ns: DEFAULT_DNS_POOL_IDLE_TTL_NS,
+        io_timeout_ns: DEFAULT_DNS_TIMEOUT_NS,
+        ping_on_borrow: false
+    }
+    fch := chan int{cap: cap_val}
+    tch := chan int{cap: cap_val}
+    << DnsPool{
+        client: c,
+        idle: ch,
+        max_idle: cap_val,
+        meta: mch,
+        idle_fds: fch,
+        idle_since: tch
+    }
+}
+
+pub fn open_pool(endpoint string, max_idle int) DnsPool {
+    << new_pool(endpoint, max_idle)
+}
+
+pub fn (p &DnsPool) dup() DnsPool {
+    wait := p.timeout_ns()
+    << DnsPool{
+        client: DnsClient{host: p.client.host + "", port: p.client.port, timeout_ns: wait},
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_fds: p.idle_fds,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &DnsPool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $m := <-p.meta
+    m.io_timeout_ns = ns
+    p.meta <- m
+}
+
+pub fn (p &DnsPool) timeout_ns() int {
+    m := <-p.meta
+    t := m.io_timeout_ns
+    p.meta <- m
+    if t <= 0 { << DEFAULT_DNS_TIMEOUT_NS }
+    << t
+}
+
+fn (p &DnsPool) pool_client() DnsClient {
+    << DnsClient{host: p.client.host + "", port: p.client.port, timeout_ns: p.timeout_ns()}
+}
+
+pub fn (p &DnsPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns <= 0 { m.idle_ttl_ns = 0 } else { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &DnsPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &DnsPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &DnsPool) ping_on_borrow() bool {
+    m := <-p.meta
+    v := m.ping_on_borrow
+    p.meta <- m
+    << v
+}
+
+pub fn (p &DnsPool) evict_expired() int {
+    now_ns := time.now()
+    $to_close := []int{}
+    $m := <-p.meta
+    if m.closed || m.idle_ttl_ns <= 0 || m.count == 0 {
+        p.meta <- m
+        << 0
+    }
+    ttl := m.idle_ttl_ns
+    n := m.count
+    $kept_fds := []int{}
+    $kept_ts := []int{}
+    for _ in 0:n {
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        if fd < 0 { -> }
+        if now_ns - since >= ttl {
+            to_close.push(fd)
+        } else {
+            kept_fds.push(fd)
+            kept_ts.push(since)
+        }
+    }
+    for i in 0:kept_fds.len {
+        p.idle_fds <- kept_fds[i]
+        p.idle_since <- kept_ts[i]
+    }
+    m.count = kept_fds.len
+    p.meta <- m
+    for i in 0:to_close.len {
+        safe_close(to_close[i])
+    }
+    << to_close.len
+}
+
+pub fn (p &DnsPool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("dns: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("dns: DnsPool is closed")
+    }
+    transport.enable_fd_nosigpipe(fd)
+    p.put_conn(fd)
+    << 0
+}
+
+fn (p &DnsPool) checkout_fd_ex(reused_out $&bool) int {
+    *reused_out = false
+    now_ns := time.now()
+    for {
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("dns: DnsPool is closed")
+        }
+        ttl := m.idle_ttl_ns
+        do_ping := m.ping_on_borrow
+        wait := m.io_timeout_ns
+        if m.count == 0 {
+            p.meta <- m
+            select {
+                fd := <-p.idle {
+                    if fd >= 0 {
+                        if p.is_closed() {
+                            safe_close(fd)
+                            >> errors.new("dns: DnsPool is closed")
+                        }
+                        transport.enable_fd_nosigpipe(fd)
+                        if do_ping {
+                            cli := DnsClient{host: p.client.host + "", port: p.client.port, timeout_ns: wait}
+                            if !cli.ping_on_fd(fd) {
+                                safe_close(fd)
+                                ->
+                            }
+                        }
+                        *reused_out = true
+                        << fd
+                    }
+                }
+                else {}
+            }
+            cli := DnsClient{host: p.client.host + "", port: p.client.port, timeout_ns: wait}
+            fd := cli.connect() >>>
+            if p.is_closed() {
+                safe_close(fd)
+                >> errors.new("dns: DnsPool is closed")
+            }
+            << fd
+        }
+        fd := <-p.idle_fds
+        since := <-p.idle_since
+        m.count = m.count - 1
+        p.meta <- m
+        if fd < 0 { -> }
+        if ttl > 0 && now_ns - since >= ttl {
+            safe_close(fd)
+            ->
+        }
+        transport.enable_fd_nosigpipe(fd)
+        if do_ping {
+            cli := DnsClient{host: p.client.host + "", port: p.client.port, timeout_ns: wait}
+            if !cli.ping_on_fd(fd) {
+                safe_close(fd)
+                ->
+            }
+        }
+        *reused_out = true
+        << fd
+    }
+    >> errors.new("dns: DnsPool acquire failed")
+}
+
+fn (p &DnsPool) checkout_fd() int {
+    $reused := false
+    << p.checkout_fd_ex($&reused) >>>
+}
+
+pub fn (p &DnsPool) get_conn() int {
+    fd := p.checkout_fd() >>> (_) { << -1 }
+    << fd
+}
+
+pub fn (p &DnsPool) put_conn(fd int) {
+    if fd < 0 { << }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        safe_close(fd)
+        <<
+    }
+    p.idle_fds <- fd
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &DnsPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &DnsPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &DnsPool) ping() bool {
+    $reused := false
+    fd := p.checkout_fd_ex($&reused) >>> (_) { << false }
+    cli := p.pool_client()
+    if cli.ping_on_fd(fd) {
+        p.put_conn(fd)
+        << true
+    }
+    safe_close(fd)
+    if !reused { << false }
+    fd2 := p.checkout_fd() >>> (_) { << false }
+    if !cli.ping_on_fd(fd2) {
+        safe_close(fd2)
+        << false
+    }
+    p.put_conn(fd2)
+    << true
+}
+
+fn (p &DnsPool) recycle_or_close_fd(fd int, err_msg &string) {
+    if is_dns_rcode_err(err_msg) {
+        p.put_conn(fd)
+    } else {
+        safe_close(fd)
+    }
+}
+
+pub fn (p &DnsPool) query(domain string, qtype int) DnsResponse {
+    if !validate_domain(&domain) {
+        >> errors.new("dns: invalid domain name")
+    }
+    $reused := false
+    fd := p.checkout_fd_ex($&reused) >>>
+    cli := p.pool_client()
+    resp := cli.query_on_fd(fd, domain + "", qtype) >>> (err) {
+        m := err.msg()
+        p.recycle_or_close_fd(fd, &m)
+        if reused && is_dns_retriable_stale_err(&m) {
+            fd2 := p.checkout_fd() >>> (_) { >> err }
+            r2 := cli.query_on_fd(fd2, domain, qtype) >>> (err2) {
+                m2 := err2.msg()
+                p.recycle_or_close_fd(fd2, &m2)
+                >> err2
+            }
+            p.put_conn(fd2)
+            << r2
+        }
+        >> err
+    }
+    p.put_conn(fd)
+    << resp
+}
+
+pub fn (p &DnsPool) resolve_a(domain string) []string {
+    resp := p.query(domain, TYPE_A) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_A)
+}
+
+pub fn (p &DnsPool) resolve_aaaa(domain string) []string {
+    resp := p.query(domain, TYPE_AAAA) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_AAAA)
+}
+
+pub fn (p &DnsPool) resolve_cname(domain string) []string {
+    resp := p.query(domain, TYPE_CNAME) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_CNAME)
+}
+
+pub fn (p &DnsPool) resolve_ns(domain string) []string {
+    resp := p.query(domain, TYPE_NS) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_NS)
+}
+
+pub fn (p &DnsPool) resolve_ptr(domain string) []string {
+    resp := p.query(domain, TYPE_PTR) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_PTR)
+}
+
+pub fn (p &DnsPool) resolve_txt(domain string) []string {
+    resp := p.query(domain, TYPE_TXT) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_TXT)
+}
+
+pub fn (p &DnsPool) resolve_mx(domain string) []MxRecord {
+    resp := p.query(domain, TYPE_MX) >>>
+    if !check_dns_rcode(&resp) >>> { << []MxRecord{} }
+    << extract_mx_records(&resp)
+}
+
+pub fn (p &DnsPool) resolve_srv(domain string) []SrvRecord {
+    resp := p.query(domain, TYPE_SRV) >>>
+    if !check_dns_rcode(&resp) >>> { << []SrvRecord{} }
+    << extract_srv_records(&resp)
+}
+
+pub fn (p &DnsPool) close() {
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        p.meta <- m
+        for _ in 0:rem {
+            fd := <-p.idle_fds
+            _ := <-p.idle_since
+            safe_close(fd)
+        }
+    } else {
+        p.meta <- m
+    }
+    $done := false
+    while !done {
+        select {
+            fd := <-p.idle {
+                if fd >= 0 { safe_close(fd) }
+            }
+            else {
+                done = true
+                <-
+            }
+        }
+    }
+}

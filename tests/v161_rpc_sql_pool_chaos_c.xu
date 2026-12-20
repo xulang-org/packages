@@ -1,0 +1,405 @@
+@main
+#database/sql/driver
+#errors
+#ffi
+#net
+#os
+#strings
+grpc #"github.com/xulang-org/packages/grpc"
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+sqlite #"github.com/xulang-org/packages/sqlite"
+transport #"github.com/xulang-org/packages/transport"
+ws #"github.com/xulang-org/packages/websocket"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+fn err_has(msg string, needle string) bool { << strings.contains(&msg, needle) }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v161_c: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+struct OsFdPair {
+    r os.File
+    wfd int
+}
+fn make_os_fd_pair() OsFdPair {
+    $pp := os.pipe() >>>
+    w := $&pp.w
+    wfd := w.release_descriptor() >>>
+    r := $&pp.r
+    rf := r.take() >>>
+    << OsFdPair{r: rf, wfd: wfd}
+}
+fn drain_pipe_to_eof(r $&os.File) string {
+    $acc := ""
+    for {
+        chunk := r.read(256) >>> (_) { << acc }
+        if chunk.len == 0 { << acc }
+        acc = acc + chunk
+    }
+    << acc
+}
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        c := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if c.len == 0 { << "" }
+        out = out + c
+    }
+    << out
+}
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+fn hpack_lit(name string, val string) string { << string_from_byte(0) + string_from_byte(name.len) + name + string_from_byte(val.len) + val }
+fn h2_lz4_peer_loop(fd int, done chan int) {
+    if read_exact_fd(fd, 24).len != 24 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    sh := read_exact_fd(fd, 9)
+    if sh.len != 9 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    sflen := ((sh[0] & 255) << 16) | ((sh[1] & 255) << 8) | (sh[2] & 255)
+    if sflen > 0 { _ := read_exact_fd(fd, sflen) }
+    _ := write_all_fd(fd, grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0) + grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0))
+    $sid := 1
+    $pl := ""
+    $served := 0
+    for {
+        fh := read_exact_fd(fd, 9)
+        if fh.len != 9 { <- }
+        flen := ((fh[0] & 255) << 16) | ((fh[1] & 255) << 8) | (fh[2] & 255)
+        $body := ""
+        if flen > 0 {
+            body = read_exact_fd(fd, flen)
+            if body.len != flen { <- }
+        }
+        ft := fh[3] & 255
+        fl := fh[4] & 255
+        if ft == grpc.FRAME_PING {
+            if (fl & grpc.FLAG_ACK) == 0 && !write_all_fd(fd, grpc.encode_h2_header(body.len, grpc.FRAME_PING, grpc.FLAG_ACK, 0) + body) { <- }
+        } else if ft == grpc.FRAME_HEADERS {
+            sid = ((fh[5] & 127) << 24) | ((fh[6] & 255) << 16) | ((fh[7] & 255) << 8) | (fh[8] & 255)
+            pl = ""
+        } else if ft == grpc.FRAME_DATA {
+            pl = pl + body
+            if (fl & grpc.FLAG_END_STREAM) != 0 {
+                dec := grpc.decode_grpc_message_limit(pl, "lz4", 16384) >>> (_) { <- }
+                msg := grpc.get_string_field(dec, 1)
+                hblk := string_from_byte(136) + hpack_lit("content-type", "application/grpc") + hpack_lit("grpc-encoding", "lz4")
+                gmsg := grpc.build_grpc_message_lz4(grpc.encode_string_field(1, "ack:" + msg)) >>> (_) { <- }
+                tblk := hpack_lit("grpc-status", "0")
+                wire := grpc.encode_h2_header(hblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + hblk + grpc.build_data_frame(sid, gmsg, false) + grpc.encode_h2_header(tblk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + tblk
+                if !write_all_fd(fd, wire) { <- }
+                served += 1
+                pl = ""
+            }
+        }
+    }
+    close_fd_q(fd)
+    done <- served
+}
+fn grpc_pool_worker(p grpc.Pool, wid int, out chan int) {
+    tag := "gworker-" + str(wid)
+    resp := p.call_unary_lz4("/v161.Svc/Work", grpc.encode_string_field(1, tag + "")) >>> (_) {
+        out <- 0
+        <<
+    }
+    if grpc.get_string_field(resp.payload, 1) == "ack:" + tag { out <- 1 } else { out <- 0 }
+}
+fn ws_echo_peer_loop(fd int, done chan int) {
+    cli := ws.new_client("ws://localhost:8080/ws")
+    $served := 0
+    while true {
+        got := cli.read_lz4_limit(fd, 16384) >>> (_) { <- }
+        if !write_all_fd(fd, ws.build_frame(ws.OPCODE_PING, "p", true, false)) { <- }
+        comp := ws.compress_payload_lz4(&("ws:" + got)) >>> (_) { <- }
+        if !write_all_fd(fd, ws.build_frame(ws.OPCODE_BINARY, comp, true, false)) { <- }
+        served += 1
+    }
+    close_fd_q(fd)
+    done <- served
+}
+fn ws_pool_worker(p ws.WsPool, wid int, out chan int) {
+    tag := "wsworker-" + str(wid)
+    got := p.roundtrip_lz4_limit(tag + "", 16384) >>> (_) {
+        out <- 0
+        <<
+    }
+    if got == "ws:" + tag { out <- 1 } else { out <- 0 }
+}
+fn test_grpc_and_ws_concurrent_pool_faults() int {
+    $gp := grpc.new_pool("grpc://no-redial.invalid:19090", 6)
+    gp.set_ping_on_borrow(true)
+    gp.plain_pool.put(grpc.PlainSession{fd: closed_local_fd() >>>, next_stream_id: 1, closed: false})
+    gsrv := chan int{cap: 4}
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        xu h2_lz4_peer_loop(pr[1], gsrv)
+        _ := gp.seed_fd(pr[0]) >>>
+    }
+    gwk := chan int{cap: 4}
+    for w in 0:4 { xu grpc_pool_worker(gp.dup(), w, gwk) }
+    for _ in 0:4 { _ := assert_ok((<-gwk) == 1, "4-worker grpc.Pool LZ4 + ping_on_borrow stale eviction") >>> }
+    gp.close()
+    $gtot := 0
+    for _ in 0:4 { gtot += <-gsrv }
+    _ := assert_ok(gtot == 4, "grpc peers served all 4 multiplexed LZ4 RPCs") >>>
+    $wsp := ws.open_pool("ws://no-redial.invalid:18080/ws", 6)
+    wsp.set_ping_on_borrow(true)
+    _ := wsp.seed_fd(closed_local_fd() >>>) >>>
+    wsrv := chan int{cap: 4}
+    for _ in 0:4 {
+        pr := make_pair() >>>
+        xu ws_echo_peer_loop(pr[1], wsrv)
+        _ := wsp.seed_fd(pr[0]) >>>
+    }
+    wwk := chan int{cap: 4}
+    for w in 0:4 { xu ws_pool_worker(wsp.dup(), w, wwk) }
+    for _ in 0:4 { _ := assert_ok((<-wwk) == 1, "4-worker WsPool LZ4 + ping_on_borrow stale eviction + interleaved PING") >>> }
+    wsp.close()
+    $wtot := 0
+    for _ in 0:4 { wtot += <-wsrv }
+    _ := assert_ok(wtot == 4, "ws peers served all 4 LZ4 echoes") >>>
+    $wsp_eof := ws.open_pool("ws://no-redial.invalid:18080/ws", 2)
+    $op0 := make_os_fd_pair() >>>
+    $op1 := make_os_fd_pair() >>>
+    wsp_eof.put_conn(op0.wfd)
+    wsp_eof.put_conn(op1.wfd)
+    in_fd := wsp_eof.get_conn()
+    wsp_eof.close()
+    wsp_eof.put_conn(in_fd)
+    b0 := drain_pipe_to_eof($&op0.r)
+    b1 := drain_pipe_to_eof($&op1.r)
+    _ := assert_ok(wsp_eof.idle_count() == 0 && b0.len > 0 && (b0[0] & 15) == 8 && b1.len > 0 && (b1[0] & 15) == 8, "WsPool in-flight close emits CLOSE frame + kernel EOF") >>>
+    << 0
+}
+fn expect_sq_wal_bomb(c driver.Conn, key string) bool {
+    _ := sqlite.conn_get_blob_lz4_limit(c, "chaos_kv", key, 48) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn sqlite_wal_chaos_worker(wid int, big_base string, done chan int) {
+    c := sqlite.open("v161_chaos.db?_journal_mode=WAL&busy_timeout=5000")
+    key := "worker_k_" + str(wid)
+    val := big_base + ":" + str(wid)
+    rc1 := sqlite.conn_put_blob_lz4(c.dup(), "chaos_kv", key + "", &val) >>> (_) {
+        _ := c.close()
+        done <- 0
+        <<
+    }
+    if rc1 != 1 {
+        _ := c.close()
+        done <- 0
+        <<
+    }
+    if wid % 2 == 0 && !expect_sq_wal_bomb(c.dup(), key + "") {
+        _ := c.close()
+        done <- 0
+        <<
+    }
+    got := sqlite.conn_get_blob_lz4_limit(c.dup(), "chaos_kv", key + "", 8192) >>> (_) {
+        _ := c.close()
+        done <- 0
+        <<
+    }
+    if got != val {
+        _ := c.close()
+        done <- 0
+        <<
+    }
+    if wid % 3 == 0 {
+        _ := sqlite.conn_delete_blob_lz4(c.dup(), "chaos_kv", key) >>> (_) {
+            _ := c.close()
+            done <- 0
+            <<
+        }
+    }
+    _ := c.close()
+    done <- 1
+}
+fn test_sqlite_8worker_wal_chaos() int {
+    quiet_rm("v161_chaos.db")
+    quiet_rm("v161_chaos.db-wal")
+    quiet_rm("v161_chaos.db-shm")
+    pat := "sqlite-concurrent-wal-blob-lz4-record-"
+    big_base := strings.repeat(&pat, 20)
+    $pdb := sqlite.open_low_memory_pool("v161_chaos.db", 512, 4, 2)
+    _ := sqlite.pool_init_lz4_table($&pdb, "chaos_kv") >>>
+    wdone := chan int{cap: 8}
+    for w in 0:8 { xu sqlite_wal_chaos_worker(w, big_base + "", wdone) }
+    for _ in 0:8 { _ := assert_ok((<-wdone) == 1, "sqlite 8-worker WAL BLOB LZ4 chaos worker") >>> }
+    _ := assert_ok((sqlite.pool_get_blob_lz4_limit($&pdb, "chaos_kv", "worker_k_1", 8192) >>>) == big_base + ":1", "sqlite pool cross-read after 8-worker WAL burst") >>>
+    _ := pdb.close() >>>
+    _ := sqlite.recover_and_verify_path("v161_chaos.db") >>>
+    << 0
+}
+fn be16_b(v int) string { << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn be32_b(v int) string { << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn le16_b(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) }
+fn le24_b(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) }
+fn pg_pkt(typ int, body string) string { << string_from_byte(typ & 255) + be32_b(body.len + 4) + body }
+fn pg_ready() string { << pg_pkt(90, "I") }
+fn pg_ok(tag string) string { << pg_pkt(67, tag + string_from_byte(0)) + pg_ready() }
+fn pg_bytea_reply(col string, wire_val string) string {
+    z := string_from_byte(0)
+    rd := be16_b(1) + col + z + be32_b(0) + be16_b(0) + be32_b(17) + be16_b(-1) + be32_b(-1) + be16_b(0)
+    dr := be16_b(1) + be32_b(wire_val.len) + wire_val
+    << pg_pkt(84, rd) + pg_pkt(68, dr) + pg_ok("SELECT 1")
+}
+fn my_pkt(seq int, payload string) string { << le24_b(payload.len) + string_from_byte(seq & 255) + payload }
+fn my_lstr(s string) string {
+    if s.len < 251 { << string_from_byte(s.len) + s }
+    << string_from_byte(252) + le16_b(s.len) + s
+}
+fn my_ok_pkt(seq int, aff int) string { << my_pkt(seq, string_from_byte(0) + string_from_byte(aff) + string_from_byte(0) + le16_b(2) + le16_b(0)) }
+fn my_eof_pkt(seq int) string { << my_pkt(seq, string_from_byte(254) + le16_b(0) + le16_b(2)) }
+fn my_blob_reply(col string, raw_val string) string {
+    cb := my_lstr("def") + my_lstr("") + my_lstr("") + my_lstr("") + my_lstr(col + "") + my_lstr(col) + string_from_byte(12) + le16_b(63) + le16_b(4096) + le16_b(0) + string_from_byte(252) + le16_b(128) + string_from_byte(0) + le16_b(0)
+    << my_pkt(1, string_from_byte(1)) + my_pkt(2, cb) + my_eof_pkt(3) + my_pkt(4, my_lstr(raw_val)) + my_eof_pkt(5)
+}
+fn pg_loop_peer(fd int, pg_hx string, max_q int, done chan int) {
+    if read_q_fd(fd, 4096).len == 0 || !write_all_fd(fd, pg_pkt(82, be32_b(0)) + pg_ready()) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    $served := 0
+    for _ in 0:max_q {
+        req := read_q_fd(fd, 8192)
+        if req.len == 0 || (req[0] & 255) == 88 { <- }
+        served += 1
+        if !write_all_fd(fd, pg_bytea_reply("v", pg_hx + "")) { <- }
+    }
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    done <- served
+}
+fn my_loop_peer(fd int, greet string, comp string, max_q int, done chan int) {
+    if !write_all_fd(fd, greet) || read_q_fd(fd, 4096).len == 0 || !write_all_fd(fd, my_ok_pkt(2, 0)) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    $served := 0
+    for _ in 0:max_q {
+        req := read_q_fd(fd, 8192)
+        if req.len < 5 || (req[4] & 255) == 1 { <- }
+        served += 1
+        if !write_all_fd(fd, my_blob_reply("v", comp + "")) { <- }
+    }
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    done <- served
+}
+fn expect_pg_wp_bomb(p &postgres.WirePool) bool {
+    _ := p.query_bytea_lz4_limit("SELECT v FROM t WHERE id=1", 48) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn expect_my_wp_bomb(p &mysql.WirePool) bool {
+    _ := p.query_blob_lz4_limit("SELECT v FROM t WHERE id=1", 48) >>> (err) { << err_has(err.msg(), "exceeds limit") }
+    << false
+}
+fn pg_chaos_worker(p postgres.WirePool, wid int, expected string, done chan int) {
+    if wid % 3 == 0 && !expect_pg_wp_bomb(&p) {
+        done <- 0
+        <<
+    }
+    got := p.query_bytea_lz4_limit("SELECT v FROM t WHERE id=1", 8192) >>> (_) {
+        done <- 0
+        <<
+    }
+    if got == expected { done <- 1 } else { done <- 0 }
+}
+fn my_chaos_worker(p mysql.WirePool, wid int, expected string, done chan int) {
+    if wid % 3 == 0 && !expect_my_wp_bomb(&p) {
+        done <- 0
+        <<
+    }
+    got := p.query_blob_lz4_limit("SELECT v FROM t WHERE id=1", 8192) >>> (_) {
+        done <- 0
+        <<
+    }
+    if got == expected { done <- 1 } else { done <- 0 }
+}
+fn test_pg_and_mysql_wirepool_concurrent_chaos() int {
+    pat := "wirepool-concurrent-sql-blob-lz4-"
+    big := strings.repeat(&pat, 22)
+    pg_hx := postgres.encode_bytea_hex_lz4(&big) >>>
+    $pgp := postgres.new_wire_pool("postgres://postgres@no-redial.invalid:5432/app?sslmode=disable", 8)
+    pgp.put_conn(closed_local_fd() >>>)
+    pgp.put_conn(closed_local_fd() >>>)
+    psrv := chan int{cap: 6}
+    for _ in 0:6 {
+        pr := make_pair() >>>
+        xu pg_loop_peer(pr[1], pg_hx + "", 16, psrv)
+        _ := pgp.seed_fd(pr[0]) >>>
+    }
+    pwk := chan int{cap: 6}
+    for w in 0:6 { xu pg_chaos_worker(pgp.dup(), w, big + "", pwk) }
+    for _ in 0:6 { _ := assert_ok((<-pwk) == 1, "postgres.WirePool 6-worker stale + bomb + read chaos") >>> }
+    pgp.close()
+    for _ in 0:6 { _ := <-psrv }
+    my_comp := mysql.compress_blob_lz4(&big) >>>
+    z := string_from_byte(0)
+    my_greet := my_pkt(0, string_from_byte(10) + "8.0.36" + z + le16_b(1) + le16_b(0) + "12345678" + z + le16_b(33288) + string_from_byte(45) + le16_b(2) + le16_b(0) + z + z + z + z + z + z + z + z + z + z + z)
+    $myp := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/app?tls=false", 8)
+    myp.put_conn(closed_local_fd() >>>)
+    myp.put_conn(closed_local_fd() >>>)
+    msrv := chan int{cap: 6}
+    for _ in 0:6 {
+        pr := make_pair() >>>
+        xu my_loop_peer(pr[1], my_greet + "", my_comp + "", 16, msrv)
+        _ := myp.seed_fd(pr[0]) >>>
+    }
+    mwk := chan int{cap: 6}
+    for w in 0:6 { xu my_chaos_worker(myp.dup(), w, big + "", mwk) }
+    for _ in 0:6 { _ := assert_ok((<-mwk) == 1, "mysql.WirePool 6-worker stale + bomb + read chaos") >>> }
+    myp.close()
+    for _ in 0:6 { _ := <-msrv }
+    << 0
+}
+fn run_all() int {
+    _ := test_grpc_and_ws_concurrent_pool_faults() >>>
+    _ := test_sqlite_8worker_wal_chaos() >>>
+    _ := test_pg_and_mysql_wirepool_concurrent_chaos() >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v161_c: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v161_rpc_sql_pool_chaos_c")
+    << 0
+}

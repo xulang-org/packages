@@ -1,0 +1,459 @@
+@"github.com/xulang-org/packages/grpc"
+
+#crypto/tls
+#errors
+#time
+
+struct GrpcTlsPoolMeta {
+    closed bool
+    max_idle int
+    count int
+    idle_ttl_ns int
+    timeout_ns int
+    ping_on_borrow bool
+}
+
+pub struct TlsSession {
+    pub tc tls.Conn
+    pub next_stream_id int
+    pub closed bool
+}
+
+pub struct TlsPool {
+    pub client GrpcClient
+    pub max_idle int
+    meta chan GrpcTlsPoolMeta
+    idle_conns chan TlsSession
+    idle_since chan int
+}
+
+fn clone_grpc_client(c &GrpcClient) GrpcClient {
+    << GrpcClient{
+        host: c.host + "",
+        port: c.port,
+        secure: c.secure,
+        timeout_ns: c.timeout_ns,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: c.tls_server_name + "",
+        tls_root_ca_pem: c.tls_root_ca_pem + "",
+        tls_cert_pem: c.tls_cert_pem + "",
+        tls_key_pem: c.tls_key_pem + ""
+    }
+}
+
+pub fn new_tls_pool(endpoint string, max_idle int) TlsPool {
+    $cli := new_client(endpoint)
+    cli.secure = true
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 8 }
+    if cap_val > 4096 { cap_val = 4096 }
+    mch := chan GrpcTlsPoolMeta{cap: 1}
+    mch <- GrpcTlsPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        count: 0,
+        idle_ttl_ns: DEFAULT_GRPC_POOL_IDLE_TTL_NS,
+        timeout_ns: cli.timeout_ns,
+        ping_on_borrow: false
+    }
+    cch := chan TlsSession{cap: cap_val}
+    tch := chan int{cap: cap_val}
+    << TlsPool{
+        client: cli,
+        max_idle: cap_val,
+        meta: mch,
+        idle_conns: cch,
+        idle_since: tch
+    }
+}
+
+pub fn (p $&TlsPool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&TlsPool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.client.tls_root_ca_pem = root_ca_pem + ""
+    p.client.tls_cert_pem = cert_pem + ""
+    p.client.tls_key_pem = key_pem + ""
+    p.client.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p $&TlsPool) set_server_name(server_name string) {
+    p.client.tls_server_name = server_name + ""
+}
+
+pub fn (p &TlsPool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $m := <-p.meta
+    m.timeout_ns = ns
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) timeout_ns() int {
+    m := <-p.meta
+    t := m.timeout_ns
+    p.meta <- m
+    << t
+}
+
+fn (p &TlsPool) configured_client() GrpcClient {
+    $cli := clone_grpc_client(&p.client)
+    t := p.timeout_ns()
+    if t > 0 { cli.timeout_ns = t }
+    << cli
+}
+
+pub fn (p &TlsPool) dup() TlsPool {
+    << TlsPool{
+        client: clone_grpc_client(&p.client),
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_conns: p.idle_conns,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &TlsPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns <= 0 { m.idle_ttl_ns = 0 }
+    else { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &TlsPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) ping_on_borrow() bool {
+    m := <-p.meta
+    v := m.ping_on_borrow
+    p.meta <- m
+    << v
+}
+
+fn quiet_close_grpc_tls_sess(s $&TlsSession) {
+    if !s.closed {
+        s.closed = true
+        $tc := $&s.tc
+        tc.close() >>> (_) { << }
+    }
+}
+
+fn quiet_close_tls_conn(tc $&tls.Conn) {
+    tc.close() >>> (_) { << }
+}
+
+fn probe_h2_tls_inner(tc $&tls.Conn, wait_ns int) bool {
+    token := "xuping01"
+    write_all_tls_deadline(tc, encode_h2_header(8, FRAME_PING, 0, 0) + token, wait_ns) >>>
+    for _step in 0:8 {
+        frame := read_h2_frame_tls_deadline(tc, wait_ns) >>>
+        if frame.frame_type == FRAME_PING {
+            if frame.stream_id != 0 || frame.length != 8 { << false }
+            if (frame.flags & FLAG_ACK) != 0 {
+                << frame.payload == token
+            }
+            write_all_tls_deadline(tc, encode_h2_header(8, FRAME_PING, FLAG_ACK, 0) + frame.payload, wait_ns) >>>
+        } else if frame.frame_type == FRAME_SETTINGS {
+            if frame.stream_id != 0 || frame.length % 6 != 0 { << false }
+            if (frame.flags & FLAG_ACK) == 0 {
+                _ := validate_h2_settings_payload(&frame.payload, frame.length, false) >>>
+                write_all_tls_deadline(tc, build_settings_frame(true), wait_ns) >>>
+            }
+        } else {
+            << false
+        }
+    }
+    << false
+}
+
+fn probe_h2_tls(tc $&tls.Conn, wait_ns int) bool {
+    ok := probe_h2_tls_inner(tc, wait_ns) >>> (_) { << false }
+    << ok
+}
+
+pub fn (p &TlsPool) evict_expired() int {
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.idle_ttl_ns <= 0 || m.count == 0 {
+        p.meta <- m
+        << 0
+    }
+    ttl := m.idle_ttl_ns
+    n := m.count
+    kept_c := chan TlsSession{cap: n}
+    kept_s := chan int{cap: n}
+    dead_c := chan TlsSession{cap: n}
+    $kept_n := 0
+    $dead_n := 0
+    for _ in 0:n {
+        cand := <-p.idle_conns
+        since := <-p.idle_since
+        invalid := cand.closed || cand.next_stream_id <= 0 || cand.next_stream_id > 2147483000
+        if invalid || now_ns - since >= ttl {
+            dead_c <- cand
+            dead_n = dead_n + 1
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    for _ in 0:kept_n {
+        p.idle_conns <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    m.count = kept_n
+    p.meta <- m
+    for _ in 0:dead_n {
+        $item := <-dead_c
+        quiet_close_grpc_tls_sess($&item)
+    }
+    << dead_n
+}
+
+pub fn (p &TlsPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &TlsPool) seed_tls_conn(tc tls.Conn) int {
+    $mtc := tc
+    if p.is_closed() {
+        quiet_close_tls_conn($&mtc)
+        >> errors.new("grpc: TlsPool is closed")
+    }
+    cli := p.configured_client()
+    wait_ns := effective_grpc_timeout_ns(cli.timeout_ns, 0)
+    _ := init_h2_tls_conn_deadline($&mtc, wait_ns) >>> (err) {
+        quiet_close_tls_conn($&mtc)
+        >> err
+    }
+    p.put(TlsSession{tc: mtc, next_stream_id: 1, closed: false})
+    << 0
+}
+
+pub fn (p &TlsPool) get_ex(reused_out $&bool) TlsSession {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("grpc: TlsPool is closed")
+        }
+        ttl := m.idle_ttl_ns
+        do_ping := m.ping_on_borrow
+        wait_ns := m.timeout_ns
+        if m.count == 0 {
+            p.meta <- m
+            $cli := clone_grpc_client(&p.client)
+            if wait_ns > 0 { cli.timeout_ns = wait_ns }
+            $tc := cli.connect_tls() >>>
+            if p.is_closed() {
+                quiet_close_tls_conn($&tc)
+                >> errors.new("grpc: TlsPool is closed")
+            }
+            << TlsSession{tc: tc, next_stream_id: 1, closed: false}
+        }
+        $cand := <-p.idle_conns
+        since := <-p.idle_since
+        m.count = m.count - 1
+        p.meta <- m
+        if cand.closed || cand.next_stream_id <= 0 || cand.next_stream_id > 2147483000 {
+            quiet_close_grpc_tls_sess($&cand)
+            ->
+        }
+        if ttl > 0 && now_ns - since >= ttl {
+            quiet_close_grpc_tls_sess($&cand)
+            ->
+        }
+        eff_wait := effective_grpc_timeout_ns(wait_ns, 0)
+        apply_grpc_tls_timeout($&cand.tc, eff_wait)
+        if do_ping && !probe_h2_tls($&cand.tc, eff_wait) {
+            quiet_close_grpc_tls_sess($&cand)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
+    >> errors.new("grpc: TlsPool acquire failed")
+}
+
+pub fn (p &TlsPool) get() TlsSession {
+    $reused := false
+    << p.get_ex($&reused) >>>
+}
+
+pub fn (p &TlsPool) put(sess TlsSession) {
+    $ms := sess
+    if ms.closed || ms.next_stream_id <= 0 || ms.next_stream_id > 2147483000 {
+        quiet_close_grpc_tls_sess($&ms)
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        quiet_close_grpc_tls_sess($&ms)
+        <<
+    }
+    p.idle_conns <- ms
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &TlsPool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &TlsPool) close() int {
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        << 0
+    }
+    rem := m.count
+    m.count = 0
+    m.closed = true
+    p.meta <- m
+    for _ in 0:rem {
+        $item := <-p.idle_conns
+        _ := <-p.idle_since
+        quiet_close_grpc_tls_sess($&item)
+    }
+    << rem
+}
+
+pub fn (p &TlsPool) ping() bool {
+    already := p.ping_on_borrow()
+    $reused := false
+    $sess := p.get_ex($&reused) >>> (_) { << false }
+    cli := p.configured_client()
+    eff_wait := effective_grpc_timeout_ns(cli.timeout_ns, 0)
+    if (reused && already) || probe_h2_tls($&sess.tc, eff_wait) {
+        p.put(sess)
+        << true
+    }
+    quiet_close_grpc_tls_sess($&sess)
+    if !reused || p.is_closed() { << false }
+    $tc := cli.connect_tls() >>> (_) { << false }
+    $fresh := TlsSession{tc: tc, next_stream_id: 1, closed: false}
+    if probe_h2_tls($&fresh.tc, eff_wait) {
+        p.put(fresh)
+        << true
+    }
+    quiet_close_grpc_tls_sess($&fresh)
+    << false
+}
+
+pub fn (p &TlsPool) call_unary(path string, req_bytes string) Response {
+    _ := validate_grpc_path(&path) >>>
+    if req_bytes.len > 65530 { >> errors.new("grpc: request exceeds supported initial window") }
+    cli := p.configured_client()
+    $reused := false
+    $sess := p.get_ex($&reused) >>>
+    sid := sess.next_stream_id
+    sess.next_stream_id = sid + 2
+    $err_msg := ""
+    resp := cli.call_unary_on_tls($&sess.tc, path + "", req_bytes + "", sid) >>> (err) {
+        err_msg = err.msg()
+        quiet_close_grpc_tls_sess($&sess)
+        if !reused || !is_grpc_retriable_stale_err(&err_msg) || p.is_closed() {
+            >> err
+        }
+        fresh_cli := p.configured_client()
+        $fresh_tc := fresh_cli.connect_tls() >>>
+        $fresh_sess := TlsSession{tc: fresh_tc, next_stream_id: 3, closed: false}
+        resp2 := fresh_cli.call_unary_on_tls($&fresh_sess.tc, path + "", req_bytes + "", 1) >>> (err2) {
+            quiet_close_grpc_tls_sess($&fresh_sess)
+            >> err2
+        }
+        p.put(fresh_sess)
+        << resp2
+    }
+    p.put(sess)
+    << resp
+}
+
+fn (p &TlsPool) run_pooled_stream(path string, req_messages &[]string, opts &CallOptions) RawStreamResult {
+    cli := p.configured_client()
+    enc := effective_call_encoding(opts) >>>
+    hdr_block := build_grpc_headers_full_enc(path + "", cli.host + ":" + str(cli.port), "https", &opts.metadata, opts.timeout_ms, enc + "") >>>
+    if hdr_block.len > 65536 { >> errors.new("grpc: request headers too large") }
+    _ := pack_all_stream_req_msgs_enc(req_messages, enc) >>>
+    $reused := false
+    $sess := p.get_ex($&reused) >>>
+    sid := sess.next_stream_id
+    sess.next_stream_id = sid + 2
+    $err_msg := ""
+    raw := cli.call_stream_on_tls($&sess.tc, path + "", req_messages, opts, sid) >>> (err) {
+        err_msg = err.msg()
+        quiet_close_grpc_tls_sess($&sess)
+        if !reused || !is_grpc_retriable_stale_err(&err_msg) || p.is_closed() {
+            >> err
+        }
+        fresh_cli := p.configured_client()
+        $fresh_tc := fresh_cli.connect_tls_opts(opts) >>>
+        $fresh_sess := TlsSession{tc: fresh_tc, next_stream_id: 3, closed: false}
+        raw2 := fresh_cli.call_stream_on_tls($&fresh_sess.tc, path + "", req_messages, opts, 1) >>> (err2) {
+            quiet_close_grpc_tls_sess($&fresh_sess)
+            >> err2
+        }
+        p.put(fresh_sess)
+        << raw2
+    }
+    p.put(sess)
+    << raw
+}
+
+pub fn (p &TlsPool) call_unary_lz4(path string, req_bytes string) Response {
+    rich := p.call_unary_with_options(path, req_bytes, lz4_call_options()) >>>
+    << Response{status: rich.status, message: rich.message, payload: rich.payload}
+}
+
+pub fn (p &TlsPool) call_unary_with_options(path string, req_bytes string, opts CallOptions) RichResponse {
+    msgs := [req_bytes]
+    raw := p.run_pooled_stream(path, &msgs, &opts) >>>
+    << decode_rich_stream_result(&raw, "unary") >>>
+}
+
+pub fn (p &TlsPool) call_server_stream(path string, req_bytes string, opts CallOptions) StreamResponse {
+    msgs := [req_bytes]
+    raw := p.run_pooled_stream(path, &msgs, &opts) >>>
+    << decode_multi_stream_result(&raw) >>>
+}
+
+pub fn (p &TlsPool) call_client_stream(path string, req_messages []string, opts CallOptions) RichResponse {
+    raw := p.run_pooled_stream(path, &req_messages, &opts) >>>
+    << decode_rich_stream_result(&raw, "client-stream") >>>
+}
+
+pub fn (p &TlsPool) call_bidi_stream(path string, req_messages []string, opts CallOptions) StreamResponse {
+    raw := p.run_pooled_stream(path, &req_messages, &opts) >>>
+    << decode_multi_stream_result(&raw) >>>
+}
+
+pub fn (p &TlsPool) health_check(service string) int {
+    req := encode_string_field(1, service)
+    resp := p.call_unary_with_options("/grpc.health.v1.Health/Check", req, default_call_options()) >>>
+    if resp.status != 0 {
+        >> errors.new("grpc: health check status " + str(resp.status) + ": " + resp.message)
+    }
+    << get_int_field(resp.payload, 1)
+}

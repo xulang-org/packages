@@ -1,0 +1,479 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+grpc #"github.com/xulang-org/packages/grpc"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+            if xu_target_os() == 0 {
+                ffi.write_u32(buf, 12, u32(1))
+                np := ffi.offset(buf, 12)
+                _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(4130), np, u32(4))
+                _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(4130), np, u32(4))
+            }
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v150_a: " + msg) }
+    << 0
+}
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        ch := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        out = out + ch
+    }
+    << out
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn slowloris_http_drip_peer(fd int, done chan int) {
+    _ := write_all_fd(fd, "GET /slow ")
+    drip := "HTTP/1.1\r\nHost: a\r\n\r\n"
+    for i in 0:drip.len {
+        time.sleep(35000000)
+        if !write_all_fd(fd, drip[i:i + 1]) { <- }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn http_100_eof_peer(fd int, done chan int) {
+    _ := net.conn_read(fd, 1024) >>> (_) { << }
+    _ := write_all_fd(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+    close_fd_q(fd)
+    done <- 1
+}
+fn expect_sse_flood_err(hs $&transport.HttpStream) string {
+    _ := hs.next_sse_event() >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_pool_post_err(cp &transport.ConnPool, req string, lim int) string {
+    _ := cp.request_with_limit(req, "POST", lim) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_transport_slowloris_slow_consumer_and_replay_bounds() int {
+    sp := make_pair() >>>
+    sdone := chan int{cap: 1}
+    xu slowloris_http_drip_peer(sp[1], sdone)
+    $ic := transport.new_inbound_http_conn(sp[0])
+    t0 := time.now()
+    out := transport.read_inbound_http_request($&ic, 120000000, 65536, 65536)
+    elapsed := time.now() - t0
+    _ := ic.close()
+    _ := <-sdone
+    assert_ok(!out.ok && out.err_status == 408 && elapsed < 1500000000, "Slowloris drip-feed must abort with 408") >>>
+    wp := make_pair_buf(4096) >>>
+    $big := ""
+    for _ in 0:8192 { big.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    wt0 := time.now()
+    wrc := transport.write_inbound_http_response_timeout(wp[0], "HTTP/1.1 200 OK", "", "text/plain", &big, false, 80000000)
+    welapsed := time.now() - wt0
+    close_fd_q(wp[0])
+    close_fd_q(wp[1])
+    assert_ok(wrc == 0 && welapsed < 1500000000, "Stalled slow consumer write must time out cleanly") >>>
+    e_stale := "transport: incomplete HTTP headers"
+    e_part := "transport: incomplete HTTP headers (partial response)"
+    e_big := "transport: Content-Length too large"
+    assert_ok(transport.is_retriable_stale_http_err(&e_stale) && !transport.is_retriable_stale_http_err(&e_part) && !transport.is_retriable_stale_http_err(&e_big), "stale vs non-retriable HTTP classification") >>>
+    ep := transport.parse_endpoint("http://no-redial.invalid:18080", 80) >>>
+    $cp := transport.new_conn_pool(ep, tls.new_config(""), 4, 200000000)
+    pp1 := make_pair() >>>
+    _ := write_all_fd(pp1[1], "HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n")
+    _ := cp.seed_conn(transport.from_fd(pp1[0]) >>>) >>>
+    em1 := expect_pool_post_err(&cp, "POST /charge HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}", 1024)
+    close_fd_q(pp1[1])
+    assert_ok(strings.contains(&em1, "Content-Length too large") && cp.idle_count() == 0, "oversize response must not redial POST: " + em1) >>>
+    pp2 := make_pair() >>>
+    pd2 := chan int{cap: 1}
+    xu http_100_eof_peer(pp2[1], pd2)
+    _ := cp.seed_conn(transport.from_fd(pp2[0]) >>>) >>>
+    em2 := expect_pool_post_err(&cp, "POST /charge HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}", 1024)
+    _ := <-pd2
+    assert_ok(strings.contains(&em2, "partial response") && cp.idle_count() == 0, "100 Continue + EOF must not redial POST: " + em2) >>>
+    _ := cp.close()
+    $sse_flood := ""
+    for _ in 0:4105 { sse_flood.push_str(": keepalive\n") }
+    $hs := transport.memory_http_stream(&sse_flood, 500000000) >>>
+    em_sse := expect_sse_flood_err($&hs)
+    assert_ok(strings.contains(&em_sse, "SSE idle comment flood") && hs.closed, "SSE idle comment flood must abort") >>>
+    << 0
+}
+fn extract_ws_key(req &string) string {
+    lines := strings.split(req, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "sec-websocket-key:") {
+            raw := ln[18:ln.len] + ""
+            << strings.trim_space(&raw)
+        }
+    }
+    << ""
+}
+fn ws_bad_handshake_peer(fd int, mode int, done chan int) {
+    $req := ""
+    while !strings.contains(&req, "\r\n\r\n") {
+        ch := net.conn_read(fd, 1024) >>> (_) { <- }
+        if ch.len == 0 { <- }
+        req = req + ch
+    }
+    acc := websocket.compute_accept_key(extract_ws_key(&req))
+    if mode == 1 {
+        _ := write_all_fd(fd, "HTTP/1.1 101 Switching Protocols\r\n")
+        for _ in 0:8 {
+            time.sleep(35000000)
+            if !write_all_fd(fd, "X") { <- }
+        }
+    } else if mode == 2 {
+        _ := write_all_fd(fd, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n")
+    } else {
+        _ := write_all_fd(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\nSec-WebSocket-Protocol: unrequested-v9\r\n\r\n")
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn expect_ws_hs_err(c websocket.WsClient, fd int) string {
+    _ := c.handshake_fd_with_options(fd, websocket.default_dial_options()) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_ws_msg_err(c websocket.WsClient, fd int) string {
+    _ := c.read_message(fd) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_ws_pool_echo_err(p &websocket.WsPool, txt string) string {
+    _ := p.echo_text(txt) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_wss_msg_err(c websocket.WsClient, tc $&transport.Conn) string {
+    _ := c.read_message_secure(tc) >>> (err) { << err.msg() }
+    << ""
+}
+fn wss_bad_utf8_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sconn := tls.server_pipe(pc, &scfg) >>>
+    $req := ""
+    while !strings.contains(&req, "\r\n\r\n") {
+        ch := sconn.read(1024) >>> (_) { <- }
+        if ch.len == 0 { <- }
+        req = req + ch
+    }
+    hs := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + websocket.compute_accept_key(extract_ws_key(&req)) + "\r\n\r\n"
+    _ := sconn.write(&hs) >>>
+    f := websocket.build_frame(websocket.OPCODE_TEXT, string_from_byte(192) + string_from_byte(175), true, false)
+    _ := sconn.write(&f) >>>
+    _ := sconn.read(64) >>> (_) { << 1 }
+    _ := sconn.close() >>> (_) { << 1 }
+    << 1
+}
+fn wss_bad_utf8_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    rc := wss_bad_utf8_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { done <- 0
+        << }
+    done <- rc
+}
+fn test_websocket_rfc6455_bounds_and_mtls(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    assert_ok(websocket.is_valid_ws_close_code(1000) && websocket.is_valid_ws_close_code(1007) && websocket.is_valid_ws_close_code(3000), "valid close codes") >>>
+    assert_ok(!websocket.is_valid_ws_close_code(1005) && !websocket.is_valid_ws_close_code(1006) && !websocket.is_valid_ws_close_code(1015) && !websocket.is_valid_ws_close_code(999), "forbidden wire close codes") >>>
+    ok_u8 := "hello-世界"
+    bad_o := string_from_byte(192) + string_from_byte(175)
+    bad_s := string_from_byte(237) + string_from_byte(160) + string_from_byte(128)
+    bad_t := string_from_byte(226) + string_from_byte(130)
+    assert_ok(websocket.is_valid_ws_utf8(&ok_u8) && !websocket.is_valid_ws_utf8(&bad_o) && !websocket.is_valid_ws_utf8(&bad_s) && !websocket.is_valid_ws_utf8(&bad_t), "strict RFC 3629 UTF-8 checks") >>>
+    $cli := websocket.new_client("ws://ws-no-redial.invalid:18081/ws")
+    cli.set_timeout_ns(120000000)
+    for mode in 1:4 {
+        hp := make_pair() >>>
+        hdone := chan int{cap: 1}
+        xu ws_bad_handshake_peer(hp[1], mode, hdone)
+        herr := expect_ws_hs_err(cli.clone_client(), hp[0])
+        _ := <-hdone
+        assert_ok(herr.len > 0, "ws malformed/slow handshake mode " + str(mode) + " must fail") >>>
+    }
+    cp := make_pair() >>>
+    _ := write_all_fd(cp[1], websocket.build_frame(websocket.OPCODE_CLOSE, string_from_byte(3) + string_from_byte(238) + "abnormal", true, false))
+    cerr := expect_ws_msg_err(cli.clone_client(), cp[0])
+    close_fd_q(cp[1])
+    assert_ok(strings.contains(&cerr, "invalid wire close code: 1006"), "wire close code 1006 must be rejected") >>>
+    up := make_pair() >>>
+    _ := write_all_fd(up[1], websocket.build_frame(websocket.OPCODE_TEXT, string_from_byte(255) + string_from_byte(254), true, false))
+    uerr := expect_ws_msg_err(cli.clone_client(), up[0])
+    close_fd_q(up[1])
+    assert_ok(strings.contains(&uerr, "invalid UTF-8"), "invalid UTF-8 text frame must be rejected") >>>
+    rp := make_pair() >>>
+    _ := write_all_fd(rp[1], string_from_byte(193) + string_from_byte(2) + "hi")
+    $pool := websocket.open_pool("ws://ws-no-redial.invalid:18081/ws", 4)
+    _ := pool.seed_fd(rp[0]) >>>
+    perr := expect_ws_pool_echo_err(&pool, "hello")
+    close_fd_q(rp[1])
+    assert_ok(strings.contains(&perr, "RSV") && pool.idle_count() == 0, "WsPool RSV violation must drop socket without redial") >>>
+    pool.close()
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    pp := net.pipe()
+    wdone := chan int{cap: 1}
+    xu wss_bad_utf8_srv(pp.c2, sc_txt + "", sk_txt + "", ca_txt + "", wdone)
+    $scli := websocket.new_client("wss://localhost:8443/ws")
+    scli.set_timeout_ns(500000000)
+    $tc := transport.Conn{fd: -1, tls_conn: tls.client_pipe(pp.c1, &ccfg) >>>, secure: true, closed: false, eof: false, buf: ""}
+    opts := websocket.default_dial_options()
+    _ := scli.handshake_secure_with_options($&tc, &opts) >>>
+    serr := expect_wss_msg_err(scli, $&tc)
+    assert_ok(strings.contains(&serr, "invalid UTF-8") && tc.closed && (<-wdone) == 1, "wss invalid UTF-8 must close mTLS transport") >>>
+    << 0
+}
+fn hpack_lit(name string, val string) string { << string_from_byte(0) + string_from_byte(name.len) + name + string_from_byte(val.len) + val }
+fn h2_resp_headers_frame(sid int) string {
+    blk := string_from_byte(136) + hpack_lit("content-type", "application/grpc")
+    << grpc.encode_h2_header(blk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS, sid) + blk
+}
+fn h2_resp_trailers_frame(sid int) string {
+    blk := hpack_lit("grpc-status", "0")
+    << grpc.encode_h2_header(blk.len, grpc.FRAME_HEADERS, grpc.FLAG_END_HEADERS | grpc.FLAG_END_STREAM, sid) + blk
+}
+fn h2_read_frame_raw(fd int) grpc.H2Frame {
+    hdr := read_exact_fd(fd, 9)
+    if hdr.len != 9 { << grpc.H2Frame{length: -1, frame_type: -1, flags: 0, stream_id: 0, payload: ""} }
+    flen := ((hdr[0] & 255) << 16) | ((hdr[1] & 255) << 8) | (hdr[2] & 255)
+    $pl := ""
+    if flen > 0 { pl = read_exact_fd(fd, flen) }
+    sid := ((hdr[5] & 127) << 24) | ((hdr[6] & 255) << 16) | ((hdr[7] & 255) << 8) | (hdr[8] & 255)
+    << grpc.H2Frame{length: flen, frame_type: hdr[3] & 255, flags: hdr[4] & 255, stream_id: sid, payload: pl}
+}
+fn h2_empty_data_flood_peer(fd int, done chan int) {
+    _ := read_exact_fd(fd, 24)
+    _ := h2_read_frame_raw(fd)
+    _ := write_all_fd(fd, grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0))
+    _ := h2_read_frame_raw(fd)
+    for {
+        f := h2_read_frame_raw(fd)
+        if f.length < 0 || (f.frame_type == grpc.FRAME_DATA && (f.flags & grpc.FLAG_END_STREAM) != 0) { <- }
+    }
+    _ := write_all_fd(fd, h2_resp_headers_frame(1))
+    for _ in 0:70 { if !write_all_fd(fd, grpc.build_data_frame(1, "", false)) { <- } }
+    close_fd_q(fd)
+    done <- 1
+}
+fn h2_echo_plain_peer(fd int, done chan int) {
+    _ := read_exact_fd(fd, 24)
+    _ := h2_read_frame_raw(fd)
+    _ := write_all_fd(fd, grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0) + grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0))
+    $sid := 1
+    $data_pl := ""
+    for {
+        f := h2_read_frame_raw(fd)
+        if f.length < 0 {
+            done <- 0
+            <<
+        }
+        if f.frame_type == grpc.FRAME_HEADERS { sid = f.stream_id }
+        if f.frame_type == grpc.FRAME_DATA {
+            data_pl = data_pl + f.payload
+            if (f.flags & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+    }
+    reply := grpc.build_grpc_message(grpc.encode_string_field(1, "ok:" + grpc.get_string_field(grpc.parse_grpc_message(data_pl), 1)))
+    _ := write_all_fd(fd, h2_resp_headers_frame(sid) + grpc.build_data_frame(sid, reply, false) + h2_resp_trailers_frame(sid))
+    done <- 1
+}
+fn read_exact_tls_s(sc $&tls.Conn, need int) string {
+    $out := ""
+    while out.len < need {
+        ch := sc.read(need - out.len) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        out = out + ch
+    }
+    << out
+}
+fn h2_echo_tls_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    _ := read_exact_tls_s($&sc, 24)
+    shdr := read_exact_tls_s($&sc, 9)
+    sflen := ((shdr[0] & 255) << 16) | ((shdr[1] & 255) << 8) | (shdr[2] & 255)
+    if sflen > 0 { _ := read_exact_tls_s($&sc, sflen) }
+    init_s := grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, 0, 0) + grpc.encode_h2_header(0, grpc.FRAME_SETTINGS, grpc.FLAG_ACK, 0)
+    _ := sc.write(&init_s) >>>
+    $sid := 1
+    $data_pl := ""
+    for {
+        fh := read_exact_tls_s($&sc, 9)
+        if fh.len != 9 { << 0 }
+        flen := ((fh[0] & 255) << 16) | ((fh[1] & 255) << 8) | (fh[2] & 255)
+        $pl := ""
+        if flen > 0 { pl = read_exact_tls_s($&sc, flen) }
+        fsid := ((fh[5] & 127) << 24) | ((fh[6] & 255) << 16) | ((fh[7] & 255) << 8) | (fh[8] & 255)
+        if (fh[3] & 255) == grpc.FRAME_HEADERS { sid = fsid }
+        if (fh[3] & 255) == grpc.FRAME_DATA {
+            data_pl = data_pl + pl
+            if ((fh[4] & 255) & grpc.FLAG_END_STREAM) != 0 { <- }
+        }
+    }
+    reply := grpc.build_grpc_message(grpc.encode_string_field(1, "tls:" + grpc.get_string_field(grpc.parse_grpc_message(data_pl), 1)))
+    wire := h2_resp_headers_frame(sid) + grpc.build_data_frame(sid, reply, false) + h2_resp_trailers_frame(sid)
+    _ := sc.write(&wire) >>>
+    << 1
+}
+fn h2_echo_tls_peer(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    rc := h2_echo_tls_run(pc, sc_txt, sk_txt, ca_txt) >>> (_) { done <- 0
+        << }
+    done <- rc
+}
+fn expect_grpc_settings_err(pl &string) bool {
+    _ := grpc.validate_h2_settings_payload(pl, pl.len, false) >>> (_) { << true }
+    << false
+}
+fn expect_grpc_unary_fd_err(c grpc.GrpcClient, fd int) string {
+    _ := c.call_unary_on_fd(fd, "/demo.Svc/Flood", grpc.encode_string_field(1, "x"), 1) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_grpc_slow_frame_err(c grpc.GrpcClient, fd int) string {
+    _ := c.read_h2_frame(fd) >>> (err) { << err.msg() }
+    << ""
+}
+fn expect_plain_pool_bad_path(p &grpc.PlainPool) bool {
+    _ := p.call_unary("bad_no_slash", "") >>> (_) { << true }
+    << false
+}
+fn expect_tls_pool_bad_path(p &grpc.TlsPool) bool {
+    _ := p.call_unary("bad_no_slash", "") >>> (_) { << true }
+    << false
+}
+fn test_grpc_h2_bounds_and_pools(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    bad_push := string_from_byte(0) + string_from_byte(2) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0) + string_from_byte(2)
+    bad_win := string_from_byte(0) + string_from_byte(4) + string_from_byte(128) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)
+    bad_maxf := string_from_byte(0) + string_from_byte(5) + string_from_byte(0) + string_from_byte(0) + string_from_byte(32) + string_from_byte(0)
+    assert_ok(expect_grpc_settings_err(&bad_push) && expect_grpc_settings_err(&bad_win) && expect_grpc_settings_err(&bad_maxf), "RFC 7540 SETTINGS bounds") >>>
+    fp := make_pair() >>>
+    fdone := chan int{cap: 1}
+    xu h2_empty_data_flood_peer(fp[1], fdone)
+    $gcli := grpc.new_client("grpc://h2.local:9000")
+    gcli.set_timeout_ns(500000000)
+    $pp_tmp := grpc.new_plain_pool("grpc://h2.local:9000", 2)
+    pp_tmp.set_timeout_ns(500000000)
+    _ := pp_tmp.seed_fd(fp[0]) >>>
+    sess := pp_tmp.get() >>>
+    ferr := expect_grpc_unary_fd_err(gcli, sess.fd)
+    close_fd_q(sess.fd)
+    _ := pp_tmp.close()
+    _ := <-fdone
+    assert_ok(strings.contains(&ferr, "empty DATA frame flood"), "HTTP/2 empty DATA frame flood must abort: " + ferr) >>>
+    slp := make_pair() >>>
+    _ := write_all_fd(slp[1], string_from_byte(0) + string_from_byte(0) + string_from_byte(8) + string_from_byte(6))
+    $scli := grpc.new_client("grpc://h2.local:9000")
+    scli.set_timeout_ns(90000000)
+    st0 := time.now()
+    slerr := expect_grpc_slow_frame_err(scli, slp[0])
+    selapsed := time.now() - st0
+    close_fd_q(slp[0])
+    close_fd_q(slp[1])
+    assert_ok(slerr.len > 0 && selapsed < 1500000000, "Slowloris partial H2 frame header must time out") >>>
+    ep_p := make_pair() >>>
+    edone := chan int{cap: 1}
+    xu h2_echo_plain_peer(ep_p[1], edone)
+    $pp := grpc.new_plain_pool("grpc://no-redial.invalid:19000", 4)
+    pp.set_timeout_ns(500000000)
+    _ := pp.seed_fd(ep_p[0]) >>>
+    assert_ok(expect_plain_pool_bad_path(&pp) && pp.idle_count() == 1, "PlainPool invalid path must preserve idle session") >>>
+    presp := pp.call_unary("/demo.Svc/Echo", grpc.encode_string_field(1, "plain150")) >>>
+    assert_ok(grpc.get_string_field(presp.payload, 1) == "ok:plain150" && pp.idle_count() == 1 && (<-edone) == 1, "PlainPool unary echo on preserved session") >>>
+    _ := pp.close()
+    close_fd_q(ep_p[1])
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tpipe := net.pipe()
+    tdone := chan int{cap: 1}
+    xu h2_echo_tls_peer(tpipe.c2, sc_txt + "", sk_txt + "", ca_txt + "", tdone)
+    $tp := grpc.new_tls_pool("grpcs://localhost:19443", 4)
+    tp.set_tls_pem(ca_txt + "", cc_txt + "", ck_txt + "", false)
+    tp.set_timeout_ns(500000000)
+    _ := tp.seed_tls_conn(tls.client_pipe(tpipe.c1, &ccfg) >>>) >>>
+    assert_ok(expect_tls_pool_bad_path(&tp) && tp.idle_count() == 1, "TlsPool invalid path must preserve idle session") >>>
+    tresp := tp.call_unary("/demo.Svc/Echo", grpc.encode_string_field(1, "mtls150")) >>>
+    assert_ok(grpc.get_string_field(tresp.payload, 1) == "tls:mtls150" && tp.idle_count() == 1 && (<-tdone) == 1, "TlsPool unary echo on preserved session") >>>
+    _ := tp.close()
+    << 0
+}
+fn run_all() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    _ := test_transport_slowloris_slow_consumer_and_replay_bounds() >>>
+    _ := test_websocket_rfc6455_bounds_and_mtls(ca_txt + "", sc_txt + "", sk_txt + "", cc_txt + "", ck_txt + "") >>>
+    _ := test_grpc_h2_bounds_and_pools(ca_txt, sc_txt, sk_txt, cc_txt, ck_txt) >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v150_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v150_transport_ws_grpc_bounds_a")
+    << 0
+}

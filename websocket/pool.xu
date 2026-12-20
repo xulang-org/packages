@@ -1,0 +1,491 @@
+@"github.com/xulang-org/packages/websocket"
+
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const DEFAULT_WS_IDLE_TTL_NS = 60000000000
+
+struct WsPoolMeta {
+    closed bool
+    max_idle int
+    idle_ttl_ns int
+    timeout_ns int
+    ping_on_borrow bool
+    plain_count int
+    tls_count int
+}
+
+pub struct WsPool {
+    pub client WsClient
+    pub idle chan int
+    pub max_idle int
+    meta chan WsPoolMeta
+    plain_idle chan int
+    plain_since chan int
+    tls_idle chan transport.Conn
+    tls_since chan int
+}
+
+pub fn open_pool(endpoint string, max_idle int) WsPool {
+    c := new_client(endpoint)
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    legacy_ch := chan int{cap: cap_val}
+    mch := chan WsPoolMeta{cap: 1}
+    mch <- WsPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        idle_ttl_ns: DEFAULT_WS_IDLE_TTL_NS,
+        timeout_ns: c.timeout_ns,
+        ping_on_borrow: false,
+        plain_count: 0,
+        tls_count: 0
+    }
+    pch := chan int{cap: cap_val}
+    psch := chan int{cap: cap_val}
+    tch := chan transport.Conn{cap: cap_val}
+    tsch := chan int{cap: cap_val}
+    << WsPool{
+        client: c,
+        idle: legacy_ch,
+        max_idle: cap_val,
+        meta: mch,
+        plain_idle: pch,
+        plain_since: psch,
+        tls_idle: tch,
+        tls_since: tsch
+    }
+}
+
+pub fn new_pool(endpoint string, max_idle int) WsPool {
+    << open_pool(endpoint, max_idle)
+}
+
+pub fn (p $&WsPool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&WsPool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.client.tls_root_ca_pem = root_ca_pem + ""
+    p.client.tls_cert_pem = cert_pem + ""
+    p.client.tls_key_pem = key_pem + ""
+    p.client.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &WsPool) dup() WsPool {
+    << WsPool{
+        client: p.client.clone_client(),
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        plain_idle: p.plain_idle,
+        plain_since: p.plain_since,
+        tls_idle: p.tls_idle,
+        tls_since: p.tls_since
+    }
+}
+
+pub fn (p &WsPool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns >= 0 {
+        m.idle_ttl_ns = ttl_ns
+    }
+    p.meta <- m
+}
+
+pub fn (p &WsPool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &WsPool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $m := <-p.meta
+    m.timeout_ns = ns
+    p.meta <- m
+}
+
+pub fn (p &WsPool) timeout_ns() int {
+    m := <-p.meta
+    t := m.timeout_ns
+    p.meta <- m
+    << t
+}
+
+pub fn (p &WsPool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &WsPool) ping_on_borrow() bool {
+    m := <-p.meta
+    en := m.ping_on_borrow
+    p.meta <- m
+    << en
+}
+
+fn (p &WsPool) configured_client() WsClient {
+    $cli := p.client.clone_client()
+    t := p.timeout_ns()
+    if t > 0 { cli.timeout_ns = t }
+    << cli
+}
+
+pub fn (p &WsPool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &WsPool) plain_idle_count() int {
+    m := <-p.meta
+    n := m.plain_count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &WsPool) tls_idle_count() int {
+    m := <-p.meta
+    n := m.tls_count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &WsPool) idle_count() int {
+    m := <-p.meta
+    $n := m.plain_count + m.tls_count
+    if p.client.secure {
+        n = m.tls_count
+    } else if m.tls_count == 0 {
+        n = m.plain_count
+    }
+    p.meta <- m
+    << n
+}
+
+pub fn (p &WsPool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("ws: invalid seed fd") }
+    enable_ws_nosigpipe(fd)
+    if p.is_closed() {
+        p.client.close_conn(fd)
+        >> errors.new("ws: WsPool is closed")
+    }
+    p.put_conn(fd)
+    << 0
+}
+
+pub fn (p &WsPool) seed_raw_fd(fd int) int {
+    if fd < 0 { >> errors.new("ws: invalid seed fd") }
+    enable_ws_nosigpipe(fd)
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("ws: WsPool is closed")
+    }
+    apply_ws_fd_timeout(fd, p.timeout_ns())
+    res := p.configured_client().handshake_fd_with_options(fd, default_dial_options()) >>>
+    << p.seed_fd(res.fd) >>>
+}
+
+pub fn (p &WsPool) seed_secure_conn(tc transport.Conn) int {
+    $mc := tc
+    if mc.closed || mc.eof {
+        p.client.close_secure($&mc)
+        >> errors.new("wss: invalid seed conn")
+    }
+    if p.is_closed() {
+        p.client.close_secure($&mc)
+        >> errors.new("wss: WsPool is closed")
+    }
+    p.put_secure_conn(mc)
+    << 0
+}
+
+pub fn (p &WsPool) seed_raw_secure_conn(tc transport.Conn) int {
+    $mc := tc
+    if mc.closed || mc.eof {
+        close_ws_tls_quiet($&mc)
+        >> errors.new("wss: invalid seed conn")
+    }
+    if p.is_closed() {
+        close_ws_tls_quiet($&mc)
+        >> errors.new("wss: WsPool is closed")
+    }
+    apply_ws_tls_timeout($&mc, p.timeout_ns())
+    opts := default_dial_options()
+    _ := p.configured_client().handshake_secure_with_options($&mc, &opts) >>>
+    << p.seed_secure_conn(mc) >>>
+}
+
+pub fn (p &WsPool) evict_expired() int {
+    now_ns := time.now()
+    $dead_fds := []int{}
+    $m := <-p.meta
+    if m.closed || m.idle_ttl_ns <= 0 {
+        p.meta <- m
+        << 0
+    }
+    p_total := m.plain_count
+    $kept_fds := []int{}
+    $kept_ps := []int{}
+    for _ in 0:p_total {
+        fd := <-p.plain_idle
+        since := <-p.plain_since
+        if fd < 0 || (now_ns - since) > m.idle_ttl_ns {
+            dead_fds.push(fd)
+        } else {
+            kept_fds.push(fd)
+            kept_ps.push(since)
+        }
+    }
+    m.plain_count = kept_fds.len
+    for i in 0:kept_fds.len {
+        p.plain_idle <- kept_fds[i]
+        p.plain_since <- kept_ps[i]
+    }
+
+    t_total := m.tls_count
+    $t_cap := t_total
+    if t_cap <= 0 { t_cap = 1 }
+    kept_tch := chan transport.Conn{cap: t_cap}
+    kept_ts := chan int{cap: t_cap}
+    dead_tch := chan transport.Conn{cap: t_cap}
+    $kept_tn := 0
+    $dead_tn := 0
+    for _ in 0:t_total {
+        tc := <-p.tls_idle
+        since := <-p.tls_since
+        if tc.closed || tc.eof || (now_ns - since) > m.idle_ttl_ns {
+            dead_tch <- tc
+            dead_tn = dead_tn + 1
+            ->
+        }
+        kept_tch <- tc
+        kept_ts <- since
+        kept_tn = kept_tn + 1
+    }
+    m.tls_count = kept_tn
+    for _ in 0:kept_tn {
+        p.tls_idle <- (<-kept_tch)
+        p.tls_since <- (<-kept_ts)
+    }
+    p.meta <- m
+
+    cli := p.client.clone_client()
+    for i in 0:dead_fds.len {
+        cli.close_conn(dead_fds[i])
+    }
+    for _ in 0:dead_tn {
+        $dc := <-dead_tch
+        cli.close_secure($&dc)
+    }
+    << dead_fds.len + dead_tn
+}
+
+pub fn (p &WsPool) acquire_plain_ex(reused_out $&bool) int {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("ws: WsPool is closed")
+        }
+        wait_ns := m.timeout_ns
+        need_probe := m.ping_on_borrow
+        if m.plain_count > 0 {
+            fd := <-p.plain_idle
+            since := <-p.plain_since
+            m.plain_count = m.plain_count - 1
+            ttl := m.idle_ttl_ns
+            p.meta <- m
+            expired := ttl > 0 && (now_ns - since) > ttl
+            $cli := p.client.clone_client()
+            if wait_ns > 0 { cli.timeout_ns = wait_ns }
+            if fd < 0 || expired {
+                cli.clone_client().close_conn(fd)
+                ->
+            }
+            apply_ws_fd_timeout(fd, wait_ns)
+            if need_probe && !cli.clone_client().probe_fd(fd, "ping") {
+                safe_close(fd)
+                ->
+            }
+            *reused_out = true
+            << fd
+        }
+        p.meta <- m
+        $cli := p.client.clone_client()
+        if wait_ns > 0 { cli.timeout_ns = wait_ns }
+        select {
+            fd := <-p.idle {
+                if fd >= 0 {
+                    if p.is_closed() {
+                        safe_close(fd)
+                        >> errors.new("ws: WsPool is closed")
+                    }
+                    apply_ws_fd_timeout(fd, wait_ns)
+                    if need_probe && !cli.clone_client().probe_fd(fd, "ping") {
+                        safe_close(fd)
+                        ->
+                    }
+                    *reused_out = true
+                    << fd
+                }
+            }
+            else {}
+        }
+        fd_new := cli.connect() >>>
+        if p.is_closed() {
+            safe_close(fd_new)
+            >> errors.new("ws: WsPool is closed")
+        }
+        << fd_new
+    }
+    >> errors.new("ws: WsPool acquire failed")
+}
+
+pub fn (p &WsPool) get_conn() int {
+    $reused := false
+    fd := p.acquire_plain_ex($&reused) >>> (_) { << -1 }
+    << fd
+}
+
+pub fn (p &WsPool) put_conn(fd int) {
+    if fd < 0 { << }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.plain_count >= m.max_idle {
+        p.meta <- m
+        p.client.clone_client().close_conn(fd)
+        <<
+    }
+    p.plain_idle <- fd
+    p.plain_since <- now_ns
+    m.plain_count = m.plain_count + 1
+    p.meta <- m
+}
+
+pub fn (p &WsPool) acquire_secure_ex(reused_out $&bool) transport.Conn {
+    *reused_out = false
+    for {
+        now_ns := time.now()
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("wss: WsPool is closed")
+        }
+        wait_ns := m.timeout_ns
+        if m.tls_count == 0 {
+            p.meta <- m
+            $cli := p.client.clone_client()
+            if wait_ns > 0 { cli.timeout_ns = wait_ns }
+            $tc_new := cli.connect_secure() >>>
+            if p.is_closed() {
+                close_ws_tls_quiet($&tc_new)
+                >> errors.new("wss: WsPool is closed")
+            }
+            << tc_new
+        }
+        $item := <-p.tls_idle
+        since := <-p.tls_since
+        m.tls_count = m.tls_count - 1
+        ttl := m.idle_ttl_ns
+        need_probe := m.ping_on_borrow
+        p.meta <- m
+        $cli := p.client.clone_client()
+        if wait_ns > 0 { cli.timeout_ns = wait_ns }
+        expired := ttl > 0 && (now_ns - since) > ttl
+        if item.closed || item.eof || expired {
+            cli.clone_client().close_secure($&item)
+            ->
+        }
+        apply_ws_tls_timeout($&item, wait_ns)
+        if need_probe && !cli.clone_client().probe_secure($&item, "ping") {
+            close_ws_tls_quiet($&item)
+            ->
+        }
+        *reused_out = true
+        << item
+    }
+    >> errors.new("wss: WsPool acquire failed")
+}
+
+pub fn (p &WsPool) get_secure_conn() transport.Conn {
+    $reused := false
+    << p.acquire_secure_ex($&reused) >>>
+}
+
+pub fn (p &WsPool) put_secure_conn(tc transport.Conn) {
+    $mc := tc
+    if mc.closed || mc.eof {
+        p.client.clone_client().close_secure($&mc)
+        <<
+    }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.tls_count >= m.max_idle {
+        p.meta <- m
+        p.client.clone_client().close_secure($&mc)
+        <<
+    }
+    p.tls_idle <- mc
+    p.tls_since <- now_ns
+    m.tls_count = m.tls_count + 1
+    p.meta <- m
+}
+
+pub fn (p &WsPool) close() {
+    $to_close_fds := []int{}
+    $m := <-p.meta
+    if m.closed {
+        p.meta <- m
+        <<
+    }
+    m.closed = true
+    p_rem := m.plain_count
+    t_rem := m.tls_count
+    m.plain_count = 0
+    m.tls_count = 0
+    for _ in 0:p_rem {
+        fd := <-p.plain_idle
+        _ := <-p.plain_since
+        to_close_fds.push(fd)
+    }
+    $t_cap := t_rem
+    if t_cap <= 0 { t_cap = 1 }
+    dead_tch := chan transport.Conn{cap: t_cap}
+    for _ in 0:t_rem {
+        tc := <-p.tls_idle
+        _ := <-p.tls_since
+        dead_tch <- tc
+    }
+    p.meta <- m
+
+    $done := false
+    while !done {
+        select {
+            fd := <-p.idle {
+                if fd >= 0 { to_close_fds.push(fd) }
+            }
+            else {
+                done = true
+                <-
+            }
+        }
+    }
+
+    cli := p.client.clone_client()
+    for i in 0:to_close_fds.len {
+        cli.close_conn(to_close_fds[i])
+    }
+    for _ in 0:t_rem {
+        $mc := <-dead_tch
+        cli.close_secure($&mc)
+    }
+}

@@ -1,0 +1,199 @@
+@"github.com/xulang-org/packages/websocket"
+
+#strings
+#errors
+#crypto/rand
+
+pub const MAX_FRAME_BYTES = 16777216
+pub const MAX_CONTROL_PAYLOAD_BYTES = 125
+pub const MAX_FRAGMENT_FRAMES = 4096
+pub const MAX_INTERLEAVED_CONTROL_FRAMES = 256
+pub const MAX_SKIPPED_MESSAGES = 64
+pub const CLOSE_NORMAL = 1000
+pub const CLOSE_GOING_AWAY = 1001
+pub const CLOSE_PROTOCOL_ERROR = 1002
+pub const CLOSE_UNSUPPORTED = 1003
+pub const CLOSE_ABNORMAL = 1006
+pub const CLOSE_INTERNAL_ERROR = 1011
+
+pub const OPCODE_CONTINUATION = 0
+pub const OPCODE_TEXT = 1
+pub const OPCODE_BINARY = 2
+pub const OPCODE_CLOSE = 8
+pub const OPCODE_PING = 9
+pub const OPCODE_PONG = 10
+
+pub struct Frame {
+    pub fin bool
+    pub opcode int
+    pub masked bool
+    pub payload string
+}
+
+fn is_valid_ws_opcode(opcode int) bool {
+    << opcode == OPCODE_CONTINUATION || opcode == OPCODE_TEXT || opcode == OPCODE_BINARY ||
+       opcode == OPCODE_CLOSE || opcode == OPCODE_PING || opcode == OPCODE_PONG
+}
+
+fn validate_ws_frame_header(b0 int, b1 int) string {
+    if (b0 & 112) != 0 {
+        << "ws: non-zero RSV bits without negotiated extension"
+    }
+    opcode := b0 & 15
+    if !is_valid_ws_opcode(opcode) {
+        << "ws: reserved opcode " + str(opcode)
+    }
+    fin := (b0 & 128) != 0
+    len_code := b1 & 127
+    if opcode >= 8 {
+        if !fin {
+            << "ws: fragmented control frame"
+        }
+        if len_code > MAX_CONTROL_PAYLOAD_BYTES {
+            << "ws: control frame payload exceeds 125 bytes"
+        }
+    }
+    << ""
+}
+
+// Decodes 2-byte (len_code=126) or 8-byte (len_code=127) extended payload length.
+// Returns -1 for non-minimal encoding and -2 for overflow / > MAX_FRAME_BYTES.
+fn decode_ws_ext_len(len_code int, ext &string) int {
+    if len_code == 126 {
+        if ext.len != 2 { << -1 }
+        n := ((ext[0] & 255) << 8) | (ext[1] & 255)
+        if n < 126 { << -1 }
+        << n
+    }
+    if len_code == 127 {
+        if ext.len != 8 { << -1 }
+        if (ext[0] & 128) != 0 { << -2 }
+        if (ext[0] & 255) != 0 || (ext[1] & 255) != 0 || (ext[2] & 255) != 0 || (ext[3] & 255) != 0 {
+            << -2
+        }
+        n := ((ext[4] & 255) << 24) | ((ext[5] & 255) << 16) | ((ext[6] & 255) << 8) | (ext[7] & 255)
+        if n < 65536 { << -1 }
+        if n > MAX_FRAME_BYTES { << -2 }
+        << n
+    }
+    << len_code
+}
+
+// Builds a WebSocket frame according to RFC 6455
+pub fn build_frame(opcode int, payload string, fin bool, mask bool) string {
+    $b0 := opcode & 15
+    if fin || opcode >= 8 {
+        b0 = b0 | 128
+    }
+
+    $mask_flag := 0
+    if mask {
+        mask_flag = 128
+    }
+
+    $body := payload
+    if opcode >= 8 && body.len > MAX_CONTROL_PAYLOAD_BYTES {
+        body = body[0:MAX_CONTROL_PAYLOAD_BYTES] + ""
+    }
+
+    n := body.len
+    $hdr := string_from_byte(b0)
+
+    if n <= 125 {
+        b1 := mask_flag | n
+        hdr = hdr + string_from_byte(b1)
+    } else if n <= 65535 {
+        b1 := mask_flag | 126
+        b2 := (n >> 8) & 255
+        b3 := n & 255
+        hdr = hdr + string_from_byte(b1) + string_from_byte(b2) + string_from_byte(b3)
+    } else {
+        b1 := mask_flag | 127
+        hdr = hdr + string_from_byte(b1)
+        $k := 7
+        while k >= 0 {
+            byte_val := (n >> (k * 8)) & 255
+            hdr = hdr + string_from_byte(byte_val)
+            k = k - 1
+        }
+    }
+
+    if !mask {
+        << hdr + body
+    }
+
+    $m0 := 0x4a
+    $m1 := 0x8b
+    $m2 := 0x2c
+    $m3 := 0x6e
+    rnd := rand.read(4) >>> (_) { << "" }
+    if rnd.len == 4 {
+        m0 = rnd[0] & 255
+        m1 = rnd[1] & 255
+        m2 = rnd[2] & 255
+        m3 = rnd[3] & 255
+    }
+    mask_bytes := string_from_byte(m0) + string_from_byte(m1) + string_from_byte(m2) + string_from_byte(m3)
+
+    $masked_data := []int{}
+    for i in 0:n {
+        b := body[i] & 255
+        rem := i % 4
+        $mk := m0
+        if rem == 1 {
+            mk = m1
+        } else if rem == 2 {
+            mk = m2
+        } else if rem == 3 {
+            mk = m3
+        }
+        masked_data.push(b ^ mk)
+    }
+
+    << hdr + mask_bytes + string_from_bytes(masked_data)
+}
+
+pub fn apply_mask(payload string, m0 int, m1 int, m2 int, m3 int) string {
+    n := payload.len
+    $unmasked := []int{}
+    for i in 0:n {
+        b := payload[i] & 255
+        rem := i % 4
+        $mk := m0
+        if rem == 1 {
+            mk = m1
+        } else if rem == 2 {
+            mk = m2
+        } else if rem == 3 {
+            mk = m3
+        }
+        unmasked.push(b ^ mk)
+    }
+    << string_from_bytes(unmasked)
+}
+
+pub struct CloseInfo {
+    pub code int
+    pub reason string
+}
+
+pub fn build_close_payload(code int, reason string) string {
+    if code <= 0 && reason.len == 0 { << "" }
+    $c := code
+    if c <= 0 { c = CLOSE_NORMAL }
+    $out := string_from_byte((c >> 8) & 255) + string_from_byte(c & 255)
+    if reason.len > 0 {
+        $r := reason
+        if r.len > 123 { r = r[0:123] + "" }
+        out = out + r
+    }
+    << out
+}
+
+pub fn parse_close_payload(payload &string) CloseInfo {
+    if payload.len < 2 { << CloseInfo{code: 0, reason: ""} }
+    code := ((payload[0] & 255) << 8) | (payload[1] & 255)
+    $reason := ""
+    if payload.len > 2 { reason = payload[2:payload.len] + "" }
+    << CloseInfo{code: code, reason: reason}
+}

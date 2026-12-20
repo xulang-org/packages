@@ -1,0 +1,414 @@
+@main
+#context
+#crypto/tls
+#crypto/x509
+#database/sql/driver
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+sqlite #"github.com/xulang-org/packages/sqlite"
+transport #"github.com/xulang-org/packages/transport"
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+fn make_pair_buf(buf_bytes int) []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol := 1
+        $snd := 7
+        $rcv := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol = 65535
+            snd = 4097
+            rcv = 4098
+        }
+        sp_n := "socketpair"
+        ss_n := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        ss_fn := ffi.dlsym(rtld, &ss_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        if int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf)) != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(buf_bytes))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol), i32(rcv), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(snd), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol), i32(rcv), optp, u32(4))
+        }
+        ffi.free(buf)
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+fn make_pair() []int { << make_pair_buf(262144) >>> }
+fn close_fd_q(fd int) { if fd >= 0 { _ := net.conn_close(fd) >>> (_) { << } } }
+fn closed_local_fd() int {
+    pr := make_pair() >>>
+    close_fd_q(pr[1])
+    << pr[0]
+}
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v153_b: " + msg) }
+    << 0
+}
+fn read_quiet_fd(fd int, n int) string {
+    s := net.conn_read(fd, n) >>> (_) { << "" }
+    << s
+}
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off += n
+    }
+    << true
+}
+fn be16_b(v int) string { << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255) }
+fn be32_b(v int) string {
+    << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) +
+       string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+fn le16_b(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) }
+fn le24_b(v int) string {
+    << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255)
+}
+fn pg_pkt(typ int, body string) string {
+    << string_from_byte(typ & 255) + be32_b(body.len + 4) + body
+}
+fn pg_ready_idle() string { << pg_pkt(90, "I") }
+fn pg_select_int_reply(col string, val string) string {
+    z := string_from_byte(0)
+    rd := be16_b(1) + col + z + be32_b(0) + be16_b(0) + be32_b(23) + be16_b(4) + be32_b(-1) + be16_b(0)
+    dr := be16_b(1) + be32_b(val.len) + val
+    cc := "SELECT 1" + z
+    << pg_pkt(84, rd) + pg_pkt(68, dr) + pg_pkt(67, cc) + pg_ready_idle()
+}
+fn pg_cmd_ok_reply(tag string) string {
+    << pg_pkt(67, tag + string_from_byte(0)) + pg_ready_idle()
+}
+fn pg_sql_err_reply(code string, msg string) string {
+    z := string_from_byte(0)
+    body := "SERROR" + z + "C" + code + z + "M" + msg + z + z
+    << pg_pkt(69, body) + pg_ready_idle()
+}
+fn my_pkt(seq int, payload string) string {
+    << le24_b(payload.len) + string_from_byte(seq & 255) + payload
+}
+fn my_lstr(s string) string { << string_from_byte(s.len) + s }
+fn my_ok_pkt(seq int, affected int, last_id int) string {
+    << my_pkt(seq, string_from_byte(0) + string_from_byte(affected) + string_from_byte(last_id) + le16_b(2) + le16_b(0))
+}
+fn my_eof_pkt(seq int) string {
+    << my_pkt(seq, string_from_byte(254) + le16_b(0) + le16_b(2))
+}
+fn my_err_pkt(seq int, code int, state string, msg string) string {
+    << my_pkt(seq, string_from_byte(255) + le16_b(code) + "#" + state + msg)
+}
+fn my_select_int_reply(col string, val string) string {
+    col_body := my_lstr("def") + my_lstr("") + my_lstr("") + my_lstr("") + my_lstr(col + "") + my_lstr(col) +
+        string_from_byte(12) + le16_b(63) + le16_b(11) + le16_b(0) + string_from_byte(3) + le16_b(0) + string_from_byte(0) + le16_b(0)
+    << my_pkt(1, string_from_byte(1)) + my_pkt(2, col_body) + my_eof_pkt(3) + my_pkt(4, my_lstr(val)) + my_eof_pkt(5)
+}
+fn wire_steps_peer(fd int, steps []string, drip_ms int, done chan int) {
+    for i in 0:steps.len {
+        req := read_quiet_fd(fd, 4096)
+        if req.len == 0 { <- }
+        resp := steps[i]
+        if resp.len == 0 { <- }
+        if drip_ms > 0 {
+            for k in 0:resp.len {
+                time.sleep(drip_ms * 1000000)
+                if !write_all_fd(fd, resp[k:k + 1]) { <- }
+            }
+        } else {
+            if !write_all_fd(fd, resp) { <- }
+        }
+    }
+    _ := read_quiet_fd(fd, 64)
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_steps_fd(steps []string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu wire_steps_peer(pr[1], steps, drip_ms, done)
+    << pr[0]
+}
+fn my_handshake_and_steps_peer(fd int, steps []string, drip_ms int, done chan int) {
+    z := string_from_byte(0)
+    greet := string_from_byte(10) + "8.0.36" + z + le16_b(1) + le16_b(0) + "12345678" + z +
+        le16_b(33288) + string_from_byte(45) + le16_b(2) + le16_b(0) + string_from_byte(0) +
+        z + z + z + z + z + z + z + z + z + z
+    if write_all_fd(fd, my_pkt(0, greet)) {
+        auth_req := read_quiet_fd(fd, 4096)
+        if auth_req.len > 0 && write_all_fd(fd, my_ok_pkt(2, 0, 0)) {
+            wire_steps_peer(fd, steps, drip_ms, done)
+            <<
+        }
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_my_pool_fd(steps []string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu my_handshake_and_steps_peer(pr[1], steps, drip_ms, done)
+    << pr[0]
+}
+fn pg_startup_and_steps_peer(fd int, steps []string, drip_ms int, done chan int) {
+    req := read_quiet_fd(fd, 4096)
+    if req.len > 0 && write_all_fd(fd, pg_pkt(82, be32_b(0)) + pg_ready_idle()) {
+        wire_steps_peer(fd, steps, drip_ms, done)
+        <<
+    }
+    close_fd_q(fd)
+    done <- 1
+}
+fn spawn_pg_pool_fd(steps []string, drip_ms int, done chan int) int {
+    pr := make_pair() >>>
+    xu pg_startup_and_steps_peer(pr[1], steps, drip_ms, done)
+    << pr[0]
+}
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+fn tls_steps_run(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, steps []string) int {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>>
+    $sc := tls.server_pipe(pc, &scfg) >>>
+    for i in 0:steps.len {
+        req := sc.read(4096) >>>
+        if req.len == 0 { <- }
+        resp := steps[i]
+        if resp.len == 0 {
+            $mpc := pc
+            _ := mpc.close()
+            << 1
+        }
+        _ := sc.write(&resp) >>>
+    }
+    << 1
+}
+fn tls_steps_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, steps []string, done chan int) {
+    rc := tls_steps_run(pc, sc_txt, sk_txt, ca_txt, steps) >>> (_) {
+        $mpc := pc
+        _ := mpc.close()
+        done <- 0
+        <<
+    }
+    done <- rc
+}
+fn test_postgres_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d1 := chan int{cap: 1}
+    $pp := postgres.new_wire_pool("postgres://postgres@no-redial.invalid:5432/app?sslmode=disable", 4)
+    pp.put_conn(closed_local_fd() >>>)
+    _ := pp.seed_fd(spawn_pg_pool_fd([
+        pg_sql_err_reply("42601", "syntax error near connection"),
+        pg_select_int_reply("n", "42")
+    ], 0, d1) >>>) >>>
+    nul_q := "SELECT" + string_from_byte(0) + "1"
+    nul_res := pp.query_sql(nul_q)
+    assert_ok(strings.contains(&nul_res.err, "NUL byte") && pp.idle_count() == 2, "pg WirePool pre-borrow NUL check must not touch sockets") >>>
+    er := pp.query_sql("SELECT bad connection")
+    assert_ok(strings.contains(&er.err, "SQLSTATE 42601") && pp.idle_count() == 1, "pg stale failover + SQLSTATE mentioning connection must preserve socket: " + er.err) >>>
+    ok_r := pp.query_sql("SELECT 42 AS n")
+    assert_ok(ok_r.err.len == 0 && ok_r.cells.len == 1 && ok_r.cells[0] == "i:42" && pp.idle_count() == 1, "pg reused socket after SQLSTATE failed: " + ok_r.err) >>>
+    pp.close()
+    _ := <-d1
+
+    d2 := chan int{cap: 1}
+    $pp2 := postgres.new_wire_pool("postgres://postgres@no-redial.invalid:5432/app?sslmode=disable", 4)
+    _ := pp2.seed_fd(spawn_pg_pool_fd([""], 0, d2) >>>) >>>
+    pp2.put_conn(closed_local_fd() >>>)
+    ins_eof := pp2.exec_sql("INSERT INTO audit_log VALUES (1)")
+    _ := <-d2
+    assert_ok(ins_eof.err.len > 0 && pp2.idle_count() == 1, "pg WirePool.exec_sql post-write EOF must never replay onto fallback socket: " + ins_eof.err) >>>
+    pp2.close()
+
+    d3 := chan int{cap: 1}
+    d4 := chan int{cap: 1}
+    $pp3 := postgres.new_wire_pool("postgres://postgres@no-redial.invalid:5432/app?sslmode=disable", 4)
+    pp3.set_timeout_ns(90000000)
+    bad_dr := pg_pkt(84, be16_b(1) + "n" + string_from_byte(0) + be32_b(0) + be16_b(0) + be32_b(23) + be16_b(4) + be32_b(-1) + be16_b(0)) + pg_pkt(68, be16_b(1) + be32_b(1) + "7EXTRA")
+    _ := pp3.seed_fd(spawn_pg_pool_fd([bad_dr], 0, d3) >>>) >>>
+    mal_r := pp3.query_sql("SELECT 7")
+    _ := <-d3
+    assert_ok(strings.contains(&mal_r.err, "trailing DataRow") && pp3.idle_count() == 0, "pg malformed DataRow must evict socket: " + mal_r.err) >>>
+    _ := pp3.seed_fd(spawn_pg_pool_fd([pg_select_int_reply("n", "123456")], 15, d4) >>>) >>>
+    t0 := time.now()
+    drip_r := pp3.query_sql("SELECT 123456")
+    elapsed := time.now() - t0
+    _ := <-d4
+    assert_ok(drip_r.err.len > 0 && elapsed < 1500000000 && pp3.idle_count() == 0, "pg slow-drip multi-frame result must hit cumulative deadline: " + drip_r.err) >>>
+    pp3.close()
+
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp := net.pipe()
+    td := chan int{cap: 1}
+    bad_prep := pg_pkt(49, "") + pg_pkt(116, be16_b(2) + be32_b(23)) + pg_ready_idle()
+    xu tls_steps_srv(tp.c2, sc_txt + "", sk_txt + "", ca_txt + "", [pg_select_int_reply("v", "7"), bad_prep], td)
+    tc := transport.from_tls(tls.client_pipe(tp.c1, &ccfg) >>>)
+    pg_c := (postgres.conn_from_tls(tc, 1000000000) >>>).conn()
+    qr_tls := pg_c.query("SELECT 7 AS v", []driver.NamedValue{})
+    assert_ok(qr_tls.err.len == 0 && qr_tls.cells.len == 1 && qr_tls.cells[0] == "i:7", "pg mTLS query failed: " + qr_tls.err) >>>
+    st_bad := pg_c.prepare("SELECT $1")
+    assert_ok(strings.contains(&st_bad.last_error(), "malformed ParameterDescription") && !pg_c.is_valid(), "pg mTLS malformed ParameterDescription must abort conn") >>>
+    _ := pg_c.close()
+    _ := <-td
+    << 0
+}
+fn expect_my_stream_err(p &mysql.WirePool, q string, budget int) string {
+    _ := p.query_stream_sql(q, budget, fn(_ []string) bool { << true }) >>> (err) { << err.msg() }
+    << ""
+}
+fn test_mysql_bounds(ca_txt string, sc_txt string, sk_txt string, cc_txt string, ck_txt string) int {
+    d1 := chan int{cap: 1}
+    $mp := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/app?tls=false", 4)
+    mp.put_conn(closed_local_fd() >>>)
+    _ := mp.seed_fd(spawn_my_pool_fd([
+        my_err_pkt(1, 1064, "42000", "syntax error near connection"),
+        my_select_int_reply("id", "99")
+    ], 0, d1) >>>) >>>
+    nul_q := "SELECT" + string_from_byte(0) + "1"
+    assert_ok(strings.contains(&mp.query_sql(nul_q).err, "NUL byte") && strings.contains(&expect_my_stream_err(&mp, "SELECT 1", -1), "negative") && mp.idle_count() == 2, "mysql pre-borrow checks must not touch sockets") >>>
+    er := mp.query_sql("SELECT bad connection")
+    assert_ok(strings.contains(&er.err, "Error 1064") && mp.idle_count() == 1, "mysql stale failover + Error 1064 mentioning connection must preserve socket: " + er.err) >>>
+    ok_r := mp.query_sql("SELECT 99 AS id")
+    assert_ok(ok_r.err.len == 0 && ok_r.cells.len == 1 && ok_r.cells[0] == "i:99" && mp.idle_count() == 1, "mysql reused socket after Error 1064 failed: " + ok_r.err) >>>
+    mp.close()
+    _ := <-d1
+
+    d2 := chan int{cap: 1}
+    $mp2 := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/app?tls=false", 4)
+    _ := mp2.seed_fd(spawn_my_pool_fd([""], 0, d2) >>>) >>>
+    mp2.put_conn(closed_local_fd() >>>)
+    ins_eof := mp2.exec_sql("INSERT INTO orders VALUES (1)")
+    _ := <-d2
+    assert_ok(ins_eof.err.len > 0 && mp2.idle_count() == 1, "mysql WirePool.exec_sql post-write EOF must never replay onto fallback socket: " + ins_eof.err) >>>
+    mp2.close()
+
+    d3 := chan int{cap: 1}
+    d4 := chan int{cap: 1}
+    $mp3 := mysql.new_wire_pool("root@tcp(no-redial.invalid:3306)/app?tls=false", 4)
+    mp3.set_timeout_ns(90000000)
+    col_b := my_lstr("def") + my_lstr("") + my_lstr("") + my_lstr("") + my_lstr("id") + my_lstr("id") +
+        string_from_byte(12) + le16_b(63) + le16_b(11) + le16_b(0) + string_from_byte(3) + le16_b(0) + string_from_byte(0) + le16_b(0)
+    bad_row := my_pkt(1, string_from_byte(1)) + my_pkt(2, col_b) + my_eof_pkt(3) + my_pkt(4, my_lstr("9") + "TRAILING")
+    _ := mp3.seed_fd(spawn_my_pool_fd([bad_row], 0, d3) >>>) >>>
+    mal_r := mp3.query_sql("SELECT 9")
+    _ := <-d3
+    assert_ok(strings.contains(&mal_r.err, "trailing row bytes") && mp3.idle_count() == 0, "mysql trailing row bytes must evict socket: " + mal_r.err) >>>
+    _ := mp3.seed_fd(spawn_my_pool_fd([my_select_int_reply("id", "123456")], 15, d4) >>>) >>>
+    t0 := time.now()
+    drip_r := mp3.query_sql("SELECT 123456")
+    elapsed := time.now() - t0
+    _ := <-d4
+    assert_ok(drip_r.err.len > 0 && elapsed < 1500000000 && mp3.idle_count() == 0, "mysql slow-drip multi-packet result must hit cumulative deadline: " + drip_r.err) >>>
+    mp3.close()
+
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+    tp := net.pipe()
+    td := chan int{cap: 1}
+    xu tls_steps_srv(tp.c2, sc_txt + "", sk_txt + "", ca_txt + "", [my_ok_pkt(1, 0, 0), my_ok_pkt(1, 1, 5)], td)
+    tc := transport.from_tls(tls.client_pipe(tp.c1, &ccfg) >>>)
+    my_c := mysql.conn_from_tls(tc, 1000000000)
+    assert_ok(my_c.ping() == "", "mysql mTLS ping failed") >>>
+    ex_r := my_c.exec("INSERT INTO t VALUES (1)", []driver.NamedValue{})
+    assert_ok(ex_r.err.len == 0 && ex_r.rows_affected == 1 && ex_r.last_insert_id == 5, "mysql mTLS exec failed: " + ex_r.err) >>>
+    _ := my_c.close()
+    _ := <-td
+    << 0
+}
+fn test_sqlite_bounds() int {
+    raw_c := sqlite.open_conn("sq_v153.db", sqlite.default_options())
+    dc := raw_c.dup()
+    bad_tx := dc.begin_tx(2, false)
+    assert_ok(strings.contains(&bad_tx.last_error(), "unsupported isolation") && dc.is_valid(), "sqlite failed begin_tx must not poison connection") >>>
+    q1 := dc.query("SELECT 11", []driver.NamedValue{})
+    assert_ok(q1.err.len == 0 && q1.cells.len == 1 && q1.cells[0] == "i:11", "sqlite query after failed begin_tx must succeed: " + q1.err) >>>
+
+    assert_ok(raw_c.exec_script("CREATE TABLE beginner(id INT PRIMARY KEY, v TEXT);") == "" && dc.is_valid(), "CREATE TABLE beginner must not falsely trip BEGIN tracker") >>>
+    assert_ok(raw_c.exec_script("BEGIN; INSERT INTO beginner VALUES (1, 'a'); COMMIT;") == "" && dc.is_valid(), "closed BEGIN..COMMIT script must leave connection valid") >>>
+    assert_ok(raw_c.exec_script("BEGIN; INSERT INTO beginner VALUES (2, 'b');") == "" && !dc.is_valid(), "unclosed BEGIN script must mark tx active") >>>
+    bg_ctx := context.background()
+    assert_ok(dc.reset_session(&bg_ctx) == "" && dc.is_valid(), "reset_session after unclosed BEGIN script must rollback cleanly") >>>
+    cnt1 := dc.query("SELECT count(*) FROM beginner", []driver.NamedValue{})
+    assert_ok(cnt1.err.len == 0 && cnt1.cells[0] == "i:1", "unclosed script row must have been rolled back: " + cnt1.cells[0]) >>>
+
+    ro_tx := dc.begin_tx(0, true)
+    assert_ok(ro_tx.last_error() == "", "begin read-only tx failed") >>>
+    ro_w := dc.exec("INSERT INTO beginner VALUES (3, 'c')", []driver.NamedValue{})
+    assert_ok(ro_w.err.len > 0, "PRAGMA query_only=ON must reject write inside read_only tx") >>>
+    assert_ok(ro_tx.rollback() == "" && dc.is_valid(), "read_only tx rollback must restore writable mode") >>>
+
+    w_tx := dc.begin_tx(0, false)
+    auto_rb := dc.exec("INSERT OR ROLLBACK INTO beginner VALUES (1, 'dup')", []driver.NamedValue{})
+    assert_ok(auto_rb.err.len > 0, "UNIQUE conflict with OR ROLLBACK must return error") >>>
+    assert_ok(w_tx.rollback() == "" && dc.is_valid(), "tx.rollback after SQLite auto-rollback must clean tx state") >>>
+
+    nul_s := "SELECT 1;" + string_from_byte(0) + "DROP TABLE beginner;"
+    assert_ok(strings.contains(&raw_c.exec_script(nul_s), "NUL byte"), "sqlite exec_script must reject embedded NUL byte") >>>
+
+    $ro_opts := sqlite.default_options()
+    ro_opts.read_only = true
+    ro_conn := sqlite.open_with_options("sq_v153.db", ro_opts)
+    assert_ok(ro_conn.reset_session(&bg_ctx) == "", "read_only conn reset_session failed") >>>
+    ro_mut := ro_conn.exec("INSERT INTO beginner VALUES (9, 'x')", []driver.NamedValue{})
+    assert_ok(ro_mut.err.len > 0, "read_only conn must remain read-only after reset_session") >>>
+    _ := ro_conn.close()
+
+    $dl_ctx := context.with_timeout(45000000)
+    t0 := time.now()
+    cte_err := raw_c.exec_script_context(&dl_ctx.ctx, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 50000000) SELECT sum(x) FROM c;")
+    elapsed := time.now() - t0
+    dl_ctx.cancel()
+    assert_ok(strings.contains(&cte_err, "deadline exceeded") && elapsed < 1500000000, "exec_script_context must interrupt slow recursive CTE: " + cte_err) >>>
+    cnt2 := dc.query("SELECT count(*) FROM beginner", []driver.NamedValue{})
+    assert_ok(cnt2.err.len == 0 && cnt2.cells[0] == "i:1", "sqlite conn must remain healthy after deadline interrupt") >>>
+    _ := dc.close()
+    << 0
+}
+fn run_all() int {
+    raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    r := bdoc.root()
+    ca := transport.arena_str_or(&bdoc, r, "ca", "")
+    sc := transport.arena_str_or(&bdoc, r, "sc", "")
+    sk := transport.arena_str_or(&bdoc, r, "sk", "")
+    cc := transport.arena_str_or(&bdoc, r, "cc", "")
+    ck := transport.arena_str_or(&bdoc, r, "ck", "")
+    _ := test_postgres_bounds(ca + "", sc + "", sk + "", cc + "", ck + "") >>>
+    _ := test_mysql_bounds(ca, sc, sk, cc, ck) >>>
+    _ := test_sqlite_bounds() >>>
+    << 0
+}
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v153_b: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v153_relational_sql_bounds_b")
+    << 0
+}

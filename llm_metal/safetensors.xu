@@ -1,0 +1,253 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+mmap #os/mmap
+#strconv
+metal #"github.com/xulang-org/packages/metal"
+#encoding/json
+
+fn doc_child_idx(doc &json.ArenaDoc, obj int, key string) int {
+    if obj < 0 || !doc.is_dict(obj) { << -1 }
+    << doc.get(obj, &key)
+}
+
+fn st_meta_int(doc &json.ArenaDoc, obj int, key string, def int) int {
+    n := doc_child_idx(doc, obj, key)
+    if n < 0 { << def }
+    if doc.is_number(n) { << doc.as_int(n) >>> (_) { << def } }
+    if doc.is_string(n) {
+        s := doc.as_string(n) >>> (_) { << def }
+        << strconv.atoi(&s) >>> (_) { << def }
+    }
+    << def
+}
+
+fn st_meta_f64(doc &json.ArenaDoc, obj int, key string, def f64) f64 {
+    n := doc_child_idx(doc, obj, key)
+    if n < 0 { << def }
+    if doc.is_number(n) { << doc.as_f64(n) >>> (_) { << def } }
+    if doc.is_string(n) {
+        s := doc.as_string(n) >>> (_) { << def }
+        << strconv.parse_float(&s) >>> (_) { << def }
+    }
+    << def
+}
+
+fn st_parse_tensor(doc &json.ArenaDoc, root int, name string) StTensorMeta {
+    n := doc_child_idx(doc, root, "" + name)
+    if n < 0 || !doc.is_dict(n) { >> errors.new("llm_metal.safetensors: missing tensor " + name) }
+    dn := doc_child_idx(doc, n, "dtype")
+    dt := doc.as_string(dn) >>>
+    sn := doc_child_idx(doc, n, "shape")
+    if sn < 0 || !doc.is_list(sn) { >> errors.new("llm_metal.safetensors: bad shape " + name) }
+    $sh := []int{}
+    scnt := doc.count(sn)
+    if scnt <= 0 || scnt > 8 { >> errors.new("llm_metal.safetensors: invalid tensor rank " + name) }
+    for i in 0:scnt {
+        d := doc.as_int(doc.at(sn, i)) >>>
+        if d <= 0 || d > MAX_TENSOR_ELEMENTS { >> errors.new("llm_metal.safetensors: invalid dim in " + name) }
+        sh.push(d)
+    }
+    on := doc_child_idx(doc, n, "data_offsets")
+    if on < 0 || !doc.is_list(on) || doc.count(on) != 2 { >> errors.new("llm_metal.safetensors: bad offsets " + name) }
+    st := doc.as_int(doc.at(on, 0)) >>>
+    en := doc.as_int(doc.at(on, 1)) >>>
+    << StTensorMeta{dtype: dt, shape: ~sh, start: st, end: en}
+}
+
+fn st_check_shape_elems(sh &[]int, expected int, name &string) int {
+    $prod := 1
+    for i in 0:sh.len {
+        prod = mul_tensor_dim_checked(prod, sh[i]) >>>
+    }
+    if prod != expected {
+        >> errors.new("llm_metal.safetensors: shape element mismatch " + (*name))
+    }
+    << prod
+}
+
+fn upload_st_mmap_matrix(m $&MetalModel, mp &mmap.Mapping, base int, doc &json.ArenaDoc, root int, name string, rows int, cols int) GpuWeightRef {
+    expected := mul_tensor_dim_checked(rows, cols) >>>
+    meta := st_parse_tensor(doc, root, "" + name) >>>
+    _ := st_check_shape_elems(&meta.shape, expected, &name) >>>
+    if meta.start < 0 || meta.end < meta.start || meta.end > mp.len() - base {
+        >> errors.new("llm_metal.safetensors: truncated tensor " + name)
+    }
+    blen := meta.end - meta.start
+    if meta.dtype == "F32" {
+        if blen != expected * 4 { >> errors.new("llm_metal.safetensors: size mismatch " + name) }
+        idx := upload_f32_mmap(&m.dev, $&m.f32_mats, mp, base + meta.start, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    slice := mp.string_at(base + meta.start, blen) >>>
+    if meta.dtype == "F16" {
+        if slice.len != expected * 2 { >> errors.new("llm_metal.safetensors: size mismatch " + name) }
+        idx := upload_f16_bytes_as_f32(&m.dev, $&m.f32_mats, &slice, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    if meta.dtype == "BF16" {
+        if slice.len != expected * 2 { >> errors.new("llm_metal.safetensors: size mismatch " + name) }
+        idx := upload_bf16_bytes_as_f32(&m.dev, $&m.f32_mats, &slice, rows, cols) >>>
+        << GpuWeightRef{kind: WT_F32, idx: idx, rows: rows, cols: cols}
+    }
+    >> errors.new("llm_metal.safetensors: unsupported dtype " + meta.dtype)
+}
+
+fn upload_st_mmap_vec(m $&MetalModel, mp &mmap.Mapping, base int, doc &json.ArenaDoc, root int, name string, cols int) int {
+    r := upload_st_mmap_matrix(m, mp, base, doc, root, name, 1, cols) >>>
+    << r.idx
+}
+
+fn load_safetensors_from_mmap(mp &mmap.Mapping, max_seq_override int) MetalModel {
+    _ := validate_safetensors_mmap(mp) >>>
+    if !metal.available() { >> errors.new("llm_metal: Metal GPU unavailable") }
+    total := mp.len()
+    if total < 8 { >> errors.new("llm_metal.safetensors: truncated file") }
+    hlen := mp.u64_le(0) >>>
+    if hlen <= 0 || hlen > MAX_SAFETENSORS_HEADER_BYTES || hlen > total - 8 {
+        >> errors.new("llm_metal.safetensors: bad header len")
+    }
+    base := 8 + hlen
+    hstr := mp.string_at(8, hlen) >>>
+    doc := json.parse_arena(&hstr)
+    root := doc.root()
+    if !doc.ok() || !doc.is_dict(root) { >> errors.new("llm_metal.safetensors: invalid json") }
+    meta := doc_child_idx(&doc, root, "__metadata__")
+    if meta < 0 { >> errors.new("llm_metal.safetensors: missing __metadata__") }
+    dim := st_meta_int(&doc, meta, "dim", 0)
+    hidden_dim := st_meta_int(&doc, meta, "hidden_dim", 0)
+    n_layers := st_meta_int(&doc, meta, "n_layers", 0)
+    n_heads := st_meta_int(&doc, meta, "n_heads", 0)
+    n_kv_heads := st_meta_int(&doc, meta, "n_kv_heads", n_heads)
+    vocab_size := st_meta_int(&doc, meta, "vocab_size", 0)
+    $max_seq := st_meta_int(&doc, meta, "max_seq_len", 512)
+    if max_seq_override > 0 { max_seq = max_seq_override }
+    rope_theta := st_meta_f64(&doc, meta, "rope_theta", 10000.0)
+    eps := st_meta_f64(&doc, meta, "norm_eps", 0.00001)
+    if dim <= 0 || hidden_dim <= 0 || n_layers <= 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || vocab_size <= 0 || dim % n_heads != 0 {
+        >> errors.new("llm_metal.safetensors: invalid metadata dimensions")
+    }
+    head_dim := dim / n_heads
+    _ := check_model_hyperparams(dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab_size, max_seq, rope_theta, eps) >>>
+    kv_dim := n_kv_heads * head_dim
+
+    emb_meta := st_parse_tensor(&doc, root, "embed_tokens.weight") >>>
+    if emb_meta.start < 0 || emb_meta.end < emb_meta.start || emb_meta.end > total - base {
+        >> errors.new("llm_metal.safetensors: truncated embed_tokens.weight")
+    }
+    $gdt := 0
+    $expect_emb_bytes := vocab_size * dim * 4
+    if emb_meta.dtype == "F16" {
+        gdt = 1
+        expect_emb_bytes = vocab_size * dim * 2
+    } else if emb_meta.dtype == "BF16" {
+        gdt = 30
+        expect_emb_bytes = vocab_size * dim * 2
+    } else if emb_meta.dtype != "F32" {
+        >> errors.new("llm_metal.safetensors: unsupported embed dtype")
+    }
+    if emb_meta.end - emb_meta.start != expect_emb_bytes {
+        >> errors.new("llm_metal.safetensors: size mismatch embed_tokens.weight")
+    }
+    qadvise_seq(mp)
+    emb_slice := mp.string_at(base + emb_meta.start, expect_emb_bytes) >>>
+
+    $dev := metal.open() >>>
+    $emb_mat := dequant_to_f32_mat(&dev, &emb_slice, gdt, vocab_size, dim) >>> (err) {
+        qclose_dev($&dev)
+        >> err
+    }
+
+    has_head := doc_child_idx(&doc, root, "lm_head.weight") >= 0
+    cfg := MetalConfig{
+        arch: "llama", dim: dim, hidden_dim: hidden_dim, n_layers: n_layers,
+        n_heads: n_heads, n_kv_heads: n_kv_heads, vocab_size: vocab_size, max_seq_len: max_seq,
+        head_dim: head_dim, q_dim: dim, kv_dim: kv_dim, rope_theta: rope_theta,
+        rope_interleaved: false, eps: eps, tied_output: !has_head, bos_id: 1, eos_id: 2,
+        tok_model: "", is_gpt2_tok: false, chat_template: "", chat_template_kind: 0, eos_ids: [2]
+    }
+
+    $model := MetalModel{
+        dev: dev, cfg: cfg, vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{}, embed_table: emb_mat,
+        norm_idx: -1, lm_head: GpuWeightRef{kind: WT_F32, idx: 0, rows: vocab_size, cols: dim},
+        layers: []MetalLayerWeights{}, f32_mats: []metal.F32Matrix{},
+        q4_mats: []metal.Q4Matrix{}, q5_mats: []metal.Q5Matrix{}, q8_mats: []metal.Q8Matrix{},
+        q4k_mats: []metal.Q4KMatrix{}, q5k_mats: []metal.Q5KMatrix{}, q6k_mats: []metal.Q6KMatrix{},
+        state_ch: new_model_state(), drain_ch: new_drain_ch(), closed: false
+    }
+
+    model.norm_idx = upload_st_mmap_vec($&model, mp, base, &doc, root, "norm.weight", dim) >>> (err) { _ := model.close()
+    >> err }
+    if has_head {
+        model.lm_head = upload_st_mmap_matrix($&model, mp, base, &doc, root, "lm_head.weight", vocab_size, dim) >>> (err) { _ := model.close()
+        >> err }
+    } else {
+        model.lm_head = upload_st_mmap_matrix($&model, mp, base, &doc, root, "embed_tokens.weight", vocab_size, dim) >>> (err) { _ := model.close()
+        >> err }
+    }
+
+    for l in 0:n_layers {
+        lp := "layers." + str(l) + "."
+        an := upload_st_mmap_vec($&model, mp, base, &doc, root, lp + "input_layernorm.weight", dim) >>> (err) { _ := model.close()
+        >> err }
+        wq := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "self_attn.q_proj.weight", dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wk := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "self_attn.k_proj.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wv := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "self_attn.v_proj.weight", kv_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wo := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "self_attn.o_proj.weight", dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        fnm := upload_st_mmap_vec($&model, mp, base, &doc, root, lp + "post_attention_layernorm.weight", dim) >>> (err) { _ := model.close()
+        >> err }
+        wg := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "mlp.gate_proj.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wu := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "mlp.up_proj.weight", hidden_dim, dim) >>> (err) { _ := model.close()
+        >> err }
+        wd := upload_st_mmap_matrix($&model, mp, base, &doc, root, lp + "mlp.down_proj.weight", dim, hidden_dim) >>> (err) { _ := model.close()
+        >> err }
+        model.layers.push(MetalLayerWeights{
+            attn_norm_idx: an, wq: wq, wk: wk, wv: wv, wo: wo,
+            bq_idx: -1, bk_idx: -1, bv_idx: -1, q_norm_idx: -1, k_norm_idx: -1,
+            ffn_norm_idx: fnm, wg: wg, wu: wu, wd: wd
+        })
+    }
+    << model
+}
+
+pub fn load_safetensors_mmap(path string, max_seq_override int) MetalModel {
+    $mp := mmap.open(path + "") >>>
+    model := load_safetensors_from_mmap(&mp, max_seq_override) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    qclose_mmap($&mp)
+    << model
+}
+
+pub fn load_safetensors(path string, max_seq_override int) MetalModel {
+    << load_safetensors_mmap(path, max_seq_override) >>>
+}
+
+pub fn load_model_mmap(path string, max_seq_override int) MetalModel {
+    $mp := mmap.open(path + "") >>>
+    is_gguf := mmap_has_gguf_magic(mp)
+    if is_gguf {
+        model := load_gguf_from_mmap(&mp, max_seq_override) >>> (err) {
+            qclose_mmap($&mp)
+            >> err
+        }
+        qclose_mmap($&mp)
+        << model
+    }
+    model := load_safetensors_from_mmap(&mp, max_seq_override) >>> (err) {
+        qclose_mmap($&mp)
+        >> err
+    }
+    qclose_mmap($&mp)
+    << model
+}
+
+pub fn load_model(path string, max_seq_override int) MetalModel {
+    << load_model_mmap(path, max_seq_override) >>>
+}

@@ -1,0 +1,258 @@
+@"github.com/xulang-org/packages/prompt"
+
+#errors
+#strings
+
+pub const MAX_TEMPLATE_DEPTH = 64
+pub const MAX_RENDERED_PROMPT_BYTES = 4194304
+pub const MAX_REGISTRY_JSON_BYTES = 16777216
+pub const MAX_EXTRACT_INPUT_BYTES = 4194304
+pub const MAX_JSON_SCAN_CANDIDATES = 512
+
+pub struct PromptTemplate {
+    pub name string
+    pub version string
+    pub system_template string
+    pub user_template string
+    pub required_vars []string
+}
+
+pub struct FewShotExample {
+    pub input string
+    pub output string
+    pub embedding []f32
+}
+
+pub struct RenderedPrompt {
+    pub system string
+    pub user string
+}
+
+fn copy_req_vars(src &[]string) []string {
+    $out := []string{}
+    for i in 0:src.len { out.push(src[i] + "") }
+    << out
+}
+
+fn copy_tpl(t &PromptTemplate) PromptTemplate {
+    << PromptTemplate{
+        name: t.name + "",
+        version: t.version + "",
+        system_template: t.system_template + "",
+        user_template: t.user_template + "",
+        required_vars: copy_req_vars(&t.required_vars)
+    }
+}
+
+pub fn new_template(name string, version string, system_template string,
+                    user_template string, required_vars &[]string) PromptTemplate {
+    << PromptTemplate{
+        name: name,
+        version: version,
+        system_template: system_template,
+        user_template: user_template,
+        required_vars: copy_req_vars(required_vars)
+    }
+}
+
+fn find_tag_from(s &string, tag string, start int) int {
+    if tag.len == 0 || start < 0 || start + tag.len > s.len { << -1 }
+    $i := start
+    limit := s.len - tag.len
+    while i <= limit {
+        $ok := true
+        for k in 0:tag.len {
+            if ((*s)[i + k] & 255) != (tag[k] & 255) {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i }
+        i += 1
+    }
+    << -1
+}
+
+fn eval_cond_truthy(vars &map[string]string, name string) bool {
+    k := strings.trim_space(&name)
+    if k.len == 0 { << false }
+    missing_sentinel := "__xu_prompt_missing_var_sentinel__"
+    val := vars.get_or(k + "", missing_sentinel + "")
+    if val == missing_sentinel || val.len == 0 { << false }
+    low := strings.to_lower(&val)
+    if low == "false" || low == "0" { << false }
+    << true
+}
+
+fn find_matching_endif(src &string, after_open int) int {
+    $depth := 1
+    $pos := after_open
+    while pos < src.len {
+        next_open := find_tag_from(src, "{{#if ", pos)
+        next_close := find_tag_from(src, "{{/if}}", pos)
+        if next_close < 0 { << -1 }
+        if next_open >= 0 && next_open < next_close {
+            end_hdr := find_tag_from(src, "}}", next_open + 6)
+            if end_hdr < 0 { << -1 }
+            depth += 1
+            if depth > MAX_TEMPLATE_DEPTH { << -2 }
+            pos = end_hdr + 2
+        } else {
+            depth -= 1
+            if depth == 0 { << next_close }
+            pos = next_close + 7
+        }
+    }
+    << -1
+}
+
+fn preprocess_conditionals_depth(tpl &string, vars &map[string]string, depth int) string {
+    if depth > MAX_TEMPLATE_DEPTH {
+        >> errors.new("prompt: conditional nesting depth exceeded")
+    }
+    $out := ""
+    $pos := 0
+    while pos < tpl.len {
+        open_idx := find_tag_from(tpl, "{{#if ", pos)
+        if open_idx < 0 {
+            tail := (*tpl)[pos:tpl.len]
+            if out.len + tail.len > MAX_RENDERED_PROMPT_BYTES {
+                >> errors.new("prompt: rendered output exceeds max size")
+            }
+            out.push_str(tail)
+            <-
+        }
+        seg_len := open_idx - pos
+        if out.len + seg_len > MAX_RENDERED_PROMPT_BYTES {
+            >> errors.new("prompt: rendered output exceeds max size")
+        }
+        out.push_str((*tpl)[pos:open_idx])
+        hdr_end := find_tag_from(tpl, "}}", open_idx + 6)
+        if hdr_end < 0 {
+            >> errors.new("prompt: unclosed {{#if}} tag header")
+        }
+        close_idx := find_matching_endif(tpl, hdr_end + 2)
+        if close_idx == -2 {
+            >> errors.new("prompt: conditional nesting depth exceeded")
+        }
+        if close_idx < 0 {
+            >> errors.new("prompt: unclosed {{#if}} block")
+        }
+        var_name := (*tpl)[(open_idx + 6):hdr_end]
+        inner_raw := (*tpl)[(hdr_end + 2):close_idx]
+        if eval_cond_truthy(vars, var_name) {
+            rep := preprocess_conditionals_depth(&inner_raw, vars, depth + 1) >>>
+            if out.len + rep.len > MAX_RENDERED_PROMPT_BYTES {
+                >> errors.new("prompt: rendered output exceeds max size")
+            }
+            out.push_str(rep)
+        }
+        pos = close_idx + 7
+    }
+    << out
+}
+
+pub fn render_template(tpl &string, vars &map[string]string, required &[]string) string {
+    if tpl.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: template exceeds max size")
+    }
+    missing_sentinel := "__xu_prompt_missing_var_sentinel__"
+    for ri in 0:required.len {
+        rk := required[ri] + ""
+        if vars.get_or(rk, missing_sentinel + "") == missing_sentinel {
+            >> errors.new("prompt: missing required variable: " + rk)
+        }
+    }
+    src := preprocess_conditionals_depth(tpl, vars, 0) >>>
+    $out := ""
+    $i := 0
+    while i < src.len {
+        if i + 4 <= src.len && (src[i] & 255) == 123 && (src[i + 1] & 255) == 123 {
+            $close := -1
+            $j := i + 2
+            while j + 1 < src.len {
+                if (src[j] & 255) == 125 && (src[j + 1] & 255) == 125 {
+                    close = j
+                    <-
+                }
+                j += 1
+            }
+            if close > i + 2 {
+                raw_k := src[i + 2:close]
+                pipe := strings.index_of(&raw_k, "|")
+                if pipe >= 0 {
+                    left_raw := raw_k[0:pipe]
+                    right_raw := raw_k[(pipe + 1):raw_k.len]
+                    k := strings.trim_space(&left_raw)
+                    def_val := strings.trim_space(&right_raw)
+                    val := vars.get_or(k + "", missing_sentinel + "")
+                    $ins := def_val
+                    if val != missing_sentinel && val.len > 0 {
+                        ins = val
+                    }
+                    if out.len + ins.len > MAX_RENDERED_PROMPT_BYTES {
+                        >> errors.new("prompt: rendered output exceeds max size")
+                    }
+                    out.push_str(ins)
+                    i = close + 2
+                    ->
+                }
+                k := strings.trim_space(&raw_k)
+                val := vars.get_or(k + "", missing_sentinel + "")
+                if val != missing_sentinel {
+                    if out.len + val.len > MAX_RENDERED_PROMPT_BYTES {
+                        >> errors.new("prompt: rendered output exceeds max size")
+                    }
+                    out.push_str(val)
+                    i = close + 2
+                    ->
+                }
+            }
+        }
+        if out.len + 1 > MAX_RENDERED_PROMPT_BYTES {
+            >> errors.new("prompt: rendered output exceeds max size")
+        }
+        out.push_byte(src[i] & 255)
+        i += 1
+    }
+    << out
+}
+
+fn push_unique_var(out $&[]string, v string) {
+    if v.len == 0 { << }
+    for i in 0:out.len {
+        if out[i] == v { << }
+    }
+    out.push(v)
+}
+
+pub fn extract_variables(tpl &string) []string {
+    $out := []string{}
+    if tpl.len > MAX_RENDERED_PROMPT_BYTES { << out }
+    $i := 0
+    while i + 4 < tpl.len {
+        if ((*tpl)[i] & 255) == 123 && ((*tpl)[i + 1] & 255) == 123 {
+            close := find_tag_from(tpl, "}}", i + 2)
+            if close > i + 2 {
+                raw_k := (*tpl)[i + 2:close]
+                trim_k := strings.trim_space(&raw_k)
+                if strings.has_prefix(&trim_k, "#if ") {
+                    cond_raw := trim_k[4:trim_k.len]
+                    push_unique_var($&out, strings.trim_space(&cond_raw))
+                } else if !strings.has_prefix(&trim_k, "/") {
+                    pipe := strings.index_of(&raw_k, "|")
+                    if pipe >= 0 {
+                        left_raw := raw_k[0:pipe]
+                        push_unique_var($&out, strings.trim_space(&left_raw))
+                    } else {
+                        push_unique_var($&out, trim_k + "")
+                    }
+                }
+                i = close + 2
+                ->
+            }
+        }
+        i += 1
+    }
+    << out
+}

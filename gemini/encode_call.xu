@@ -1,0 +1,376 @@
+@"github.com/xulang-org/packages/gemini"
+
+#encoding/json
+#errors
+#net/http
+#strings
+#time
+#crypto/tls
+transport #github.com/xulang-org/packages/transport
+fn gem_has_ctl_or_space(s &string) bool {
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b <= 32 || b == 127 { << true }
+    }
+    << false
+}
+
+fn gem_valid_mime(mime &string) bool {
+    if mime.len < 3 || mime.len > 128 || gem_has_ctl_or_space(mime) { << false }
+    slash := strings.index_byte(mime, 47)
+    if slash <= 0 || slash >= mime.len - 1 { << false }
+    for i in 0:mime.len {
+        b := (*mime)[i] & 255
+        if b == 59 || b == 34 || b == 92 { << false }
+    }
+    << true
+}
+
+fn encode_part(p &Part) string {
+    $sig := ""
+    if p.thought_signature.len > 0 {
+        sig = ",\"thoughtSignature\":" + json.quote(&p.thought_signature)
+    }
+    if p.kind == "inline_data" {
+        if !gem_valid_mime(&p.mime_type) {
+            >> errors.new("gemini: invalid mime_type in inline_data part")
+        }
+        if p.data.len == 0 {
+            >> errors.new("gemini: empty base64 payload in inline_data part")
+        }
+        if p.data.len > MAX_MULTIMODAL_PART_BYTES {
+            >> errors.new("gemini: inline_data payload exceeds max multimodal part size")
+        }
+        if gem_has_ctl_or_space(&p.data) {
+            >> errors.new("gemini: invalid control or whitespace byte in inline_data base64")
+        }
+        << "{\"inlineData\":{\"mimeType\":" + json.quote(&p.mime_type) + ",\"data\":" + json.quote(&p.data) + "}" + sig + "}"
+    } else if p.kind == "file_data" {
+        if !gem_valid_mime(&p.mime_type) {
+            >> errors.new("gemini: invalid mime_type in file_data part")
+        }
+        if p.data.len == 0 || p.data.len > 8192 || gem_has_ctl_or_space(&p.data) {
+            >> errors.new("gemini: invalid file_uri in file_data part")
+        }
+        << "{\"fileData\":{\"mimeType\":" + json.quote(&p.mime_type) + ",\"fileUri\":" + json.quote(&p.data) + "}" + sig + "}"
+    } else if p.kind == "function_call" {
+        aj := transport.validate_json_object_or_default(&p.args_json, "{}", "functionCall args") >>>
+        << "{\"functionCall\":{\"name\":" + json.quote(&p.name) + ",\"args\":" + aj + "}" + sig + "}"
+    } else if p.kind == "function_response" {
+        rj := transport.validate_json_object_or_default(&p.response_json, "{}", "functionResponse response") >>>
+        << "{\"functionResponse\":{\"name\":" + json.quote(&p.name) + ",\"response\":" + rj + "}" + sig + "}"
+    }
+    if p.text.len > MAX_MULTIMODAL_PART_BYTES {
+        >> errors.new("gemini: text part exceeds max multimodal part size")
+    }
+    << "{\"text\":" + json.quote(&p.text) + sig + "}"
+}
+
+fn encode_generate_body(req &GenerateRequest) string {
+    $s := "{\"contents\":["
+    for i in 0:req.contents.len {
+        if i > 0 { s = s + "," }
+        ct := &req.contents[i]
+        $role := ct.role + ""
+        if role.len == 0 { role = "user" }
+        s = s + "{\"role\":" + json.quote(&role) + ",\"parts\":["
+        for pi in 0:ct.parts.len {
+            if pi > 0 { s = s + "," }
+            epart := encode_part(&ct.parts[pi]) >>>
+            s = s + epart
+        }
+        s = s + "]}"
+    }
+    s = s + "]"
+    if req.system_instruction.len > 0 {
+        s = s + ",\"systemInstruction\":{\"parts\":[{\"text\":" + json.quote(&req.system_instruction) + "}]}"
+    }
+    if req.tools.len > 0 {
+        s = s + ",\"tools\":[{\"functionDeclarations\":["
+        for ti in 0:req.tools.len {
+            if ti > 0 { s = s + "," }
+            fd := &req.tools[ti]
+            sch := transport.validate_json_object_or_default(&fd.parameters_json, "{\"type\":\"object\"}", "function parameters") >>>
+            s = s + "{\"name\":" + json.quote(&fd.name) + ",\"description\":" + json.quote(&fd.description) +
+                ",\"parameters\":" + sch + "}"
+        }
+        s = s + "]}]"
+    }
+    $has_gcfg := req.has_temperature || req.has_top_p || req.max_output_tokens > 0 ||
+                 req.stop_sequences.len > 0 || req.response_mime_type.len > 0 ||
+                 req.response_schema_json.len > 0 || req.thinking_budget >= 0
+    if has_gcfg {
+        s = s + ",\"generationConfig\":{"
+        $gcnt := 0
+        if req.has_temperature {
+            if gcnt > 0 { s = s + "," }
+            tf := transport.format_finite_json_f64(req.temperature, "temperature") >>>
+            s = s + "\"temperature\":" + tf
+            gcnt += 1
+        }
+        if req.has_top_p {
+            if gcnt > 0 { s = s + "," }
+            pf := transport.format_finite_json_f64(req.top_p, "top_p") >>>
+            s = s + "\"topP\":" + pf
+            gcnt += 1
+        }
+        if req.max_output_tokens > 0 {
+            if gcnt > 0 { s = s + "," }
+            s = s + "\"maxOutputTokens\":" + str(req.max_output_tokens)
+            gcnt += 1
+        }
+        if req.stop_sequences.len > 0 {
+            if gcnt > 0 { s = s + "," }
+            s = s + "\"stopSequences\":["
+            for si in 0:req.stop_sequences.len {
+                if si > 0 { s = s + "," }
+                s = s + json.quote(&req.stop_sequences[si])
+            }
+            s = s + "]"
+            gcnt += 1
+        }
+        if req.response_mime_type.len > 0 {
+            if gcnt > 0 { s = s + "," }
+            s = s + "\"responseMimeType\":" + json.quote(&req.response_mime_type)
+            gcnt += 1
+        }
+        if req.response_schema_json.len > 0 {
+            if gcnt > 0 { s = s + "," }
+            rs_obj := transport.validate_json_object_or_default(&req.response_schema_json, "{}", "response_schema_json") >>>
+            s = s + "\"responseSchema\":" + rs_obj
+            gcnt += 1
+        }
+        if req.thinking_budget >= 0 {
+            if gcnt > 0 { s = s + "," }
+            s = s + "\"thinkingConfig\":{\"thinkingBudget\":" + str(req.thinking_budget) + "}"
+            gcnt += 1
+        }
+        s = s + "}"
+    }
+    if req.safety_settings_json.len > 0 {
+        ss_trim := strings.trim_space(&req.safety_settings_json)
+        ss_doc := json.parse_arena(&ss_trim)
+        if !ss_doc.ok() || !ss_doc.is_list(ss_doc.root()) {
+            >> errors.new("gemini: invalid safety_settings_json array")
+        }
+        s = s + ",\"safetySettings\":" + ss_trim
+    }
+    if req.extra_body_json.len > 0 {
+        eb := transport.validate_json_object_or_default(&req.extra_body_json, "{}", "extra_body_json") >>>
+        if eb.len > 2 {
+            inner := strings.trim_space(&eb[1:(eb.len - 1)])
+            if inner.len > 0 { s = s + "," + inner }
+        }
+    }
+    s = s + "}"
+    if s.len > MAX_REQUEST_BODY_BYTES {
+        >> errors.new("gemini: request body exceeds max size")
+    }
+    << s
+}
+
+fn is_retriable_status(sc int) bool {
+    << sc == 429 || sc == 503 || sc >= 500
+}
+
+fn sleep_retry_backoff(attempt int) {
+    $shift := attempt
+    if shift > 6 { shift = 6 }
+    $ms := 25 << shift
+    if ms > 2000 { ms = 2000 }
+    time.sleep(ms * time.millisecond())
+}
+
+fn json_str_or(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn json_int_or(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
+}
+
+fn json_bool_or(doc &json.ArenaDoc, obj int, key string, def bool) bool {
+    << transport.arena_bool_or(doc, obj, key, def)
+}
+
+fn json_encode_or(doc &json.ArenaDoc, node int, def string) string {
+    << transport.encode_arena_or(doc, node, def)
+}
+
+fn doc_get_or(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn extract_error_msg(status int, body &string) string {
+    $msg := "gemini: HTTP " + str(status)
+    doc := json.parse_arena(body)
+    if doc.ok() && doc.is_dict(doc.root()) {
+        en := doc_get_or(&doc, doc.root(), "error")
+        if en >= 0 {
+            emsg := json_str_or(&doc, en, "message", "")
+            if emsg.len > 0 { msg = emsg + " (HTTP " + str(status) + ")" }
+        }
+    }
+    << msg
+}
+
+fn parse_usage(doc &json.ArenaDoc, root int) Usage {
+    $u := Usage{prompt_token_count: 0, candidates_token_count: 0, total_token_count: 0, thoughts_token_count: 0, cached_content_tokens: 0}
+    un := doc_get_or(doc, root, "usageMetadata")
+    if un >= 0 && doc.is_dict(un) {
+        u.prompt_token_count = json_int_or(doc, un, "promptTokenCount", 0)
+        u.candidates_token_count = json_int_or(doc, un, "candidatesTokenCount", 0)
+        u.total_token_count = json_int_or(doc, un, "totalTokenCount", 0)
+        u.thoughts_token_count = json_int_or(doc, un, "thoughtsTokenCount", 0)
+        u.cached_content_tokens = json_int_or(doc, un, "cachedContentTokenCount", 0)
+    }
+    << u
+}
+
+fn parse_response_payload(doc &json.ArenaDoc, root int, text_out $&string, thoughts_out $&string,
+                          fcs_out $&[]FunctionCall, finish_out $&string) {
+    *text_out = ""
+    *thoughts_out = ""
+    *finish_out = ""
+    cands := doc_get_or(doc, root, "candidates")
+    if cands >= 0 && doc.is_list(cands) && doc.count(cands) > 0 {
+        c0 := doc.at(cands, 0)
+        fr := json_str_or(doc, c0, "finishReason", "")
+        if fr.len > 0 { *finish_out = fr }
+        ct := doc_get_or(doc, c0, "content")
+        if ct >= 0 && doc.is_dict(ct) {
+            ps := doc_get_or(doc, ct, "parts")
+            if ps >= 0 && doc.is_list(ps) {
+                cnt := doc.count(ps)
+                for i in 0:cnt {
+                    p := doc.at(ps, i)
+                    if !doc.is_dict(p) { -> }
+                    is_th := json_bool_or(doc, p, "thought", false)
+                    if doc_get_or(doc, p, "text") >= 0 {
+                        t := json_str_or(doc, p, "text", "")
+                        if is_th {
+                            *thoughts_out = *thoughts_out + t
+                        } else {
+                            *text_out = *text_out + t
+                        }
+                    }
+                    fcn := doc_get_or(doc, p, "functionCall")
+                    if fcn >= 0 && doc.is_dict(fcn) {
+                        fn_name := json_str_or(doc, fcn, "name", "")
+                        $args := "{}"
+                        an := doc_get_or(doc, fcn, "args")
+                        if an >= 0 {
+                            args = json_encode_or(doc, an, "{}")
+                        }
+                        if fn_name.len > 0 {
+                            fcs_out.push(FunctionCall{name: fn_name, args_json: args})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn (c &Client) build_tls_cfg(host &string) tls.Config {
+    << transport.build_tls_config_pem(*host + "", c.tls_server_name + "", c.tls_root_ca_pem + "", c.tls_cert_pem + "", c.tls_key_pem + "", c.tls_insecure_skip_verify) >>>
+}
+
+fn (c &Client) pool_cache_key(ep &transport.Endpoint) string {
+    $sk := "0"
+    if c.tls_insecure_skip_verify { sk = "1" }
+    << ep.scheme + "://" + ep.host + ":" + str(ep.port) + "|" + sk + "|" + c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn try_request_pooled(c &Client, cache_key &string, ep &transport.Endpoint, raw_req &string, timeout_ns int, err_out $&string) http.Response {
+    *err_out = ""
+    ep_copy := transport.Endpoint{
+        scheme: ep.scheme + "",
+        host: ep.host + "",
+        port: ep.port,
+        path: ep.path + "",
+        secure: ep.secure
+    }
+    cfg := c.build_tls_cfg(&ep_copy.host) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    resp := c.pool.request_timeout(cache_key, ep_copy, cfg, *raw_req + "", "POST", timeout_ns) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << resp
+}
+
+fn request_retry(c &Client, suffix string, body &string) http.Response {
+    if c.is_closed() {
+        >> errors.new("gemini: client is closed")
+    }
+    if c.is_local() {
+        << local_request_raw(c, &suffix, body) >>>
+    }
+    bu := c.base_url + ""
+    def_port := default_port_for(&bu)
+    ep := transport.parse_endpoint(bu + "", def_port) >>>
+    cache_key := c.pool_cache_key(&ep)
+    raw_req := build_http_req_mode(&ep, c, suffix, body, true) >>>
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := try_request_pooled(c, &cache_key, &ep, &raw_req, c.effective_timeout_ns(), $&err_msg)
+        if err_msg.len > 0 {
+            if attempt < max_r {
+                empty_h := ""
+                time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+                attempt += 1
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if is_retriable_status(resp.status_code) && attempt < max_r {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        << resp
+    }
+    << http.new_response()
+}
+
+fn copy_function_calls(src &[]FunctionCall) []FunctionCall {
+    $out := []FunctionCall{}
+    for i in 0:src.len {
+        fc := &src[i]
+        out.push(FunctionCall{name: fc.name + "", args_json: fc.args_json + ""})
+    }
+    << out
+}
+
+pub fn (c &Client) generate(req &GenerateRequest) GenerateResponse {
+    mname := validate_gemini_model_segment(&req.model) >>>
+    body := encode_generate_body(req) >>>
+    if c.local_mode() == 2 {
+        << local_typed_generate(c, req) >>>
+    }
+    suffix := "/v1beta/models/" + mname + ":generateContent"
+    resp := request_retry(c, suffix, &body) >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.code(resp.status_code, extract_error_msg(resp.status_code, &resp.body))
+    }
+    doc := json.parse_arena(&resp.body)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        >> errors.new("gemini: invalid JSON response")
+    }
+    root := doc.root()
+    $txt := ""
+    $th := ""
+    $fr := ""
+    $fcs := []FunctionCall{}
+    parse_response_payload(&doc, root, $&txt, $&th, $&fcs, $&fr)
+    u := parse_usage(&doc, root)
+    << GenerateResponse{
+        text: txt, thoughts: th, function_calls: ~fcs, finish_reason: fr, usage: u
+    }
+}

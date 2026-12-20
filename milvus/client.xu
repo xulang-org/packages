@@ -1,0 +1,448 @@
+@"github.com/xulang-org/packages/milvus"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#os
+#strings
+#time
+#errors
+#encoding/json
+transport #github.com/xulang-org/packages/transport
+
+pub struct MilvusClient {
+    pub host string
+    pub port int
+    pub secure bool
+    pub token string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) { << }
+    }
+}
+
+fn milvus_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+        }
+    }
+}
+
+fn milvus_require_json_dict(raw &string, reusable $&bool, label string) int {
+    d := json.parse_arena(raw)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("milvus: invalid " + label + " JSON object")
+    }
+    << 0
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 { << def }
+    n := parse_int(s) >>> (err) { << def }
+    << n
+}
+
+fn milvus_base_client(host string, port int, secure bool, max_idle int) MilvusClient {
+    << MilvusClient{
+        host: host,
+        port: port,
+        secure: secure,
+        token: "",
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &MilvusClient) clone_client() MilvusClient {
+    << MilvusClient{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        token: strings.clone(&c.token),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &MilvusClient) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&MilvusClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&MilvusClient) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&MilvusClient) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&MilvusClient) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&MilvusClient) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &MilvusClient) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &MilvusClient) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &MilvusClient) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &MilvusClient) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &MilvusClient) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &MilvusClient) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &MilvusClient) close() int {
+    << c.tls_pool.close()
+}
+
+fn milvus_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &MilvusClient) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("milvus: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &MilvusClient) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + milvus_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+pub fn new_client(endpoint string) MilvusClient {
+    if strings.has_prefix(&endpoint, "https://") {
+        ep := transport.parse_endpoint(endpoint, 19530) >>> (err) {
+            << milvus_base_client("127.0.0.1", 19530, true, 8)
+        }
+        << milvus_base_client(ep.host, ep.port, true, 8)
+    }
+    $ep := endpoint
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 19530
+    colon := strings.index_of(&ep, ":")
+    if colon >= 0 {
+        host = ep[0:colon]
+        port_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(port_str, 19530)
+    } else if ep.len > 0 {
+        host = ep
+    }
+    << milvus_base_client(host, port, false, 8)
+}
+
+pub fn new_client_auth(endpoint string, token string) MilvusClient {
+    $c := new_client(endpoint)
+    c.token = token + ""
+    << c
+}
+
+pub fn (c MilvusClient) connect() int {
+    if c.is_closed() { >> errors.new("milvus: client is closed") }
+    wait := c.effective_timeout_ns()
+    addr := c.host + ":" + str(c.port)
+    fd := net.dial_ns(addr, wait) >>> (err) {
+        >> errors.new("milvus: dial failed: " + err.msg())
+    }
+    milvus_apply_fd_timeout(fd, wait)
+    << fd
+}
+
+pub fn (c MilvusClient) do_request_on_fd(fd int, method string, path string, body string) string {
+    $reusable := false
+    << c.request_on_fd(fd, method, path, body, $&reusable) >>>
+}
+
+fn (c &MilvusClient) raw_request_on_fd(fd int, method string, path string, body string, reusable $&bool) http.Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("milvus: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("milvus: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "token") >>>
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+    if body.len > 0 || (method != "HEAD" && method != "GET") {
+        req = req + "Content-Type: application/json\r\n"
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+    }
+    if c.token.len > 0 {
+        req = req + "Authorization: Bearer " + c.token + "\r\n"
+    }
+    req = req + "Connection: keep-alive\r\n\r\n"
+    if body.len > 0 { req = req + body }
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_REQUEST_BODY_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << resp
+}
+
+fn (c MilvusClient) request_on_fd(fd int, method string, path string, body string, reusable $&bool) string {
+    resp := c.raw_request_on_fd(fd, method, path, body, reusable) >>>
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        >> errors.new("milvus: HTTP status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << resp.body
+}
+
+fn milvus_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+fn milvus_try_tls_once(c &MilvusClient, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_REQUEST_BODY_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn milvus_try_plain_once(c &MilvusClient, method &string, path &string, body &string, err_out $&string) http.Response {
+    *err_out = ""
+    fd := c.connect() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    $reusable := false
+    resp := c.raw_request_on_fd(fd, (*method) + "", (*path) + "", (*body) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    safe_close(fd)
+    << resp
+}
+
+pub fn (c MilvusClient) do_request(method string, path string, body string) string {
+    if c.is_closed() { >> errors.new("milvus: client is closed") }
+    if body.len > MAX_REQUEST_BODY_BYTES { >> errors.new("milvus: request body exceeds max size") }
+    _ := transport.validate_http_header_value(&c.token, "token") >>>
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    if c.secure {
+        $req := method + " " + p + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept: application/json\r\nAccept-Encoding: gzip, zstd, lz4\r\n"
+        req = req + "Content-Type: application/json\r\n"
+        if c.token.len > 0 { req = req + "Authorization: Bearer " + c.token + "\r\n" }
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n" + body
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := milvus_try_tls_once(&c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+                << resp.body
+            }
+            if attempt < max_r && milvus_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            >> errors.new("milvus: HTTP status " + str(resp.status_code) + ": " + resp.body)
+        }
+    }
+    $attempt := 0
+    for {
+        $err_msg := ""
+        resp := milvus_try_plain_once(&c, &method, &p, &body, $&err_msg)
+        if err_msg.len == 0 && resp.status_code >= 200 && resp.status_code < 300 {
+            << resp.body
+        }
+        if attempt < max_r && milvus_should_retry_resp(&err_msg, resp.status_code) {
+            time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        >> errors.new("milvus: HTTP status " + str(resp.status_code) + ": " + resp.body)
+    }
+    << ""
+}
+
+fn (c MilvusClient) request_at(fd int, method string, path string, body string, reusable $&bool) string {
+    if c.secure {
+        *reusable = false
+        << c.do_request(method, path, body) >>>
+    }
+    if fd < 0 { << c.do_request(method, path, body) >>> }
+    << c.request_on_fd(fd, method, path, body, reusable) >>>
+}
+
+pub fn (c MilvusClient) ping() bool {
+    $reusable := false
+    << c.ping_at(-1, $&reusable)
+}
+
+fn (c MilvusClient) ping_at(fd int, reusable $&bool) bool {
+    _ := c.request_at(fd, "GET", "/healthz", "", reusable) >>> (_) {
+        << false
+    }
+    << true
+}
+
+fn (c MilvusClient) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.raw_request_on_fd(fd, "HEAD", "/healthz", "", $&reusable) >>> (_) { << false }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
+}
+
+fn check_milvus_ok_at(resp &string, reusable $&bool) bool {
+    trimmed := strings.trim_space(resp)
+    if trimmed == "{}" { << true }
+    d := json.parse_arena(resp)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("milvus: invalid JSON response")
+    }
+    k_code := "code"
+    v_zero := "0"
+    code := d.get(d.root(), &k_code)
+    if code >= 0 && d.is_number(code) && d.eq_text(code, &v_zero) { << true }
+    << false
+}
+
+fn check_milvus_ok(resp &string) bool {
+    $keep := false
+    << check_milvus_ok_at(resp, $&keep) >>>
+}
+
+pub fn (c MilvusClient) create_collection(cfg CollectionConfig) bool {
+    $reusable := false
+    << c.create_collection_at(-1, cfg, $&reusable) >>>
+}
+
+fn (c MilvusClient) create_collection_at(fd int, cfg CollectionConfig, reusable $&bool) bool {
+    if cfg.name.len == 0 || cfg.dimension <= 0 || cfg.dimension > MAX_VECTOR_DIM {
+        >> errors.new("milvus: invalid collection name or dimension")
+    }
+    $m_type := cfg.metric_type
+    if m_type.len == 0 {
+        m_type = "COSINE"
+    }
+    cn := cfg.name + ""
+    body := "{\"collectionName\":" + json.quote(&cn) + ",\"dimension\":" + str(cfg.dimension) + ",\"metricType\":" + json.quote(&m_type) + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/create", body, reusable) >>>
+    << check_milvus_ok_at(&resp, reusable) >>>
+}
+
+pub fn (c MilvusClient) drop_collection(name string) bool {
+    $reusable := false
+    << c.drop_collection_at(-1, name, $&reusable) >>>
+}
+
+fn (c MilvusClient) drop_collection_at(fd int, name string, reusable $&bool) bool {
+    if name.len == 0 { >> errors.new("milvus: empty collection name") }
+    body := "{\"collectionName\":" + json.quote(&name) + "}"
+    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/drop", body, reusable) >>>
+    << check_milvus_ok_at(&resp, reusable) >>>
+}
+
+pub fn (c MilvusClient) list_collections() []string {
+    $reusable := false
+    << c.list_collections_at(-1, $&reusable) >>>
+}
+
+fn (c MilvusClient) list_collections_at(fd int, reusable $&bool) []string {
+    resp := c.request_at(fd, "POST", "/v2/vectordb/collections/list", "{}", reusable) >>>
+    d := json.parse_arena(&resp)
+    if !d.ok() || !d.is_dict(d.root()) {
+        *reusable = false
+        >> errors.new("milvus: invalid list_collections JSON")
+    }
+    code := transport.arena_get(&d, d.root(), "code")
+    if code < 0 || !d.is_number(code) || d.text(code) != "0" { >> errors.new("milvus: service error: " + resp) }
+    data := transport.arena_get(&d, d.root(), "data")
+    if data < 0 || !d.is_list(data) {
+        *reusable = false
+        >> errors.new("milvus: missing collection list data")
+    }
+    $out := []string{}
+    for i in 0:d.count(data) {
+        out.push(d.as_string(d.at(data, i)) >>>)
+    }
+    << out
+}

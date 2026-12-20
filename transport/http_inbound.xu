@@ -1,0 +1,425 @@
+@"github.com/xulang-org/packages/transport"
+
+#errors
+#net
+#os
+#strings
+#time
+
+pub const MAX_INBOUND_HEADER_BYTES = 65536
+pub const MAX_INBOUND_HEADER_COUNT = 256
+pub const MAX_INBOUND_TARGET_BYTES = 8192
+pub const MAX_INBOUND_KEEPALIVE_REQS = 1024
+pub const DEFAULT_MAX_INBOUND_BODY_BYTES = 10485760
+pub const MAX_SSE_IDLE_LINES = 4096
+pub const OVERLOAD_WRITE_TIMEOUT_NS = 2000000000
+
+fn enable_inbound_nosigpipe(fd int) {
+    net.set_nosigpipe(fd)
+}
+
+// InboundHttpConn retains buffered pipelined Keep-Alive bytes across sequential
+// HTTP/1.x requests on a single accepted server file descriptor.
+pub struct InboundHttpConn {
+    pub fd int
+    pub buf string
+    pub reqs_served int
+    pub eof bool
+    pub closed bool
+}
+
+pub struct InboundHttpOutcome {
+    pub ok bool
+    pub clean_eof bool
+    pub err_status int
+    pub err_msg string
+    pub method string
+    pub path string
+    pub query string
+    pub raw_target string
+    pub proto string
+    pub headers string
+    pub body string
+    pub keep_alive bool
+}
+
+pub fn new_inbound_http_conn(fd int) InboundHttpConn {
+    enable_inbound_nosigpipe(fd)
+    << InboundHttpConn{fd: fd, buf: "", reqs_served: 0, eof: fd < 0, closed: fd < 0}
+}
+
+pub fn (ic $&InboundHttpConn) close() int {
+    if ic.closed { << 0 }
+    ic.closed = true
+    ic.eof = true
+    ic.buf = ""
+    if ic.fd >= 0 {
+        fd := ic.fd
+        ic.fd = -1
+        _ := net.conn_close(fd) >>> (_) { << 0 }
+    }
+    << 0
+}
+
+fn inbound_fail(status int, msg string) InboundHttpOutcome {
+    << InboundHttpOutcome{
+        ok: false, clean_eof: false, err_status: status, err_msg: msg,
+        method: "", path: "", query: "", raw_target: "", proto: "",
+        headers: "", body: "", keep_alive: false
+    }
+}
+
+fn inbound_clean_eof() InboundHttpOutcome {
+    << InboundHttpOutcome{
+        ok: false, clean_eof: true, err_status: 0, err_msg: "",
+        method: "", path: "", query: "", raw_target: "", proto: "",
+        headers: "", body: "", keep_alive: false
+    }
+}
+
+fn quiet_inbound_sock_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn inbound_slice_timeout_ns(timeout_ns int, deadline_ns int) int {
+    if timeout_ns <= 0 { << 0 }
+    rem := deadline_ns - time.now()
+    if rem <= 0 { << -1 }
+    if rem < 1000000 { << 1000000 }
+    << rem
+}
+
+fn inbound_read_more_deadline(ic $&InboundHttpConn, timeout_ns int, deadline_ns int, max_buf int) int {
+    if ic.closed || ic.eof || ic.fd < 0 { << 0 }
+    slice_ns := inbound_slice_timeout_ns(timeout_ns, deadline_ns)
+    if slice_ns < 0 {
+        >> errors.new("transport: inbound request total deadline exceeded")
+    }
+    quiet_inbound_sock_timeout(ic.fd, slice_ns)
+    chunk := net.conn_read(ic.fd, 8192) >>>
+    if chunk.len == 0 {
+        ic.eof = true
+        << 0
+    }
+    b := $&ic.buf
+    b.push_str(chunk)
+    if max_buf > 0 && ic.buf.len > max_buf {
+        >> errors.new("transport: inbound buffer limit exceeded")
+    }
+    << chunk.len
+}
+
+fn inbound_take_chunked(ic $&InboundHttpConn, timeout_ns int, deadline_ns int, max_hdr int, max_body int) InboundHttpOutcome {
+    $out := ""
+    $chunks := 0
+    for {
+        chunks += 1
+        if chunks > MAX_CHUNK_COUNT {
+            << inbound_fail(400, "too many HTTP chunks")
+        }
+        $end := find_crlf(&ic.buf, 0)
+        while end < 0 {
+            if ic.buf.len > max_hdr {
+                << inbound_fail(400, "chunk size line too large")
+            }
+            n := inbound_read_more_deadline(ic, timeout_ns, deadline_ns, max_hdr + 16384) >>> (_) {
+                << inbound_fail(408, "chunk read timeout or overflow")
+            }
+            if n == 0 { << inbound_fail(400, "incomplete chunk size") }
+            end = find_crlf(&ic.buf, 0)
+        }
+        if end > max_hdr { << inbound_fail(400, "chunk size line too large") }
+        line := ic.buf[0:end]
+        _ := validate_no_crlf_nul(&line, "chunk size") >>> (_) {
+            << inbound_fail(400, "invalid chunk size line")
+        }
+        semi := strings.index_byte(&line, 59)
+        $size_text := line + ""
+        if semi >= 0 { size_text = line[0:semi] }
+        size_text = strings.trim_space(&size_text)
+        sz := parse_hex_limit(size_text, max_body) >>> (err) {
+            em := err.msg()
+            if strings.contains(&em, "too large") {
+                << inbound_fail(413, "chunked payload too large")
+            }
+            << inbound_fail(400, "invalid chunk size")
+        }
+        ic.buf = ic.buf[end + 2:ic.buf.len]
+        if sz == 0 {
+            while ic.buf.len < 2 {
+                n := inbound_read_more_deadline(ic, timeout_ns, deadline_ns, max_hdr + 16384) >>> (_) {
+                    << inbound_fail(408, "chunk trailer timeout")
+                }
+                if n == 0 { << inbound_fail(400, "incomplete chunk trailers") }
+            }
+            if (ic.buf[0] & 255) == 13 && (ic.buf[1] & 255) == 10 {
+                ic.buf = ic.buf[2:ic.buf.len]
+                << InboundHttpOutcome{
+                    ok: true, clean_eof: false, err_status: 0, err_msg: "",
+                    method: "", path: "", query: "", raw_target: "", proto: "",
+                    headers: "", body: out, keep_alive: true
+                }
+            }
+            $tend := find_header_end(&ic.buf)
+            while tend < 0 {
+                if ic.buf.len > max_hdr { << inbound_fail(431, "chunk trailers too large") }
+                n := inbound_read_more_deadline(ic, timeout_ns, deadline_ns, max_hdr + 16384) >>> (_) {
+                    << inbound_fail(408, "chunk trailer timeout or overflow")
+                }
+                if n == 0 { << inbound_fail(400, "incomplete chunk trailers") }
+                tend = find_header_end(&ic.buf)
+            }
+            if tend > max_hdr { << inbound_fail(431, "chunk trailers too large") }
+            trailer_text := ic.buf[0:tend]
+            _ := validate_chunk_trailers(&trailer_text) >>> (_) {
+                << inbound_fail(400, "invalid chunk trailers")
+            }
+            ic.buf = ic.buf[tend + 4:ic.buf.len]
+            << InboundHttpOutcome{
+                ok: true, clean_eof: false, err_status: 0, err_msg: "",
+                method: "", path: "", query: "", raw_target: "", proto: "",
+                headers: "", body: out, keep_alive: true
+            }
+        }
+        if out.len + sz > max_body {
+            << inbound_fail(413, "chunked body exceeds limit")
+        }
+        need := sz + 2
+        while ic.buf.len < need {
+            n := inbound_read_more_deadline(ic, timeout_ns, deadline_ns, need + 16384) >>> (_) {
+                << inbound_fail(408, "chunk body read timeout or overflow")
+            }
+            if n == 0 { << inbound_fail(400, "incomplete chunk body") }
+        }
+        out.push_str(ic.buf[0:sz])
+        if (ic.buf[sz] & 255) != 13 || (ic.buf[sz + 1] & 255) != 10 {
+            << inbound_fail(400, "invalid chunk terminator")
+        }
+        ic.buf = ic.buf[need:ic.buf.len]
+    }
+    << inbound_fail(400, "unexpected chunked loop exit")
+}
+
+// read_inbound_http_request parses one RFC 7230 inbound HTTP/1.x request from ic,
+// enforcing strict header/body bounds, total wall-clock Slowloris deadline, and rejecting
+// CL.TE/TE.CL smuggling, space-before-colon headers, obs-fold lines, bare CR/LF/NUL,
+// missing HTTP/1.1 Host, and premature EOF.
+pub fn read_inbound_http_request(ic $&InboundHttpConn, timeout_ns int,
+                                 max_header_bytes int, max_body_bytes int) InboundHttpOutcome {
+    if ic.closed || ic.fd < 0 { << inbound_clean_eof() }
+    $mhdr := max_header_bytes
+    if mhdr <= 0 { mhdr = MAX_INBOUND_HEADER_BYTES }
+    $mbody := max_body_bytes
+    if mbody <= 0 { mbody = DEFAULT_MAX_INBOUND_BODY_BYTES }
+    $deadline_ns := 0
+    if timeout_ns > 0 { deadline_ns = time.now() + timeout_ns }
+
+    $hend := find_header_end(&ic.buf)
+    while hend < 0 {
+        if ic.buf.len > mhdr {
+            << inbound_fail(431, "request headers too large")
+        }
+        n := inbound_read_more_deadline(ic, timeout_ns, deadline_ns, mhdr + 16384) >>> (_) {
+            if ic.buf.len > mhdr { << inbound_fail(431, "request headers too large") }
+            << inbound_fail(408, "request read timeout")
+        }
+        if n == 0 {
+            if ic.buf.len == 0 { << inbound_clean_eof() }
+            << inbound_fail(400, "incomplete HTTP request headers")
+        }
+        hend = find_header_end(&ic.buf)
+    }
+    if hend > mhdr {
+        << inbound_fail(431, "request headers too large")
+    }
+    head := ic.buf[0:hend]
+    ic.buf = ic.buf[hend + 4:ic.buf.len]
+
+    lines := strings.split(&head, "\r\n")
+    if lines.len == 0 || lines[0].len == 0 {
+        << inbound_fail(400, "empty request line")
+    }
+    if lines.len - 1 > MAX_INBOUND_HEADER_COUNT {
+        << inbound_fail(431, "too many request header fields")
+    }
+    req_line := lines[0] + ""
+    _ := validate_no_crlf_nul(&req_line, "request line") >>> (_) {
+        << inbound_fail(400, "invalid characters in request line")
+    }
+    sp1 := strings.index_byte(&req_line, 32)
+    if sp1 < 1 || sp1 > 32 {
+        << inbound_fail(400, "malformed HTTP request method")
+    }
+    method := req_line[0:sp1]
+    if !is_valid_http_token(&method) {
+        << inbound_fail(400, "invalid HTTP method token")
+    }
+    rest := req_line[sp1 + 1:req_line.len]
+    sp2 := strings.index_byte(&rest, 32)
+    if sp2 < 1 {
+        << inbound_fail(400, "malformed HTTP request target")
+    }
+    raw_target := rest[0:sp2]
+    if raw_target.len > MAX_INBOUND_TARGET_BYTES {
+        << inbound_fail(400, "request URI too long")
+    }
+    _ := validate_http_target(&raw_target) >>> (_) {
+        << inbound_fail(400, "invalid HTTP request target")
+    }
+    if !(raw_target == "*" && method == "OPTIONS") && (raw_target[0] & 255) != 47 {
+        << inbound_fail(400, "request target must be origin-form")
+    }
+    proto := rest[sp2 + 1:rest.len]
+    if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+        << inbound_fail(400, "unsupported HTTP version")
+    }
+
+    $path := raw_target + ""
+    $query := ""
+    qpos := strings.index_byte(&raw_target, 63)
+    if qpos >= 0 {
+        path = raw_target[0:qpos]
+        query = raw_target[qpos + 1:raw_target.len]
+    }
+
+    $clen := -1
+    $chunked := false
+    $te_seen := false
+    $host_count := 0
+    $conn_close := false
+    $conn_keep := false
+    $content_enc := ""
+
+    for i in 1:lines.len {
+        line := lines[i] + ""
+        if line.len == 0 { << inbound_fail(400, "empty header line") }
+        b0 := line[0] & 255
+        if b0 == 32 || b0 == 9 { << inbound_fail(400, "obs-fold header is prohibited") }
+        colon := strings.index_byte(&line, 58)
+        if colon < 1 { << inbound_fail(400, "malformed header line") }
+        hname := line[0:colon]
+        if !is_valid_http_token(&hname) {
+            << inbound_fail(400, "invalid HTTP header name")
+        }
+        raw_val := line[colon + 1:line.len]
+        _ := validate_http_header_value(&raw_val, "inbound") >>> (_) {
+            << inbound_fail(400, "invalid HTTP header value")
+        }
+        low_name := strings.to_lower(&hname)
+        val := strings.trim_space(&raw_val)
+        if low_name == "host" {
+            host_count += 1
+            if host_count > 1 { << inbound_fail(400, "duplicate Host header") }
+            if val.len > 0 {
+                $honly := val + ""
+                if (honly[0] & 255) == 91 {
+                    rb := strings.index_byte(&honly, 93)
+                    if rb < 2 { << inbound_fail(400, "invalid IPv6 Host header") }
+                    honly = honly[1:rb]
+                } else {
+                    hc := strings.last_index_byte(&honly, 58)
+                    if hc >= 0 { honly = honly[0:hc] }
+                }
+                _ := validate_http_host(&honly) >>> (_) {
+                    << inbound_fail(400, "invalid Host header")
+                }
+            }
+        } else if low_name == "content-length" {
+            n := decimal_limit(val, MAX_LARGE_MESSAGE_BYTES) >>> (err) {
+                em := err.msg()
+                if strings.contains(&em, "too large") {
+                    << inbound_fail(413, "Content-Length exceeds limit")
+                }
+                << inbound_fail(400, "invalid Content-Length")
+            }
+            if clen >= 0 && clen != n {
+                << inbound_fail(400, "conflicting Content-Length headers")
+            }
+            clen = n
+        } else if low_name == "transfer-encoding" {
+            if te_seen { << inbound_fail(400, "duplicate Transfer-Encoding") }
+            te_seen = true
+            if strings.to_lower(&val) != "chunked" {
+                << inbound_fail(501, "unsupported Transfer-Encoding")
+            }
+            chunked = true
+        } else if low_name == "content-encoding" {
+            low_ce := strings.to_lower(&val)
+            if content_enc.len > 0 && content_enc != low_ce {
+                << inbound_fail(400, "conflicting Content-Encoding headers")
+            }
+            content_enc = low_ce
+        } else if low_name == "connection" {
+            parts := strings.split(&val, ",")
+            for pi in 0:parts.len {
+                tok := strings.to_lower(&strings.trim_space(&parts[pi]))
+                if tok == "close" { conn_close = true }
+                if tok == "keep-alive" { conn_keep = true }
+            }
+        }
+    }
+
+    if proto == "HTTP/1.1" && host_count == 0 {
+        << inbound_fail(400, "missing Host header in HTTP/1.1")
+    }
+    if te_seen && clen >= 0 {
+        << inbound_fail(400, "ambiguous Transfer-Encoding and Content-Length")
+    }
+
+    $body := ""
+    if chunked {
+        co := inbound_take_chunked(ic, timeout_ns, deadline_ns, mhdr, mbody)
+        if !co.ok { << co }
+        body = co.body
+    } else if clen > 0 {
+        if clen > mbody {
+            << inbound_fail(413, "payload exceeds max body size")
+        }
+        while ic.buf.len < clen {
+            n := inbound_read_more_deadline(ic, timeout_ns, deadline_ns, clen + mhdr + 16384) >>> (_) {
+                << inbound_fail(408, "request body read timeout")
+            }
+            if n == 0 {
+                << inbound_fail(400, "incomplete HTTP request body")
+            }
+        }
+        body = ic.buf[0:clen]
+        ic.buf = ic.buf[clen:ic.buf.len]
+    }
+
+    if body.len > 0 && content_enc.len > 0 && content_enc != "identity" {
+        dec := decompress_body(&content_enc, &body, mbody) >>> (err) {
+            em := err.msg()
+            if strings.contains(&em, "unsupported Content-Encoding") {
+                << inbound_fail(415, "unsupported Content-Encoding")
+            }
+            if strings.contains(&em, "too large") || strings.contains(&em, "limit") || strings.contains(&em, "exceed") {
+                << inbound_fail(413, "decompressed payload exceeds max body size")
+            }
+            << inbound_fail(400, "invalid compressed request body")
+        }
+        body = dec
+    } else if body.len == 0 && content_enc.len > 0 && content_enc != "identity" {
+        if content_enc != "gzip" && content_enc != "x-gzip" && content_enc != "zstd" && content_enc != "br" && content_enc != "brotli" && content_enc != "lz4" && content_enc != "x-lz4" {
+            << inbound_fail(415, "unsupported Content-Encoding")
+        }
+    }
+
+    ic.reqs_served += 1
+    $ka := false
+    if !ic.eof && !conn_close && ic.reqs_served < MAX_INBOUND_KEEPALIVE_REQS {
+        if proto == "HTTP/1.1" {
+            ka = true
+        } else if conn_keep {
+            ka = true
+        }
+    }
+
+    << InboundHttpOutcome{
+        ok: true, clean_eof: false, err_status: 0, err_msg: "",
+        method: method, path: path, query: query, raw_target: raw_target,
+        proto: proto, headers: head, body: body, keep_alive: ka
+    }
+}

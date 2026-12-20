@@ -1,0 +1,279 @@
+@main
+
+#database/sql/driver
+#errors
+#os
+#strings
+agent #"github.com/xulang-org/packages/agent"
+gateway #"github.com/xulang-org/packages/gateway"
+openai #"github.com/xulang-org/packages/openai"
+rag #"github.com/xulang-org/packages/rag"
+sqlite #"github.com/xulang-org/packages/sqlite"
+sqlite_native #"github.com/xulang-org/packages/sqlite_native"
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v146_b: " + msg) }
+    << 0
+}
+
+fn strip_sql_cell(c &string) string {
+    if c.len >= 2 && (*c)[1] == 58 {
+        << (*c)[2:c.len]
+    }
+    << (*c) + ""
+}
+
+fn remove_quiet(p &string) {
+    _ := os.remove((*p) + "") >>> (_) { << }
+}
+
+fn expect_load_ckpt_err(ag agent.Agent, db &string, sid string) bool {
+    _ := agent.load_session_checkpoint_sqlite(ag, (*db) + "", sid) >>> (_) { << true }
+    << false
+}
+
+fn expect_prune_ckpt_err(db &string, keep int) bool {
+    _ := agent.prune_checkpoints_sqlite((*db) + "", keep) >>> (_) { << true }
+    << false
+}
+
+fn embed_4d_batch(texts &[]string) [][]f64 {
+    $out := [][]f64{}
+    for i in 0:texts.len {
+        v := f64(i + 1)
+        out.push([v, 0.5, 0.25, 0.125])
+    }
+    << out
+}
+
+fn verify_sqlite_constrained_memory_pragmas() int {
+    live0 := sqlite_native.live_handles()
+    conn := sqlite.open(":memory:?_cache_size=256&_synchronous=normal&_temp_store=memory&_mmap_size=0&_journal_size_limit=2097152&_foreign_keys=on")
+    assert_ok(conn.last_error().len == 0, "valid constrained sqlite open succeeds") >>>
+
+    r_cache := conn.query("PRAGMA cache_size", []driver.NamedValue{})
+    assert_ok(r_cache.err.len == 0 && r_cache.cells.len > 0, "query cache_size") >>>
+    assert_ok(strip_sql_cell(&r_cache.cells[0]) == "-256", "cache_size pragma applied (-256 KiB)") >>>
+
+    r_ts := conn.query("PRAGMA temp_store", []driver.NamedValue{})
+    assert_ok(r_ts.err.len == 0 && strip_sql_cell(&r_ts.cells[0]) == "2", "temp_store=MEMORY (2)") >>>
+    _ := conn.close()
+
+    conn_low := sqlite.open_with_options(":memory:", sqlite.embedded_low_memory_options(128))
+    assert_ok(conn_low.last_error().len == 0, "embedded_low_memory_options open succeeds") >>>
+    _ := conn_low.close()
+
+    bad1 := sqlite.open(":memory:?_synchronous=evil_drop")
+    assert_ok(bad1.last_error().len > 0, "invalid _synchronous rejected") >>>
+    _ := bad1.close()
+
+    bad2 := sqlite.open(":memory:?_temp_store=bad_mode")
+    assert_ok(bad2.last_error().len > 0, "invalid _temp_store rejected") >>>
+    _ := bad2.close()
+
+    bad3 := sqlite.open(":memory:?_cache_size=-50")
+    assert_ok(bad3.last_error().len > 0, "negative _cache_size rejected") >>>
+    _ := bad3.close()
+
+    bad4 := sqlite.open(":memory:?_mmap_size=9999999999")
+    assert_ok(bad4.last_error().len > 0, "oversized _mmap_size rejected") >>>
+    _ := bad4.close()
+
+    assert_ok(sqlite_native.live_handles() == live0, "sqlite_native zero leaked handles") >>>
+    << 0
+}
+
+fn verify_rag_fifo_budget_and_sqlite_compaction() int {
+    live0 := sqlite_native.live_handles()
+    $ms := rag.new_store(4)
+    _ := ms.set_max_chunks(3) >>>
+    assert_ok(ms.max_chunks() == 3, "MemoryStore max_chunks == 3") >>>
+
+    e0 := [1.0, 0.0, 0.0, 0.0]
+    e1 := [0.0, 1.0, 0.0, 0.0]
+    e2 := [0.0, 0.0, 1.0, 0.0]
+    e3 := [0.0, 0.0, 0.0, 1.0]
+    e4 := [0.7, 0.7, 0.0, 0.0]
+    _ := ms.add_chunk("c0", "d0", "alpha zero", "s", "{}", &e0) >>>
+    _ := ms.add_chunk("c1", "d1", "beta one", "s", "{}", &e1) >>>
+    _ := ms.add_chunk("c2", "d2", "gamma two", "s", "{}", &e2) >>>
+    bytes_before := ms.memory_bytes_estimate()
+    _ := ms.compact_vectors()
+    bytes_after := ms.memory_bytes_estimate()
+    assert_ok(ms.is_compacted() && bytes_after < bytes_before, "compact_vectors reduces resident memory") >>>
+
+    _ := ms.add_chunk("c3", "d3", "delta three", "s", "{}", &e3) >>>
+    _ := ms.add_chunk("c4", "d4", "epsilon four", "s", "{}", &e4) >>>
+    assert_ok(ms.len() == 3 && ms.evicted_count() == 2 && ms.is_compacted(), "MemoryStore stays compacted across FIFO evictions") >>>
+    first_kept := ms.get_chunk(0) >>>
+    assert_ok(first_kept.id == "c2" && first_kept.embedding.len == 4, "oldest surviving chunk is c2 with restored embedding") >>>
+
+    _ := rag.index_document_local($&ms, embed_4d_batch, "stream_doc", "mic", "partA partB", 6, 0, "{}") >>>
+    assert_ok(ms.len() == 3, "index_document_local respects max_chunks=3") >>>
+    _ := ms.close()
+
+    db_path := "v146_rag_vec.sqlite"
+    remove_quiet(&db_path)
+    $svs := rag.open_sqlite_store(db_path + "", "chunks_v146", 4) >>>
+    _ := svs.add_chunk("s0", "doc0", "first persisted chunk", "mic", "{}", &e0) >>>
+    _ := svs.add_chunk("s1", "doc1", "second persisted chunk", "mic", "{}", &e1) >>>
+    _ := svs.add_chunk("s2", "doc2", "third persisted chunk", "mic", "{}", &e2) >>>
+    assert_ok(svs.count() >>> == 3, "SQLite disk count == 3") >>>
+    ev := svs.set_max_cached_chunks(2) >>>
+    assert_ok(ev == 1 && svs.cached_len() == 2 && svs.evicted_cached_count() == 1, "SqliteVectorStore cache bounded at 2") >>>
+    _ := svs.refresh_cache() >>>
+    assert_ok(svs.max_cached_chunks() == 2 && svs.cached_len() == 2, "refresh_cache preserves max_cached_chunks=2") >>>
+    _ := svs.close() >>>
+
+    $svs2 := rag.open_sqlite_store(db_path + "", "chunks_v146", 4) >>>
+    assert_ok(svs2.compact_cache() >>> == 0, "reopened SqliteVectorStore cache is already compacted") >>>
+    hits := svs2.search(&e2, 2, "") >>>
+    assert_ok(hits.len == 2 && hits[0].chunk.id == "s2", "compacted SqliteVectorStore search accurate") >>>
+    _ := svs2.close() >>>
+    assert_ok(sqlite_native.live_handles() == live0, "rag sqlite zero leaked handles") >>>
+    << 0
+}
+
+fn local_agent_echo(req &openai.ChatRequest) openai.ChatResponse {
+    $txt := "ok"
+    if req.messages.len > 0 {
+        txt = "ack:" + req.messages[req.messages.len - 1].content
+    }
+    << openai.ChatResponse{
+        id: "loc_ag",
+        model: req.model + "",
+        content: txt,
+        reasoning_content: "",
+        finish_reason: "stop",
+        tool_calls: []openai.ToolCall{},
+        usage: openai.Usage{prompt_tokens: 4, completion_tokens: 4, total_tokens: 8, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn verify_agent_memory_budget_and_checkpoint_pruning() int {
+    live0 := sqlite_native.live_handles()
+    $mem := agent.new_memory(3)
+    _ := mem.set_max_entries(2) >>>
+    v1 := [1.0, 0.0, 0.0]
+    v2 := [0.0, 1.0, 0.0]
+    v3 := [0.0, 0.0, 1.0]
+    _ := mem.remember("fact one", "voice", &v1) >>>
+    _ := mem.remember("fact two", "voice", &v2) >>>
+    _ := mem.remember("fact three", "voice", &v3) >>>
+    assert_ok(mem.len() == 2 && mem.evicted_count() == 1, "AgentMemory sliding window bounded at 2") >>>
+    _ := mem.compact() >>>
+
+    mem_db := "v146_agent_mem.sqlite"
+    remove_quiet(&mem_db)
+    saved_n := mem.save_sqlite(mem_db + "") >>>
+    assert_ok(saved_n == 2, "AgentMemory save_sqlite saved 2 entries") >>>
+    _ := mem.close()
+
+    $loaded := agent.load_memory_sqlite(mem_db + "") >>>
+    assert_ok(loaded.len() == 2, "AgentMemory load_memory_sqlite restored 2 entries") >>>
+    recalled := loaded.recall("fact three", &v3, 1)
+    assert_ok(recalled.len == 1 && strings.contains(&recalled[0].chunk.text, "fact three"), "recalled newest memory") >>>
+    _ := loaded.close()
+
+    sess_db := "v146_agent_sess.sqlite"
+    remove_quiet(&sess_db)
+    for idx in 0:5 {
+        ag_i := agent.new_local_agent("edge-model", local_agent_echo)
+        $sess := agent.new_session(ag_i)
+        _ := sess.send("turn_" + str(idx)) >>>
+        _ := sess.save_checkpoint_sqlite(sess_db + "", "s_" + str(idx)) >>>
+        _ := sess.close()
+    }
+    pruned := agent.prune_checkpoints_sqlite(sess_db + "", 2) >>>
+    assert_ok(pruned == 3, "prune_checkpoints_sqlite deleted 3 oldest sessions") >>>
+    ag_chk := agent.new_local_agent("edge-model", local_agent_echo)
+    assert_ok(expect_load_ckpt_err(ag_chk, &sess_db, "s_0"), "oldest session s_0 pruned") >>>
+
+    ag_keep := agent.new_local_agent("edge-model", local_agent_echo)
+    $kept_s4 := agent.load_session_checkpoint_sqlite(ag_keep, sess_db + "", "s_4") >>>
+    assert_ok(kept_s4.history().len >= 2, "newest session s_4 retained") >>>
+    _ := kept_s4.close()
+
+    assert_ok(expect_prune_ckpt_err(&sess_db, -1), "negative keep_latest rejected") >>>
+    assert_ok(sqlite_native.live_handles() == live0, "agent sqlite zero leaked handles") >>>
+    << 0
+}
+
+fn local_gw_var_reply(req &openai.ChatRequest) openai.ChatResponse {
+    $prompt := ""
+    if req.messages.len > 0 {
+        prompt = req.messages[req.messages.len - 1].content + ""
+    }
+    $body := "reply:" + prompt
+    if prompt == "HUGE" {
+        $big := ""
+        for _ in 0:1200 { big.push_str("0123456789") }
+        body = big
+    } else if prompt == "M1" || prompt == "M2" || prompt == "M3" {
+        $med := prompt + ":"
+        for _ in 0:14 { med.push_str("abcdefghij") }
+        body = med
+    }
+    << openai.ChatResponse{
+        id: "gw_loc",
+        model: req.model + "",
+        content: body,
+        reasoning_content: "",
+        finish_reason: "stop",
+        tool_calls: []openai.ToolCall{},
+        usage: openai.Usage{prompt_tokens: 5, completion_tokens: 5, total_tokens: 10, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn verify_gateway_semantic_cache_byte_budget() int {
+    $gw := gateway.new_local_gateway("edge-local", "qwen-edge", local_gw_var_reply)
+    gw.enable_semantic_cache(0.95, 16)
+    gw.set_semantic_cache_max_bytes(420)
+    assert_ok(gw.semantic_cache_max_bytes() == 420, "gateway cache max_bytes == 420") >>>
+
+    r_m1 := openai.chat_request("qwen-edge", [openai.message("user", "M1")])
+    e_m1 := [f32(1.0), f32(0.0), f32(0.0), f32(0.0)]
+    res1 := gw.chat_cached(&r_m1, &e_m1) >>>
+    assert_ok(strings.has_prefix(&res1.content, "M1:") && gw.semantic_cache_len() == 1, "M1 cached") >>>
+
+    hit1 := gw.chat_cached(&r_m1, &e_m1) >>>
+    assert_ok(hit1.id == "cache_hit" && gw.get_stats().cache_hits == 1, "M1 cache hit") >>>
+
+    r_huge := openai.chat_request("qwen-edge", [openai.message("user", "HUGE")])
+    e_huge := [f32(0.0), f32(1.0), f32(0.0), f32(0.0)]
+    res_huge := gw.chat_cached(&r_huge, &e_huge) >>>
+    assert_ok(res_huge.content.len == 12000 && gw.semantic_cache_len() == 1, "oversized response skipped without evicting M1") >>>
+
+    r_m2 := openai.chat_request("qwen-edge", [openai.message("user", "M2")])
+    e_m2 := [f32(0.0), f32(0.0), f32(1.0), f32(0.0)]
+    _ := gw.chat_cached(&r_m2, &e_m2) >>>
+
+    r_m3 := openai.chat_request("qwen-edge", [openai.message("user", "M3")])
+    e_m3 := [f32(0.0), f32(0.0), f32(0.0), f32(1.0)]
+    _ := gw.chat_cached(&r_m3, &e_m3) >>>
+
+    assert_ok(gw.semantic_cache_bytes() <= 420 && gw.semantic_cache_len() == 2, "gateway semantic_cache_bytes stays within 420B budget") >>>
+
+    sg := gateway.share_gateway(~gw)
+    assert_ok(sg.semantic_cache_len() == 2 && sg.semantic_cache_bytes() <= 420, "SharedGateway cache observability") >>>
+    cleared := sg.clear_semantic_cache()
+    assert_ok(cleared == 2 && sg.semantic_cache_len() == 0 && sg.semantic_cache_bytes() == 0, "SharedGateway clear_semantic_cache") >>>
+    _ := sg.close()
+    << 0
+}
+
+fn run_suite() int {
+    _ := verify_sqlite_constrained_memory_pragmas() >>>
+    _ := verify_rag_fifo_budget_and_sqlite_compaction() >>>
+    _ := verify_agent_memory_budget_and_checkpoint_pruning() >>>
+    _ := verify_gateway_semantic_cache_byte_budget() >>>
+    println("V146_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run_suite() >>> (err) {
+        eprintln("V146_PART_B_ERR: " + err.msg())
+        << 1
+    }
+}

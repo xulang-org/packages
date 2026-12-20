@@ -1,0 +1,496 @@
+@main
+#crypto/tls
+#crypto/x509
+#encoding/json
+#errors
+#net
+#os
+#strconv
+#strings
+#time
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+anthropic #"github.com/xulang-org/packages/anthropic"
+gemini #"github.com/xulang-org/packages/gemini"
+graphql #"github.com/xulang-org/packages/graphql"
+oauth2 #"github.com/xulang-org/packages/oauth2"
+openai #"github.com/xulang-org/packages/openai"
+otel #"github.com/xulang-org/packages/otel"
+rag #"github.com/xulang-org/packages/rag"
+transport #"github.com/xulang-org/packages/transport"
+websocket #"github.com/xulang-org/packages/websocket"
+
+fn make_mtls_server_cfg(sc_txt string, sk_txt string, ca_txt string) tls.Config {
+    $scfg := tls.new_config("localhost")
+    scfg.cert_pem = sc_txt
+    scfg.key_pem = sk_txt
+    scfg.client_auth = tls.REQUIRE_AND_VERIFY_CLIENT_CERT
+    _ := x509.append_certificates($&scfg.client_cas, &ca_txt) >>>
+    << scfg
+}
+
+fn quiet_close_pipe(pc $&net.PipeConn) {
+    _ := pc.close() >>> (_) { << }
+}
+
+fn tls_hs_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, hs_done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    _ := tls.server_pipe(pc, &scfg) >>> (_) {
+        hs_done <- 0
+        <<
+    }
+    hs_done <- 1
+}
+
+fn make_dead_tconn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string) transport.Conn {
+    $pp := net.pipe()
+    hs_done := chan int{cap: 1}
+    xu tls_hs_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", hs_done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    if (<-hs_done) != 1 { >> errors.new("tls_hs_srv failed") }
+    quiet_close_pipe($&pp.c2)
+    << transport.from_tls(cc)
+}
+
+fn parse_clen(hdrs &string) int {
+    lines := strings.split(hdrs, "\r\n")
+    for i in 0:lines.len {
+        ln := lines[i] + ""
+        low := strings.to_lower(&ln)
+        if strings.has_prefix(&low, "content-length:") {
+            raw := strings.trim_space(&ln[15:ln.len])
+            << strconv.atoi(&raw) >>> (_) { << 0 }
+        }
+    }
+    << 0
+}
+
+fn read_http_msg_srv(sconn $&tls.Conn, buf $&string) string {
+    while !strings.contains(buf, "\r\n\r\n") {
+        ch := sconn.read(4096) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    hend := strings.index_of(buf, "\r\n\r\n")
+    hdrs := (*buf)[0:hend] + ""
+    total := hend + 4 + parse_clen(&hdrs)
+    while (*buf).len < total {
+        ch := sconn.read(4096) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    msg := (*buf)[0:total] + ""
+    if total < (*buf).len { *buf = (*buf)[total:(*buf).len] + "" } else { *buf = "" }
+    << msg
+}
+
+// Generic mTLS HTTP Keep-Alive server supporting optional 503-before-200 retry + HEAD borrow probe!
+fn http_head_retry_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string,
+                       expect_substr string, fail_503_once bool, api_json string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    hok := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+    if !strings.has_prefix(&read_http_msg_srv($&sconn, $&buf), "HEAD ") {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&hok) >>> (_) {
+        done <- 0
+        <<
+    }
+    req1 := read_http_msg_srv($&sconn, $&buf)
+    if !strings.contains(&req1, expect_substr) {
+        done <- 0
+        <<
+    }
+    if fail_503_once {
+        r503 := "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy"
+        _ := sconn.write(&r503) >>> (_) {
+            done <- 0
+            <<
+        }
+        if !strings.has_prefix(&read_http_msg_srv($&sconn, $&buf), "HEAD ") {
+            done <- 0
+            <<
+        }
+        _ := sconn.write(&hok) >>> (_) {
+            done <- 0
+            <<
+        }
+        req2 := read_http_msg_srv($&sconn, $&buf)
+        if !strings.contains(&req2, expect_substr) {
+            done <- 0
+            <<
+        }
+    }
+    r200 := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(api_json.len) + "\r\nConnection: keep-alive\r\n\r\n" + api_json
+    _ := sconn.write(&r200) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn spawn_mtls_srv_conn(ccfg &tls.Config, sc_txt &string, sk_txt &string, ca_txt &string,
+                       expect_substr string, fail_503_once bool, api_json string, done chan int) transport.Conn {
+    pp := net.pipe()
+    xu http_head_retry_srv(pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", expect_substr, fail_503_once, api_json, done)
+    cc := tls.client_pipe(pp.c1, ccfg) >>>
+    << transport.from_tls(cc)
+}
+
+// WSS mTLS graphql-transport-ws server over net.pipe(): WsPool PING->PONG + connection_init->ack + subscribe->next->complete
+fn read_exact_tls(sconn $&tls.Conn, need int, buf $&string) string {
+    while (*buf).len < need {
+        ch := sconn.read(1024) >>> (_) { << "" }
+        if ch.len == 0 { << "" }
+        *buf = *buf + ch
+    }
+    out := (*buf)[0:need] + ""
+    if need < (*buf).len { *buf = (*buf)[need:(*buf).len] + "" } else { *buf = "" }
+    << out
+}
+
+fn ws_read_tls_frame(sconn $&tls.Conn, buf $&string) websocket.Frame {
+    hdr := read_exact_tls(sconn, 2, buf)
+    if hdr.len != 2 { << websocket.Frame{fin: true, opcode: -1, masked: false, payload: ""} }
+    b0 := hdr[0] & 255
+    b1 := hdr[1] & 255
+    masked := (b1 & 128) != 0
+    n := b1 & 127
+    $m0 := 0
+    $m1 := 0
+    $m2 := 0
+    $m3 := 0
+    if masked {
+        mb := read_exact_tls(sconn, 4, buf)
+        m0 = mb[0] & 255
+        m1 = mb[1] & 255
+        m2 = mb[2] & 255
+        m3 = mb[3] & 255
+    }
+    $pl := ""
+    if n > 0 {
+        raw := read_exact_tls(sconn, n, buf)
+        if masked { pl = websocket.apply_mask(raw, m0, m1, m2, m3) } else { pl = raw }
+    }
+    << websocket.Frame{fin: (b0 & 128) != 0, opcode: b0 & 15, masked: masked, payload: pl}
+}
+
+fn gql_wss_mtls_srv(pc net.PipeConn, sc_txt string, sk_txt string, ca_txt string, done chan int) {
+    scfg := make_mtls_server_cfg(sc_txt, sk_txt, ca_txt) >>> (_) {
+        done <- 0
+        <<
+    }
+    $sconn := tls.server_pipe(pc, &scfg) >>> (_) {
+        done <- 0
+        <<
+    }
+    $buf := ""
+    fp := ws_read_tls_frame($&sconn, $&buf)
+    if fp.opcode != websocket.OPCODE_PING {
+        done <- 0
+        <<
+    }
+    pong := websocket.build_frame(websocket.OPCODE_PONG, fp.payload, true, false)
+    _ := sconn.write(&pong) >>> (_) {
+        done <- 0
+        <<
+    }
+    fi := ws_read_tls_frame($&sconn, $&buf)
+    if !strings.contains(&fi.payload, "connection_init") {
+        done <- 0
+        <<
+    }
+    fack := websocket.build_frame(websocket.OPCODE_TEXT, "{\"type\":\"connection_ack\"}", true, false)
+    _ := sconn.write(&fack) >>> (_) {
+        done <- 0
+        <<
+    }
+    fs := ws_read_tls_frame($&sconn, $&buf)
+    if !strings.contains(&fs.payload, "\"subscribe\"") {
+        done <- 0
+        <<
+    }
+    fnext := websocket.build_frame(websocket.OPCODE_TEXT, "{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"wssTick\":\"mtls-132\"}}}", true, false)
+    fcomp := websocket.build_frame(websocket.OPCODE_TEXT, "{\"id\":\"1\",\"type\":\"complete\"}", true, false)
+    _ := sconn.write(&fnext) >>> (_) {
+        done <- 0
+        <<
+    }
+    _ := sconn.write(&fcomp) >>> (_) {
+        done <- 0
+        <<
+    }
+    done <- 1
+}
+
+fn verify_oauth2_and_jwks(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $cfg := oauth2.new_config("cid-132", "csec-132", "https://localhost:8443/token")
+    cfg.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    cfg.set_tls_server_name("localhost")
+    cfg.set_timeout_ns(4000000000)
+    cfg.set_max_retries(1)
+
+    ts := oauth2.new_client_credentials_source(cfg.clone_config(), 30)
+    if ts.timeout_ns() != 4000000000 || ts.max_retries() != 1 || ts.is_closed() {
+        >> errors.new("TokenSource initial getter mismatch")
+    }
+    _ := ts.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    ts.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if ts.evict_expired() != 1 || ts.idle_connections() != 0 {
+        >> errors.new("TokenSource evict_expired failed")
+    }
+    ts.set_idle_ttl_ns(60000000000)
+    ts.set_ping_on_borrow(true)
+    if !ts.ping_on_borrow() { >> errors.new("TokenSource ping_on_borrow getter failed") }
+
+    // Seed [dead, live(503 -> 200)] and verify TokenSource.dup().token() recovers transparently
+    _ := ts.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    oa_done := chan int{cap: 1}
+    tok_json := "{\"access_token\":\"at-132\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+    _ := ts.seed_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "grant_type=client_credentials", true, tok_json, oa_done) >>>) >>>
+    tok := ts.dup().token() >>>
+    if tok.access_token != "at-132" || (<-oa_done) != 1 {
+        >> errors.new("TokenSource ping_on_borrow + 503 retry failed: " + tok.access_token)
+    }
+
+    // Verify fetch_jwks_with_config also honors ping_on_borrow + 503 retry
+    $jcfg := oauth2.new_config("cid-132", "csec-132", "https://localhost:8443/token")
+    jcfg.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    jcfg.set_tls_server_name("localhost")
+    jcfg.set_max_retries(1)
+    jcfg.set_ping_on_borrow(true)
+    jwks_done := chan int{cap: 1}
+    jwks_json := "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"k132\",\"alg\":\"HS256\"}]}"
+    _ := jcfg.seed_conn_for_url("https://localhost:8443/.well-known/jwks.json", make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    _ := jcfg.seed_conn_for_url("https://localhost:8443/.well-known/jwks.json", spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "GET /.well-known/jwks.json", true, jwks_json, jwks_done) >>>) >>>
+    jraw := oauth2.fetch_jwks_with_config(&jcfg, "https://localhost:8443/.well-known/jwks.json") >>>
+    if !strings.contains(&jraw, "\"k132\"") || (<-jwks_done) != 1 {
+        >> errors.new("fetch_jwks_with_config ping_on_borrow + 503 retry failed")
+    }
+
+    // Close TokenSource -> force_refresh() must fail without silent redial
+    _ := ts.close()
+    if !ts.is_closed() || !expect_ts_closed_err(&ts) {
+        >> errors.new("TokenSource.force_refresh must fail after close")
+    }
+    _ := jcfg.close()
+    _ := cfg.close()
+    << 0
+}
+
+fn expect_ts_closed_err(ts &oauth2.TokenSource) bool {
+    _ := ts.force_refresh() >>> (_) { << true }
+    << false
+}
+
+fn expect_swarm_closed_err(sw &agent.AgentSwarm) bool {
+    _ := sw.run("after close", 1) >>> (_) { << true }
+    << false
+}
+
+fn verify_graphql_http_and_wss(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $gc := graphql.new_client("https://localhost:8443/graphql")
+    gc.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    gc.set_tls_server_name("localhost")
+    gc.set_bearer_token("gql-tok-132")
+    gc.set_timeout_ns(4000000000)
+    gc.set_max_retries(1)
+    if gc.ws_endpoint() != "wss://localhost:8443/graphql" {
+        >> errors.new("graphql Client.ws_endpoint mismatch: " + gc.ws_endpoint())
+    }
+    _ := gc.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    gc.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if gc.evict_expired() != 1 || gc.idle_connections() != 0 {
+        >> errors.new("graphql Client.evict_expired failed")
+    }
+    gc.set_idle_ttl_ns(60000000000)
+    gc.set_ping_on_borrow(true)
+    _ := gc.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    g_done := chan int{cap: 1}
+    g_json := "{\"data\":{\"viewer\":{\"login\":\"xu-132\"}}}"
+    _ := gc.seed_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "/graphql", true, g_json, g_done) >>>) >>>
+    gresp := gc.clone_client().query("{ viewer { login } }", "") >>>
+    if !strings.contains(&gresp.data_json, "xu-132") || (<-g_done) != 1 {
+        >> errors.new("graphql Client ping_on_borrow + 503 retry failed: " + gresp.data_json)
+    }
+    _ := gc.close()
+
+    // WSS mTLS subscribe_on_pool: dead->live Ping/Pong failover + next_event()
+    $wsp := websocket.open_pool("wss://localhost:8443/graphql", 4)
+    wsp.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    wsp.set_ping_on_borrow(true)
+    wsp.set_timeout_ns(3000000000)
+    wsp.put_secure_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>)
+    wss_pp := net.pipe()
+    wss_done := chan int{cap: 1}
+    xu gql_wss_mtls_srv(wss_pp.c2, (*sc_txt) + "", (*sk_txt) + "", (*ca_txt) + "", wss_done)
+    wsp.put_secure_conn(transport.from_tls(tls.client_pipe(wss_pp.c1, ccfg) >>>))
+    sreq := graphql.new_request("subscription { wssTick }")
+    $sub := graphql.subscribe_on_pool(&wsp, "{}", &sreq) >>>
+    ev1 := sub.next_event()
+    ev2 := sub.next_event()
+    if ev1.kind != "next" || !strings.contains(&ev1.data_json, "mtls-132") || ev2.kind != "complete" || (<-wss_done) != 1 {
+        >> errors.new("WSS subscribe_on_pool failed: " + ev1.data_json)
+    }
+    sub.close()
+    wsp.close()
+    << 0
+}
+
+fn verify_qdrant_store_mtls(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $qs := rag.open_qdrant_store_pool("https://localhost:6333", "qk-mtls", "docs_mtls", 2, 4) >>>
+    qs.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    qs.set_tls_server_name("localhost")
+    qs.set_timeout_ns(4000000000)
+    qs.set_max_retries(1)
+    _ := qs.seed_tls_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    qs.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if qs.evict_expired() != 1 || qs.idle_connections() != 0 {
+        >> errors.new("QdrantVectorStore mTLS evict_expired failed")
+    }
+    qs.set_idle_ttl_ns(60000000000)
+    qs.set_ping_on_borrow(true)
+    _ := qs.seed_tls_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    qd_done := chan int{cap: 1}
+    qd_json := "{\"result\":[{\"id\":9,\"score\":0.99,\"payload\":{\"chunk_id\":\"qm9\",\"doc_id\":\"dm9\",\"text\":\"qdrant-mtls-132\",\"source\":\"m.md\",\"metadata\":{}}}]}"
+    _ := qs.seed_tls_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "/collections/docs_mtls/points/search", true, qd_json, qd_done) >>>) >>>
+    hits := qs.search(&[1.0, 0.0], 1) >>>
+    if hits.len != 1 || hits[0].chunk.id != "qm9" || (<-qd_done) != 1 {
+        >> errors.new("QdrantVectorStore mTLS ping_on_borrow + 503 retry failed")
+    }
+    _ := qs.close()
+    << 0
+}
+
+fn verify_agents_swarm_a2a_otlp(ccfg &tls.Config, ca_txt &string, sc_txt &string, sk_txt &string, cc_txt &string, ck_txt &string) int {
+    $oa_ag := agent.new_agent(openai.new_client("https://localhost:8443", "k-oa"), "gpt-4o-mini")
+    oa_ag.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    oa_ag.set_tls_server_name("localhost")
+
+    $an_ag := agent.new_anthropic_agent(anthropic.new_client_with_base("https://localhost:9443", "k-an"), "claude-3-7-sonnet")
+    an_ag.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    an_ag.set_tls_server_name("localhost")
+
+    $gm_ag := agent.new_gemini_agent(gemini.new_client_with_base("https://localhost:9444", "k-gm"), "gemini-2.5-flash")
+    gm_ag.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    gm_ag.set_tls_server_name("localhost")
+
+    $rp_ag := agent.new_responses_agent(openai.new_client("https://localhost:9445", "k-rp"), "gpt-4.1-mini")
+    rp_ag.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    rp_ag.set_tls_server_name("localhost")
+
+    // Configure AgentSwarm BEFORE adding some members and AFTER adding others -> verify universal inheritance!
+    $sw := agent.new_agent_swarm("router")
+    sw.add_member("router", "OpenAI entry router", oa_ag)
+    sw.set_idle_ttl_ns(60000000000)
+    sw.set_ping_on_borrow(true)
+    sw.set_timeout_ns(4500000000)
+    sw.set_max_retries(1)
+    sw.add_anthropic_member("closer", "Anthropic specialist", an_ag)
+    sw.add_gemini_member("gem", "Gemini specialist", gm_ag)
+    sw.add_responses_member("resp", "Responses specialist", rp_ag)
+
+    if sw.idle_ttl_ns() != 60000000000 || !sw.ping_on_borrow() || sw.timeout_ns() != 4500000000 || sw.max_retries() != 1 ||
+       !sw.members[0].agent.ping_on_borrow() || !sw.members[1].anthropic_agent.ping_on_borrow() ||
+       !sw.members[2].gemini_agent.ping_on_borrow() || !sw.members[3].responses_agent.ping_on_borrow() ||
+       sw.members[3].responses_agent.timeout_ns() != 4500000000 || sw.members[3].responses_agent.max_retries() != 1 {
+        >> errors.new("AgentSwarm failed to propagate pool/timeout/retry settings across all 4 member types")
+    }
+
+    // Seed [dead, live] on router (OpenAI -> transfer_to_agent -> closer) and [dead, live 503->200] on closer (Anthropic)
+    _ := sw.members[0].agent.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    oa_done := chan int{cap: 1}
+    oa_xfer := "{\"id\":\"c1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"transfer_to_agent\",\"arguments\":\"{\\\"agent\\\":\\\"closer\\\",\\\"reason\\\":\\\"handoff\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":5,\"total_tokens\":10}}"
+    _ := sw.members[0].agent.seed_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "/v1/chat/completions", false, oa_xfer, oa_done) >>>) >>>
+
+    _ := sw.members[1].anthropic_agent.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    an_done := chan int{cap: 1}
+    an_fin := "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-7-sonnet\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"swarm-mtls-132-ok\"}],\"usage\":{\"input_tokens\":6,\"output_tokens\":4}}"
+    _ := sw.members[1].anthropic_agent.seed_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "/v1/messages", true, an_fin, an_done) >>>) >>>
+
+    sres := sw.run("execute cross-provider mTLS swarm", 3) >>>
+    if sres.final_agent != "closer" || sres.content != "swarm-mtls-132-ok" || sres.handoffs != 1 ||
+       (<-oa_done) != 1 || (<-an_done) != 1 || sw.idle_connections() < 2 {
+        >> errors.new("AgentSwarm mTLS ping_on_borrow + 503 retry run failed: " + sres.content)
+    }
+    sw.set_idle_ttl_ns(1000000)
+    time.sleep(3000000)
+    if sw.evict_expired() < 2 {
+        >> errors.new("AgentSwarm evict_expired failed")
+    }
+    _ := sw.close()
+    if !sw.is_closed() || !expect_swarm_closed_err(&sw) {
+        >> errors.new("AgentSwarm should report is_closed and reject post-close run")
+    }
+
+    // A2A pooled client delegation & OTLP pooled exporter reuse
+    $ac := a2a.new_client("https://localhost:8443")
+    ac.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    ac.set_ping_on_borrow(true)
+    ac.set_max_retries(1)
+    _ := ac.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    a2a_done := chan int{cap: 1}
+    a2a_json := "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"id\":\"t132\",\"status\":{\"state\":\"completed\"},\"output\":\"a2a-delegated-132\",\"history\":[],\"artifacts\":[]}}"
+    _ := ac.seed_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "tasks/send", true, a2a_json, a2a_done) >>>) >>>
+    dout := agent.delegate_to_a2a_with_client(&ac, "t132", "run remote") >>>
+    if dout != "a2a-delegated-132" || (<-a2a_done) != 1 {
+        >> errors.new("delegate_to_a2a_with_client failed: " + dout)
+    }
+    _ := ac.close()
+
+    $ox := otel.new_exporter("https://localhost:8443")
+    ox.set_tls_pem((*ca_txt) + "", (*cc_txt) + "", (*ck_txt) + "", false)
+    ox.set_ping_on_borrow(true)
+    ox.set_max_retries(1)
+    _ := ox.seed_conn(make_dead_tconn(ccfg, sc_txt, sk_txt, ca_txt) >>>) >>>
+    ox_done := chan int{cap: 1}
+    _ := ox.seed_conn(spawn_mtls_srv_conn(ccfg, sc_txt, sk_txt, ca_txt, "/v1/traces", true, "{}", ox_done) >>>) >>>
+    spans := [agent.TraceSpan{trace_id: "tr132", kind: "llm_turn", name: "gpt-4o", turn: 1, duration_ms: 12, tokens: 10, is_error: false, detail: "stop"}]
+    if agent.export_traces_with_exporter(&ox, "agent-svc-132", &spans) >>> != 200 || (<-ox_done) != 1 {
+        >> errors.new("export_traces_with_exporter failed")
+    }
+    _ := ox.close()
+    << 0
+}
+
+fn run() int {
+    bundle_raw := os.read("mtls_bundle.json") >>>
+    bdoc := json.parse_arena(&bundle_raw)
+    if !bdoc.ok() { >> errors.new("mtls_bundle.json parse failed") }
+    broot := bdoc.root()
+    ca_txt := transport.arena_str_or(&bdoc, broot, "ca", "")
+    sc_txt := transport.arena_str_or(&bdoc, broot, "sc", "")
+    sk_txt := transport.arena_str_or(&bdoc, broot, "sk", "")
+    cc_txt := transport.arena_str_or(&bdoc, broot, "cc", "")
+    ck_txt := transport.arena_str_or(&bdoc, broot, "ck", "")
+    ccfg := transport.build_tls_config_pem("localhost", "localhost", ca_txt + "", cc_txt + "", ck_txt + "", false) >>>
+
+    _ := verify_oauth2_and_jwks(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+    _ := verify_graphql_http_and_wss(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+    _ := verify_qdrant_store_mtls(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+    _ := verify_agents_swarm_a2a_otlp(&ccfg, &ca_txt, &sc_txt, &sk_txt, &cc_txt, &ck_txt) >>>
+    println("V132_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

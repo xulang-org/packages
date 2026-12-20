@@ -1,0 +1,365 @@
+@"github.com/xulang-org/packages/prompt"
+
+#compress/lz4
+#errors
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+pub const MAX_PROMPT_BATCH_ITEMS = 256
+pub const MAX_PROMPT_BATCH_WORKERS = 32
+
+pub fn (e $&Executor) set_timeout_ns(ns int) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" {
+        c := $&e.ant
+        c.set_timeout_ns(ns)
+    } else if e.backend == "gemini" {
+        c := $&e.gem
+        c.set_timeout_ns(ns)
+    } else {
+        c := $&e.oai
+        c.set_timeout_ns(ns)
+    }
+}
+
+pub fn (e &Executor) timeout_ns() int {
+    if e.backend == "local" { << 0 }
+    if e.backend == "anthropic" { << e.ant.timeout_ns }
+    if e.backend == "gemini" { << e.gem.timeout_ns }
+    << e.oai.timeout_ns
+}
+
+pub fn (e $&Executor) set_max_retries(n int) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" {
+        c := $&e.ant
+        c.set_max_retries(n)
+    } else if e.backend == "gemini" {
+        c := $&e.gem
+        c.set_max_retries(n)
+    } else {
+        c := $&e.oai
+        c.set_max_retries(n)
+    }
+}
+
+pub fn (e &Executor) max_retries() int {
+    if e.backend == "local" { << 0 }
+    if e.backend == "anthropic" { << e.ant.max_retries }
+    if e.backend == "gemini" { << e.gem.max_retries }
+    << e.oai.max_retries
+}
+
+pub fn (e $&Executor) set_insecure_skip_verify(skip bool) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" {
+        c := $&e.ant
+        c.set_insecure_skip_verify(skip)
+    } else if e.backend == "gemini" {
+        c := $&e.gem
+        c.set_insecure_skip_verify(skip)
+    } else {
+        c := $&e.oai
+        c.set_insecure_skip_verify(skip)
+    }
+}
+
+pub fn (e $&Executor) set_tls_server_name(name string) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" {
+        c := $&e.ant
+        c.set_tls_server_name(name)
+    } else if e.backend == "gemini" {
+        c := $&e.gem
+        c.set_tls_server_name(name)
+    } else {
+        c := $&e.oai
+        c.set_tls_server_name(name)
+    }
+}
+
+pub fn (e $&Executor) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    if e.backend == "local" { << }
+    if e.backend == "anthropic" {
+        c := $&e.ant
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else if e.backend == "gemini" {
+        c := $&e.gem
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    } else {
+        c := $&e.oai
+        c.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+    }
+}
+
+fn eff_prompt_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: invalid LZ4 max_bytes out of bounds")
+    }
+    << max_bytes
+}
+
+pub fn compress_prompt_lz4(raw &string) string {
+    if raw.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: payload exceeds MAX_RENDERED_PROMPT_BYTES")
+    }
+    << lz4.compress(raw) >>>
+}
+
+pub fn decompress_prompt_lz4_limit(data &string, max_bytes int) string {
+    lim := eff_prompt_lz4_max(max_bytes) >>>
+    if data.len == 0 {
+        >> errors.new("prompt: empty compressed LZ4 payload")
+    }
+    if data.len > MAX_RENDERED_PROMPT_BYTES + 65536 {
+        >> errors.new("prompt: compressed LZ4 payload exceeds max size")
+    }
+    << transport.lz4_decompress_limit(data, lim) >>>
+}
+
+pub fn decompress_prompt_lz4(data &string) string {
+    << decompress_prompt_lz4_limit(data, MAX_RENDERED_PROMPT_BYTES) >>>
+}
+
+pub fn extract_structured_openai_lz4(client &openai.Client, model string, system_prompt string,
+                                     user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $msgs := []openai.Message{}
+    if system_prompt.len > 0 { msgs.push(openai.message("system", system_prompt + "")) }
+    msgs.push(openai.message("user", user_prompt + ""))
+    $attempt := 0
+    for {
+        $copy_msgs := []openai.Message{}
+        for i in 0:msgs.len { copy_msgs.push(openai.message(msgs[i].role + "", msgs[i].content + "")) }
+        $req := openai.chat_request(model + "", ~copy_msgs)
+        req.temperature = 0.0
+        req.has_temperature = true
+        resp := client.chat_lz4(&req) >>>
+        $verr := ""
+        blk := try_validate_extracted_json(&resp.content, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        $prev := resp.content + ""
+        if prev.len > 8192 { prev = prev[0:8192] }
+        msgs.push(openai.message("assistant", prev))
+        msgs.push(openai.message("user", build_repair_feedback(&verr, required_keys)))
+        attempt += 1
+    }
+    << ""
+}
+
+pub fn extract_structured_anthropic_lz4(client &anthropic.Client, model string, system_prompt string,
+                                        user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $msgs := [anthropic.message("user", user_prompt + "")]
+    $attempt := 0
+    for {
+        $copy_msgs := []anthropic.Message{}
+        for i in 0:msgs.len { copy_msgs.push(anthropic.message(msgs[i].role + "", msgs[i].content + "")) }
+        $req := anthropic.messages_request(model + "", ~copy_msgs, 1024)
+        if system_prompt.len > 0 { req.system = system_prompt + "" }
+        req.temperature = 0.0
+        req.has_temperature = true
+        resp := client.messages_lz4(&req) >>>
+        $verr := ""
+        blk := try_validate_extracted_json(&resp.content, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        $prev := resp.content + ""
+        if prev.len > 8192 { prev = prev[0:8192] }
+        msgs.push(anthropic.message("assistant", prev))
+        msgs.push(anthropic.message("user", build_repair_feedback(&verr, required_keys)))
+        attempt += 1
+    }
+    << ""
+}
+
+pub fn extract_structured_gemini_lz4(client &gemini.Client, model string, system_prompt string,
+                                     user_prompt string, required_keys &[]string, max_parse_retries int) string {
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES || user_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    max_r := clamp_parse_retries(max_parse_retries)
+    $contents := [gemini.user_text(user_prompt + "")]
+    $attempt := 0
+    for {
+        $copy_c := []gemini.Content{}
+        for i in 0:contents.len {
+            $txt := ""
+            if contents[i].parts.len > 0 { txt = contents[i].parts[0].text + "" }
+            if contents[i].role == "model" { copy_c.push(gemini.model_text(txt)) }
+            else { copy_c.push(gemini.user_text(txt)) }
+        }
+        $req := gemini.generate_request(model + "", ~copy_c)
+        if system_prompt.len > 0 { req.system_instruction = system_prompt + "" }
+        req.temperature = 0.0
+        req.has_temperature = true
+        resp := client.generate_lz4(&req) >>>
+        $verr := ""
+        blk := try_validate_extracted_json(&resp.text, required_keys, $&verr)
+        if verr.len == 0 { << blk }
+        if attempt >= max_r { >> errors.new(verr) }
+        $prev := resp.text + ""
+        if prev.len > 8192 { prev = prev[0:8192] }
+        contents.push(gemini.model_text(prev))
+        contents.push(gemini.user_text(build_repair_feedback(&verr, required_keys)))
+        attempt += 1
+    }
+    << ""
+}
+
+pub fn (e &Executor) run_rendered_lz4(rp &RenderedPrompt) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    if rp.system.len > MAX_RENDERED_PROMPT_BYTES || rp.user.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: rendered prompt exceeds max size")
+    }
+    if e.backend == "local" {
+        h := e.local_fn
+        << h(&rp.system, &rp.user)
+    }
+    if e.backend == "anthropic" {
+        $req := anthropic.messages_request(e.model + "", [anthropic.message("user", rp.user + "")], 1024)
+        if rp.system.len > 0 { req.system = rp.system + "" }
+        resp := e.ant.messages_lz4(&req) >>>
+        << resp.content
+    }
+    if e.backend == "gemini" {
+        $req := gemini.generate_request(e.model + "", [gemini.user_text(rp.user + "")])
+        if rp.system.len > 0 { req.system_instruction = rp.system + "" }
+        resp := e.gem.generate_lz4(&req) >>>
+        << resp.text
+    }
+    $msgs := []openai.Message{}
+    if rp.system.len > 0 { msgs.push(openai.message("system", rp.system + "")) }
+    msgs.push(openai.message("user", rp.user + ""))
+    req := openai.chat_request(e.model + "", ~msgs)
+    resp := e.oai.chat_lz4(&req) >>>
+    << resp.content
+}
+
+pub fn (e &Executor) run_template_lz4(reg &PromptRegistry, name string, version string, vars &map[string]string) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    rp := reg.render_prompt(&name, &version, vars) >>>
+    << e.run_rendered_lz4(&rp) >>>
+}
+
+pub fn (e &Executor) extract_json_lz4(system_prompt string, user_prompt string, required_keys &[]string) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    if e.backend == "local" {
+        << extract_structured_local(e.local_fn, system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+    }
+    if e.backend == "anthropic" {
+        << extract_structured_anthropic_lz4(&e.ant, e.model + "", system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+    }
+    if e.backend == "gemini" {
+        << extract_structured_gemini_lz4(&e.gem, e.model + "", system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+    }
+    << extract_structured_openai_lz4(&e.oai, e.model + "", system_prompt, user_prompt, required_keys, e.parse_retries) >>>
+}
+
+pub fn (e &Executor) extract_template_json_lz4(reg &PromptRegistry, name string, version string,
+                                               vars &map[string]string, required_keys &[]string) string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    rp := reg.render_prompt(&name, &version, vars) >>>
+    << e.extract_json_lz4(rp.system, rp.user, required_keys) >>>
+}
+
+struct PromptBatchOutcome {
+    idx int
+    json_text string
+    err_msg string
+}
+
+fn try_extract_one_lz4(ex &Executor, sys string, usr string, req_keys &[]string, err_out $&string) string {
+    *err_out = ""
+    << ex.extract_json_lz4(sys, usr, req_keys) >>> (err) {
+        *err_out = err.msg()
+        << ""
+    }
+}
+
+fn run_prompt_batch_worker(ex Executor, sys string, prompts []string, req_keys []string,
+                           jobs chan int, out_ch chan PromptBatchOutcome) {
+    for {
+        idx := <-jobs
+        if idx < 0 { <- }
+        $emsg := ""
+        val := try_extract_one_lz4(&ex, sys + "", prompts[idx] + "", &req_keys, $&emsg)
+        out_ch <- PromptBatchOutcome{idx: idx, json_text: val, err_msg: emsg}
+    }
+}
+
+pub fn (e &Executor) extract_batch_json_lz4(system_prompt string, user_prompts &[]string,
+                                            required_keys &[]string, max_workers int) []string {
+    if e.is_closed() { >> errors.new("prompt: executor is closed") }
+    if system_prompt.len > MAX_RENDERED_PROMPT_BYTES {
+        >> errors.new("prompt: structured extraction prompt exceeds max size")
+    }
+    _ := validate_required_keys_spec(required_keys) >>>
+    n := user_prompts.len
+    if n == 0 { << []string{} }
+    if n > MAX_PROMPT_BATCH_ITEMS {
+        >> errors.new("prompt: batch size exceeds MAX_PROMPT_BATCH_ITEMS")
+    }
+    $prompts_copy := []string{}
+    prompts_copy.reserve(n)
+    for i in 0:n {
+        if user_prompts[i].len > MAX_RENDERED_PROMPT_BYTES {
+            >> errors.new("prompt: batch user_prompt exceeds max size")
+        }
+        prompts_copy.push(user_prompts[i] + "")
+    }
+    $keys_copy := []string{}
+    keys_copy.reserve(required_keys.len)
+    for i in 0:required_keys.len {
+        keys_copy.push(required_keys[i] + "")
+    }
+    $workers := max_workers
+    if workers <= 0 { workers = 4 }
+    if workers > MAX_PROMPT_BATCH_WORKERS { workers = MAX_PROMPT_BATCH_WORKERS }
+    if workers > n { workers = n }
+
+    jobs := chan int{cap: n + workers}
+    for i in 0:n { jobs <- i }
+    for _ in 0:workers { jobs <- -1 }
+    out_ch := chan PromptBatchOutcome{cap: n}
+    for _ in 0:workers {
+        $p_clone := []string{}
+        p_clone.reserve(n)
+        for pi in 0:n { p_clone.push(prompts_copy[pi] + "") }
+        $k_clone := []string{}
+        k_clone.reserve(keys_copy.len)
+        for ki in 0:keys_copy.len { k_clone.push(keys_copy[ki] + "") }
+        xu run_prompt_batch_worker(e.dup(), system_prompt + "", ~p_clone, ~k_clone, jobs, out_ch)
+    }
+
+    $out := []string{}
+    out.reserve(n)
+    for _ in 0:n { out.push("") }
+    $first_err := ""
+    for _ in 0:n {
+        item := <-out_ch
+        if item.err_msg.len > 0 && first_err.len == 0 {
+            first_err = item.err_msg
+        }
+        if item.idx >= 0 && item.idx < n {
+            out[item.idx] = item.json_text
+        }
+    }
+    if first_err.len > 0 {
+        >> errors.new(first_err)
+    }
+    << out
+}

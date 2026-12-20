@@ -1,0 +1,452 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+pub struct SpeakerEncoderConfig {
+    pub in_mels int
+    pub channels int
+    pub emb_dim int
+    pub n_blocks int
+    pub kernel_size int
+    pub sample_rate int
+    pub n_fft int
+    pub hop int
+}
+
+pub fn validate_speaker_encoder_config(cfg &SpeakerEncoderConfig) int {
+    if cfg.in_mels <= 0 || cfg.in_mels > 512 {
+        >> errors.new("voice_tts: invalid speaker_encoder in_mels")
+    }
+    if cfg.channels <= 0 || cfg.channels > 2048 || cfg.emb_dim <= 0 || cfg.emb_dim > 8192 {
+        >> errors.new("voice_tts: invalid speaker_encoder channels/emb_dim")
+    }
+    if cfg.n_blocks < 0 || cfg.n_blocks > 128 {
+        >> errors.new("voice_tts: invalid speaker_encoder n_blocks")
+    }
+    if cfg.kernel_size <= 0 || cfg.kernel_size > 65 || (cfg.kernel_size % 2) == 0 {
+        >> errors.new("voice_tts: speaker_encoder kernel_size must be positive odd <= 65")
+    }
+    if cfg.sample_rate <= 0 || cfg.sample_rate > 384000 {
+        >> errors.new("voice_tts: invalid speaker_encoder sample_rate")
+    }
+    if !is_pow2_fft(cfg.n_fft) || cfg.hop <= 0 || cfg.hop > cfg.n_fft {
+        >> errors.new("voice_tts: speaker_encoder requires power-of-two n_fft and 0 < hop <= n_fft")
+    }
+    << 0
+}
+
+struct SpkResBlock {
+    c1_w metal.F32Matrix
+    c1_b metal.F32Matrix
+    c1_has_b bool
+    c2_w metal.F32Matrix
+    c2_b metal.F32Matrix
+    c2_has_b bool
+    dilation int
+}
+
+pub struct MetalSpeakerEncoder {
+    pub dev metal.Device
+    pub cfg SpeakerEncoderConfig
+    conv_in_w metal.F32Matrix
+    conv_in_b metal.F32Matrix
+    conv_in_has_b bool
+    blocks []SpkResBlock
+    proj_w metal.F32Matrix
+    proj_b metal.F32Matrix
+    proj_has_b bool
+    pub closed bool
+}
+
+pub fn (s &MetalSpeakerEncoder) is_closed() bool {
+    << s.closed
+}
+
+pub fn (s $&MetalSpeakerEncoder) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    qclose_f32($&s.conv_in_w)
+    qclose_f32($&s.conv_in_b)
+    for i in 0:s.blocks.len {
+        blk := $&s.blocks[i]
+        qclose_f32($&blk.c1_w)
+        qclose_f32($&blk.c1_b)
+        qclose_f32($&blk.c2_w)
+        qclose_f32($&blk.c2_b)
+    }
+    qclose_f32($&s.proj_w)
+    qclose_f32($&s.proj_b)
+    sdev := $&s.dev
+    _ := sdev.retire() >>> (_) { << 0 }
+    << 0
+}
+
+fn (s $&MetalSpeakerEncoder) drop() {
+    _ := s.close()
+}
+
+pub fn load_speaker_encoder(path string, cfg &SpeakerEncoderConfig) MetalSpeakerEncoder {
+    _ := validate_speaker_encoder_config(cfg) >>>
+    if !metal.available() { >> errors.new("voice_tts: Metal GPU unavailable") }
+    $st := open_st(path + "") >>>
+    $dev := metal.open() >>> (err) {
+        st.close()
+        >> err
+    }
+    $ciw0 := dev.matrix_f32(1, 1) >>> (err) {
+        qclose_dev($&dev)
+        st.close()
+        >> err
+    }
+    $cib0 := dev.matrix_f32(1, 1) >>> (err) {
+        qclose_f32($&ciw0)
+        qclose_dev($&dev)
+        st.close()
+        >> err
+    }
+    $pw0 := dev.matrix_f32(1, 1) >>> (err) {
+        qclose_f32($&ciw0)
+        qclose_f32($&cib0)
+        qclose_dev($&dev)
+        st.close()
+        >> err
+    }
+    $pb0 := dev.matrix_f32(1, 1) >>> (err) {
+        qclose_f32($&ciw0)
+        qclose_f32($&cib0)
+        qclose_f32($&pw0)
+        qclose_dev($&dev)
+        st.close()
+        >> err
+    }
+    $enc := MetalSpeakerEncoder{
+        dev: dev,
+        cfg: SpeakerEncoderConfig{
+            in_mels: cfg.in_mels, channels: cfg.channels, emb_dim: cfg.emb_dim,
+            n_blocks: cfg.n_blocks, kernel_size: cfg.kernel_size,
+            sample_rate: cfg.sample_rate, n_fft: cfg.n_fft, hop: cfg.hop
+        },
+        conv_in_w: ciw0,
+        conv_in_b: cib0,
+        conv_in_has_b: false,
+        blocks: []SpkResBlock{},
+        proj_w: pw0,
+        proj_b: pb0,
+        proj_has_b: false,
+        closed: false
+    }
+
+    qclose_f32($&enc.conv_in_w)
+    enc.conv_in_w = st.upload_f32(&enc.dev, "conv_in.weight", cfg.channels, cfg.in_mels * cfg.kernel_size) >>> (err) {
+        _ := enc.close()
+        st.close()
+        >> err
+    }
+    qclose_f32($&enc.conv_in_b)
+    $has_ci_b := false
+    enc.conv_in_b = st.upload_opt_bias(&enc.dev, "conv_in.bias", cfg.channels, $&has_ci_b) >>> (err) {
+        _ := enc.close()
+        st.close()
+        >> err
+    }
+    enc.conv_in_has_b = has_ci_b
+
+    for i in 0:cfg.n_blocks {
+        px := "blocks." + str(i) + "."
+        c1w := st.upload_f32(&enc.dev, px + "conv1.weight", cfg.channels, cfg.channels * cfg.kernel_size) >>> (err) {
+            _ := enc.close()
+            st.close()
+            >> err
+        }
+        $hb1 := false
+        c1b := st.upload_opt_bias(&enc.dev, px + "conv1.bias", cfg.channels, $&hb1) >>> (err) {
+            $tmp := c1w
+            qclose_f32($&tmp)
+            _ := enc.close()
+            st.close()
+            >> err
+        }
+        c2w := st.upload_f32(&enc.dev, px + "conv2.weight", cfg.channels, cfg.channels) >>> (err) {
+            $t1 := c1w
+            $t2 := c1b
+            qclose_f32($&t1)
+            qclose_f32($&t2)
+            _ := enc.close()
+            st.close()
+            >> err
+        }
+        $hb2 := false
+        c2b := st.upload_opt_bias(&enc.dev, px + "conv2.bias", cfg.channels, $&hb2) >>> (err) {
+            $t1 := c1w
+            $t2 := c1b
+            $t3 := c2w
+            qclose_f32($&t1)
+            qclose_f32($&t2)
+            qclose_f32($&t3)
+            _ := enc.close()
+            st.close()
+            >> err
+        }
+        dil := 1 + (i % 3)
+        enc.blocks.push(SpkResBlock{
+            c1_w: c1w, c1_b: c1b, c1_has_b: hb1,
+            c2_w: c2w, c2_b: c2b, c2_has_b: hb2,
+            dilation: dil
+        })
+    }
+
+    qclose_f32($&enc.proj_w)
+    enc.proj_w = st.upload_f32(&enc.dev, "proj.weight", cfg.emb_dim, cfg.channels * 2) >>> (err) {
+        _ := enc.close()
+        st.close()
+        >> err
+    }
+    qclose_f32($&enc.proj_b)
+    $hpb := false
+    enc.proj_b = st.upload_opt_bias(&enc.dev, "proj.bias", cfg.emb_dim, $&hpb) >>> (err) {
+        _ := enc.close()
+        st.close()
+        >> err
+    }
+    enc.proj_has_b = hpb
+    st.close()
+    << enc
+}
+
+fn batch_conv1d_opt(b $&metal.Batch, dst $&metal.F32Matrix, x &metal.F32Matrix, w &metal.F32Matrix,
+                    bias &metal.F32Matrix, has_bias bool, k int, stride int, pad int, dil int, groups int) int {
+    if has_bias {
+        << b.conv1d_f32(dst, x, w, bias, k, stride, pad, dil, groups) >>>
+    }
+    << b.conv1d_f32_nobias(dst, x, w, k, stride, pad, dil, groups) >>>
+}
+
+pub fn (s &MetalSpeakerEncoder) encode_pcm(pcm &[]f32, sr int) []f32 {
+    if s.closed { >> errors.new("voice_tts: speaker encoder closed") }
+    if pcm.len <= 0 || pcm.len > MAX_AUDIO_SAMPLES || sr <= 0 {
+        >> errors.new("voice_tts: invalid audio buffer or sample rate for speaker encoding")
+    }
+    $n_frames := 0
+    mel := log_mel_f32(pcm, sr, s.cfg.n_fft, s.cfg.hop, s.cfg.in_mels, $&n_frames)
+    if n_frames <= 0 { >> errors.new("voice_tts: empty audio for speaker encoding") }
+
+    c := s.cfg.channels
+    k := s.cfg.kernel_size
+    pad_in := (k - 1) / 2
+
+    $mx := s.dev.matrix_f32(s.cfg.in_mels, n_frames) >>>
+    _ := mx.write_f32(&mel) >>> (err) {
+        qclose_f32($&mx)
+        >> err
+    }
+    $h0 := s.dev.matrix_f32(c, n_frames) >>> (err) {
+        qclose_f32($&mx)
+        >> err
+    }
+    $h1 := s.dev.matrix_f32(c, n_frames) >>> (err) {
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        >> err
+    }
+    $h2 := s.dev.matrix_f32(c, n_frames) >>> (err) {
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        >> err
+    }
+
+    $b := s.dev.begin_batch() >>> (err) {
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        qclose_f32($&h2)
+        >> err
+    }
+    _ := batch_conv1d_opt($&b, $&h1, &mx, &s.conv_in_w, &s.conv_in_b, s.conv_in_has_b, k, 1, pad_in, 1, 1) >>> (err) {
+        qclose_batch($&b)
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        qclose_f32($&h2)
+        >> err
+    }
+    _ := b.leaky_relu_f32($&h0, &h1, 0.1) >>> (err) {
+        qclose_batch($&b)
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        qclose_f32($&h2)
+        >> err
+    }
+    for bi in 0:s.blocks.len {
+        blk := &s.blocks[bi]
+        pad_b := (blk.dilation * (k - 1)) / 2
+        _ := batch_conv1d_opt($&b, $&h1, &h0, &blk.c1_w, &blk.c1_b, blk.c1_has_b, k, 1, pad_b, blk.dilation, 1) >>> (err) {
+            qclose_batch($&b)
+            qclose_f32($&mx)
+            qclose_f32($&h0)
+            qclose_f32($&h1)
+            qclose_f32($&h2)
+            >> err
+        }
+        _ := b.leaky_relu_f32($&h2, &h1, 0.1) >>> (err) {
+            qclose_batch($&b)
+            qclose_f32($&mx)
+            qclose_f32($&h0)
+            qclose_f32($&h1)
+            qclose_f32($&h2)
+            >> err
+        }
+        _ := batch_conv1d_opt($&b, $&h1, &h2, &blk.c2_w, &blk.c2_b, blk.c2_has_b, 1, 1, 0, 1, 1) >>> (err) {
+            qclose_batch($&b)
+            qclose_f32($&mx)
+            qclose_f32($&h0)
+            qclose_f32($&h1)
+            qclose_f32($&h2)
+            >> err
+        }
+        _ := b.add_f32($&h2, &h0, &h1) >>> (err) {
+            qclose_batch($&b)
+            qclose_f32($&mx)
+            qclose_f32($&h0)
+            qclose_f32($&h1)
+            qclose_f32($&h2)
+            >> err
+        }
+        _ := b.scale_f32($&h0, &h2, 1.0) >>> (err) {
+            qclose_batch($&b)
+            qclose_f32($&mx)
+            qclose_f32($&h0)
+            qclose_f32($&h1)
+            qclose_f32($&h2)
+            >> err
+        }
+    }
+    $f := b.commit() >>> (err) {
+        qclose_batch($&b)
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        qclose_f32($&h2)
+        >> err
+    }
+    _ := f.wait() >>> (err) {
+        qclose_fence($&f)
+        qclose_batch($&b)
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        qclose_f32($&h2)
+        >> err
+    }
+    qclose_fence($&f)
+    qclose_batch($&b)
+    feats := h0.to_f32() >>> (err) {
+        qclose_f32($&mx)
+        qclose_f32($&h0)
+        qclose_f32($&h1)
+        qclose_f32($&h2)
+        >> err
+    }
+    qclose_f32($&mx)
+    qclose_f32($&h0)
+    qclose_f32($&h1)
+    qclose_f32($&h2)
+
+    $stats := []f32{}
+    stats.resize_zero(c * 2)
+    f_cnt := f64(n_frames)
+    for ch in 0:c {
+        base := ch * n_frames
+        $sum := 0.0
+        for fr in 0:n_frames { sum += f64(feats[base + fr]) }
+        mean := sum / f_cnt
+        $sq := 0.0
+        for fr in 0:n_frames {
+            d := f64(feats[base + fr]) - mean
+            sq += d * d
+        }
+        std := math.sqrt(sq / f_cnt + 1.0e-6)
+        stats[ch] = f32(mean)
+        stats[c + ch] = f32(std)
+    }
+
+    $ms := s.dev.matrix_f32(1, c * 2) >>>
+    _ := ms.write_f32(&stats) >>> (err) {
+        qclose_f32($&ms)
+        >> err
+    }
+    $mout := s.dev.matrix_f32(1, s.cfg.emb_dim) >>> (err) {
+        qclose_f32($&ms)
+        >> err
+    }
+    $mraw := s.dev.matrix_f32(1, s.cfg.emb_dim) >>> (err) {
+        qclose_f32($&ms)
+        qclose_f32($&mout)
+        >> err
+    }
+    $bp := s.dev.begin_batch() >>> (err) {
+        qclose_f32($&ms)
+        qclose_f32($&mout)
+        qclose_f32($&mraw)
+        >> err
+    }
+    if s.proj_has_b {
+        _ := bp.gemm_f32_nt($&mraw, &ms, &s.proj_w) >>> (err) {
+            qclose_batch($&bp)
+            qclose_f32($&ms)
+            qclose_f32($&mout)
+            qclose_f32($&mraw)
+            >> err
+        }
+        _ := bp.add_f32($&mout, &mraw, &s.proj_b) >>> (err) {
+            qclose_batch($&bp)
+            qclose_f32($&ms)
+            qclose_f32($&mout)
+            qclose_f32($&mraw)
+            >> err
+        }
+    } else {
+        _ := bp.gemm_f32_nt($&mout, &ms, &s.proj_w) >>> (err) {
+            qclose_batch($&bp)
+            qclose_f32($&ms)
+            qclose_f32($&mout)
+            qclose_f32($&mraw)
+            >> err
+        }
+    }
+    $fp := bp.commit() >>> (err) {
+        qclose_batch($&bp)
+        qclose_f32($&ms)
+        qclose_f32($&mout)
+        qclose_f32($&mraw)
+        >> err
+    }
+    _ := fp.wait() >>> (err) {
+        qclose_fence($&fp)
+        qclose_batch($&bp)
+        qclose_f32($&ms)
+        qclose_f32($&mout)
+        qclose_f32($&mraw)
+        >> err
+    }
+    qclose_fence($&fp)
+    qclose_batch($&bp)
+    $emb := mout.to_f32() >>> (err) {
+        qclose_f32($&ms)
+        qclose_f32($&mout)
+        qclose_f32($&mraw)
+        >> err
+    }
+    qclose_f32($&ms)
+    qclose_f32($&mout)
+    qclose_f32($&mraw)
+
+    $n2 := 0.0
+    for i in 0:emb.len { n2 += f64(emb[i]) * f64(emb[i]) }
+    inv := 1.0 / (math.sqrt(n2) + 1.0e-8)
+    for i in 0:emb.len { emb[i] = f32(f64(emb[i]) * inv) }
+    << emb
+}

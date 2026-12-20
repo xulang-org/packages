@@ -1,0 +1,410 @@
+@main
+
+#errors
+#ffi
+#net
+#os
+#strings
+kafka #"github.com/xulang-org/packages/kafka"
+mqtt #"github.com/xulang-org/packages/mqtt"
+nats #"github.com/xulang-org/packages/nats"
+rabbitmq #"github.com/xulang-org/packages/rabbitmq"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            if xu_target_os() == 0 {
+                ffi.write_u32(buf, 12, u32(1))
+                np := ffi.offset(buf, 12)
+                _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(4130), np, u32(4))
+                _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(4130), np, u32(4))
+            }
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v149_a: " + msg) }
+    << 0
+}
+
+fn close_fd_q(fd int) {
+    if fd >= 0 {
+        _ := net.conn_close(fd) >>> (_) { << }
+    }
+}
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn wrap_kafka_fetch_resp(batches string) string {
+    << kafka.encode_i32(1) +
+       kafka.encode_i32(0) +
+       kafka.encode_i32(1) +
+       kafka.encode_string("orders") +
+       kafka.encode_i32(1) +
+       kafka.encode_i32(0) +
+       kafka.encode_i16(0) +
+       kafka.encode_i64(10) +
+       kafka.encode_i64(10) +
+       kafka.encode_i32(0) +
+       kafka.encode_i32(batches.len) +
+       batches
+}
+
+fn expect_kafka_limit_err(resp string, lim int) bool {
+    _ := kafka.parse_fetch_records_limit(resp, lim) >>> (_) { << true }
+    << false
+}
+
+fn expect_kafka_strict_err(resp string, lim int) bool {
+    _ := kafka.parse_fetch_records_strict(resp, lim) >>> (_) { << true }
+    << false
+}
+
+fn kafka_produce_peer(fd int, done chan int) {
+    lh := read_exact_fd(fd, 4)
+    if lh.len != 4 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    flen := kafka.decode_i32(&lh, 0)
+    body := read_exact_fd(fd, flen)
+    if body.len != flen || kafka.decode_i16(&body, 0) != 0 {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    corr := body[4:8] + ""
+    rb := corr + kafka.encode_i32(1) + kafka.encode_string("orders") + kafka.encode_i32(1) + kafka.encode_i32(0) + kafka.encode_i16(0) + kafka.encode_i64(77) + kafka.encode_i64(0)
+    ok := write_all_fd(fd, kafka.encode_i32(rb.len) + rb)
+    if ok { done <- 1 } else { done <- 0 }
+}
+
+fn test_kafka_compressed_batches_and_pool_redial() int {
+    recs1 := [
+        kafka.ProduceRecord{key: "k1", value: "alpha-payload-0123456789", headers: [kafka.RecordHeader{key: "h1", value: "v1"}]},
+        kafka.ProduceRecord{key: "k2", value: "beta-payload-0123456789", headers: []kafka.RecordHeader{}}
+    ]
+    recs2 := [
+        kafka.ProduceRecord{key: "k3", value: "gamma-payload-0123456789", headers: []kafka.RecordHeader{}}
+    ]
+    b_gz := kafka.build_record_batch_multi_compressed(&recs1, kafka.COMPRESSION_GZIP) >>>
+    b_zs := kafka.build_record_batch_multi_compressed(&recs2, kafka.COMPRESSION_ZSTD) >>>
+    fresp := wrap_kafka_fetch_resp(b_gz + b_zs)
+
+    parsed := kafka.parse_fetch_records_strict(fresp + "", 4096) >>>
+    assert_ok(parsed.len == 3 && parsed[0].value == "alpha-payload-0123456789" && parsed[2].key == "k3", "kafka multi-batch gzip+zstd strict decode") >>>
+    assert_ok(expect_kafka_limit_err(fresp + "", 24), "kafka multi-batch remaining budget must block bomb") >>>
+
+    torn := wrap_kafka_fetch_resp(b_gz + "0123456789012345")
+    compat := kafka.parse_fetch_records(torn + "") >>>
+    assert_ok(compat.len == 2, "kafka parse_fetch_records preserves v137 partial trailing compatibility") >>>
+    assert_ok(expect_kafka_strict_err(torn, 4096), "kafka parse_fetch_records_strict rejects trailing partial batch") >>>
+
+    stale := make_pair() >>>
+    close_fd_q(stale[1])
+    live := make_pair() >>>
+    done := chan int{cap: 1}
+    xu kafka_produce_peer(live[1], done)
+
+    $kp := kafka.new_pool("kafka.local:9092", "xu-v149", 4)
+    kp.put(kafka.Client{fd: stale[0], broker: "kafka.local:9092", client_id: "xu-v149", next_correlation_id: 1})
+    kp.put(kafka.Client{fd: live[0], broker: "kafka.local:9092", client_id: "xu-v149", next_correlation_id: 1})
+    off := kp.produce_batch_compressed("orders", 0, 1, recs2, kafka.COMPRESSION_ZSTD) >>>
+    assert_ok(off == 77 && (<-done) == 1 && kp.idle_count() == 1, "kafka.Pool flash-disconnect single redial") >>>
+    kp.close()
+    close_fd_q(live[1])
+    << 0
+}
+
+fn expect_nats_decomp_err(data &string, enc string, lim int) bool {
+    _ := nats.decompress_payload_limit(data, enc, lim) >>> (_) { << true }
+    << false
+}
+
+fn expect_nats_req_err(c $&nats.Client) bool {
+    _ := c.request("svc.bad", "hi") >>> (_) { << true }
+    << false
+}
+
+fn nats_req_peer(fd int, done chan int) {
+    $raw := ""
+    while !strings.contains(&raw, "ping-body\r\n") {
+        ch := net.conn_read(fd, 4096) >>> (_) { << }
+        if ch.len == 0 {
+            done <- 0
+            <<
+        }
+        raw = raw + ch
+    }
+    if !strings.contains(&raw, "SUB _INBOX.") || !strings.contains(&raw, "UNSUB ") || !strings.contains(&raw, " 1\r\n") {
+        done <- 0
+        <<
+    }
+    sub_idx := strings.index_of(&raw, "SUB ")
+    sub_end := strings.index_of(&raw, "\r\n")
+    sub_line := raw[(sub_idx + 4):sub_end] + ""
+    sp := strings.index_byte(&sub_line, 32)
+    inbox := sub_line[0:sp] + ""
+    sid := sub_line[(sp + 1):sub_line.len] + ""
+    hdr_blob := "NATS/1.0\r\nX-Reply: ok\r\n\r\n"
+    pay := "pong-v149"
+    reply := "HMSG " + inbox + " " + sid + " " + str(hdr_blob.len) + " " + str(hdr_blob.len + pay.len) + "\r\n" + hdr_blob + pay + "\r\n"
+    if write_all_fd(fd, reply) { done <- 1 } else { done <- 0 }
+}
+
+fn test_nats_compression_inbox_unsub_and_redial() int {
+    src := "nats-compressed-stream-payload-0123456789abcdef"
+    gz := nats.compress_payload(&src, "gzip") >>>
+    zs := nats.compress_payload(&src, "zstd") >>>
+    assert_ok(nats.decompress_payload_limit(&gz, "gzip", 1024) >>> == src, "nats gzip roundtrip") >>>
+    assert_ok(expect_nats_decomp_err(&zs, "zstd", 12), "nats zstd bomb budget guard") >>>
+    $hm_hdrs := map[string]string{}
+    hm_hdrs["Content-Encoding"] = "zstd"
+    hm := nats.HeaderMessage{
+        subject: "events", sid: "1", reply_to: "",
+        headers: hm_hdrs,
+        status_code: "", status_desc: "", data: zs
+    }
+    assert_ok(nats.decompress_header_msg_limit(&hm, 1024) >>> == src, "nats HeaderMessage zstd decode") >>>
+
+    ep := make_pair() >>>
+    _ := write_all_fd(ep[1], "-ERR 'Permissions Violation'\r\n")
+    $nc := nats.Client{fd: ep[0], buf: "", addr: "nats.local:4222", next_sid: 1, server_info: ""}
+    assert_ok(expect_nats_req_err($&nc) && nc.is_closed(), "nats -ERR must abort_conn immediately") >>>
+    close_fd_q(ep[1])
+
+    stale := make_pair() >>>
+    close_fd_q(stale[1])
+    live := make_pair() >>>
+    done := chan int{cap: 1}
+    xu nats_req_peer(live[1], done)
+    $np := nats.new_pool("nats.local:4222", 4)
+    np.put_conn(stale[0])
+    np.put_conn(live[0])
+    $req_hdrs := map[string]string{}
+    req_hdrs["X-Req"] = "1"
+    rep := np.request_headers("svc.echo", req_hdrs, "ping-body") >>>
+    assert_ok(rep.data == "pong-v149" && (<-done) == 1 && np.idle_count() == 1, "nats.Pool request_headers UNSUB + flash-disconnect redial") >>>
+    np.close()
+    close_fd_q(live[1])
+    << 0
+}
+
+fn expect_rmq_props_err(p &rabbitmq.PublishProperties) bool {
+    _ := rabbitmq.validate_publish_properties(p) >>> (_) { << true }
+    << false
+}
+
+fn expect_rmq_decomp_err(d &rabbitmq.Delivery, lim int) bool {
+    _ := rabbitmq.decompress_delivery_limit(d, lim) >>> (_) { << true }
+    << false
+}
+
+fn expect_rmq_get_err(c $&rabbitmq.Client) bool {
+    _ := c.get_delivery("orders", true) >>> (_) { << true }
+    << false
+}
+
+fn rmq_splice_peer(fd int, done chan int) {
+    hdr := read_exact_fd(fd, 7)
+    if hdr.len != 7 {
+        done <- 0
+        <<
+    }
+    sz := rabbitmq.decode_i32(hdr, 3)
+    _ := read_exact_fd(fd, sz + 1)
+    get_ok_args := rabbitmq.encode_i64(1) + rabbitmq.encode_i8(0) + rabbitmq.encode_shortstr("") + rabbitmq.encode_shortstr("orders") + rabbitmq.encode_i32(0)
+    f_method := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_BASIC, 71, get_ok_args))
+    f_hdr := rabbitmq.build_frame(rabbitmq.FRAME_HEADER, 1, rabbitmq.encode_i16(rabbitmq.CLASS_BASIC) + rabbitmq.encode_i16(0) + rabbitmq.encode_i64(5) + rabbitmq.encode_i16(0))
+    f_wrong_ch := rabbitmq.build_frame(rabbitmq.FRAME_BODY, 2, "hello")
+    _ := write_all_fd(fd, f_method + f_hdr + f_wrong_ch)
+    done <- 1
+}
+
+fn rmq_flow_peer(fd int, done chan int) {
+    hdr := read_exact_fd(fd, 7)
+    if hdr.len != 7 {
+        done <- 0
+        <<
+    }
+    sz := rabbitmq.decode_i32(hdr, 3)
+    _ := read_exact_fd(fd, sz + 1)
+    f_ok := rabbitmq.build_frame(rabbitmq.FRAME_METHOD, 1, rabbitmq.build_method_payload(rabbitmq.CLASS_CHANNEL, 21, rabbitmq.encode_i8(1)))
+    if write_all_fd(fd, f_ok) { done <- 1 } else { done <- 0 }
+}
+
+fn test_rabbitmq_compression_channel_splice_and_redial() int {
+    $bad_p := rabbitmq.default_publish_properties()
+    $long_s := "x"
+    while long_s.len < 300 { long_s = long_s + "0123456789abcdef" }
+    bad_p.correlation_id = long_s
+    assert_ok(expect_rmq_props_err(&bad_p), "rabbitmq >255 shortstr property must fail") >>>
+
+    body_txt := "amqp-compressed-delivery-payload-0123456789"
+    comp := rabbitmq.compress_delivery_payload(&body_txt, "gzip") >>>
+    $deliv := rabbitmq.empty_delivery()
+    deliv.found = true
+    deliv.content_encoding = "gzip"
+    deliv.body = comp
+    assert_ok(rabbitmq.decompress_delivery_limit(&deliv, 1024) >>> == body_txt, "rabbitmq gzip delivery roundtrip") >>>
+    assert_ok(expect_rmq_decomp_err(&deliv, 10), "rabbitmq delivery decompression budget guard") >>>
+
+    sp := make_pair() >>>
+    sdone := chan int{cap: 1}
+    xu rmq_splice_peer(sp[1], sdone)
+    $rc := rabbitmq.Client{fd: sp[0], host: "127.0.0.1", port: 5672, user: "guest", password: "guest", vhost: "/", channel_id: 1}
+    assert_ok(expect_rmq_get_err($&rc) && rc.is_closed() && (<-sdone) == 1, "rabbitmq cross-channel body splice must fail & close") >>>
+    close_fd_q(sp[1])
+
+    stale := make_pair() >>>
+    close_fd_q(stale[1])
+    live := make_pair() >>>
+    pdone := chan int{cap: 1}
+    xu rmq_flow_peer(live[1], pdone)
+    $rp := rabbitmq.new_pool("127.0.0.1", 5672, "guest", "guest", "/", 4)
+    rp.put(rabbitmq.Client{fd: stale[0], host: "127.0.0.1", port: 5672, user: "guest", password: "guest", vhost: "/", channel_id: 1})
+    rp.put(rabbitmq.Client{fd: live[0], host: "127.0.0.1", port: 5672, user: "guest", password: "guest", vhost: "/", channel_id: 1})
+    assert_ok(rp.ping() && (<-pdone) == 1 && rp.idle_count() == 1, "rabbitmq.Pool flash-disconnect single redial") >>>
+    rp.close()
+    close_fd_q(live[1])
+    << 0
+}
+
+fn expect_mqtt_topic_err(t string) bool {
+    _ := mqtt.validate_publish_topic(&t) >>> (_) { << true }
+    << false
+}
+
+fn expect_mqtt_decomp_err(d &string, enc string, lim int) bool {
+    _ := mqtt.decompress_payload_limit(d, enc, lim) >>> (_) { << true }
+    << false
+}
+
+fn mqtt_puback_peer(fd int, done chan int) {
+    pkt := net.conn_read(fd, 1024) >>> (_) {
+        done <- 0
+        <<
+    }
+    if pkt.len < 6 {
+        done <- 0
+        <<
+    }
+    tlen := mqtt.decode_u16(&pkt, 2)
+    pid := mqtt.decode_u16(&pkt, 4 + tlen)
+    if write_all_fd(fd, mqtt.encode_pub_ctrl(0x40, pid)) { done <- 1 } else { done <- 0 }
+}
+
+fn test_mqtt_topic_bounds_interleaved_ping_and_redial() int {
+    assert_ok(expect_mqtt_topic_err("iot/+/temp"), "mqtt + wildcard rejected in PUBLISH") >>>
+    assert_ok(expect_mqtt_topic_err("iot/#"), "mqtt # wildcard rejected in PUBLISH") >>>
+    assert_ok(expect_mqtt_topic_err(""), "mqtt empty topic rejected in PUBLISH") >>>
+    ok_topic := "iot/device01/temp"
+    _ := mqtt.validate_publish_topic(&ok_topic) >>>
+
+    raw := "mqtt-iot-telemetry-payload-0123456789abcdef"
+    zs := mqtt.compress_payload(&raw, "zstd") >>>
+    assert_ok(mqtt.decompress_payload_limit(&zs, "zstd", 1024) >>> == raw, "mqtt zstd roundtrip") >>>
+    assert_ok(expect_mqtt_decomp_err(&zs, "zstd", 8), "mqtt zstd decompression bomb guard") >>>
+
+    mp := make_pair() >>>
+    $ping_req := ""
+    ping_req.push_byte(192)
+    ping_req.push_byte(0)
+    pub0 := mqtt.encode_publish_packet("iot/t", "25.5C", 0, false, false, 0)
+    _ := write_all_fd(mp[1], ping_req + pub0)
+    $mc := mqtt.Client{fd: mp[0], addr: "127.0.0.1:1883", client_id: "n1", next_pid: 1}
+    msg := mc.read_message() >>>
+    pong := read_exact_fd(mp[1], 2)
+    assert_ok(msg.payload == "25.5C" && pong.len == 2 && (pong[0] & 255) == 208, "mqtt interleaved PINGREQ answered during read_message") >>>
+    close_fd_q(mp[0])
+    close_fd_q(mp[1])
+
+    stale := make_pair() >>>
+    close_fd_q(stale[1])
+    live := make_pair() >>>
+    done := chan int{cap: 1}
+    xu mqtt_puback_peer(live[1], done)
+    $mpool := mqtt.new_pool("127.0.0.1:1883", "iot-p", 4)
+    mpool.put(mqtt.Client{fd: stale[0], addr: "127.0.0.1:1883", client_id: "iot-p", next_pid: 1})
+    mpool.put(mqtt.Client{fd: live[0], addr: "127.0.0.1:1883", client_id: "iot-p", next_pid: 1})
+    _ := mpool.publish("iot/temp", "26.0", 1) >>>
+    assert_ok((<-done) == 1 && mpool.idle_count() == 1, "mqtt.Pool flash-disconnect single redial") >>>
+    mpool.close()
+    close_fd_q(live[1])
+    << 0
+}
+
+fn run_all() int {
+    _ := test_kafka_compressed_batches_and_pool_redial() >>>
+    _ := test_nats_compression_inbox_unsub_and_redial() >>>
+    _ := test_rabbitmq_compression_channel_splice_and_redial() >>>
+    _ := test_mqtt_topic_bounds_interleaved_ping_and_redial() >>>
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v149_a: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v149_mq_compress_reconnect_bounds_a")
+    << 0
+}

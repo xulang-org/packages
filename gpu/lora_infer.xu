@@ -1,0 +1,439 @@
+@"github.com/xulang-org/packages/gpu"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+fn qclose_gpu_f32(m $&F32Matrix) {
+    _ := m.close() >>> (_) { << }
+}
+
+pub fn embedding_f32(dev $&Device, dst $&F32Matrix, table &F32Matrix, ids &[]int) int {
+    check_f32_2(dev, dst, table) >>>
+    if dst.n_rows != ids.len || dst.n_cols != table.n_cols {
+        >> errors.new("gpu: embedding shape mismatch")
+    }
+    vocab := table.n_rows
+    dim := table.n_cols
+    for i in 0:ids.len {
+        if ids[i] < 0 || ids[i] >= vocab {
+            >> errors.new("gpu: embedding token id out of range")
+        }
+    }
+    if ids.len == 0 || dim == 0 { << 0 }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.embedding_f32(dm, &table.metal_mat[0], ids) >>>
+        << wait_metal($&f) >>>
+    }
+    tb := table.bits() >>>
+    $out := alloc_zero_bits(ids.len * dim)
+    for r in 0:ids.len {
+        src_off := ids[r] * dim
+        dst_off := r * dim
+        for c in 0:dim {
+            out[dst_off + c] = tb[src_off + c]
+        }
+    }
+    << dst.write_bits(&out) >>>
+}
+
+pub fn argmax_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix) int {
+    check_f32_2(dev, dst, x) >>>
+    if x.n_cols <= 0 || dst.n_rows != x.n_rows || dst.n_cols != 1 {
+        >> errors.new("gpu: argmax shape mismatch")
+    }
+    if x.n_rows == 0 { << 0 }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.argmax_f32(dm, &x.metal_mat[0]) >>>
+        << wait_metal($&f) >>>
+    }
+    xb := x.bits() >>>
+    $out := alloc_zero_bits(x.n_rows)
+    cols := x.n_cols
+    for r in 0:x.n_rows {
+        base := r * cols
+        $bi := 0
+        $bv := math.float32_from_bits(xb[base])
+        for c in 1:cols {
+            v := math.float32_from_bits(xb[base + c])
+            if v > bv {
+                bv = v
+                bi = c
+            }
+        }
+        out[r] = math.float32_bits(f64(bi))
+    }
+    << dst.write_bits(&out) >>>
+}
+
+pub fn lora_add_f32(dev $&Device, dst $&F32Matrix, x &F32Matrix, a &F32Matrix, b &F32Matrix, scale f64) int {
+    check_f32_3(dev, dst, x, a) >>>
+    check_f32_mat(dev, b) >>>
+    if !is_finite_f64(scale) { >> errors.new("gpu: non-finite LoRA scale") }
+    m_rows := x.n_rows
+    in_dim := x.n_cols
+    rank := a.n_rows
+    out_dim := b.n_rows
+    if a.n_cols != in_dim || b.n_cols != rank || dst.n_rows != m_rows || dst.n_cols != out_dim {
+        >> errors.new("gpu: lora_add shape mismatch")
+    }
+    if m_rows == 0 || out_dim == 0 || rank == 0 || in_dim == 0 || scale == 0.0 { << 0 }
+    if dev.backend == BACKEND_METAL {
+        dm := $&dst.metal_mat[0]
+        $f := metal.lora_add_f32(dm, &x.metal_mat[0], &a.metal_mat[0], &b.metal_mat[0], scale) >>>
+        << wait_metal($&f) >>>
+    }
+    $ha := dev.matrix_f32(m_rows, rank) >>>
+    $delta := dev.matrix_f32(m_rows, out_dim) >>> (err) {
+        qclose_gpu_f32($&ha)
+        >> err
+    }
+    $scaled := dev.matrix_f32(m_rows, out_dim) >>> (err) {
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        >> err
+    }
+    _ := gemm_f32_nt(dev, $&ha, x, a) >>> (err) {
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        qclose_gpu_f32($&scaled)
+        >> err
+    }
+    _ := gemm_f32_nt(dev, $&delta, &ha, b) >>> (err) {
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        qclose_gpu_f32($&scaled)
+        >> err
+    }
+    _ := scale_f32(dev, $&scaled, &delta, scale) >>> (err) {
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        qclose_gpu_f32($&scaled)
+        >> err
+    }
+    $sum_mat := dev.matrix_f32(m_rows, out_dim) >>> (err) {
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        qclose_gpu_f32($&scaled)
+        >> err
+    }
+    _ := add_f32(dev, $&sum_mat, dst, &scaled) >>> (err) {
+        qclose_gpu_f32($&sum_mat)
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        qclose_gpu_f32($&scaled)
+        >> err
+    }
+    sb := sum_mat.bits() >>> (err) {
+        qclose_gpu_f32($&sum_mat)
+        qclose_gpu_f32($&ha)
+        qclose_gpu_f32($&delta)
+        qclose_gpu_f32($&scaled)
+        >> err
+    }
+    qclose_gpu_f32($&sum_mat)
+    qclose_gpu_f32($&ha)
+    qclose_gpu_f32($&delta)
+    qclose_gpu_f32($&scaled)
+    << dst.write_bits(&sb) >>>
+}
+
+pub fn cross_entropy_grad_f32(dev $&Device, dlogits $&F32Matrix, losses $&F32Matrix,
+                              logits &F32Matrix, target_ids &[]int) int {
+    check_f32_3(dev, dlogits, losses, logits) >>>
+    b_rows := logits.n_rows
+    vocab := logits.n_cols
+    if b_rows <= 0 || vocab <= 0 || dlogits.n_rows != b_rows || dlogits.n_cols != vocab ||
+       losses.n_rows != b_rows || losses.n_cols != 1 || target_ids.len != b_rows {
+        >> errors.new("gpu: cross_entropy_grad shape mismatch")
+    }
+    for i in 0:b_rows {
+        if target_ids[i] < 0 || target_ids[i] >= vocab {
+            >> errors.new("gpu: cross_entropy target id out of range")
+        }
+    }
+    if dev.backend == BACKEND_METAL {
+        $tmat := dev.matrix_f32(b_rows, 1) >>>
+        $tbits := alloc_zero_bits(b_rows)
+        for i in 0:b_rows { tbits[i] = math.float32_bits(f64(target_ids[i])) }
+        _ := tmat.write_bits(&tbits) >>> (err) {
+            qclose_gpu_f32($&tmat)
+            >> err
+        }
+        dl_m := $&dlogits.metal_mat[0]
+        ls_m := $&losses.metal_mat[0]
+        $f := metal.cross_entropy_grad_f32(dl_m, ls_m, &logits.metal_mat[0], &tmat.metal_mat[0]) >>> (err) {
+            qclose_gpu_f32($&tmat)
+            >> err
+        }
+        _ := wait_metal($&f) >>> (err) {
+            qclose_gpu_f32($&tmat)
+            >> err
+        }
+        qclose_gpu_f32($&tmat)
+        << 0
+    }
+    lb := logits.bits() >>>
+    $dl_bits := alloc_zero_bits(b_rows * vocab)
+    $ls_bits := alloc_zero_bits(b_rows)
+    for r in 0:b_rows {
+        base := r * vocab
+        $mx := math.float32_from_bits(lb[base])
+        for c in 1:vocab {
+            v := math.float32_from_bits(lb[base + c])
+            if v > mx { mx = v }
+        }
+        $sum := 0.0
+        for c in 0:vocab {
+            sum += math.exp(math.float32_from_bits(lb[base + c]) - mx)
+        }
+        log_z := mx + math.log(sum)
+        tgt := target_ids[r]
+        tgt_logit := math.float32_from_bits(lb[base + tgt])
+        ls_bits[r] = math.float32_bits(log_z - tgt_logit)
+        inv := 1.0 / sum
+        for c in 0:vocab {
+            $p := math.exp(math.float32_from_bits(lb[base + c]) - mx) * inv
+            if c == tgt { p = p - 1.0 }
+            dl_bits[base + c] = math.float32_bits(p)
+        }
+    }
+    _ := dlogits.write_bits(&dl_bits) >>>
+    << losses.write_bits(&ls_bits) >>>
+}
+
+pub fn adamw_step_f32(dev $&Device, param $&F32Matrix, grad &F32Matrix, m_buf $&F32Matrix, v_buf $&F32Matrix,
+                      lr f64, beta1 f64, beta2 f64, eps f64, weight_decay f64, step int) int {
+    check_f32_3(dev, param, grad, m_buf) >>>
+    check_f32_mat(dev, v_buf) >>>
+    check_same_shape_3(param, grad, m_buf) >>>
+    check_same_shape_2(param, v_buf) >>>
+    if step < 1 || !is_finite_f64(lr) || lr < 0.0 || !is_finite_f64(beta1) || beta1 < 0.0 || beta1 >= 1.0 ||
+       !is_finite_f64(beta2) || beta2 < 0.0 || beta2 >= 1.0 || !is_finite_f64(eps) || eps <= 0.0 ||
+       !is_finite_f64(weight_decay) || weight_decay < 0.0 {
+        >> errors.new("gpu: invalid adamw hyperparameters")
+    }
+    n := param.n_rows * param.n_cols
+    if n == 0 { << 0 }
+    if dev.backend == BACKEND_METAL {
+        pm := $&param.metal_mat[0]
+        mm := $&m_buf.metal_mat[0]
+        vm := $&v_buf.metal_mat[0]
+        $f := metal.adamw_step_f32(pm, &grad.metal_mat[0], mm, vm, lr, beta1, beta2, eps, weight_decay, step) >>>
+        << wait_metal($&f) >>>
+    }
+    $pb := param.bits() >>>
+    gb := grad.bits() >>>
+    $mb := m_buf.bits() >>>
+    $vb := v_buf.bits() >>>
+    bc1 := 1.0 - math.pow(beta1, step)
+    bc2 := 1.0 - math.pow(beta2, step)
+    for i in 0:n {
+        p := math.float32_from_bits(pb[i])
+        g := math.float32_from_bits(gb[i])
+        m_new := beta1 * math.float32_from_bits(mb[i]) + (1.0 - beta1) * g
+        v_new := beta2 * math.float32_from_bits(vb[i]) + (1.0 - beta2) * g * g
+        m_hat := m_new / bc1
+        v_hat := v_new / bc2
+        p_new := p * (1.0 - lr * weight_decay) - lr * (m_hat / (math.sqrt(v_hat) + eps))
+        pb[i] = math.float32_bits(p_new)
+        mb[i] = math.float32_bits(m_new)
+        vb[i] = math.float32_bits(v_new)
+    }
+    _ := m_buf.write_bits(&mb) >>>
+    _ := v_buf.write_bits(&vb) >>>
+    << param.write_bits(&pb) >>>
+}
+
+pub struct LoRA {
+    pub backend int
+    pub in_dim int
+    pub out_dim int
+    pub rank int
+    pub alpha f64
+    pub scale f64
+    pub step int
+    dev_id int
+    dev_ch chan GpuDevState
+    pub a_mat F32Matrix
+    pub b_mat F32Matrix
+    m_a F32Matrix
+    v_a F32Matrix
+    m_b F32Matrix
+    v_b F32Matrix
+    pub closed bool
+}
+
+pub fn new_lora(dev &Device, in_dim int, out_dim int, rank_req int, alpha_req f64) LoRA {
+    if dev.is_closed() { >> errors.new("gpu: device closed") }
+    if in_dim <= 0 || out_dim <= 0 || in_dim > MAX_MATRIX_DIM || out_dim > MAX_MATRIX_DIM {
+        >> errors.new("gpu: invalid LoRA dimensions")
+    }
+    $rk := rank_req
+    if rk <= 0 { rk = 4 }
+    if rk > MAX_LORA_RANK { >> errors.new("gpu: LoRA rank exceeds MAX_LORA_RANK") }
+    $al := alpha_req
+    if !is_finite_f64(al) { >> errors.new("gpu: non-finite LoRA alpha") }
+    if al <= 0.0 { al = f64(rk) * 2.0 }
+    $a_mat := dev.matrix_f32(rk, in_dim) >>>
+    $b_mat := dev.matrix_f32(out_dim, rk) >>> (err) {
+        qclose_gpu_f32($&a_mat)
+        >> err
+    }
+    $a_bits := alloc_zero_bits(rk * in_dim)
+    for r in 0:rk {
+        for c in 0:in_dim {
+            v := f64(((r * 131 + c * 17) % 19) - 9) * 0.005
+            a_bits[r * in_dim + c] = math.float32_bits(v)
+        }
+    }
+    _ := a_mat.write_bits(&a_bits) >>> (err) {
+        qclose_gpu_f32($&a_mat)
+        qclose_gpu_f32($&b_mat)
+        >> err
+    }
+    $m_a := dev.matrix_f32(rk, in_dim) >>> (err) {
+        qclose_gpu_f32($&a_mat)
+        qclose_gpu_f32($&b_mat)
+        >> err
+    }
+    $v_a := dev.matrix_f32(rk, in_dim) >>> (err) {
+        qclose_gpu_f32($&a_mat)
+        qclose_gpu_f32($&b_mat)
+        qclose_gpu_f32($&m_a)
+        >> err
+    }
+    $m_b := dev.matrix_f32(out_dim, rk) >>> (err) {
+        qclose_gpu_f32($&a_mat)
+        qclose_gpu_f32($&b_mat)
+        qclose_gpu_f32($&m_a)
+        qclose_gpu_f32($&v_a)
+        >> err
+    }
+    $v_b := dev.matrix_f32(out_dim, rk) >>> (err) {
+        qclose_gpu_f32($&a_mat)
+        qclose_gpu_f32($&b_mat)
+        qclose_gpu_f32($&m_a)
+        qclose_gpu_f32($&v_a)
+        qclose_gpu_f32($&m_b)
+        >> err
+    }
+    << LoRA{
+        backend: dev.backend, in_dim: in_dim, out_dim: out_dim,
+        rank: rk, alpha: al, scale: al / f64(rk), step: 0,
+        dev_id: dev.dev_id, dev_ch: dev.state_ch,
+        a_mat: a_mat, b_mat: b_mat, m_a: m_a, v_a: v_a, m_b: m_b, v_b: v_b,
+        closed: false
+    }
+}
+
+pub fn (l &LoRA) is_closed() bool { << l.closed }
+pub fn (l &LoRA) is_device_alive() bool { << !l.closed && !gpu_dev_is_closed(l.dev_ch) }
+
+pub fn (l $&LoRA) close() int {
+    if l.closed { << 0 }
+    l.closed = true
+    qclose_gpu_f32($&l.a_mat)
+    qclose_gpu_f32($&l.b_mat)
+    qclose_gpu_f32($&l.m_a)
+    qclose_gpu_f32($&l.v_a)
+    qclose_gpu_f32($&l.m_b)
+    qclose_gpu_f32($&l.v_b)
+    << 0
+}
+
+pub fn (l &LoRA) apply(dev $&Device, dst $&F32Matrix, x &F32Matrix) int {
+    if l.closed { >> errors.new("gpu: LoRA adapter closed") }
+    if gpu_dev_is_closed(l.dev_ch) { >> errors.new("gpu: parent device closed") }
+    if l.dev_id != dev.dev_id { >> errors.new("gpu: LoRA belongs to a different device") }
+    << lora_add_f32(dev, dst, x, &l.a_mat, &l.b_mat, l.scale) >>>
+}
+
+struct GpuLoraScratch {
+    logits F32Matrix
+    dlogits F32Matrix
+    losses F32Matrix
+    h_a F32Matrix
+    db_raw F32Matrix
+    db F32Matrix
+    d_ha F32Matrix
+    da_raw F32Matrix
+    da F32Matrix
+}
+
+fn close_gpu_lora_scratch(sc $&GpuLoraScratch) {
+    qclose_gpu_f32($&sc.logits)
+    qclose_gpu_f32($&sc.dlogits)
+    qclose_gpu_f32($&sc.losses)
+    qclose_gpu_f32($&sc.h_a)
+    qclose_gpu_f32($&sc.db_raw)
+    qclose_gpu_f32($&sc.db)
+    qclose_gpu_f32($&sc.d_ha)
+    qclose_gpu_f32($&sc.da_raw)
+    qclose_gpu_f32($&sc.da)
+}
+
+fn run_gpu_lora_step(dev $&Device, l $&LoRA, h_fin &F32Matrix, base_logits &F32Matrix,
+                     target_ids &[]int, lr f64, weight_decay f64, sc $&GpuLoraScratch) f64 {
+    t := h_fin.n_rows
+    base_bits := base_logits.bits() >>>
+    lg_dst := $&sc.logits
+    _ := lg_dst.write_bits(&base_bits) >>>
+    _ := lora_add_f32(dev, $&sc.logits, h_fin, &l.a_mat, &l.b_mat, l.scale) >>>
+    _ := cross_entropy_grad_f32(dev, $&sc.dlogits, $&sc.losses, &sc.logits, target_ids) >>>
+    _ := gemm_f32_nt(dev, $&sc.h_a, h_fin, &l.a_mat) >>>
+    _ := gemm_f32_tn(dev, $&sc.db_raw, &sc.dlogits, &sc.h_a) >>>
+    inv_t_scale := l.scale / f64(t)
+    _ := scale_f32(dev, $&sc.db, &sc.db_raw, inv_t_scale) >>>
+    _ := gemm_f32(dev, $&sc.d_ha, &sc.dlogits, &l.b_mat) >>>
+    _ := gemm_f32_tn(dev, $&sc.da_raw, &sc.d_ha, h_fin) >>>
+    _ := scale_f32(dev, $&sc.da, &sc.da_raw, inv_t_scale) >>>
+    next_step := l.step + 1
+    _ := adamw_step_f32(dev, $&l.b_mat, &sc.db, $&l.m_b, $&l.v_b, lr, 0.9, 0.999, 1e-8, weight_decay, next_step) >>>
+    _ := adamw_step_f32(dev, $&l.a_mat, &sc.da, $&l.m_a, $&l.v_a, lr, 0.9, 0.999, 1e-8, weight_decay, next_step) >>>
+    l.step = next_step
+    lbits := sc.losses.bits() >>>
+    $lsum := 0.0
+    for i in 0:lbits.len { lsum += math.float32_from_bits(lbits[i]) }
+    << lsum / f64(t)
+}
+
+pub fn (l $&LoRA) train_step(dev $&Device, h_fin &F32Matrix, base_logits &F32Matrix,
+                             target_ids &[]int, lr f64, weight_decay f64) f64 {
+    if l.closed { >> errors.new("gpu: LoRA adapter closed") }
+    if gpu_dev_is_closed(l.dev_ch) { >> errors.new("gpu: parent device closed") }
+    if l.dev_id != dev.dev_id { >> errors.new("gpu: LoRA belongs to a different device") }
+    check_f32_2(dev, base_logits, h_fin) >>>
+    t := h_fin.n_rows
+    if t <= 0 || h_fin.n_cols != l.in_dim || base_logits.n_rows != t ||
+       base_logits.n_cols != l.out_dim || target_ids.len != t {
+        >> errors.new("gpu: LoRA train_step shape mismatch")
+    }
+    for i in 0:t {
+        if target_ids[i] < 0 || target_ids[i] >= l.out_dim {
+            >> errors.new("gpu: LoRA target id out of range")
+        }
+    }
+    if !is_finite_f64(lr) || lr < 0.0 || !is_finite_f64(weight_decay) || weight_decay < 0.0 {
+        >> errors.new("gpu: invalid LoRA learning rate or weight decay")
+    }
+    $sc := GpuLoraScratch{
+        logits: dev.matrix_f32(t, l.out_dim) >>>,
+        dlogits: dev.matrix_f32(t, l.out_dim) >>>,
+        losses: dev.matrix_f32(t, 1) >>>,
+        h_a: dev.matrix_f32(t, l.rank) >>>,
+        db_raw: dev.matrix_f32(l.out_dim, l.rank) >>>,
+        db: dev.matrix_f32(l.out_dim, l.rank) >>>,
+        d_ha: dev.matrix_f32(t, l.rank) >>>,
+        da_raw: dev.matrix_f32(l.rank, l.in_dim) >>>,
+        da: dev.matrix_f32(l.rank, l.in_dim) >>>
+    }
+    loss := run_gpu_lora_step(dev, l, h_fin, base_logits, target_ids, lr, weight_decay, $&sc) >>> (err) {
+        close_gpu_lora_scratch($&sc)
+        >> err
+    }
+    close_gpu_lora_scratch($&sc)
+    << loss
+}

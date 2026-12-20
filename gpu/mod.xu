@@ -1,0 +1,462 @@
+@"github.com/xulang-org/packages/gpu"
+
+// Cross-platform unified GPU compute facade over Metal (macOS), CUDA (NVIDIA Linux/Windows),
+// Vulkan (cross-platform SPIR-V compute), and pure-Xu CPU reference fallback.
+
+#errors
+#ffi
+metal #"github.com/xulang-org/packages/metal"
+cuda #"github.com/xulang-org/packages/cuda_native"
+vulkan #"github.com/xulang-org/packages/vulkan_native"
+
+pub const BACKEND_METAL = 1
+pub const BACKEND_CUDA = 2
+pub const BACKEND_VULKAN = 3
+pub const BACKEND_CPU = 4
+
+fn qclose_metal_dev(x $&metal.Device) { _ := x.retire() >>> (_) { << } }
+fn qclose_cuda_dev(x $&cuda.CudaDevice) { _ := x.close() >>> (_) { << } }
+fn qclose_vk_dev(x $&vulkan.VulkanDevice) { _ := x.close() >>> (_) { << } }
+fn qclose_metal_f32(x $&metal.F32Matrix) { _ := x.close() >>> (_) { << } }
+fn qclose_cuda_buf(x $&cuda.CudaBuffer) { _ := x.close() >>> (_) { << } }
+fn qclose_vk_buf(x $&vulkan.VulkanBuffer) { _ := x.close() >>> (_) { << } }
+fn qclose_metal_fence(x $&metal.Fence) { _ := x.close() >>> (_) { << } }
+
+pub struct Device {
+    pub backend int
+    pub dev_name string
+    pub dev_id int
+    state_ch chan GpuDevState
+    metal_dev []metal.Device
+    cuda_dev []cuda.CudaDevice
+    vk_dev []vulkan.VulkanDevice
+    pub closed bool
+}
+
+pub struct F32Matrix {
+    pub backend int
+    pub n_rows int
+    pub n_cols int
+    pub dev_id int
+    dev_ch chan GpuDevState
+    metal_mat []metal.F32Matrix
+    cuda_buf []cuda.CudaBuffer
+    vk_buf []vulkan.VulkanBuffer
+    cpu_bits []int
+    pub closed bool
+}
+
+pub fn detect_backends() []string {
+    $out := []string{}
+    if metal.available() { out.push("metal") }
+    if cuda.available() { out.push("cuda") }
+    if vulkan.available() { out.push("vulkan") }
+    out.push("cpu")
+    << out
+}
+
+pub fn backend_name(b int) string {
+    if b == BACKEND_METAL { << "metal" }
+    if b == BACKEND_CUDA { << "cuda" }
+    if b == BACKEND_VULKAN { << "vulkan" }
+    << "cpu"
+}
+
+pub fn open_auto() Device {
+    if metal.available() { << open_backend("metal") >>> }
+    if cuda.available() { << open_backend("cuda") >>> }
+    if vulkan.available() { << open_backend("vulkan") >>> }
+    << open_backend("cpu") >>>
+}
+
+pub fn open_backend(name string) Device {
+    if name == "auto" { << open_auto() >>> }
+    if name == "metal" {
+        if !metal.available() { >> errors.new("gpu: Metal backend unavailable") }
+        $md := metal.open() >>>
+        dn := md.name() >>> (err) {
+            qclose_metal_dev($&md)
+            >> err
+        }
+        $marr := []metal.Device{}
+        marr.push(md)
+        st := new_gpu_dev_state()
+        << Device{
+            backend: BACKEND_METAL, dev_name: dn, dev_id: gpu_dev_id_of(st), state_ch: st,
+            metal_dev: marr, cuda_dev: []cuda.CudaDevice{}, vk_dev: []vulkan.VulkanDevice{},
+            closed: false
+        }
+    }
+    if name == "cuda" {
+        if !cuda.available() { >> errors.new("gpu: CUDA backend unavailable") }
+        $cd := cuda.open(0) >>>
+        dn := cd.name() >>> (err) {
+            qclose_cuda_dev($&cd)
+            >> err
+        }
+        $carr := []cuda.CudaDevice{}
+        carr.push(cd)
+        st := new_gpu_dev_state()
+        << Device{
+            backend: BACKEND_CUDA, dev_name: dn, dev_id: gpu_dev_id_of(st), state_ch: st,
+            metal_dev: []metal.Device{}, cuda_dev: carr, vk_dev: []vulkan.VulkanDevice{},
+            closed: false
+        }
+    }
+    if name == "vulkan" {
+        if !vulkan.available() { >> errors.new("gpu: Vulkan backend unavailable") }
+        $vd := vulkan.open(0) >>>
+        dn := vd.name()
+        $varr := []vulkan.VulkanDevice{}
+        varr.push(vd)
+        st := new_gpu_dev_state()
+        << Device{
+            backend: BACKEND_VULKAN, dev_name: dn, dev_id: gpu_dev_id_of(st), state_ch: st,
+            metal_dev: []metal.Device{}, cuda_dev: []cuda.CudaDevice{}, vk_dev: varr,
+            closed: false
+        }
+    }
+    if name == "cpu" {
+        st := new_gpu_dev_state()
+        << Device{
+            backend: BACKEND_CPU, dev_name: "cpu-ref", dev_id: gpu_dev_id_of(st), state_ch: st,
+            metal_dev: []metal.Device{}, cuda_dev: []cuda.CudaDevice{}, vk_dev: []vulkan.VulkanDevice{},
+            closed: false
+        }
+    }
+    >> errors.new("gpu: unknown backend '" + name + "'")
+}
+
+pub fn (d &Device) name() string { << d.dev_name }
+pub fn (d &Device) backend_id() int { << d.backend }
+pub fn (d &Device) device_id() int { << d.dev_id }
+pub fn (d &Device) is_closed() bool { << d.closed || gpu_dev_is_closed(d.state_ch) }
+pub fn (d &Device) inflight_count() int { << gpu_dev_inflight(d.state_ch) }
+pub fn (d &Device) pin() int {
+    if d.closed { >> errors.new("gpu: device closed") }
+    << gpu_dev_pin(d.state_ch) >>>
+}
+pub fn (d &Device) unpin() { gpu_dev_unpin(d.state_ch) }
+
+pub struct DeviceLease {
+    pub backend int
+    pub dev_id int
+    state_ch chan GpuDevState
+}
+
+pub struct SharedDevice {
+    pub backend int
+    pub dev_name string
+    pub dev_id int
+    state_ch chan GpuDevState
+    dev_ch chan Device
+}
+
+pub fn (d &Device) lease() DeviceLease {
+    << DeviceLease{backend: d.backend, dev_id: d.dev_id, state_ch: d.state_ch}
+}
+pub fn (l &DeviceLease) dup() DeviceLease {
+    << DeviceLease{backend: l.backend, dev_id: l.dev_id, state_ch: l.state_ch}
+}
+pub fn (l &DeviceLease) is_closed() bool { << gpu_dev_is_closed(l.state_ch) }
+pub fn (l &DeviceLease) inflight_count() int { << gpu_dev_inflight(l.state_ch) }
+pub fn (l &DeviceLease) pin() int { << gpu_dev_pin(l.state_ch) >>> }
+pub fn (l &DeviceLease) unpin() { gpu_dev_unpin(l.state_ch) }
+
+pub fn share_device(dev Device) SharedDevice {
+    b := dev.backend
+    dn := dev.dev_name + ""
+    did := dev.dev_id
+    st := dev.state_ch
+    dch := chan Device{cap: 1}
+    dch <- dev
+    << SharedDevice{backend: b, dev_name: dn, dev_id: did, state_ch: st, dev_ch: dch}
+}
+
+pub fn (s &SharedDevice) dup() SharedDevice {
+    << SharedDevice{
+        backend: s.backend, dev_name: s.dev_name + "", dev_id: s.dev_id,
+        state_ch: s.state_ch, dev_ch: s.dev_ch
+    }
+}
+pub fn (s &SharedDevice) name() string { << s.dev_name }
+pub fn (s &SharedDevice) backend_id() int { << s.backend }
+pub fn (s &SharedDevice) device_id() int { << s.dev_id }
+pub fn (s &SharedDevice) lease() DeviceLease {
+    << DeviceLease{backend: s.backend, dev_id: s.dev_id, state_ch: s.state_ch}
+}
+pub fn (s &SharedDevice) is_closed() bool { << gpu_dev_is_closed(s.state_ch) }
+pub fn (s &SharedDevice) inflight_count() int { << gpu_dev_inflight(s.state_ch) }
+pub fn (s &SharedDevice) pin() int { << gpu_dev_pin(s.state_ch) >>> }
+pub fn (s &SharedDevice) unpin() { gpu_dev_unpin(s.state_ch) }
+
+pub fn (s &SharedDevice) close() int {
+    owner := gpu_dev_begin_close(s.state_ch)
+    if owner == 0 { << 0 }
+    $d := <-s.dev_ch
+    d.closed = true
+    for i in 0:d.metal_dev.len { qclose_metal_dev($&d.metal_dev[i]) }
+    for i in 0:d.cuda_dev.len { qclose_cuda_dev($&d.cuda_dev[i]) }
+    for i in 0:d.vk_dev.len { qclose_vk_dev($&d.vk_dev[i]) }
+    s.dev_ch <- d
+    gpu_dev_finish_close(s.state_ch)
+    << 0
+}
+
+pub fn (d $&Device) close() int {
+    d.closed = true
+    owner := gpu_dev_begin_close(d.state_ch)
+    if owner == 0 { << 0 }
+    for i in 0:d.metal_dev.len { qclose_metal_dev($&d.metal_dev[i]) }
+    for i in 0:d.cuda_dev.len { qclose_cuda_dev($&d.cuda_dev[i]) }
+    for i in 0:d.vk_dev.len { qclose_vk_dev($&d.vk_dev[i]) }
+    gpu_dev_finish_close(d.state_ch)
+    << 0
+}
+
+fn alloc_device_f32_pinned(d &Device, rows int, columns int, n int) F32Matrix {
+    if d.backend == BACKEND_METAL {
+        mm := d.metal_dev[0].matrix_f32(rows, columns) >>>
+        $arr := []metal.F32Matrix{}
+        arr.push(mm)
+        << F32Matrix{
+            backend: BACKEND_METAL, n_rows: rows, n_cols: columns,
+            dev_id: d.dev_id, dev_ch: d.state_ch,
+            metal_mat: arr, cuda_buf: []cuda.CudaBuffer{}, vk_buf: []vulkan.VulkanBuffer{},
+            cpu_bits: []int{}, closed: false
+        }
+    }
+    if d.backend == BACKEND_CUDA {
+        cb := d.cuda_dev[0].alloc_f32(n) >>>
+        $arr := []cuda.CudaBuffer{}
+        arr.push(cb)
+        << F32Matrix{
+            backend: BACKEND_CUDA, n_rows: rows, n_cols: columns,
+            dev_id: d.dev_id, dev_ch: d.state_ch,
+            metal_mat: []metal.F32Matrix{}, cuda_buf: arr, vk_buf: []vulkan.VulkanBuffer{},
+            cpu_bits: []int{}, closed: false
+        }
+    }
+    if d.backend == BACKEND_VULKAN {
+        vb := d.vk_dev[0].create_f32_buffer(n) >>>
+        $arr := []vulkan.VulkanBuffer{}
+        arr.push(vb)
+        << F32Matrix{
+            backend: BACKEND_VULKAN, n_rows: rows, n_cols: columns,
+            dev_id: d.dev_id, dev_ch: d.state_ch,
+            metal_mat: []metal.F32Matrix{}, cuda_buf: []cuda.CudaBuffer{}, vk_buf: arr,
+            cpu_bits: []int{}, closed: false
+        }
+    }
+    $bits := []int{}
+    bits.reserve(n)
+    for _ in 0:n { bits.push(0) }
+    << F32Matrix{
+        backend: BACKEND_CPU, n_rows: rows, n_cols: columns,
+        dev_id: d.dev_id, dev_ch: d.state_ch,
+        metal_mat: []metal.F32Matrix{}, cuda_buf: []cuda.CudaBuffer{}, vk_buf: []vulkan.VulkanBuffer{},
+        cpu_bits: bits, closed: false
+    }
+}
+
+pub fn (d &Device) matrix_f32(rows int, columns int) F32Matrix {
+    if d.closed { >> errors.new("gpu: device closed") }
+    n := check_f32_matrix_dims(rows, columns) >>>
+    _ := gpu_dev_pin(d.state_ch) >>>
+    m := alloc_device_f32_pinned(d, rows, columns, n) >>> (err) {
+        gpu_dev_unpin(d.state_ch)
+        >> err
+    }
+    gpu_dev_unpin(d.state_ch)
+    << m
+}
+
+pub fn (s &SharedDevice) matrix_f32(rows int, columns int) F32Matrix {
+    n := check_f32_matrix_dims(rows, columns) >>>
+    _ := gpu_dev_pin(s.state_ch) >>>
+    d := <-s.dev_ch
+    if d.closed {
+        s.dev_ch <- d
+        gpu_dev_unpin(s.state_ch)
+        >> errors.new("gpu: device closed")
+    }
+    m := alloc_device_f32_pinned(&d, rows, columns, n) >>> (err) {
+        s.dev_ch <- d
+        gpu_dev_unpin(s.state_ch)
+        >> err
+    }
+    s.dev_ch <- d
+    gpu_dev_unpin(s.state_ch)
+    << m
+}
+
+pub fn (m &F32Matrix) rows() int { << m.n_rows }
+pub fn (m &F32Matrix) columns() int { << m.n_cols }
+pub fn (m &F32Matrix) is_closed() bool { << m.closed }
+pub fn (m &F32Matrix) is_device_alive() bool { << !m.closed && !gpu_dev_is_closed(m.dev_ch) }
+
+fn ensure_f32_live(m &F32Matrix) int {
+    if m.closed { >> errors.new("gpu: matrix closed") }
+    if gpu_dev_is_closed(m.dev_ch) { >> errors.new("gpu: parent device closed") }
+    << 0
+}
+
+pub fn (m $&F32Matrix) write_bits(values &[]int) int {
+    ensure_f32_live(m) >>>
+    if values.len != m.n_rows * m.n_cols { >> errors.new("gpu: write_bits length mismatch") }
+    if m.backend == BACKEND_METAL {
+        el := $&m.metal_mat[0]
+        << el.write_bits(values) >>>
+    }
+    if m.backend == BACKEND_CUDA {
+        el := $&m.cuda_buf[0]
+        << el.write_f32_bits(values) >>>
+    }
+    if m.backend == BACKEND_VULKAN {
+        el := $&m.vk_buf[0]
+        << el.write_f32_bits(values) >>>
+    }
+    for i in 0:values.len { m.cpu_bits[i] = values[i] }
+    << 0
+}
+
+pub fn (m $&F32Matrix) write_f32(values &[]f32) int {
+    ensure_f32_live(m) >>>
+    n := m.n_rows * m.n_cols
+    if values.len != n { >> errors.new("gpu: write_f32 length mismatch") }
+    if m.backend == BACKEND_METAL {
+        el := $&m.metal_mat[0]
+        << el.write_f32(values) >>>
+    }
+    if m.backend == BACKEND_CUDA {
+        el := $&m.cuda_buf[0]
+        << el.write_f32(values) >>>
+    }
+    if m.backend == BACKEND_VULKAN {
+        el := $&m.vk_buf[0]
+        << el.write_f32(values) >>>
+    }
+    if n > 0 {
+        unsafe {
+            p := ffi.f32_ptr(values)
+            for i in 0:n { m.cpu_bits[i] = int(ffi.read_u32(p, i * 4)) }
+        }
+    }
+    << 0
+}
+
+pub fn (m $&F32Matrix) write_u8(bytes &[]u8) int {
+    ensure_f32_live(m) >>>
+    n := m.n_rows * m.n_cols
+    if bytes.len != n * 4 { >> errors.new("gpu: write_u8 length mismatch") }
+    if m.backend == BACKEND_METAL {
+        el := $&m.metal_mat[0]
+        << el.write_u8(bytes) >>>
+    }
+    if m.backend == BACKEND_CUDA {
+        el := $&m.cuda_buf[0]
+        << el.write_u8(bytes) >>>
+    }
+    if m.backend == BACKEND_VULKAN {
+        el := $&m.vk_buf[0]
+        << el.write_u8(bytes) >>>
+    }
+    for i in 0:n {
+        b0 := int(bytes[i * 4]) & 255
+        b1 := int(bytes[i * 4 + 1]) & 255
+        b2 := int(bytes[i * 4 + 2]) & 255
+        b3 := int(bytes[i * 4 + 3]) & 255
+        m.cpu_bits[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+    << 0
+}
+
+pub fn (m $&F32Matrix) write_bytes(bytes &string) int {
+    ensure_f32_live(m) >>>
+    n := m.n_rows * m.n_cols
+    if bytes.len != n * 4 { >> errors.new("gpu: write_bytes length mismatch") }
+    if m.backend == BACKEND_METAL {
+        el := $&m.metal_mat[0]
+        << el.write_bytes(bytes) >>>
+    }
+    if m.backend == BACKEND_CUDA {
+        el := $&m.cuda_buf[0]
+        << el.write_bytes(bytes) >>>
+    }
+    if m.backend == BACKEND_VULKAN {
+        el := $&m.vk_buf[0]
+        << el.write_bytes(bytes) >>>
+    }
+    for i in 0:n {
+        b0 := (*bytes)[i * 4] & 255
+        b1 := (*bytes)[i * 4 + 1] & 255
+        b2 := (*bytes)[i * 4 + 2] & 255
+        b3 := (*bytes)[i * 4 + 3] & 255
+        m.cpu_bits[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+    << 0
+}
+
+pub fn (m &F32Matrix) copy_bits(out $&[]int) int {
+    ensure_f32_live(m) >>>
+    n := m.n_rows * m.n_cols
+    if out.len != n { >> errors.new("gpu: copy_bits length mismatch") }
+    if m.backend == BACKEND_METAL { << m.metal_mat[0].copy_bits(out) >>> }
+    if m.backend == BACKEND_CUDA { << m.cuda_buf[0].copy_f32_bits(out) >>> }
+    if m.backend == BACKEND_VULKAN { << m.vk_buf[0].copy_f32_bits(out) >>> }
+    for i in 0:n { out[i] = m.cpu_bits[i] }
+    << 0
+}
+
+pub fn (m &F32Matrix) copy_f32(out $&[]f32) int {
+    ensure_f32_live(m) >>>
+    n := m.n_rows * m.n_cols
+    if out.len != n { >> errors.new("gpu: copy_f32 length mismatch") }
+    if m.backend == BACKEND_METAL { << m.metal_mat[0].copy_f32(out) >>> }
+    if m.backend == BACKEND_CUDA { << m.cuda_buf[0].copy_f32(out) >>> }
+    if m.backend == BACKEND_VULKAN { << m.vk_buf[0].copy_f32(out) >>> }
+    if n > 0 {
+        unsafe {
+            p := ffi.f32_mut_ptr(out)
+            for i in 0:n { ffi.write_u32(p, i * 4, u32(m.cpu_bits[i])) }
+        }
+    }
+    << 0
+}
+
+pub fn (m &F32Matrix) bits() []int {
+    n := m.n_rows * m.n_cols
+    $out := []int{}
+    out.reserve(n)
+    for _ in 0:n { out.push(0) }
+    m.copy_bits($&out) >>>
+    << out
+}
+
+pub fn (m &F32Matrix) to_f32() []f32 {
+    n := m.n_rows * m.n_cols
+    $out := []f32{}
+    out.resize_zero(n)
+    m.copy_f32($&out) >>>
+    << out
+}
+
+pub fn (m $&F32Matrix) write_f32_checked(values &[]f32) int {
+    _ := check_finite_f32_values(values) >>>
+    << m.write_f32(values) >>>
+}
+
+pub fn (m &F32Matrix) validate_finite() int {
+    vals := m.to_f32() >>>
+    << check_finite_f32_values(&vals) >>>
+}
+
+pub fn (m $&F32Matrix) close() int {
+    if m.closed { << 0 }
+    m.closed = true
+    for i in 0:m.metal_mat.len { qclose_metal_f32($&m.metal_mat[i]) }
+    for i in 0:m.cuda_buf.len { qclose_cuda_buf($&m.cuda_buf[i]) }
+    for i in 0:m.vk_buf.len { qclose_vk_buf($&m.vk_buf[i]) }
+    m.cpu_bits = []int{}
+    << 0
+}

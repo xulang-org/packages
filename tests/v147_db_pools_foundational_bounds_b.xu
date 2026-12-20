@@ -1,0 +1,484 @@
+@main
+
+#context
+#crypto/tls
+#database/sql/driver
+#errors
+#ffi
+#math
+#net
+#os
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+postgres #"github.com/xulang-org/packages/postgres"
+mysql #"github.com/xulang-org/packages/mysql"
+sqlite #"github.com/xulang-org/packages/sqlite"
+redis #"github.com/xulang-org/packages/redis"
+mongodb #"github.com/xulang-org/packages/mongodb"
+cassandra #"github.com/xulang-org/packages/cassandra"
+ws #"github.com/xulang-org/packages/websocket"
+s3 #"github.com/xulang-org/packages/s3"
+prometheus #"github.com/xulang-org/packages/prometheus"
+cron #"github.com/xulang-org/packages/cron"
+oauth2 #"github.com/xulang-org/packages/oauth2"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+        }
+        ffi.free(buf)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v147_b: " + msg) }
+    << 0
+}
+
+fn make_big_str(n int, ch int) string {
+    $blk := ""
+    for _ in 0:1024 { blk.push_byte(ch) }
+    $out := ""
+    full := n / 1024
+    for _ in 0:full { out.push_str(blk) }
+    rem := n - full * 1024
+    for _ in 0:rem { out.push_byte(ch) }
+    << out
+}
+
+fn write_all_fd(fd int, data &string) {
+    $off := 0
+    while off < data.len {
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << }
+        if n <= 0 { << }
+        off += n
+    }
+}
+
+fn qclose_fd(fd int) {
+    _ := net.conn_close(fd) >>> (_) { << }
+}
+
+fn read_exact_fd(fd int, n int) string {
+    $buf := ""
+    while buf.len < n {
+        chunk := net.conn_read(fd, n - buf.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        buf = buf + chunk
+    }
+    << buf
+}
+
+fn pg_be32(v int) string {
+    << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) +
+       string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+
+fn pg_be32_at(s &string, off int) int {
+    << (((*s)[off] & 255) << 24) | (((*s)[off + 1] & 255) << 16) |
+       (((*s)[off + 2] & 255) << 8) | ((*s)[off + 3] & 255)
+}
+
+fn pg_pkt(typ int, body string) string {
+    << string_from_byte(typ) + pg_be32(body.len + 4) + body
+}
+
+fn pg_wire_peer(fd int, stats_ch chan int) {
+    $rollbacks := 0
+    shdr := read_exact_fd(fd, 4)
+    if shdr.len == 4 {
+        slen := pg_be32_at(&shdr, 0)
+        if slen > 4 { _ := read_exact_fd(fd, slen - 4) }
+        welcome := pg_pkt(82, pg_be32(0)) + pg_pkt(90, "I")
+        write_all_fd(fd, &welcome)
+    }
+    $stuck_failed := false
+    while true {
+        hdr := read_exact_fd(fd, 5)
+        if hdr.len < 5 { <- }
+        typ := hdr[0] & 255
+        plen := pg_be32_at(&hdr, 1)
+        body := read_exact_fd(fd, plen - 4)
+        if typ == 88 { <- }
+        if typ == 81 {
+            if strings.has_prefix(&body, "BEGIN_STUCK") {
+                stuck_failed = true
+                resp := pg_pkt(67, "BEGIN" + string_from_byte(0)) + pg_pkt(90, "E")
+                write_all_fd(fd, &resp)
+            } else if strings.has_prefix(&body, "BEGIN") {
+                resp := pg_pkt(67, "BEGIN" + string_from_byte(0)) + pg_pkt(90, "T")
+                write_all_fd(fd, &resp)
+            } else if strings.has_prefix(&body, "ROLLBACK") {
+                rollbacks += 1
+                $z := "I"
+                if stuck_failed { z = "E" }
+                resp := pg_pkt(67, "ROLLBACK" + string_from_byte(0)) + pg_pkt(90, z)
+                write_all_fd(fd, &resp)
+            } else {
+                resp := pg_pkt(67, "SELECT 1" + string_from_byte(0)) + pg_pkt(90, "I")
+                write_all_fd(fd, &resp)
+            }
+        }
+    }
+    qclose_fd(fd)
+    stats_ch <- rollbacks
+}
+
+fn my_pkt(seq int, payload string) string {
+    n := payload.len
+    hdr := string_from_byte(n & 255) + string_from_byte((n >> 8) & 255) +
+           string_from_byte((n >> 16) & 255) + string_from_byte(seq & 255)
+    << hdr + payload
+}
+
+fn my_ok_pkt(seq int, status_flags int) string {
+    body := string_from_byte(0) + string_from_byte(0) + string_from_byte(0) +
+            string_from_byte(status_flags & 255) + string_from_byte((status_flags >> 8) & 255) +
+            string_from_byte(0) + string_from_byte(0)
+    << my_pkt(seq, body)
+}
+
+fn my_greeting_pkt() string {
+    $g := string_from_byte(10) + "8.0.0-mock" + string_from_byte(0)
+    g = g + string_from_byte(1) + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)
+    g = g + "abcdefgh" + string_from_byte(0)
+    g = g + string_from_byte(0) + string_from_byte(130)
+    g = g + string_from_byte(45) + string_from_byte(2) + string_from_byte(0)
+    g = g + string_from_byte(0) + string_from_byte(0) + string_from_byte(0)
+    for _ in 0:10 { g.push_byte(0) }
+    g = g + "ijklmnopqrst" + string_from_byte(0)
+    << my_pkt(0, g)
+}
+
+fn mysql_wire_peer(fd int, stats_ch chan int) {
+    $rollbacks := 0
+    gr := my_greeting_pkt()
+    write_all_fd(fd, &gr)
+    ah := read_exact_fd(fd, 4)
+    if ah.len == 4 {
+        alen := (ah[0] & 255) | ((ah[1] & 255) << 8) | ((ah[2] & 255) << 16)
+        _ := read_exact_fd(fd, alen)
+        ok0 := my_ok_pkt(2, 2)
+        write_all_fd(fd, &ok0)
+    }
+    $stuck_tx := false
+    while true {
+        ph := read_exact_fd(fd, 4)
+        if ph.len < 4 { <- }
+        plen := (ph[0] & 255) | ((ph[1] & 255) << 8) | ((ph[2] & 255) << 16)
+        body := read_exact_fd(fd, plen)
+        if body.len == 0 { <- }
+        cmd := body[0] & 255
+        if cmd == 1 { <- }
+        if cmd == 14 {
+            okp := my_ok_pkt(1, 2)
+            write_all_fd(fd, &okp)
+        } else if cmd == 3 {
+            sql_txt := body[1:body.len]
+            if sql_txt == "BEGIN_STUCK" {
+                stuck_tx = true
+                ok_t := my_ok_pkt(1, 1)
+                write_all_fd(fd, &ok_t)
+            } else if sql_txt == "START TRANSACTION" {
+                ok_t := my_ok_pkt(1, 1)
+                write_all_fd(fd, &ok_t)
+            } else if sql_txt == "ROLLBACK" {
+                rollbacks += 1
+                $sf := 2
+                if stuck_tx { sf = 1 }
+                ok_r := my_ok_pkt(1, sf)
+                write_all_fd(fd, &ok_r)
+            } else {
+                ok_n := my_ok_pkt(1, 2)
+                write_all_fd(fd, &ok_n)
+            }
+        }
+    }
+    qclose_fd(fd)
+    stats_ch <- rollbacks
+}
+
+fn test_huge_max_idle_pool_clamping() int {
+    huge := 100000000
+    ep := transport.Endpoint{scheme: "http", host: "mock.local", port: 80, path: "/", secure: false}
+    cp := transport.new_conn_pool(ep, tls.new_config(""), huge, 1000000000)
+    _ := cp.close()
+    pc := transport.new_pool_cache(huge)
+    _ := pc.close()
+
+    pg_wp := postgres.new_wire_pool("host=mock.local port=5432 sslmode=disable", huge)
+    assert_ok(pg_wp.max_idle == 4096, "postgres WirePool clamp max_idle") >>>
+    pg_wp.close()
+
+    my_wp := mysql.new_wire_pool("tcp(mock.local:3306)/app", huge)
+    assert_ok(my_wp.max_idle == 4096, "mysql WirePool clamp max_idle") >>>
+    my_wp.close()
+
+    wsp := ws.open_pool("mock.local:8080", huge)
+    assert_ok(wsp.max_idle == 4096, "websocket WsPool clamp max_idle") >>>
+    wsp.close()
+
+    rp := redis.open_pool("mock.local:6379", huge)
+    assert_ok(rp.max_idle == 4096, "redis Pool clamp max_idle") >>>
+    rp.close()
+    rtp := redis.new_tls_pool("mock.local:6380", huge)
+    assert_ok(rtp.max_idle == 4096, "redis TlsPool clamp max_idle") >>>
+    rtp.close()
+
+    mp := mongodb.open_pool("mock.local:27017", huge)
+    assert_ok(mp.max_idle == 4096, "mongodb Pool clamp max_idle") >>>
+    mp.close()
+    mtp := mongodb.new_tls_pool("mock.local:27018", huge)
+    assert_ok(mtp.max_idle == 4096, "mongodb TlsPool clamp max_idle") >>>
+    mtp.close()
+
+    cp_cass := cassandra.open_pool("mock.local:9042", "ks", huge)
+    assert_ok(cp_cass.max_idle == 4096, "cassandra Pool clamp max_idle") >>>
+    cp_cass.close()
+    ctp_cass := cassandra.new_tls_pool("mock.local:9142", "ks", huge)
+    assert_ok(ctp_cass.max_idle == 4096, "cassandra TlsPool clamp max_idle") >>>
+    ctp_cass.close()
+
+    s3p := s3.new_pool("http://mock.local:9000", "demo_a", "demo_b", "us-east-1", huge)
+    assert_ok(s3p.max_idle == 4096, "s3 Pool clamp max_idle") >>>
+    s3p.close()
+
+    $sq_db := sqlite.open_pool(":memory:", huge, huge)
+    _ := sq_db.close()
+    << 0
+}
+
+fn test_db_dirty_tx_auto_rollback_and_sqlite_low_mem() int {
+    pg_sp := make_pair() >>>
+    pg_stats := chan int{cap: 1}
+    xu pg_wire_peer(pg_sp[1], pg_stats)
+
+    pg_wp := postgres.new_wire_pool("host=mock.local port=5432 sslmode=disable", 4)
+    _ := pg_wp.seed_fd(pg_sp[0]) >>>
+    r1 := pg_wp.exec_sql("BEGIN")
+    assert_ok(r1.err.len == 0 && pg_wp.idle_count() == 1, "postgres WirePool auto-rolled-back dirty BEGIN") >>>
+    r2 := pg_wp.exec_sql("SELECT 1")
+    assert_ok(r2.err.len == 0 && pg_wp.idle_count() == 1, "postgres WirePool reused cleaned fd") >>>
+    r3 := pg_wp.exec_sql("BEGIN_STUCK")
+    assert_ok(r3.err.len == 0 && pg_wp.idle_count() == 0, "postgres WirePool evicted stuck failed tx fd") >>>
+    pg_wp.close()
+    pg_rb_cnt := <-pg_stats
+    assert_ok(pg_rb_cnt == 2, "postgres WirePool issued 2 automatic ROLLBACKs") >>>
+
+    my_sp := make_pair() >>>
+    my_stats := chan int{cap: 1}
+    xu mysql_wire_peer(my_sp[1], my_stats)
+
+    my_wp := mysql.new_wire_pool("tcp(mock.local:3306)/app", 4)
+    _ := my_wp.seed_fd(my_sp[0]) >>>
+    mr1 := my_wp.exec_sql("START TRANSACTION")
+    assert_ok(mr1.err.len == 0 && my_wp.idle_count() == 1, "mysql WirePool auto-rolled-back dirty tx") >>>
+    mr2 := my_wp.exec_sql("SELECT 1")
+    assert_ok(mr2.err.len == 0 && my_wp.idle_count() == 1, "mysql WirePool reused cleaned fd") >>>
+    mr3 := my_wp.exec_sql("BEGIN_STUCK")
+    assert_ok(mr3.err.len == 0 && my_wp.idle_count() == 0, "mysql WirePool evicted stuck tx fd") >>>
+    my_wp.close()
+    my_rb_cnt := <-my_stats
+    assert_ok(my_rb_cnt == 2, "mysql WirePool issued 2 automatic ROLLBACKs") >>>
+
+    $sdb := sqlite.open_low_memory_pool(":memory:", 128, 1, 1)
+    _ := sdb.exec("CREATE TABLE kv (k INT PRIMARY KEY, v TEXT)") >>>
+    _ := sdb.exec("INSERT INTO kv VALUES (1, 'ok')") >>>
+    _ := sdb.close()
+
+    $raw_c := sqlite.open(":memory:")
+    _ := raw_c.exec("CREATE TABLE kv (k INT PRIMARY KEY, v TEXT)", []driver.NamedValue{})
+    _ := raw_c.exec("INSERT INTO kv VALUES (1, 'committed')", []driver.NamedValue{})
+    _ := raw_c.exec("BEGIN", []driver.NamedValue{})
+    _ := raw_c.exec("INSERT INTO kv VALUES (2, 'dirty')", []driver.NamedValue{})
+    assert_ok(!raw_c.is_valid(), "SqliteConn.is_valid false while raw BEGIN dirty tx active") >>>
+    ctx := context.background()
+    rerr := raw_c.reset_session(&ctx)
+    assert_ok(rerr.len == 0 && raw_c.is_valid(), "SqliteConn.reset_session rolled back raw BEGIN") >>>
+    qr := raw_c.query("SELECT COUNT(*) FROM kv", []driver.NamedValue{})
+    assert_ok(qr.err.len == 0 && qr.cells.len == 1 && qr.cells[0] == "i:1", "sqlite dirty row rolled back cleanly") >>>
+    _ := raw_c.close()
+    << 0
+}
+
+fn prom_conn_peer(reg prometheus.Registry, sfd int, done chan int) {
+    _ := reg.serve_metrics_conn(sfd, 2000000000)
+    done <- 1
+}
+
+fn oauth_keepalive_peer(sfd int, done chan int) {
+    $ic := transport.new_inbound_http_conn(sfd)
+    for i in 0:2 {
+        req := transport.read_inbound_http_request($&ic, 2000000000, 65536, 65536)
+        if !req.ok { <- }
+        body := "{\"access_token\":\"tok_" + str(i + 1) + "\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+        _ := transport.write_inbound_http_response(sfd, "HTTP/1.1 200 OK", "", "application/json", &body, i == 0)
+    }
+    _ := ic.close()
+    done <- 1
+}
+
+fn cron_noop_job(name &string, fire_at time.Time) {
+    _ := name
+    _ := fire_at
+}
+
+fn expect_oidc_claims_err(raw &string) bool {
+    _ := oauth2.parse_id_token_claims(raw) >>> (_) { << true }
+    << false
+}
+
+fn expect_oidc_jwks_err(tok string, jwks &string) bool {
+    _ := oauth2.verify_id_token_jwks(tok, jwks, "iss", "aud", 1700000000, 0) >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_range_err(c $&s3.Client, start int, end int) bool {
+    _ := c.get_object_range("mybucket", "k.bin", start, end) >>> (_) { << true }
+    << false
+}
+
+fn expect_s3_list_err(c $&s3.Client, prefix string, max_k int) bool {
+    _ := c.list_objects_v2("mybucket", prefix, "", "", max_k) >>> (_) { << true }
+    << false
+}
+
+fn run_prom_req(reg &prometheus.Registry, raw_req string) string {
+    sp := make_pair() >>>
+    done := chan int{cap: 1}
+    xu prom_conn_peer(reg.dup(), sp[1], done)
+    write_all_fd(sp[0], &raw_req)
+    resp := net.conn_read(sp[0], 8192) >>>
+    qclose_fd(sp[0])
+    _ := <-done
+    << resp
+}
+
+fn test_prometheus_cron_oauth2_s3_bounds() int {
+    $reg := prometheus.new_registry()
+    reg.set_max_metrics(2)
+    $c1 := prometheus.new_counter("http_req_total", "requests")
+    c1.set_max_series(99999999)
+    c1.inc_by(5)
+    reg.register_counter(c1.dup())
+    $c1_v2 := prometheus.new_counter("http_req_total", "requests v2")
+    c1_v2.inc_by(9)
+    reg.register_counter(c1_v2)
+    assert_ok(reg.metric_count() == 1, "prometheus Registry duplicate metric deduplicated") >>>
+
+    $sum := prometheus.new_summary("lat_ms", "latency", []f64{})
+    sum.observe(math.nan())
+    sum.observe(math.inf(1))
+    sum.observe(12.5)
+    reg.register_summary(sum)
+    assert_ok(reg.metric_count() == 2, "prometheus Registry 2 metrics") >>>
+
+    $g_extra := prometheus.new_gauge("overflow_g", "dropped")
+    reg.register_gauge(g_extra)
+    assert_ok(reg.metric_count() == 2 && reg.dropped_metrics() == 1, "prometheus Registry max_metrics cap enforced") >>>
+
+    resp_get := run_prom_req(&reg, "GET /metrics HTTP/1.1\r\nHost: mock.local\r\nConnection: close\r\n\r\n") >>>
+    assert_ok(strings.contains(&resp_get, "200 OK") && strings.contains(&resp_get, "http_req_total 9"), "prometheus GET /metrics 200") >>>
+
+    resp_head := run_prom_req(&reg, "HEAD /metrics HTTP/1.1\r\nHost: mock.local\r\nConnection: close\r\n\r\n") >>>
+    assert_ok(strings.contains(&resp_head, "200 OK") && !strings.contains(&resp_head, "# HELP"), "prometheus HEAD /metrics headers only") >>>
+
+    resp_post := run_prom_req(&reg, "POST /metrics HTTP/1.1\r\nHost: mock.local\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") >>>
+    assert_ok(strings.contains(&resp_post, "405 Method Not Allowed"), "prometheus POST /metrics 405") >>>
+
+    _ := reg.close()
+    assert_ok(reg.is_closed() && reg.metric_count() == 0 && reg.gather() == "", "prometheus Registry close lifecycle") >>>
+
+    $sc := cron.new_scheduler()
+    sc.set_max_jobs(9999999)
+    assert_ok(sc.max_jobs() == cron.MAX_SCHEDULER_JOBS, "cron set_max_jobs clamped to 16384") >>>
+    sc.set_job_timeout_ns(100000000)
+    _ := sc.add_job_seconds("heartbeat", "@every 1s", time.unix(1000, 0), cron_noop_job) >>>
+    fired := sc.tick_unix(1002)
+    assert_ok(fired == 1 && sc.dropped_timeout_jobs() == 0, "cron timeout worker semaphore clean release") >>>
+    _ := sc.close()
+
+    osp := make_pair() >>>
+    odone := chan int{cap: 1}
+    xu oauth_keepalive_peer(osp[1], odone)
+
+    ocfg := oauth2.new_config("app_a", "app_b", "http://mock.local/oauth/token")
+    _ := ocfg.seed_conn(transport.from_fd(osp[0]) >>>) >>>
+    init_tok := oauth2.Token{
+        access_token: "tok_0", token_type: "Bearer", refresh_token: "rt_keep_me",
+        scope: "", id_token: "", expires_in: 1, expires_at_sec: 1
+    }
+    ts := oauth2.new_refresh_source(ocfg, init_tok, 5)
+    t1 := ts.force_refresh() >>>
+    t2 := ts.force_refresh() >>>
+    assert_ok(t1.access_token == "tok_1" && t2.access_token == "tok_2" && t2.refresh_token == "rt_keep_me", "oauth2 TokenSource preserved non-rotated refresh_token") >>>
+    _ := ts.close()
+    _ := <-odone
+
+    big_claims := make_big_str(70000, 97)
+    assert_ok(expect_oidc_claims_err(&big_claims), "oauth2 reject >64KiB id_token claims") >>>
+    big_jwks := make_big_str(1060000, 98)
+    assert_ok(expect_oidc_jwks_err("a.b.c", &big_jwks), "oauth2 reject >1MiB JWKS JSON") >>>
+
+    $s3c := s3.new_client("http://mock.local:9000", "demo_a", "demo_b", "us-east-1")
+    assert_ok(expect_s3_range_err($&s3c, 100, 50), "s3 reject inverted byte range end < start") >>>
+    assert_ok(expect_s3_list_err($&s3c, "", -1), "s3 reject negative max_keys") >>>
+    $crlf_p := "a"
+    crlf_p.push_byte(13)
+    crlf_p.push_byte(10)
+    assert_ok(expect_s3_list_err($&s3c, crlf_p, 10), "s3 reject CRLF in list_objects_v2 prefix") >>>
+    _ := s3c.close()
+    << 0
+}
+
+fn run() int {
+    test_huge_max_idle_pool_clamping() >>>
+    test_db_dirty_tx_auto_rollback_and_sqlite_low_mem() >>>
+    test_prometheus_cron_oauth2_s3_bounds() >>>
+    println("V147_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("V147_PART_B_ERR: " + err.msg())
+        << 1
+    }
+}

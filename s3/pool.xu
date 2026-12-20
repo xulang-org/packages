@@ -1,0 +1,199 @@
+@"github.com/xulang-org/packages/s3"
+
+#net/pool
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+// Connection Pool for S3 & MinIO Compatible Object Storage.
+// Manages reusable TCP/HTTP and HTTPS/TLS socket connections with idle TTL eviction.
+pub struct Pool {
+    pub host string
+    pub port int
+    pub secure bool
+    pub endpoint string
+    pub access_key string
+    pub secret_key string
+    pub region string
+    pub session_token string
+    pub virtual_host bool
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    pub state chan pool.State
+    pub max_idle int
+    tls_pool transport.PoolCache
+    plain_meta chan transport.HttpPlainMeta
+}
+
+pub fn new_pool(endpoint string, access_key string, secret_key string, region string, max_idle int) Pool {
+    c := new_client(endpoint + "", access_key + "", secret_key + "", region + "")
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    ch := pool.new_state()
+    pm := transport.new_http_plain_meta()
+    << Pool{
+        host: c.host,
+        port: c.port,
+        secure: c.secure,
+        endpoint: endpoint,
+        access_key: access_key,
+        secret_key: secret_key,
+        region: region,
+        session_token: "",
+        virtual_host: false,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        state: ch,
+        max_idle: cap_val,
+        tls_pool: transport.new_pool_cache(cap_val),
+        plain_meta: pm
+    }
+}
+
+pub fn (p $&Pool) set_session_token(token string) {
+    p.session_token = token + ""
+}
+
+pub fn (p $&Pool) set_virtual_host(vh bool) {
+    p.virtual_host = vh
+}
+
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.tls_insecure_skip_verify = skip
+}
+
+pub fn (p $&Pool) set_tls_server_name(sni string) {
+    p.tls_server_name = sni + ""
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    p.tls_root_ca_pem = root_ca_pem + ""
+    p.tls_cert_pem = cert_pem + ""
+    p.tls_key_pem = key_pem + ""
+    p.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (p &Pool) is_closed() bool {
+    << transport.sp_is_closed(p.state)
+}
+
+pub fn (p &Pool) plain_idle_count() int {
+    << transport.sp_plain_idle_count(p.state)
+}
+
+pub fn (p &Pool) tls_idle_count() int {
+    << p.tls_pool.idle_count()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.secure { << p.tls_idle_count() }
+    << p.plain_idle_count()
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    transport.sp_set_idle_ttl_ns(p.plain_meta, ttl_ns)
+    p.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.secure { << p.tls_pool.idle_ttl_ns() }
+    << transport.sp_idle_ttl_ns(p.plain_meta)
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << transport.sp_evict_expired(p.state, p.plain_meta) + p.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << transport.sp_seed_fd(p.state, p.plain_meta, p.max_idle, p.secure, "s3", fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(conn transport.Conn) int {
+    $mc := conn
+    if !p.secure {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("s3: cannot seed TLS conn on plaintext pool")
+    }
+    if p.is_closed() {
+        transport.sp_quiet_close_tconn($&mc)
+        >> errors.new("s3: pool is closed")
+    }
+    c := p.get()
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_config() >>> (err) {
+        transport.sp_quiet_close_tconn($&mc)
+        >> err
+    }
+    ck := s3_tls_cache_key(&c)
+    << p.tls_pool.seed_conn(&ck, ep, cfg, c.effective_timeout_ns(), mc) >>>
+}
+
+pub fn (p &Pool) get() Client {
+    << Client{
+        host: p.host + "",
+        port: p.port,
+        secure: p.secure,
+        access_key: p.access_key + "",
+        secret_key: p.secret_key + "",
+        region: p.region + "",
+        session_token: p.session_token + "",
+        virtual_host: p.virtual_host,
+        timeout_ns: transport.sp_timeout_ns(p.plain_meta),
+        max_retries: transport.sp_max_retries(p.plain_meta),
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: p.tls_server_name + "",
+        tls_root_ca_pem: p.tls_root_ca_pem + "",
+        tls_cert_pem: p.tls_cert_pem + "",
+        tls_key_pem: p.tls_key_pem + "",
+        tls_pool: p.tls_pool.dup()
+    }
+}
+
+fn (p &Pool) secure_client() Client {
+    if p.is_closed() { >> errors.new("s3: pool is closed") }
+    << p.get()
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        host: strings.clone(&p.host), port: p.port, secure: p.secure,
+        endpoint: strings.clone(&p.endpoint), access_key: strings.clone(&p.access_key),
+        secret_key: strings.clone(&p.secret_key), region: strings.clone(&p.region),
+        session_token: strings.clone(&p.session_token), virtual_host: p.virtual_host,
+        tls_insecure_skip_verify: p.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&p.tls_server_name),
+        tls_root_ca_pem: strings.clone(&p.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&p.tls_cert_pem),
+        tls_key_pem: strings.clone(&p.tls_key_pem),
+        state: p.state, max_idle: p.max_idle,
+        tls_pool: p.tls_pool.dup(),
+        plain_meta: p.plain_meta
+    }
+}
+
+pub fn (p &Pool) get_conn() int {
+    $reused := false
+    << p.get_conn_ex($&reused)
+}
+
+pub fn (p &Pool) put_conn(fd int) {
+    if p.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, true)
+}
+
+pub fn (p &Pool) discard_conn(fd int) {
+    if p.secure { << }
+    transport.sp_release_ttl(p.state, p.plain_meta, p.max_idle, fd, false)
+}
+
+pub fn (p &Pool) close() {
+    transport.sp_close_ttl(p.state, p.plain_meta)
+    _ := p.tls_pool.close()
+}

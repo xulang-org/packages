@@ -1,0 +1,257 @@
+@"github.com/xulang-org/packages/dns"
+
+#net
+#strings
+#errors
+#crypto/rand
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const DEFAULT_DNS_TIMEOUT_NS = 5000000000
+
+pub struct DnsClient {
+    pub host string
+    pub port int
+    pub timeout_ns int
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+pub fn is_dns_retriable_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    if is_dns_rcode_err(msg) { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "invalid") ||
+       strings.contains(&low, "malformed") ||
+       strings.contains(&low, "truncated") ||
+       strings.contains(&low, "mismatch") ||
+       strings.contains(&low, "missing qr") ||
+       strings.contains(&low, "exceeds") ||
+       strings.contains(&low, "out of bounds") ||
+       strings.contains(&low, "deadline") ||
+       strings.contains(&low, "timeout") ||
+       strings.contains(&low, "timed out") ||
+       strings.contains(&low, "is closed") {
+        << false
+    }
+    << strings.contains(&low, "unexpected eof") ||
+       strings.contains(&low, "connection closed") ||
+       strings.contains(&low, "write") ||
+       strings.contains(&low, "read") ||
+       strings.contains(&low, "reset") ||
+       strings.contains(&low, "pipe")
+}
+
+pub fn new_client_timeout(endpoint string, timeout_ns int) DnsClient {
+    $ep := endpoint
+    $host := "8.8.8.8"
+    $port := 53
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_DNS_TIMEOUT_NS }
+
+    colon := strings.index_of(&ep, ":")
+    if colon >= 0 {
+        host = ep[0:colon]
+        port_str := ep[(colon + 1):ep.len]
+        p_val := parse_int(port_str) >>> (err) {
+            << DnsClient{host: host, port: 53, timeout_ns: wait}
+        }
+        port = p_val
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+
+    << DnsClient{
+        host: host,
+        port: port,
+        timeout_ns: wait
+    }
+}
+
+pub fn new_client(endpoint string) DnsClient {
+    << new_client_timeout(endpoint, DEFAULT_DNS_TIMEOUT_NS)
+}
+
+pub fn (c $&DnsClient) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+fn (c &DnsClient) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << DEFAULT_DNS_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c DnsClient) connect() int {
+    addr := c.host + ":" + str(c.port)
+    wait := c.effective_timeout_ns()
+    fd := net.dial_ns(strings.clone(&addr), wait) >>> (err) {
+        >> errors.new("dns dial failed: " + err.msg())
+    }
+    transport.enable_fd_nosigpipe(fd)
+    << fd
+}
+
+fn gen_tx_id() int {
+    raw := rand.read(2) >>> (_) { << 0x1a2b }
+    if raw.len < 2 { << 0x1a2b }
+    id := ((raw[0] & 255) << 8) | (raw[1] & 255)
+    if id == 0 { << 0x1a2b }
+    << id
+}
+
+fn check_dns_rcode(resp &DnsResponse) bool {
+    if resp.rcode == RCODE_NXDOMAIN { << false }
+    if resp.rcode != RCODE_NOERROR {
+        >> errors.new("dns: query failed with rcode " + str(resp.rcode))
+    }
+    << true
+}
+
+pub fn (c DnsClient) query_on_fd(fd int, domain string, qtype int) DnsResponse {
+    if !validate_domain(&domain) {
+        >> errors.new("dns: invalid domain name")
+    }
+    if fd < 0 { >> errors.new("dns: invalid fd") }
+    wait := c.effective_timeout_ns()
+    deadline_ns := time.now() + wait
+    tx_id := gen_tx_id()
+    pkt := build_query_packet(tx_id, domain, qtype)
+    if pkt.len > MAX_DNS_PACKET_BYTES {
+        >> errors.new("dns: query packet exceeds maximum size")
+    }
+    l_hi := (pkt.len >> 8) & 255
+    l_lo := pkt.len & 255
+    tcp_query := string_from_byte(l_hi) + string_from_byte(l_lo) + pkt
+    _ := transport.write_fd_deadline(fd, &tcp_query, wait, deadline_ns, "dns") >>>
+    l_hdr := transport.read_fd_exact_deadline(fd, 2, 2, wait, deadline_ns, "dns") >>>
+    resp_len := ((l_hdr[0] & 255) << 8) | (l_hdr[1] & 255)
+    if resp_len < MIN_DNS_PACKET_BYTES || resp_len > MAX_DNS_PACKET_BYTES {
+        >> errors.new("dns: invalid response length " + str(resp_len))
+    }
+    resp_pkt := transport.read_fd_exact_deadline(fd, resp_len, MAX_DNS_PACKET_BYTES, wait, deadline_ns, "dns") >>>
+    resp := parse_response(resp_pkt) >>>
+    if resp.tx_id != tx_id {
+        >> errors.new("dns: transaction ID mismatch")
+    }
+    << resp
+}
+
+pub fn (c DnsClient) query(domain string, qtype int) DnsResponse {
+    fd := c.connect() >>>
+    resp := c.query_on_fd(fd, domain, qtype) >>> (err) {
+        safe_close(fd)
+        >> err
+    }
+    safe_close(fd)
+    << resp
+}
+
+pub fn (c DnsClient) ping_on_fd(fd int) bool {
+    if fd < 0 { << false }
+    resp := c.query_on_fd(fd, ".", TYPE_NS) >>> (_) { << false }
+    << resp.rcode == RCODE_NOERROR
+}
+
+pub fn (c DnsClient) resolve_a_on_fd(fd int, domain string) []string {
+    resp := c.query_on_fd(fd, domain, TYPE_A) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_A)
+}
+
+pub fn (c DnsClient) resolve_a(domain string) []string {
+    resp := c.query(domain, TYPE_A) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_A)
+}
+
+pub fn (c DnsClient) resolve_aaaa_on_fd(fd int, domain string) []string {
+    resp := c.query_on_fd(fd, domain, TYPE_AAAA) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_AAAA)
+}
+
+pub fn (c DnsClient) resolve_aaaa(domain string) []string {
+    resp := c.query(domain, TYPE_AAAA) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_AAAA)
+}
+
+pub fn (c DnsClient) resolve_cname_on_fd(fd int, domain string) []string {
+    resp := c.query_on_fd(fd, domain, TYPE_CNAME) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_CNAME)
+}
+
+pub fn (c DnsClient) resolve_cname(domain string) []string {
+    resp := c.query(domain, TYPE_CNAME) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_CNAME)
+}
+
+pub fn (c DnsClient) resolve_ns_on_fd(fd int, domain string) []string {
+    resp := c.query_on_fd(fd, domain, TYPE_NS) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_NS)
+}
+
+pub fn (c DnsClient) resolve_ns(domain string) []string {
+    resp := c.query(domain, TYPE_NS) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_NS)
+}
+
+pub fn (c DnsClient) resolve_ptr_on_fd(fd int, domain string) []string {
+    resp := c.query_on_fd(fd, domain, TYPE_PTR) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_PTR)
+}
+
+pub fn (c DnsClient) resolve_ptr(domain string) []string {
+    resp := c.query(domain, TYPE_PTR) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_PTR)
+}
+
+pub fn (c DnsClient) resolve_txt_on_fd(fd int, domain string) []string {
+    resp := c.query_on_fd(fd, domain, TYPE_TXT) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_TXT)
+}
+
+pub fn (c DnsClient) resolve_txt(domain string) []string {
+    resp := c.query(domain, TYPE_TXT) >>>
+    if !check_dns_rcode(&resp) >>> { << []string{} }
+    << extract_records_by_type(&resp, TYPE_TXT)
+}
+
+pub fn (c DnsClient) resolve_mx_on_fd(fd int, domain string) []MxRecord {
+    resp := c.query_on_fd(fd, domain, TYPE_MX) >>>
+    if !check_dns_rcode(&resp) >>> { << []MxRecord{} }
+    << extract_mx_records(&resp)
+}
+
+pub fn (c DnsClient) resolve_mx(domain string) []MxRecord {
+    resp := c.query(domain, TYPE_MX) >>>
+    if !check_dns_rcode(&resp) >>> { << []MxRecord{} }
+    << extract_mx_records(&resp)
+}
+
+pub fn (c DnsClient) resolve_srv_on_fd(fd int, domain string) []SrvRecord {
+    resp := c.query_on_fd(fd, domain, TYPE_SRV) >>>
+    if !check_dns_rcode(&resp) >>> { << []SrvRecord{} }
+    << extract_srv_records(&resp)
+}
+
+pub fn (c DnsClient) resolve_srv(domain string) []SrvRecord {
+    resp := c.query(domain, TYPE_SRV) >>>
+    if !check_dns_rcode(&resp) >>> { << []SrvRecord{} }
+    << extract_srv_records(&resp)
+}

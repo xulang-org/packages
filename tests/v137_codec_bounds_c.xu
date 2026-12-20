@@ -1,0 +1,164 @@
+@main
+
+#encoding/json
+#errors
+#strings
+otel #"github.com/xulang-org/packages/otel"
+prometheus #"github.com/xulang-org/packages/prometheus"
+
+fn prom_worker(reg prometheus.Registry, c prometheus.Counter, g prometheus.Gauge, wid int, done chan int) {
+    $mc := c
+    $mg := g
+    for i in 0:5 {
+        lbl := [prometheus.Label{name: "worker", value: "w" + str(wid) + "_" + str(i)}]
+        mc.inc_labels(lbl, 1)
+        mg.set_labels_f64([prometheus.Label{name: "worker", value: "w" + str(wid) + "_" + str(i)}], f64(i))
+        _ := reg.gather()
+    }
+    done <- 1
+}
+
+fn otel_worker(tr otel.Tracer, mt otel.Meter, lg otel.Logger, wid int, done chan int) {
+    attrs := [otel.attr_int("wid", wid)]
+    for i in 0:5 {
+        $sp := tr.start_span("op_" + str(wid) + "_" + str(i), otel.SPAN_KIND_INTERNAL)
+        sp.set_int("step", i)
+        tr.finish_span($&sp)
+        sc := sp.context()
+        mt.record_counter("reqs", "1", 1.0, &attrs)
+        lg.info("msg_" + str(wid) + "_" + str(i), &sc, &attrs)
+    }
+    done <- 1
+}
+
+fn test_prometheus_injection_and_cardinality() int {
+    $reg := prometheus.new_registry()
+    $c := prometheus.new_counter("http_req\ninjected", "Help line1\r\nline2")
+    $g := prometheus.new_gauge("temp_val", "Gauge\rhelp")
+    $h := prometheus.new_histogram("rpc_lat", "Hist", [0.1, 1.0])
+    $s := prometheus.new_summary("rpc_sz", "Sum", [0.5, 0.9])
+
+    c.set_max_series(6)
+    g.set_max_series(6)
+    h.set_max_series(3)
+    s.set_max_series(3)
+
+    reg.register_counter(c.dup())
+    reg.register_gauge(g.dup())
+    reg.register_histogram(h.dup())
+    reg.register_summary(s.dup())
+
+    // Attempt raw Gauge value newline metric injection and CR/LF label injection
+    g.set_labels([prometheus.Label{name: "host\nbad", value: "n1\r\nx"}], "12.5\nforged_metric 999")
+
+    for i in 0:5 {
+        h.observe_labels([prometheus.Label{name: "k", value: "v" + str(i)}], 0.2)
+        s.observe_labels([prometheus.Label{name: "k", value: "v" + str(i)}], 10.0)
+    }
+    if h.dropped_series() != 2 || s.dropped_series() != 2 {
+        >> errors.new("histogram/summary cardinality cap mismatch")
+    }
+
+    done := chan int{cap: 4}
+    for w in 0:4 {
+        xu prom_worker(reg.dup(), c.dup(), g.dup(), w, done)
+    }
+    for _ in 0:4 { _ := <-done }
+
+    if c.dropped_series() != 14 {
+        >> errors.new("counter dropped_series mismatch: " + str(c.dropped_series()))
+    }
+    // Gauge already had 1 series before 20 distinct worker series -> 15 dropped
+    if g.dropped_series() != 15 {
+        >> errors.new("gauge dropped_series mismatch: " + str(g.dropped_series()))
+    }
+
+    expo := reg.gather()
+    if strings.contains(&expo, "\nforged_metric") || strings.contains(&expo, "\r") {
+        >> errors.new("prometheus exposition allowed CR or forged metric line injection:\n" + expo)
+    }
+    if !strings.contains(&expo, "# HELP http_reqinjected Help line1\\r\\nline2\n") {
+        >> errors.new("prometheus help CR/LF escape mismatch:\n" + expo)
+    }
+    if !strings.contains(&expo, "temp_val{hostbad=\"n1\\r\\nx\"} 0\n") {
+        >> errors.new("prometheus sanitized gauge sample mismatch:\n" + expo)
+    }
+    << 0
+}
+
+fn test_otel_bounded_queues_and_nan_histogram() int {
+    tr := otel.new_tracer("svc-a", "1.37.0")
+    mt := otel.new_meter("svc-a", "1.37.0")
+    lg := otel.new_logger("svc-a", "1.37.0")
+
+    tr.set_max_queue_size(6)
+    mt.set_max_queue_size(6)
+    lg.set_max_queue_size(6)
+
+    done := chan int{cap: 4}
+    for w in 0:4 {
+        xu otel_worker(tr.dup(), mt.dup(), lg.dup(), w, done)
+    }
+    for _ in 0:4 { _ := <-done }
+
+    if tr.pending_count() != 6 || tr.dropped_count() != 14 {
+        >> errors.new("otel.Tracer bounded queue mismatch: pending=" + str(tr.pending_count()) + " dropped=" + str(tr.dropped_count()))
+    }
+    if mt.pending_count() != 6 || mt.dropped_count() != 14 {
+        >> errors.new("otel.Meter bounded queue mismatch: pending=" + str(mt.pending_count()) + " dropped=" + str(mt.dropped_count()))
+    }
+    if lg.pending_count() != 6 || lg.dropped_count() != 14 {
+        >> errors.new("otel.Logger bounded queue mismatch: pending=" + str(lg.pending_count()) + " dropped=" + str(lg.dropped_count()))
+    }
+
+    // Dynamic shrink evicts oldest FIFO and increments dropped_count
+    tr.set_max_queue_size(2)
+    mt.set_max_queue_size(2)
+    lg.set_max_queue_size(2)
+    if tr.pending_count() != 2 || tr.dropped_count() != 18 ||
+       mt.pending_count() != 2 || mt.dropped_count() != 18 ||
+       lg.pending_count() != 2 || lg.dropped_count() != 18 {
+        >> errors.new("otel dynamic queue shrink eviction mismatch")
+    }
+
+    mt.clear()
+    mt.set_max_queue_size(16)
+    nan_v := 0.0 / 0.0
+    inf_v := 1.0 / 0.0
+    bounds := [10.0, nan_v, 1.0, 10.0, inf_v]
+    vals := [0.5, nan_v, 5.0, 25.0, inf_v]
+    empty_attrs := []otel.Attr{}
+    mt.record_counter("bad_nan_counter", "1", nan_v, &empty_attrs)
+    mt.record_counter("bad_neg_counter", "1", -3.0, &empty_attrs)
+    mt.record_gauge("bad_inf_gauge", "1", inf_v, &empty_attrs)
+    mt.record_histogram("rpc.duration", "ms", &bounds, &vals, &empty_attrs)
+    if mt.pending_count() != 1 {
+        >> errors.new("otel.Meter did not filter non-finite counter/gauge samples")
+    }
+    mjson := mt.encode_metrics_json()
+    mdoc := json.parse_arena(&mjson)
+    if !mdoc.ok() || !mdoc.is_dict(mdoc.root()) {
+        >> errors.new("otel.Meter produced invalid OTLP JSON")
+    }
+    if !strings.contains(&mjson, "\"explicitBounds\":[1,10]") ||
+       !strings.contains(&mjson, "\"count\":\"3\"") ||
+       !strings.contains(&mjson, "\"sum\":30.5") ||
+       !strings.contains(&mjson, "\"bucketCounts\":[\"1\",\"1\",\"1\"]") {
+        >> errors.new("otel.Meter histogram NaN/bounds sanitization mismatch: " + mjson)
+    }
+    << 0
+}
+
+fn run_all() int {
+    _ := test_prometheus_injection_and_cardinality() >>>
+    _ := test_otel_bounded_queues_and_nan_histogram() >>>
+    println("V137_PART_C_OK")
+    << 0
+}
+
+fn main() {
+    _ := run_all() >>> (err) {
+        eprintln("V137_PART_C_ERR: " + err.msg())
+        <<< 1
+    }
+}

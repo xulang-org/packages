@@ -1,0 +1,455 @@
+@main
+
+#errors
+#ffi
+#net
+#os
+#strings
+#time
+a2a #"github.com/xulang-org/packages/a2a"
+gateway #"github.com/xulang-org/packages/gateway"
+mcp #"github.com/xulang-org/packages/mcp"
+openai #"github.com/xulang-org/packages/openai"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+extern "C" fn c_fcntl_int(fn_ptr c_ptr, fd c_int, cmd c_int, arg c_int) c_int = dynamic
+extern "C" fn c_setsockopt(fn_ptr c_ptr, fd c_int, level c_int, optname c_int, optval c_ptr, optlen u32) c_int = dynamic
+
+fn demo_mcp_tool(args_json &string) mcp.ToolResult {
+    << mcp.text_result("echo:" + (*args_json))
+}
+
+fn demo_a2a_handler(tid &string, inp &string) string {
+    << (*tid) + ":" + (*inp)
+}
+
+fn demo_a2a_stream_handler(tid &string, inp &string, ch chan a2a.StreamChunk) string {
+    _ := tid
+    ch <- a2a.StreamChunk{text: "line1\nline2:" + (*inp), done: false}
+    time.sleep(20000000)
+    ch <- a2a.StreamChunk{text: "|tail", done: false}
+    << "line1\nline2:" + (*inp) + "|tail"
+}
+
+fn expect_gw_parse_err(raw string) bool {
+    $st := false
+    _ := gateway.parse_chat_completion_json(&raw, $&st) >>> (_) { << true }
+    << false
+}
+
+fn test_transport_agnostic_dispatch() int {
+    $msrv := mcp.new_server("audit-mcp", "1.41.0")
+    msrv.add_tool("echo", "echo tool", "{\"type\":\"object\"}", demo_mcp_tool)
+    r_ok := msrv.handle_json_line(&"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}")
+    if !strings.contains(&r_ok, "\"id\":7") || !strings.contains(&r_ok, "\"result\":{}") {
+        >> errors.new("mcp handle_json_line ping failed: " + r_ok)
+    }
+    r_arr_id := msrv.handle_json_line(&"{\"jsonrpc\":\"2.0\",\"id\":[1,2],\"method\":\"ping\"}")
+    r_obj_id := msrv.handle_json_line(&"{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}")
+    r_bool_id := msrv.handle_json_line(&"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}")
+    r_bad_ver := msrv.handle_json_line(&"{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}")
+    r_bad_prm := msrv.handle_json_line(&"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":[1,2]}")
+    if !strings.contains(&r_arr_id, "-32600") || !strings.contains(&r_obj_id, "-32600") ||
+       !strings.contains(&r_bool_id, "-32600") || !strings.contains(&r_bad_ver, "-32600") ||
+       !strings.contains(&r_bad_prm, "-32602") {
+        >> errors.new("mcp JSON-RPC envelope validation failed")
+    }
+    _ := msrv.close()
+
+    card := a2a.new_agent_card("audit-a2a", "desc", "http://example.local", "1.41.0")
+    $asrv := a2a.new_server(card, demo_a2a_handler)
+    if a2a.DEFAULT_MAX_TASKS != 4096 {
+        >> errors.new("a2a DEFAULT_MAX_TASKS mismatch")
+    }
+    asrv.set_max_tasks(2)
+    a_bad_id := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":{\"x\":1},\"method\":\"tasks/list\"}")
+    a_bad_prm := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":\"str\"}")
+    a_bad_tid := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/send\",\"params\":{\"id\":\"bad\\nid\",\"text\":\"hi\"}}")
+    if !strings.contains(&a_bad_id, "-32600") || !strings.contains(&a_bad_prm, "-32602") || !strings.contains(&a_bad_tid, "-32602") {
+        >> errors.new("a2a JSON-RPC envelope / task_id validation failed")
+    }
+    _ := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/send\",\"params\":{\"id\":\"t1\",\"text\":\"one\"}}")
+    _ := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/send\",\"params\":{\"id\":\"t2\",\"text\":\"two\"}}")
+    _ := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks/send\",\"params\":{\"id\":\"t3\",\"text\":\"three\"}}")
+    lst := asrv.handle_rpc(&"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tasks/list\"}")
+    if strings.contains(&lst, "\"t1\"") || !strings.contains(&lst, "\"t2\"") || !strings.contains(&lst, "\"t3\"") {
+        >> errors.new("a2a bounded task eviction failed: " + lst)
+    }
+    _ := asrv.close()
+
+    if !expect_gw_parse_err("[]") ||
+       !expect_gw_parse_err("{\"messages\":[]}") ||
+       !expect_gw_parse_err("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":\"yes\"}") ||
+       !expect_gw_parse_err("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":3.5}") ||
+       !expect_gw_parse_err("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":-0.2}") ||
+       !expect_gw_parse_err("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":-1}") {
+        >> errors.new("gateway.parse_chat_completion_json failed to reject malformed inputs")
+    }
+    << 0
+}
+
+fn make_socketpair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        $nonblock := 2048
+        $sol_sock := 1
+        $so_sndbuf := 7
+        $so_rcvbuf := 8
+        if xu_target_os() == 0 {
+            rtld = c_ptr(-2)
+            nonblock = 4
+            sol_sock = 65535
+            so_sndbuf = 4097
+            so_rcvbuf = 4098
+        }
+        sp_name := "socketpair"
+        fc_name := "fcntl"
+        ss_name := "setsockopt"
+        sp_fn := ffi.dlsym(rtld, &sp_name)
+        fc_fn := ffi.dlsym(rtld, &fc_name)
+        ss_fn := ffi.dlsym(rtld, &ss_name)
+        if ffi.is_null(sp_fn) || ffi.is_null(fc_fn) { >> errors.new("dlsym socketpair/fcntl failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        if rc != 0 {
+            ffi.free(buf)
+            >> errors.new("socketpair failed")
+        }
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        if !ffi.is_null(ss_fn) {
+            ffi.write_u32(buf, 8, u32(524288))
+            optp := ffi.offset(buf, 8)
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd0), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_sndbuf), optp, u32(4))
+            _ := c_setsockopt(ss_fn, i32(fd1), i32(sol_sock), i32(so_rcvbuf), optp, u32(4))
+        }
+        ffi.free(buf)
+        fl0 := int(c_fcntl_int(fc_fn, i32(fd0), i32(3), i32(0)))
+        fl1 := int(c_fcntl_int(fc_fn, i32(fd1), i32(3), i32(0)))
+        _ := c_fcntl_int(fc_fn, i32(fd0), i32(4), i32(fl0 | nonblock))
+        _ := c_fcntl_int(fc_fn, i32(fd1), i32(4), i32(fl1 | nonblock))
+        << [fd0, fd1]
+    }
+}
+
+fn qclose_sock(fd int) {
+    _ := net.conn_close(fd) >>> (_) { << }
+}
+
+fn qset_timeout(fd int, ns int) {
+    _ := os.set_sock_timeout(fd, ns) >>> (_) { << }
+}
+
+fn qwrite_fd(fd int, data &string) {
+    qset_timeout(fd, 2000000000)
+    $off := 0
+    while off < data.len {
+        part := (*data)[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << }
+        if n <= 0 { << }
+        off += n
+    }
+}
+
+fn read_fd_until_eof(fd int) string {
+    qset_timeout(fd, 2000000000)
+    $out := ""
+    for {
+        chunk := net.conn_read(fd, 8192) >>> (_) { <- }
+        if chunk.len == 0 { <- }
+        out.push_str(chunk)
+    }
+    << out
+}
+
+fn mcp_fd_once(sfd int, srv mcp.Server, done chan int) {
+    _ := srv.serve_conn_fd(sfd)
+    done <- 1
+}
+
+fn a2a_fd_once(sfd int, srv a2a.Server, done chan int) {
+    _ := srv.serve_conn_fd(sfd)
+    done <- 1
+}
+
+fn gw_fd_once(sfd int, sg gateway.SharedGateway, done chan int) {
+    _ := sg.serve_conn_fd(sfd)
+    done <- 1
+}
+
+fn mock_upstream_fd_once(cfd int, mode string, done chan int) {
+    $ic := transport.new_inbound_http_conn(cfd)
+    req := transport.read_inbound_http_request($&ic, 2000000000, 65536, 1048576)
+    if !req.ok {
+        _ := ic.close()
+        done <- 0
+        <<
+    }
+    if mode == "err500" {
+        eb := "{\"error\":{\"message\":\"mock500\"}}"
+        _ := transport.write_inbound_http_response(cfd, "HTTP/1.1 500 Internal Server Error", "", "application/json", &eb, false)
+        _ := ic.close()
+        done <- 1
+        <<
+    }
+    if mode == "sse" {
+        hdr := "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        qwrite_fd(cfd, &hdr)
+        f1 := "data: {\"id\":\"up1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\\nworld\"}}]}\n\n"
+        qwrite_fd(cfd, &f1)
+        time.sleep(20000000)
+        f2 := "data: {\"id\":\"up1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
+        qwrite_fd(cfd, &f2)
+        _ := ic.close()
+        done <- 1
+        <<
+    }
+    okb := "{\"id\":\"cmpl-1\",\"model\":\"mock-gpt\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"pong-from-upstream\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3,\"total_tokens\":7}}"
+    _ := transport.write_inbound_http_response(cfd, "HTTP/1.1 200 OK", "", "application/json", &okb, false)
+    _ := ic.close()
+    done <- 1
+}
+
+fn build_msg(first_line string, hdr_lines &[]string, body string) string {
+    $raw := first_line + "\r\n"
+    for i in 0:hdr_lines.len {
+        raw = raw + hdr_lines[i] + "\r\n"
+    }
+    << raw + "\r\n" + body
+}
+
+fn run_mcp_case(srv &mcp.Server, raw_req string, close_early bool) string {
+    sp := make_socketpair() >>>
+    done := chan int{cap: 1}
+    xu mcp_fd_once(sp[1], srv.dup(), done)
+    cfd := sp[0]
+    qwrite_fd(cfd, &raw_req)
+    if close_early {
+        time.sleep(15000000)
+        qclose_sock(cfd)
+        _ := <-done
+        << ""
+    }
+    $c := transport.from_fd(cfd) >>>
+    resp := transport.read_response_limit($&c, "POST", 1048576) >>> (e) {
+        c.close()
+        _ := <-done
+        >> e
+    }
+    c.close()
+    _ := <-done
+    << str(resp.status_code) + "|" + resp.body
+}
+
+fn run_a2a_case(srv &a2a.Server, raw_req string) string {
+    sp := make_socketpair() >>>
+    done := chan int{cap: 1}
+    xu a2a_fd_once(sp[1], srv.dup(), done)
+    cfd := sp[0]
+    qwrite_fd(cfd, &raw_req)
+    $c := transport.from_fd(cfd) >>>
+    resp := transport.read_response_limit($&c, "POST", 1048576) >>> (e) {
+        c.close()
+        _ := <-done
+        >> e
+    }
+    c.close()
+    _ := <-done
+    << str(resp.status_code) + "|" + resp.body
+}
+
+fn run_gw_case(sg &gateway.SharedGateway, raw_req string) string {
+    sp := make_socketpair() >>>
+    done := chan int{cap: 1}
+    xu gw_fd_once(sp[1], sg.dup(), done)
+    cfd := sp[0]
+    qwrite_fd(cfd, &raw_req)
+    $c := transport.from_fd(cfd) >>>
+    resp := transport.read_response_limit($&c, "POST", 1048576) >>> (e) {
+        c.close()
+        _ := <-done
+        >> e
+    }
+    c.close()
+    _ := <-done
+    << str(resp.status_code) + "|" + resp.body
+}
+
+fn seed_upstream_mode(oc &openai.Client, mode string, done_out chan int) int {
+    usp := make_socketpair() >>>
+    xu mock_upstream_fd_once(usp[1], mode, done_out)
+    _ := oc.seed_conn(transport.from_fd(usp[0]) >>>) >>>
+    << 0
+}
+
+fn test_inbound_http_framing_and_sse_servers() int {
+    $ocl := openai.new_client("http://mock.local", "u")
+    $gw := gateway.new_gateway()
+    gw.add_route("primary", ocl.clone_client(), "mock-gpt", 1.0, 2.0)
+    gw.set_server_api_key("local_gate_141")
+    gw.set_server_timeout_ns(1500000000)
+    gw.set_max_body_bytes(1024)
+    sg := gateway.share_gateway(~gw)
+
+    ud0 := chan int{cap: 1}
+    _ := seed_upstream_mode(&ocl, "ok", ud0) >>>
+    mem_out := sg.handle_chat_json(&"{\"model\":\"mock-gpt\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}") >>>
+    _ := <-ud0
+    if !strings.contains(&mem_out, "pong-from-upstream") {
+        >> errors.new("SharedGateway.handle_chat_json mismatch: " + mem_out)
+    }
+
+    $msrv := mcp.new_server("http-mcp", "1.41.0")
+    msrv.set_timeout_ns(1500000000)
+    msrv.set_max_body_bytes(1024)
+
+    card := a2a.new_agent_card("http-a2a", "desc", "http://example.local", "1.41.0")
+    $asrv := a2a.new_server(card, demo_a2a_handler)
+    asrv.set_stream_handler(demo_a2a_stream_handler)
+    asrv.set_timeout_ns(1500000000)
+    asrv.set_max_body_bytes(1024)
+
+    cl_name := "Content-Length"
+    te_chk := "Transfer-Encoding: chunked"
+
+    // 1. Mixed framing headers -> 400 across MCP, A2A, Gateway
+    h_mix := ["Host: example.local", cl_name + ": 2", te_chk + ""]
+    mix_msg := build_msg("POST /v1/chat/completions HTTP/1.1", &h_mix, "{}")
+    if !strings.has_prefix(&run_mcp_case(&msrv, mix_msg + "", false) >>>, "400|") ||
+       !strings.has_prefix(&run_a2a_case(&asrv, mix_msg + "") >>>, "400|") ||
+       !strings.has_prefix(&run_gw_case(&sg, mix_msg) >>>, "400|") {
+        >> errors.new("mixed framing headers not rejected with 400")
+    }
+
+    // 2. Space-before-colon, obs-fold, conflicting Content-Length, missing HTTP/1.1 Host -> 400
+    h_sp := ["Host: example.local", "X-Bad-Name : 1", cl_name + ": 2"]
+    h_fold := ["Host: example.local", "X-Fold: a", " continued", cl_name + ": 2"]
+    h_dup := ["Host: example.local", cl_name + ": 2", cl_name + ": 4"]
+    h_nohost := [cl_name + ": 2"]
+    if !strings.has_prefix(&run_mcp_case(&msrv, build_msg("POST / HTTP/1.1", &h_sp, "{}"), false) >>>, "400|") ||
+       !strings.has_prefix(&run_a2a_case(&asrv, build_msg("POST / HTTP/1.1", &h_fold, "{}")) >>>, "400|") ||
+       !strings.has_prefix(&run_gw_case(&sg, build_msg("POST / HTTP/1.1", &h_dup, "{}")) >>>, "400|") ||
+       !strings.has_prefix(&run_gw_case(&sg, build_msg("POST / HTTP/1.1", &h_nohost, "{}")) >>>, "400|") {
+        >> errors.new("RFC 7230 malformed headers not rejected with 400")
+    }
+
+    // 3. Oversized headers (>64KiB) -> 431, Oversized body (>1024B) -> 413, Unknown Content-Encoding -> 415
+    $big_val := ""
+    for _ in 0:1100 { big_val.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    h_bighdr := ["Host: example.local", "X-Big: " + big_val, cl_name + ": 2"]
+    if !strings.has_prefix(&run_gw_case(&sg, build_msg("POST /v1/chat/completions HTTP/1.1", &h_bighdr, "{}")) >>>, "431|") {
+        >> errors.new("oversized headers did not return 431")
+    }
+
+    $big_body := ""
+    for _ in 0:1500 { big_body.push_str("a") }
+    h_bigcl := ["Host: example.local", cl_name + ": " + str(big_body.len)]
+    h_bigck := ["Host: example.local", te_chk]
+    h_badce := ["Host: example.local", "Content-Encoding: lz4-unknown", cl_name + ": 2"]
+    if !strings.has_prefix(&run_gw_case(&sg, build_msg("POST /v1/chat/completions HTTP/1.1", &h_bigcl, big_body + "")) >>>, "413|") ||
+       !strings.has_prefix(&run_mcp_case(&msrv, build_msg("POST / HTTP/1.1", &h_bigck, "5dc\r\n" + big_body + "\r\n0\r\n\r\n"), false) >>>, "413|") ||
+       !strings.has_prefix(&run_a2a_case(&asrv, build_msg("POST / HTTP/1.1", &h_badce, "{}")) >>>, "415|") {
+        >> errors.new("413/415 payload bounds check failed")
+    }
+
+    // 4. Half-open premature EOF on body
+    h_trunc := ["Host: example.local", cl_name + ": 120"]
+    _ := run_mcp_case(&msrv, build_msg("POST / HTTP/1.1", &h_trunc, "{\"a\":123"), true) >>>
+
+    // 5. Pipelined Keep-Alive on Gateway (/healthz + /v1/chat/completions in one write)
+    ud1 := chan int{cap: 1}
+    _ := seed_upstream_mode(&ocl, "ok", ud1) >>>
+    p_body := "{\"model\":\"mock-gpt\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    h_health := ["Host: example.local"]
+    h_chat := ["Host: example.local", "Authorization: Bearer local_gate_141", cl_name + ": " + str(p_body.len), "Connection: close"]
+    pipelined := build_msg("GET /healthz HTTP/1.1", &h_health, "") +
+                 build_msg("POST /v1/chat/completions HTTP/1.1", &h_chat, p_body + "")
+    gsp := make_socketpair() >>>
+    gdone := chan int{cap: 1}
+    xu gw_fd_once(gsp[1], sg.dup(), gdone)
+    gfd := gsp[0]
+    qwrite_fd(gfd, &pipelined)
+    $pc := transport.from_fd(gfd) >>>
+    presp1 := transport.read_response_limit($&pc, "GET", 1048576) >>>
+    presp2 := transport.read_response_limit($&pc, "POST", 1048576) >>>
+    pc.close()
+    _ := <-gdone
+    _ := <-ud1
+    if presp1.status_code != 200 || !strings.contains(&presp1.body, "\"ok\"") ||
+       presp2.status_code != 200 || !strings.contains(&presp2.body, "pong-from-upstream") {
+        >> errors.new("gateway pipelined Keep-Alive responses failed")
+    }
+
+    // 6. Unauthorized 401, pre-token upstream 502, SSE multi-line stream, and half-open SSE client disconnect
+    h_unauth := ["Host: example.local", cl_name + ": " + str(p_body.len)]
+    if !strings.has_prefix(&run_gw_case(&sg, build_msg("POST /v1/chat/completions HTTP/1.1", &h_unauth, p_body)) >>>, "401|") {
+        >> errors.new("gateway failed to enforce 401 unauthorized")
+    }
+
+    ud2 := chan int{cap: 1}
+    _ := seed_upstream_mode(&ocl, "err500", ud2) >>>
+    fail_b := "{\"model\":\"mock-gpt\",\"messages\":[{\"role\":\"user\",\"content\":\"fail_upstream\"}],\"stream\":true}"
+    h_fail := ["Host: example.local", "Authorization: Bearer local_gate_141", cl_name + ": " + str(fail_b.len)]
+    res_502 := run_gw_case(&sg, build_msg("POST /v1/chat/completions HTTP/1.1", &h_fail, fail_b)) >>>
+    _ := <-ud2
+    if !strings.has_prefix(&res_502, "502|") {
+        >> errors.new("gateway stream pre-token upstream error did not return 502 JSON: " + res_502)
+    }
+
+    ud3 := chan int{cap: 1}
+    _ := seed_upstream_mode(&ocl, "sse", ud3) >>>
+    st_b := "{\"model\":\"mock-gpt\",\"messages\":[{\"role\":\"user\",\"content\":\"stream_it\"}],\"stream\":true}"
+    h_st := ["Host: example.local", "Authorization: Bearer local_gate_141", cl_name + ": " + str(st_b.len)]
+    ssp := make_socketpair() >>>
+    sdone := chan int{cap: 1}
+    xu gw_fd_once(ssp[1], sg.dup(), sdone)
+    sfd := ssp[0]
+    st_msg := build_msg("POST /v1/chat/completions HTTP/1.1", &h_st, st_b)
+    qwrite_fd(sfd, &st_msg)
+    raw_sse := read_fd_until_eof(sfd)
+    qclose_sock(sfd)
+    _ := <-sdone
+    _ := <-ud3
+    if !strings.contains(&raw_sse, "200 OK") || !strings.contains(&raw_sse, "hello\\nworld") || !strings.contains(&raw_sse, "data: [DONE]") {
+        >> errors.new("gateway SSE streaming response mismatch: " + raw_sse)
+    }
+
+    a2a_sub_b := "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tasks/sendSubscribe\",\"params\":{\"id\":\"sub1\",\"text\":\"go\"}}"
+    h_asub := ["Host: example.local", cl_name + ": " + str(a2a_sub_b.len)]
+    asp := make_socketpair() >>>
+    adone := chan int{cap: 1}
+    xu a2a_fd_once(asp[1], asrv.dup(), adone)
+    afd := asp[0]
+    asub_msg := build_msg("POST / HTTP/1.1", &h_asub, a2a_sub_b)
+    qwrite_fd(afd, &asub_msg)
+    qset_timeout(afd, 2000000000)
+    first_chunk := net.conn_read(afd, 256) >>>
+    if !strings.contains(&first_chunk, "200 OK") {
+        >> errors.new("a2a SSE subscribe initial headers missing")
+    }
+    qclose_sock(afd)
+    _ := <-adone
+
+    _ := msrv.close()
+    _ := asrv.close()
+    _ := sg.close()
+    _ := ocl.close()
+    << 0
+}
+
+fn run_all() int {
+    _ := test_transport_agnostic_dispatch() >>>
+    _ := test_inbound_http_framing_and_sse_servers() >>>
+    println("V141_PART_B_OK")
+    << 0
+}
+
+fn main() {
+    _ := run_all() >>> (err) {
+        eprintln("V141_PART_B_ERR: " + err.msg())
+        <<< 1
+    }
+}

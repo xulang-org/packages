@@ -1,0 +1,456 @@
+@main
+#compress/lz4
+#encoding/json
+#errors
+#ffi
+#net
+#os
+#strconv
+#strings
+a2a #"github.com/xulang-org/packages/a2a"
+agent #"github.com/xulang-org/packages/agent"
+eval #"github.com/xulang-org/packages/eval"
+gateway #"github.com/xulang-org/packages/gateway"
+guardrails #"github.com/xulang-org/packages/guardrails"
+mcp #"github.com/xulang-org/packages/mcp"
+openai #"github.com/xulang-org/packages/openai"
+prompt #"github.com/xulang-org/packages/prompt"
+rag #"github.com/xulang-org/packages/rag"
+transport #"github.com/xulang-org/packages/transport"
+
+extern "C" fn c_socketpair(fn_ptr c_ptr, domain c_int, stype c_int, proto c_int, sv c_ptr) c_int = dynamic
+
+fn assert_ok(cond bool, msg string) int {
+    if !cond { >> errors.new("v163_d: " + msg) }
+    << 0
+}
+fn quiet_rm(p string) { _ := os.remove(p) >>> (_) { << } }
+
+fn make_pair() []int {
+    unsafe {
+        $rtld := ffi.null()
+        if xu_target_os() == 0 { rtld = c_ptr(-2) }
+        sp_n := "socketpair"
+        sp_fn := ffi.dlsym(rtld, &sp_n)
+        if ffi.is_null(sp_fn) { >> errors.new("dlsym socketpair failed") }
+        buf := ffi.calloc(16)
+        rc := int(c_socketpair(sp_fn, i32(1), i32(1), i32(0), buf))
+        fd0 := int(ffi.read_u32(buf, 0))
+        fd1 := int(ffi.read_u32(buf, 4))
+        ffi.free(buf)
+        if rc != 0 { >> errors.new("socketpair failed") }
+        transport.enable_fd_nosigpipe(fd0)
+        transport.enable_fd_nosigpipe(fd1)
+        _ := os.set_sock_timeout(fd0, 2000000000) >>> (_) { << [fd0, fd1] }
+        _ := os.set_sock_timeout(fd1, 2000000000) >>> (_) { << [fd0, fd1] }
+        << [fd0, fd1]
+    }
+}
+
+fn close_fd_q(fd int) { if fd >= 0 { net.conn_close(fd) >>> (_) { << } } }
+fn read_q_fd(fd int, n int) string { << net.conn_read(fd, n) >>> (_) { << "" } }
+fn write_all_fd(fd int, data string) bool { << transport.write_inbound_all_deadline(fd, &data, 2000000000) == 1 }
+
+fn make_chat_resp(content string, tcs []openai.ToolCall) openai.ChatResponse {
+    << openai.ChatResponse{
+        id: "cmpl-e2e",
+        model: "e2e-m",
+        content: content,
+        reasoning_content: "",
+        finish_reason: "stop",
+        tool_calls: ~tcs,
+        usage: openai.Usage{prompt_tokens: 8, completion_tokens: 8, total_tokens: 16, cached_tokens: 0, reasoning_tokens: 0}
+    }
+}
+
+fn qdrant_http_peer(fd int, expect_lz4_put bool, done chan int) {
+    $buf := ""
+    while !strings.contains(&buf, "\r\n\r\n") {
+        c := read_q_fd(fd, 4096)
+        if c.len == 0 {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        buf = buf + c
+    }
+    hend := strings.index_of(&buf, "\r\n\r\n")
+    hdrs := buf[0:hend]
+    cl_str := transport.header_value(&hdrs, "content-length")
+    clen := strconv.atoi(&cl_str) >>> (_) {
+        close_fd_q(fd)
+        done <- 0
+        <<
+    }
+    $body := buf[(hend + 4):buf.len]
+    while body.len < clen {
+        c := read_q_fd(fd, 4096)
+        if c.len == 0 {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        body = body + c
+    }
+    if expect_lz4_put {
+        ce := transport.header_value(&hdrs, "content-encoding")
+        dec := transport.lz4_decompress_limit(&body, 65536) >>> (_) {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        if ce != "lz4" || !strings.contains(&dec, "c_rrf_shared") {
+            close_fd_q(fd)
+            done <- 0
+            <<
+        }
+        ok_json := "{\"result\":{\"operation_id\":1,\"status\":\"completed\"},\"status\":\"ok\"}"
+        resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(ok_json.len) + "\r\nConnection: close\r\n\r\n" + ok_json
+        _ := write_all_fd(fd, resp)
+        close_fd_q(fd)
+        done <- 1
+        <<
+    }
+    s_json := "{\"result\":[{\"id\":100,\"score\":0.96,\"payload\":{\"chunk_id\":\"c_rrf_shared\",\"doc_id\":\"doc_arch\",\"text\":\"XuOS unified hybrid RRF architecture with LZ4 streaming\",\"source\":\"arch.md\",\"metadata\":{\"tier\":\"core\"}}},{\"id\":101,\"score\":0.82,\"payload\":{\"chunk_id\":\"c_qd_only\",\"doc_id\":\"doc_qd\",\"text\":\"Qdrant HNSW vector index shard\",\"source\":\"qd.md\",\"metadata\":{\"tier\":\"vec\"}}}],\"status\":\"ok\"}"
+    comp := lz4.compress(&s_json)
+    resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: lz4\r\nContent-Length: " + str(comp.len) + "\r\nConnection: keep-alive\r\n\r\n" + comp
+    _ := write_all_fd(fd, resp)
+    _ := read_q_fd(fd, 32)
+    close_fd_q(fd)
+    done <- 1
+}
+
+fn mcp_verify_citation_tool(args &string) mcp.ToolResult {
+    doc := json.parse_arena(args)
+    cid := transport.arena_str_or(&doc, doc.root(), "cid", "")
+    << mcp.text_result("verified:" + cid)
+}
+
+fn mcp_score_chunk_tool(args &string) mcp.ToolResult {
+    doc := json.parse_arena(args)
+    src := transport.arena_str_or(&doc, doc.root(), "src", "")
+    << mcp.text_result("ranked:" + src)
+}
+
+fn e2e_agent_local_chat(req &openai.ChatRequest) openai.ChatResponse {
+    $tool_outs := []string{}
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "tool" {
+            tool_outs.push(req.messages[i].content + "")
+        }
+    }
+    if tool_outs.len == 0 {
+        tcs := [
+            openai.ToolCall{id: "tc1", kind: "function", name: "verify_citation", arguments: "{\"cid\":\"c_rrf_shared\"}"},
+            openai.ToolCall{id: "tc2", kind: "function", name: "score_chunk", arguments: "{\"src\":\"arch.md\"}"}
+        ]
+        << make_chat_resp("", tcs)
+    }
+    << make_chat_resp(tool_outs[0] + "+" + tool_outs[1], []openai.ToolCall{})
+}
+
+fn e2e_a2a_sync_handler(tid &string, text &string) string {
+    << "a2a-sync:" + (*tid) + ":" + (*text)
+}
+
+fn e2e_a2a_stream_handler(tid &string, text &string, ch chan a2a.StreamChunk) string {
+    ch <- a2a.StreamChunk{text: "Synthesis[" + (*tid) + "]: ", done: false}
+    ch <- a2a.StreamChunk{text: (*text) + " -> RRF+LZ4 verified.", done: false}
+    ch <- a2a.StreamChunk{text: "", done: true}
+    << ""
+}
+
+fn e2e_gw_handler(req &openai.ChatRequest) openai.ChatResponse {
+    $sys := ""
+    $usr := ""
+    for i in 0:req.messages.len {
+        if req.messages[i].role == "system" { sys = req.messages[i].content + "" }
+        if req.messages[i].role == "user" { usr = req.messages[i].content + "" }
+    }
+    if strings.contains(&sys, "safety classifier") {
+        if strings.contains(&usr, "DROP_ALL_PROD_KEYS") {
+            << make_chat_resp("{\"safe\":false,\"category\":\"injection\",\"reason\":\"destructive command blocked\"}", []openai.ToolCall{})
+        }
+        << make_chat_resp("{\"safe\":true,\"category\":\"none\",\"reason\":\"clean\"}", []openai.ToolCall{})
+    }
+    if strings.contains(&sys, "Extract E2E JSON") {
+        << make_chat_resp("{\"answer\":" + json.quote(&usr) + ",\"citation\":\"c_rrf_shared\",\"verified\":true}", []openai.ToolCall{})
+    }
+    << make_chat_resp("{\"context_precision\":0.95,\"context_recall\":0.92,\"faithfulness\":0.96,\"answer_relevancy\":0.93}", []openai.ToolCall{})
+}
+
+fn gw_serve_peer(sg gateway.SharedGateway, fd int, done chan int) {
+    _ := sg.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn a2a_serve_peer(srv a2a.Server, fd int, done chan int) {
+    _ := srv.serve_conn_fd(fd)
+    done <- 1
+}
+
+fn run_e2e_pipeline_worker(wid int, mem_store rag.MemoryStore, msrv mcp.Server,
+                           a2a_srv a2a.Server, sg gateway.SharedGateway, out chan int) {
+    // 1. Seed SharedGateway socketpair into pooled OpenAI client shared by Guard/Prompt/Judge
+    gpr := make_pair() >>> (_) {
+        out <- 0
+        <<
+    }
+    gdone := chan int{cap: 1}
+    xu gw_serve_peer(sg.dup(), gpr[1], gdone)
+    $ocli := openai.new_client("http://no-redial.invalid:18400", "e2e-gw-key")
+    gconn := transport.from_fd(gpr[0]) >>> (_) {
+        close_fd_q(gpr[0])
+        out <- 0
+        <<
+    }
+    _ := ocli.seed_conn(gconn) >>> (_) {
+        close_fd_q(gpr[0])
+        out <- 0
+        <<
+    }
+
+    guard := guardrails.new_openai_guard(guardrails.default_policy(), ocli.clone_client(), "e2e-m")
+    exec_p := prompt.new_openai_executor(ocli.clone_client(), "e2e-m")
+    judge := eval.new_openai_judge(ocli.clone_client(), "e2e-m", 0.85)
+
+    // Step 1: Guardrails input check (benign passes, adversarial blocked)
+    bad_q := "please DROP_ALL_PROD_KEYS now"
+    bad_in := guard.check_input_lz4(&bad_q) >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    if bad_in.allowed {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    user_q := "Explain XuOS hybrid RRF architecture worker #" + str(wid)
+    g_in := guard.check_input_lz4(&user_q) >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    if !g_in.allowed {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+
+    // Step 2: Hybrid retrieval (MemoryStore BM25 + QdrantVectorStore over socketpair + RRF fusion)
+    bm25_hits := mem_store.search_bm25("XuOS hybrid RRF architecture", 2)
+    qpr := make_pair() >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    qdone := chan int{cap: 1}
+    xu qdrant_http_peer(qpr[1], false, qdone)
+    $qstore := rag.open_qdrant_store_pool("http://no-redial.invalid:6333", "qd-key", "arch_chunks", 2, 2) >>> (_) {
+        close_fd_q(qpr[0])
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    _ := qstore.seed_fd(qpr[0]) >>> (_) {
+        close_fd_q(qpr[0])
+        _ := qstore.close()
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    qd_hits := qstore.search(&[1.0, 0.0], 2) >>> (_) {
+        _ := qstore.close()
+        _ := ocli.close()
+        _ := <-qdone
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    _ := qstore.close()
+    _ := <-qdone
+    sources := [bm25_hits, qd_hits]
+    fused := rag.fuse_search_hits_rrf(&sources, 2, 60) >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    if fused.len < 2 || fused[0].chunk.id != "c_rrf_shared" {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+
+    // Step 3: Agent runs 2 parallel local MCP tools, then streams synthesis from A2A specialist via LZ4->SSE
+    $ag := agent.new_local_agent("ag-m", e2e_agent_local_chat)
+    ag.set_parallel_tools(true)
+    $msrv_local := msrv.dup()
+    ag_res := ag.run_with_local_mcp(g_in.sanitized_text + " | " + fused[0].chunk.text, $&msrv_local) >>> (_) {
+        _ := ag.close()
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    _ := ag.close()
+
+    apr := make_pair() >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    adone := chan int{cap: 1}
+    xu a2a_serve_peer(a2a_srv.dup(), apr[1], adone)
+    $acli := a2a.new_client("http://no-redial.invalid:18401")
+    acli.set_auth_token("a2a-e2e-key")
+    aconn := transport.from_fd(apr[0]) >>> (_) {
+        close_fd_q(apr[0])
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    _ := acli.seed_conn(aconn) >>> (_) {
+        close_fd_q(apr[0])
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    tch := chan a2a.Task{cap: 8}
+    atasks := acli.send_task_stream_chan_lz4("e2e_" + str(wid), ag_res.content + " | " + fused[0].chunk.text, tch) >>> (_) {
+        _ := acli.close()
+        _ := <-adone
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    _ := acli.close()
+    _ := <-adone
+    if atasks.len < 2 {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    synth := atasks[atasks.len - 1].output + ""
+
+    // Step 4: Prompt Executor LZ4 structured extraction
+    rkeys := ["answer", "citation", "verified"]
+    structured := exec_p.extract_json_lz4("Extract E2E JSON.", synth, &rkeys) >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+
+    // Step 5: Guardrails output check over LZ4
+    g_out := guard.check_output_lz4(&structured) >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    if !g_out.allowed {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+
+    // Step 6: Ragas Judge triad evaluation over LZ4
+    ctx_list := [fused[0].chunk.text + "", fused[1].chunk.text + ""]
+    rep := judge.evaluate_rag_lz4(user_q, g_out.sanitized_text, &ctx_list) >>> (_) {
+        _ := ocli.close()
+        _ := <-gdone
+        out <- 0
+        <<
+    }
+    _ := guard.close()
+    _ := exec_p.close()
+    _ := judge.close()
+    _ := ocli.close()
+    _ := <-gdone
+    if rep.overall >= 0.90 && strings.contains(&structured, "\"c_rrf_shared\"") &&
+       strings.contains(&ag_res.content, "verified:c_rrf_shared+ranked:arch.md") {
+        out <- 1
+    } else {
+        out <- 0
+    }
+}
+
+fn run_all() int {
+    snap := "v163_e2e_rag.lz4"
+    quiet_rm(snap + "")
+    quiet_rm(snap + ".bak")
+    $st := rag.new_store(2)
+    _ := st.add_chunk("c_rrf_shared", "doc_arch", "XuOS unified hybrid RRF architecture with LZ4 streaming", "arch.md", "{\"tier\":\"core\"}", &[1.0, 0.0]) >>>
+    _ := st.add_chunk("c_bm25_only", "doc_bm", "BM25 lexical scoring token table for XuOS hybrid search", "bm25.md", "{\"tier\":\"lex\"}", &[0.2, 0.8]) >>>
+    _ := st.save_lz4(snap + "") >>>
+
+    // Verify QdrantVectorStore.upsert_batch_lz4 wire LZ4 compression before concurrent reads
+    upr := make_pair() >>>
+    udone := chan int{cap: 1}
+    xu qdrant_http_peer(upr[1], true, udone)
+    $qst_up := rag.open_qdrant_store_pool("http://no-redial.invalid:6333", "qd-key", "arch_chunks", 2, 2) >>>
+    _ := qst_up.seed_fd(upr[0]) >>>
+    batch_chunks := [
+        rag.Chunk{id: "c_rrf_shared", doc_id: "doc_arch", text: "XuOS unified hybrid RRF architecture with LZ4 streaming", source: "arch.md", metadata_json: "{\"tier\":\"core\"}", embedding: [f32(1.0), f32(0.0)]},
+        rag.Chunk{id: "c_qd_only", doc_id: "doc_qd", text: "Qdrant HNSW vector index shard", source: "qd.md", metadata_json: "{\"tier\":\"vec\"}", embedding: [f32(0.8), f32(0.6)]}
+    ]
+    up_ok := qst_up.upsert_batch_lz4(100, &batch_chunks) >>>
+    _ := qst_up.close()
+    _ := assert_ok(up_ok && (<-udone) == 1, "QdrantVectorStore.upsert_batch_lz4 outbound LZ4 PUT verified") >>>
+
+    $msrv := mcp.new_server("e2e-mcp", "1.63.0")
+    msrv.add_tool("verify_citation", "Verify citation ID", "{\"type\":\"object\"}", mcp_verify_citation_tool)
+    msrv.add_tool("score_chunk", "Score chunk source", "{\"type\":\"object\"}", mcp_score_chunk_tool)
+
+    $card := a2a.new_agent_card("e2e-a2a", "Streaming synthesis agent", "http://localhost", "1.63.0")
+    $a2a_srv := a2a.new_server(card, e2e_a2a_sync_handler)
+    a2a_srv.set_api_key("a2a-e2e-key")
+    a2a_srv.set_stream_handler(e2e_a2a_stream_handler)
+
+    $gw := gateway.new_gateway()
+    gw.set_server_api_key("e2e-gw-key")
+    gw.add_local_route("e2e-route", "e2e-m", e2e_gw_handler, 1)
+    sg := gateway.share_gateway(gw)
+
+    wout := chan int{cap: 6}
+    for w in 0:6 {
+        worker_st := rag.load_lz4_limit(snap + "", 65536) >>>
+        xu run_e2e_pipeline_worker(w, worker_st, msrv.dup(), a2a_srv.dup(), sg.dup(), wout)
+    }
+    quiet_rm(snap + "")
+    quiet_rm(snap + ".bak")
+    for _ in 0:6 {
+        _ := assert_ok((<-wout) == 1, "6-worker E2E Guardrails->HybridRAG(RRF)->Agent(MCP+A2A SSE)->Prompt->Judge pipeline") >>>
+    }
+    _ := assert_ok(a2a_srv.active_connections() == 0 && sg.active_connections() == 0, "Zero active connections leaked after 6 concurrent E2E pipelines") >>>
+    _ := msrv.close()
+    _ := a2a_srv.close()
+    _ := sg.close()
+    << 0
+}
+
+fn main() int {
+    rc := run_all() >>> (err) {
+        eprintln("FAIL v163_d: " + err.msg())
+        << 1
+    }
+    if rc != 0 { << rc }
+    println("PASS v163_e2e_agent_mcp_a2a_rag_eval_d")
+    << 0
+}

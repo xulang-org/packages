@@ -1,0 +1,413 @@
+@"github.com/xulang-org/packages/otel"
+
+#encoding/json
+#time
+
+pub const DEFAULT_MAX_QUEUE = 8192
+pub const MAX_SPAN_EVENTS = 256
+
+pub const SPAN_KIND_INTERNAL = 1
+pub const SPAN_KIND_SERVER = 2
+pub const SPAN_KIND_CLIENT = 3
+pub const SPAN_KIND_PRODUCER = 4
+pub const SPAN_KIND_CONSUMER = 5
+
+pub const STATUS_UNSET = 0
+pub const STATUS_OK = 1
+pub const STATUS_ERROR = 2
+
+pub struct SpanEvent {
+    pub name string
+    pub time_unix_nano int
+    pub attributes []Attr
+}
+
+pub struct Span {
+    pub trace_id string
+    pub span_id string
+    pub parent_span_id string
+    pub name string
+    pub kind int
+    pub start_time_unix_nano int
+    pub end_time_unix_nano int
+    pub attributes []Attr
+    pub events []SpanEvent
+    pub status_code int
+    pub status_message string
+    pub ended bool
+}
+
+struct TracerState {
+    closed bool
+    resource_attrs []Attr
+    spans []Span
+    max_queue int
+    dropped int
+}
+
+pub struct Tracer {
+    pub service_name string
+    pub service_version string
+    pub scope_name string
+    pub resource_attrs []Attr
+    state chan TracerState
+}
+
+fn clone_events(src &[]SpanEvent) []SpanEvent {
+    $out := []SpanEvent{}
+    $lim := src.len
+    if lim > MAX_SPAN_EVENTS { lim = MAX_SPAN_EVENTS }
+    out.reserve(lim)
+    for i in 0:lim {
+        e := &src[i]
+        out.push(SpanEvent{
+            name: otel_utf8_cap(&e.name, 1024),
+            time_unix_nano: e.time_unix_nano,
+            attributes: clone_attrs(&e.attributes)
+        })
+    }
+    << out
+}
+
+fn clone_span(s &Span) Span {
+    << Span{
+        trace_id: s.trace_id + "",
+        span_id: s.span_id + "",
+        parent_span_id: s.parent_span_id + "",
+        name: otel_utf8_cap(&s.name, 1024),
+        kind: s.kind,
+        start_time_unix_nano: s.start_time_unix_nano,
+        end_time_unix_nano: s.end_time_unix_nano,
+        attributes: clone_attrs(&s.attributes),
+        events: clone_events(&s.events),
+        status_code: s.status_code,
+        status_message: otel_utf8_cap(&s.status_message, MAX_ATTR_VALUE_BYTES),
+        ended: s.ended
+    }
+}
+
+pub fn (s &Span) context() SpanContext {
+    << SpanContext{
+        trace_id: s.trace_id + "",
+        span_id: s.span_id + "",
+        trace_flags: TRACE_FLAG_SAMPLED,
+        trace_state: "",
+        remote: false
+    }
+}
+
+pub fn (s $&Span) set_attr(a Attr) {
+    if s.attributes.len >= MAX_SPAN_ATTRS { << }
+    s.attributes.push(clone_attr(&a))
+}
+
+pub fn (s $&Span) set_string(key string, val string) {
+    if s.attributes.len >= MAX_SPAN_ATTRS { << }
+    s.attributes.push(attr_string(key, val))
+}
+
+pub fn (s $&Span) set_int(key string, val int) {
+    if s.attributes.len >= MAX_SPAN_ATTRS { << }
+    s.attributes.push(attr_int(key, val))
+}
+
+pub fn (s $&Span) set_float(key string, val f64) {
+    if s.attributes.len >= MAX_SPAN_ATTRS { << }
+    s.attributes.push(attr_float(key, val))
+}
+
+pub fn (s $&Span) set_bool(key string, val bool) {
+    if s.attributes.len >= MAX_SPAN_ATTRS { << }
+    s.attributes.push(attr_bool(key, val))
+}
+
+pub fn (s $&Span) add_event(name string, attrs &[]Attr) {
+    if s.events.len >= MAX_SPAN_EVENTS { << }
+    s.events.push(SpanEvent{
+        name: otel_utf8_cap(&name, 1024),
+        time_unix_nano: time.now_time().unix_nano(),
+        attributes: clone_attrs(attrs)
+    })
+}
+
+pub fn (s $&Span) record_error(msg string) {
+    capped := otel_utf8_cap(&msg, MAX_ATTR_VALUE_BYTES)
+    ea := [attr_string("exception.message", capped + "")]
+    s.add_event("exception", &ea)
+    s.status_code = STATUS_ERROR
+    s.status_message = capped
+}
+
+pub fn (s $&Span) set_status(code int, msg string) {
+    s.status_code = code
+    s.status_message = otel_utf8_cap(&msg, MAX_ATTR_VALUE_BYTES)
+}
+
+pub fn (s $&Span) end() {
+    if s.ended { << }
+    s.end_time_unix_nano = time.now_time().unix_nano()
+    if s.end_time_unix_nano < s.start_time_unix_nano {
+        s.end_time_unix_nano = s.start_time_unix_nano
+    }
+    s.ended = true
+}
+
+pub fn new_tracer(service_name string, service_version string) Tracer {
+    $sn := service_name + ""
+    if sn.len == 0 { sn = "xulang-service" }
+    ch := chan TracerState{cap: 1}
+    ch <- TracerState{
+        closed: false,
+        resource_attrs: []Attr{},
+        spans: []Span{},
+        max_queue: DEFAULT_MAX_QUEUE,
+        dropped: 0
+    }
+    << Tracer{
+        service_name: sn,
+        service_version: service_version,
+        scope_name: "xulang.packages.otel",
+        resource_attrs: []Attr{},
+        state: ch
+    }
+}
+
+pub fn (t &Tracer) dup() Tracer {
+    << Tracer{
+        service_name: t.service_name + "",
+        service_version: t.service_version + "",
+        scope_name: t.scope_name + "",
+        resource_attrs: clone_attrs(&t.resource_attrs),
+        state: t.state
+    }
+}
+
+pub fn (t &Tracer) is_closed() bool {
+    st := <-t.state
+    cl := st.closed
+    t.state <- st
+    << cl
+}
+
+pub fn (t &Tracer) close() int {
+    $st := <-t.state
+    st.closed = true
+    st.spans = []Span{}
+    t.state <- st
+    << 0
+}
+
+pub fn (t &Tracer) set_max_queue_size(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_QUEUE }
+    if lim > MAX_OTEL_QUEUE_CAP { lim = MAX_OTEL_QUEUE_CAP }
+    $st := <-t.state
+    if st.closed {
+        t.state <- st
+        <<
+    }
+    st.max_queue = lim
+    if st.spans.len > lim {
+        drop_n := st.spans.len - lim
+        $kept := []Span{}
+        kept.reserve(lim)
+        for i in drop_n:st.spans.len {
+            kept.push(clone_span(&st.spans[i]))
+        }
+        st.spans = ~kept
+        st.dropped += drop_n
+    }
+    t.state <- st
+}
+
+pub fn (t &Tracer) dropped_count() int {
+    st := <-t.state
+    n := st.dropped
+    t.state <- st
+    << n
+}
+
+pub fn (t $&Tracer) add_resource_attr(a Attr) {
+    if t.resource_attrs.len >= MAX_SPAN_ATTRS { << }
+    t.resource_attrs.push(clone_attr(&a))
+    $st := <-t.state
+    if !st.closed && st.resource_attrs.len < MAX_SPAN_ATTRS {
+        st.resource_attrs.push(clone_attr(&a))
+    }
+    t.state <- st
+}
+
+pub fn (t &Tracer) start_span(name string, kind int) Span {
+    $k := kind
+    if k <= 0 { k = SPAN_KIND_INTERNAL }
+    << Span{
+        trace_id: new_trace_id(),
+        span_id: new_span_id(),
+        parent_span_id: "",
+        name: otel_utf8_cap(&name, 1024),
+        kind: k,
+        start_time_unix_nano: time.now_time().unix_nano(),
+        end_time_unix_nano: 0,
+        attributes: []Attr{},
+        events: []SpanEvent{},
+        status_code: STATUS_UNSET,
+        status_message: "",
+        ended: false
+    }
+}
+
+pub fn (t &Tracer) start_child_span(parent &SpanContext, name string, kind int) Span {
+    if !parent.is_valid() {
+        << t.start_span(name, kind)
+    }
+    $k := kind
+    if k <= 0 { k = SPAN_KIND_INTERNAL }
+    << Span{
+        trace_id: parent.trace_id + "",
+        span_id: new_span_id(),
+        parent_span_id: parent.span_id + "",
+        name: otel_utf8_cap(&name, 1024),
+        kind: k,
+        start_time_unix_nano: time.now_time().unix_nano(),
+        end_time_unix_nano: 0,
+        attributes: []Attr{},
+        events: []SpanEvent{},
+        status_code: STATUS_UNSET,
+        status_message: "",
+        ended: false
+    }
+}
+
+pub fn (t &Tracer) start_span_from_headers(headers &map[string]string, name string, kind int) Span {
+    sc := extract_headers(headers)
+    << t.start_child_span(&sc, name, kind)
+}
+
+pub fn (t &Tracer) finish_span(sp $&Span) {
+    sp.end()
+    sc := clone_span(sp)
+    $st := <-t.state
+    if st.closed {
+        t.state <- st
+        <<
+    }
+    if st.max_queue > 0 && st.spans.len >= st.max_queue {
+        drop_n := st.spans.len - st.max_queue + 1
+        $kept := []Span{}
+        if st.max_queue > 1 { kept.reserve(st.max_queue) }
+        for i in drop_n:st.spans.len {
+            kept.push(clone_span(&st.spans[i]))
+        }
+        st.spans = ~kept
+        st.dropped += drop_n
+    }
+    st.spans.push(sc)
+    t.state <- st
+}
+
+pub fn (t &Tracer) pending_count() int {
+    st := <-t.state
+    $n := 0
+    if !st.closed { n = st.spans.len }
+    t.state <- st
+    << n
+}
+
+pub fn (t &Tracer) drain_spans() []Span {
+    $st := <-t.state
+    $out := []Span{}
+    if !st.closed {
+        out.reserve(st.spans.len)
+        for i in 0:st.spans.len {
+            out.push(clone_span(&st.spans[i]))
+        }
+        st.spans = []Span{}
+    }
+    t.state <- st
+    << out
+}
+
+fn (t &Tracer) requeue_spans_front(spans &[]Span) {
+    if spans.len == 0 { << }
+    $st := <-t.state
+    if st.closed {
+        t.state <- st
+        <<
+    }
+    total := spans.len + st.spans.len
+    $lim := st.max_queue
+    if lim <= 0 { lim = DEFAULT_MAX_QUEUE }
+    $drop_n := 0
+    if total > lim { drop_n = total - lim }
+    $merged := []Span{}
+    for i in 0:spans.len {
+        if i >= drop_n { merged.push(clone_span(&spans[i])) }
+    }
+    for j in 0:st.spans.len {
+        idx := spans.len + j
+        if idx >= drop_n { merged.push(clone_span(&st.spans[j])) }
+    }
+    st.spans = ~merged
+    st.dropped += drop_n
+    t.state <- st
+}
+
+fn (t &Tracer) add_dropped(n int) {
+    if n <= 0 { << }
+    $st := <-t.state
+    if !st.closed { st.dropped += n }
+    t.state <- st
+}
+
+fn (t &Tracer) snapshot_resource_attrs() []Attr {
+    st := <-t.state
+    $rattrs := clone_attrs(&st.resource_attrs)
+    t.state <- st
+    if rattrs.len == 0 && t.resource_attrs.len > 0 {
+        rattrs = clone_attrs(&t.resource_attrs)
+    }
+    << rattrs
+}
+
+pub fn (t &Tracer) encode_traces_json(spans &[]Span) string {
+    $sarr := "["
+    for i in 0:spans.len {
+        if i > 0 { sarr.push_byte(44) }
+        sp := &spans[i]
+        st_s := str(sp.start_time_unix_nano)
+        $et := sp.end_time_unix_nano
+        if et == 0 { et = sp.start_time_unix_nano }
+        et_s := str(et)
+        sarr.push_str("{\"traceId\":" + json.quote(&sp.trace_id) + ",\"spanId\":" + json.quote(&sp.span_id))
+        if sp.parent_span_id.len > 0 {
+            sarr.push_str(",\"parentSpanId\":" + json.quote(&sp.parent_span_id))
+        }
+        sarr.push_str(",\"name\":" + json.quote(&sp.name) +
+               ",\"kind\":" + str(sp.kind) +
+               ",\"startTimeUnixNano\":" + json.quote(&st_s) +
+               ",\"endTimeUnixNano\":" + json.quote(&et_s) +
+               ",\"attributes\":" + attrs_array_json(&sp.attributes))
+        if sp.events.len > 0 {
+            sarr.push_str(",\"events\":[")
+            for ei in 0:sp.events.len {
+                if ei > 0 { sarr.push_byte(44) }
+                ev := &sp.events[ei]
+                evs := str(ev.time_unix_nano)
+                sarr.push_str("{\"name\":" + json.quote(&ev.name) +
+                         ",\"timeUnixNano\":" + json.quote(&evs) +
+                         ",\"attributes\":" + attrs_array_json(&ev.attributes) + "}")
+            }
+            sarr.push_str("]")
+        }
+        sarr.push_str(",\"status\":{\"code\":" + str(sp.status_code))
+        if sp.status_message.len > 0 {
+            sarr.push_str(",\"message\":" + json.quote(&sp.status_message))
+        }
+        sarr.push_str("}}")
+    }
+    sarr.push_str("]")
+    rattrs := t.snapshot_resource_attrs()
+    res_j := resource_json(&t.service_name, &t.service_version, &rattrs)
+    << "{\"resourceSpans\":[{\"resource\":" + res_j +
+       ",\"scopeSpans\":[{\"scope\":{\"name\":" + json.quote(&t.scope_name) + ",\"version\":\"1.43.0\"},\"spans\":" + sarr + "}]}]}"
+}

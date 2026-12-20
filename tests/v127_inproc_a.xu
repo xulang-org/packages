@@ -1,0 +1,490 @@
+@main
+#database/sql
+#errors
+#net
+#os
+#strings
+#time
+mysql #"github.com/xulang-org/packages/mysql"
+postgres #"github.com/xulang-org/packages/postgres"
+
+fn read_exact_fd(fd int, need int) string {
+    $out := ""
+    while out.len < need {
+        chunk := net.conn_read(fd, need - out.len) >>> (_) { << "" }
+        if chunk.len == 0 { << "" }
+        out = out + chunk
+    }
+    << out
+}
+
+fn write_all_fd(fd int, data string) bool {
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(fd, &part) >>> (_) { << false }
+        if n <= 0 { << false }
+        off = off + n
+    }
+    << true
+}
+
+fn pg_be16(v int) string {
+    << string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+
+fn pg_be32(v int) string {
+    << string_from_byte((v >> 24) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 8) & 255) + string_from_byte(v & 255)
+}
+
+fn pg_be32_at(s &string, off int) int {
+    << (((*s)[off] & 255) << 24) | (((*s)[off + 1] & 255) << 16) | (((*s)[off + 2] & 255) << 8) | ((*s)[off + 3] & 255)
+}
+
+fn pg_pkt(typ int, body string) string {
+    << string_from_byte(typ & 255) + pg_be32(body.len + 4) + body
+}
+
+fn pg_accept_startup(sfd int) bool {
+    lh := read_exact_fd(sfd, 4)
+    if lh.len != 4 { << false }
+    slen := pg_be32_at(&lh, 0)
+    if slen < 8 { << false }
+    _ := read_exact_fd(sfd, slen - 4)
+    // AuthenticationOk ('R', 0) + ReadyForQuery ('Z', 'I')
+    welcome := pg_pkt(82, pg_be32(0)) + pg_pkt(90, "I")
+    << write_all_fd(sfd, welcome)
+}
+
+fn pg_single_text_reply(val string) string {
+    // RowDescription ('T'): 1 col "v" (text OID 25)
+    col_meta := "v" + string_from_byte(0) + pg_be32(0) + pg_be16(0) + pg_be32(25) + pg_be16(65535) + pg_be32(-1) + pg_be16(0)
+    t_pkt := pg_pkt(84, pg_be16(1) + col_meta)
+    d_pkt := pg_pkt(68, pg_be16(1) + pg_be32(val.len) + val)
+    c_pkt := pg_pkt(67, "SELECT 1" + string_from_byte(0))
+    z_pkt := pg_pkt(90, "I")
+    << t_pkt + d_pkt + c_pkt + z_pkt
+}
+
+// 1. postgres sql.DB (open_pool_with_ttl) stale-socket err_bad_conn retry + FD cleanup
+fn pg_sqldb_srv(ln net.Listener, done chan int) {
+    // Conn 1: answers 1 query, then closes abruptly while pooled idle
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd1) {
+        done <- 0
+        <<
+    }
+    h1 := read_exact_fd(sfd1, 5)
+    if h1.len != 5 || (h1[0] & 255) != 81 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_fd(sfd1, pg_be32_at(&h1, 1) - 4)
+    if !write_all_fd(sfd1, pg_single_text_reply("pg-first")) {
+        done <- 0
+        <<
+    }
+    _ := sc1.close() >>> (_) { << }
+
+    // Conn 2: dialed automatically by sql.DB when stale Conn 1 returns driver.err_bad_conn()
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd2) {
+        done <- 0
+        <<
+    }
+    h2 := read_exact_fd(sfd2, 5)
+    if h2.len != 5 || (h2[0] & 255) != 81 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_fd(sfd2, pg_be32_at(&h2, 1) - 4)
+    if !write_all_fd(sfd2, pg_single_text_reply("pg-recovered")) {
+        done <- 0
+        <<
+    }
+    // Wait for Terminate ('X' = 88) on db.close()
+    hx := read_exact_fd(sfd2, 5)
+    if hx.len == 5 && (hx[0] & 255) == 88 {
+        done <- 1
+    } else {
+        done <- 0
+    }
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_postgres_sqldb_retry() int {
+    sp := "./v127_pg_db.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu pg_sqldb_srv(ln, done)
+
+    $db := postgres.open_pool_with_ttl("host=" + sp + " user=u1 dbname=d1 sslmode=disable", 4, 2, 60000000000, 120000000000)
+    $r1 := db.query("SELECT 'pg-first'") >>>
+    if !r1.next() { >> errors.new("pg query 1 empty") }
+    cells1 := r1.take() >>>
+    v1 := cells1[0] as string
+    r1.close()
+    if v1 != "pg-first" { >> errors.new("pg query 1 mismatch: " + v1) }
+
+    time.sleep(5000000)
+    $r2 := db.query("SELECT 'pg-recovered'") >>>
+    if !r2.next() { >> errors.new("pg query 2 empty after retry") }
+    cells2 := r2.take() >>>
+    v2 := cells2[0] as string
+    r2.close()
+    if v2 != "pg-recovered" || db.stats().open_connections != 1 {
+        >> errors.new("pg stale retry or open_connections mismatch")
+    }
+    _ := db.close() >>>
+    if (<-done) != 1 { >> errors.new("pg sqldb server did not observe clean Terminate") }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 2. postgres.WirePool (ping_on_borrow + stale redial + evict_expired + post-close guard)
+fn pg_wirepool_srv(ln net.Listener, done chan int) {
+    // Conn 1: serves q1, then ping_on_borrow + q2, then closes while idle
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd1) {
+        done <- 0
+        <<
+    }
+    for step in 0:3 {
+        h := read_exact_fd(sfd1, 5)
+        if h.len != 5 || (h[0] & 255) != 81 {
+            done <- 0
+            <<
+        }
+        qbody := read_exact_fd(sfd1, pg_be32_at(&h, 1) - 4)
+        $val := "1"
+        if step == 0 { val = "wp-1" }
+        else if step == 1 {
+            if !strings.contains(&qbody, "SELECT 1") {
+                done <- 0
+                <<
+            }
+            val = "1"
+        } else { val = "wp-2" }
+        if !write_all_fd(sfd1, pg_single_text_reply(val)) {
+            done <- 0
+            <<
+        }
+    }
+    _ := sc1.close() >>> (_) { << }
+
+    // Conn 2: dialed after ping_on_borrow detects Conn 1 is dead, then evicted via TTL (receives 'X')
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !pg_accept_startup(sfd2) {
+        done <- 0
+        <<
+    }
+    h3 := read_exact_fd(sfd2, 5)
+    if h3.len != 5 || (h3[0] & 255) != 81 {
+        done <- 0
+        <<
+    }
+    _ := read_exact_fd(sfd2, pg_be32_at(&h3, 1) - 4)
+    if !write_all_fd(sfd2, pg_single_text_reply("wp-3")) {
+        done <- 0
+        <<
+    }
+    hx := read_exact_fd(sfd2, 5)
+    if hx.len == 5 && (hx[0] & 255) == 88 {
+        done <- 1
+    } else {
+        done <- 0
+    }
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_postgres_wirepool() int {
+    sp := "./v127_pg_wp.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu pg_wirepool_srv(ln, done)
+
+    $wp := postgres.new_wire_pool("host=" + sp + " user=u1 dbname=d1 sslmode=disable", 4)
+    wp.set_ping_on_borrow(true)
+    w1 := wp.query_sql("SELECT 'wp-1'")
+    w2 := wp.dup().query_sql("SELECT 'wp-2'")
+    if w1.err.len > 0 || w2.err.len > 0 || w1.cells[0] != "s:wp-1" || w2.cells[0] != "s:wp-2" || wp.idle_count() != 1 {
+        >> errors.new("postgres.WirePool reuse or ping_on_borrow failed")
+    }
+    time.sleep(5000000)
+    w3 := wp.query_sql("SELECT 'wp-3'")
+    if w3.err.len > 0 || w3.cells[0] != "s:wp-3" || wp.idle_count() != 1 {
+        >> errors.new("postgres.WirePool stale probe redial failed: " + w3.err)
+    }
+    wp.set_idle_ttl_ns(1)
+    time.sleep(2000000)
+    if wp.evict_expired() != 1 || wp.idle_count() != 0 || (<-done) != 1 {
+        >> errors.new("postgres.WirePool evict_expired failed")
+    }
+    wp.close()
+    if !wp.is_closed() || wp.get_conn() != -1 {
+        >> errors.new("postgres.WirePool post-close guard failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+// 3. MySQL helpers + sql.DB stale retry + mysql.WirePool COM_PING probe & TTL eviction
+fn my_le16(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) }
+fn my_le24(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) }
+fn my_le32(v int) string { << string_from_byte(v & 255) + string_from_byte((v >> 8) & 255) + string_from_byte((v >> 16) & 255) + string_from_byte((v >> 24) & 255) }
+
+fn my_pkt(seq int, payload string) string {
+    << my_le24(payload.len) + string_from_byte(seq & 255) + payload
+}
+
+fn my_read_pkt(sfd int) string {
+    h := read_exact_fd(sfd, 4)
+    if h.len != 4 { << "" }
+    n := (h[0] & 255) | ((h[1] & 255) << 8) | ((h[2] & 255) << 16)
+    if n == 0 { << "" }
+    << read_exact_fd(sfd, n)
+}
+
+fn my_ok_pkt(seq int, affected int) string {
+    $b := ""
+    b.push_byte(0)
+    b.push_byte(affected & 255)
+    b.push_byte(0)
+    b.push_byte(2)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    << my_pkt(seq, b)
+}
+
+fn my_accept_handshake(sfd int) bool {
+    $g := ""
+    g.push_byte(10)
+    g = g + "8.0.36-xu" + string_from_byte(0)
+    g = g + my_le32(1)
+    g = g + "12345678" + string_from_byte(0)
+    g = g + my_le16(63487) // 0xF7FF (includes 512 | 32768)
+    g.push_byte(45)
+    g = g + my_le16(2)
+    g = g + my_le16(143)
+    g.push_byte(21)
+    for _ in 0:10 { g.push_byte(0) }
+    g = g + "901234567890" + string_from_byte(0)
+    g = g + "mysql_native_password" + string_from_byte(0)
+    if !write_all_fd(sfd, my_pkt(0, g)) { << false }
+    resp := my_read_pkt(sfd)
+    if resp.len == 0 { << false }
+    << write_all_fd(sfd, my_ok_pkt(2, 0))
+}
+
+fn my_sqldb_srv(ln net.Listener, done chan int) {
+    // Conn 1: answers COM_PING (14), then closes abruptly while idle
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !my_accept_handshake(sfd1) {
+        done <- 0
+        <<
+    }
+    p1 := my_read_pkt(sfd1)
+    if p1.len != 1 || (p1[0] & 255) != 14 {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd1, my_ok_pkt(1, 0)) {
+        done <- 0
+        <<
+    }
+    _ := sc1.close() >>> (_) { << }
+
+    // Conn 2: dialed automatically by sql.DB on stale-conn err_bad_conn() retry
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !my_accept_handshake(sfd2) {
+        done <- 0
+        <<
+    }
+    p2 := my_read_pkt(sfd2)
+    if p2.len < 2 || (p2[0] & 255) != 3 {
+        done <- 0
+        <<
+    }
+    if !write_all_fd(sfd2, my_ok_pkt(1, 1)) {
+        done <- 0
+        <<
+    }
+    pq := my_read_pkt(sfd2)
+    if pq.len == 1 && (pq[0] & 255) == 1 {
+        done <- 1
+    } else {
+        done <- 0
+    }
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_mysql_sqldb_retry() int {
+    sp := "./v127_my_db.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu my_sqldb_srv(ln, done)
+
+    $db := mysql.open_pool_with_ttl("u1@unix(" + sp + ")/d1?tls=false", 4, 2, 60000000000, 120000000000)
+    _ := db.ping() >>>
+    time.sleep(5000000)
+    res := db.exec("INSERT INTO items VALUES (1)") >>>
+    if res.rows_affected() != 1 || db.stats().open_connections != 1 {
+        >> errors.new("mysql stale retry or open_connections mismatch")
+    }
+    _ := db.close() >>>
+    if (<-done) != 1 { >> errors.new("mysql sqldb server did not observe clean COM_QUIT") }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn my_wirepool_srv(ln net.Listener, done chan int) {
+    // Conn 1: exec 1 -> COM_PING (borrow probe) -> exec 2 -> server closes while idle
+    $sc1 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd1 := sc1.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !my_accept_handshake(sfd1) {
+        done <- 0
+        <<
+    }
+    c1 := my_read_pkt(sfd1)
+    if c1.len < 2 || (c1[0] & 255) != 3 || !write_all_fd(sfd1, my_ok_pkt(1, 1)) {
+        done <- 0
+        <<
+    }
+    cp := my_read_pkt(sfd1)
+    if cp.len != 1 || (cp[0] & 255) != 14 || !write_all_fd(sfd1, my_ok_pkt(1, 0)) {
+        done <- 0
+        <<
+    }
+    c2 := my_read_pkt(sfd1)
+    if c2.len < 2 || (c2[0] & 255) != 3 || !write_all_fd(sfd1, my_ok_pkt(1, 2)) {
+        done <- 0
+        <<
+    }
+    _ := sc1.close() >>> (_) { << }
+
+    // Conn 2: dialed after COM_PING borrow-probe detects Conn 1 died, then evicted (COM_QUIT)
+    $sc2 := ln.accept() >>> (_) {
+        done <- 0
+        <<
+    }
+    sfd2 := sc2.descriptor() >>> (_) {
+        done <- 0
+        <<
+    }
+    if !my_accept_handshake(sfd2) {
+        done <- 0
+        <<
+    }
+    c3 := my_read_pkt(sfd2)
+    if c3.len < 2 || (c3[0] & 255) != 3 || !write_all_fd(sfd2, my_ok_pkt(1, 3)) {
+        done <- 0
+        <<
+    }
+    cq := my_read_pkt(sfd2)
+    if cq.len == 1 && (cq[0] & 255) == 1 {
+        done <- 1
+    } else {
+        done <- 0
+    }
+    _ := sc2.close() >>> (_) { << }
+}
+
+fn verify_mysql_wirepool() int {
+    sp := "./v127_my_wp.sock"
+    _ := os.remove(sp + "") >>> (_) { << 0 }
+    $ln := net.listen_unix("unix", net.resolve_unix_addr("unix", sp + "") >>>) >>>
+    done := chan int{cap: 1}
+    xu my_wirepool_srv(ln, done)
+
+    $wp := mysql.new_wire_pool("u1@unix(" + sp + ")/d1?tls=false", 4)
+    wp.set_ping_on_borrow(true)
+    r1 := wp.exec_sql("INSERT INTO t VALUES (1)")
+    r2 := wp.dup().exec_sql("INSERT INTO t VALUES (2)")
+    if r1.err.len > 0 || r2.err.len > 0 || r1.rows_affected != 1 || r2.rows_affected != 2 || wp.idle_count() != 1 {
+        >> errors.new("mysql.WirePool reuse or COM_PING probe failed")
+    }
+    time.sleep(5000000)
+    r3 := wp.exec_sql("INSERT INTO t VALUES (3)")
+    if r3.err.len > 0 || r3.rows_affected != 3 || wp.idle_count() != 1 {
+        >> errors.new("mysql.WirePool stale probe redial failed: " + r3.err)
+    }
+    wp.set_idle_ttl_ns(1)
+    time.sleep(2000000)
+    if wp.evict_expired() != 1 || wp.idle_count() != 0 || (<-done) != 1 {
+        >> errors.new("mysql.WirePool evict_expired failed")
+    }
+    wp.close()
+    if !wp.is_closed() || wp.get_conn() != -1 {
+        >> errors.new("mysql.WirePool post-close guard failed")
+    }
+    _ := os.remove(sp) >>> (_) { << 0 }
+    << 0
+}
+
+fn run() int {
+    _ := verify_postgres_sqldb_retry() >>>
+    _ := verify_postgres_wirepool() >>>
+    _ := verify_mysql_sqldb_retry() >>>
+    _ := verify_mysql_wirepool() >>>
+    println("V127_PART_A_OK")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln("ERR: " + err.msg())
+        << 1
+    }
+}

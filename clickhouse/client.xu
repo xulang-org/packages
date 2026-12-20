@@ -1,0 +1,494 @@
+@"github.com/xulang-org/packages/clickhouse"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#errors
+#os
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_QUERY_BODY_BYTES = 67108864
+
+pub struct Response {
+    pub status_code int
+    pub query_id string
+    pub summary string
+    pub body string
+}
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub secure bool
+    pub user string
+    pub password string
+    pub database string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 {
+        << def
+    }
+    n := parse_int(s) >>> (err) {
+        << def
+    }
+    << n
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn ch_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 && timeout_ns > 0 {
+        _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+    }
+}
+
+fn ch_base_client(host string, port int, secure bool, user string, password string, database string, max_idle int) Client {
+    << Client{
+        host: host,
+        port: port,
+        secure: secure,
+        user: user,
+        password: password,
+        database: database,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        user: strings.clone(&c.user),
+        password: strings.clone(&c.password),
+        database: strings.clone(&c.database),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn ch_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("clickhouse: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + ch_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+fn parse_endpoint(raw string) []string {
+    $ep := raw
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 8123
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 8123)
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+    << [host, str(port)]
+}
+
+pub fn new_client(endpoint string, user string, password string, database string) Client {
+    $u := user
+    if u.len == 0 { u = "default" }
+    $db := database
+    if db.len == 0 { db = "default" }
+    if strings.has_prefix(&endpoint, "https://") {
+        ep := transport.parse_endpoint(endpoint, 8123) >>> (err) {
+            << ch_base_client("127.0.0.1", 8123, true, u, password, db, 8)
+        }
+        << ch_base_client(ep.host, ep.port, true, u, password, db, 8)
+    }
+    ep_parts := parse_endpoint(endpoint)
+    host := ep_parts[0]
+    port := parse_int_def(ep_parts[1], 8123)
+    << ch_base_client(host, port, false, u, password, db, 8)
+}
+
+fn copy_row(src &[]string) []string {
+    $out := []string{}
+    $i := 0
+    while i < src.len {
+        out.push(src[i] + "")
+        i = i + 1
+    }
+    << out
+}
+
+pub fn parse_tsv(raw string) [][]string {
+    $rows := [][]string{}
+    $cur_row := []string{}
+    $cur_cell := ""
+    $i := 0
+    while i < raw.len {
+        c := raw[i] & 255
+        if c == 9 {
+            cur_row.push(cur_cell + "")
+            cur_cell = ""
+        } else if c == 10 {
+            if cur_cell.len > 0 && (cur_cell[cur_cell.len - 1] & 255) == 13 {
+                cur_cell = cur_cell[0:(cur_cell.len - 1)]
+            }
+            cur_row.push(cur_cell + "")
+            cur_cell = ""
+            rows.push(copy_row(&cur_row))
+            cur_row = []string{}
+        } else if c == 92 && i + 1 < raw.len {
+            i = i + 1
+            nc := raw[i] & 255
+            if nc == 116 {
+                cur_cell.push_byte(9)
+            } else if nc == 110 {
+                cur_cell.push_byte(10)
+            } else if nc == 92 {
+                cur_cell.push_byte(92)
+            } else if nc == 48 {
+                cur_cell.push_byte(0)
+            } else {
+                cur_cell.push_byte(nc)
+            }
+        } else {
+            cur_cell.push_byte(c)
+        }
+        i = i + 1
+    }
+    if cur_cell.len > 0 || cur_row.len > 0 {
+        if cur_cell.len > 0 && (cur_cell[cur_cell.len - 1] & 255) == 13 {
+            cur_cell = cur_cell[0:(cur_cell.len - 1)]
+        }
+        cur_row.push(cur_cell + "")
+        rows.push(copy_row(&cur_row))
+    }
+    << rows
+}
+
+fn ch_lookup_header(headers &string, name_lower string) string {
+    $pos := 0
+    while pos < headers.len {
+        $eol := pos
+        while eol < headers.len && ((*headers)[eol] & 255) != 10 { eol += 1 }
+        $line_end := eol
+        if line_end > pos && ((*headers)[line_end - 1] & 255) == 13 { line_end -= 1 }
+        line := (*headers)[pos:line_end] + ""
+        colon := strings.index_byte(&line, 58)
+        if colon > 0 {
+            k := strings.to_lower(&line[0:colon])
+            if k == name_lower {
+                v := line[colon + 1:line.len] + ""
+                << strings.trim_space(&v)
+            }
+        }
+        pos = eol + 1
+    }
+    << ""
+}
+
+fn ch_hex_char(n int) int {
+    d := n & 15
+    if d < 10 { << 48 + d }
+    << 55 + d
+}
+
+fn ch_url_encode(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := (*s)[i] & 255
+        is_alpha := (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        is_num := c >= 48 && c <= 57
+        if is_alpha || is_num || c == 45 || c == 95 || c == 46 || c == 126 {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37)
+            out.push_byte(ch_hex_char(c >> 4))
+            out.push_byte(ch_hex_char(c & 15))
+        }
+    }
+    << out
+}
+
+fn ch_try_tls_once(c &Client, ck &string, req &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_timeout(ck, ep, cfg, *req + "", "POST", wait) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn ch_try_plain_once(c $&Client, addr &string, query_params &string, sql_query &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = err.msg()
+        << Response{status_code: 0, query_id: "", summary: "", body: ""}
+    }
+    ch_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd_with_query(fd, (*query_params) + "", (*sql_query) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, query_id: "", summary: "", body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+fn (c &Client) validate_ch_headers() int {
+    _ := transport.validate_http_header_value(&c.user, "X-ClickHouse-User") >>>
+    _ := transport.validate_http_header_value(&c.password, "X-ClickHouse-Key") >>>
+    _ := transport.validate_http_header_value(&c.database, "X-ClickHouse-Database") >>>
+    << 0
+}
+
+fn is_ch_readonly_sql(sql &string) bool {
+    trimmed := strings.trim_space(sql)
+    if trimmed.len == 0 { << true }
+    $end := 0
+    while end < trimmed.len {
+        b := trimmed[end] & 255
+        if b <= 32 || b == 59 || b == 40 { <- }
+        end += 1
+    }
+    kw_raw := trimmed[0:end]
+    kw := strings.to_upper(&kw_raw)
+    << kw == "SELECT" || kw == "WITH" || kw == "SHOW" ||
+       kw == "DESCRIBE" || kw == "DESC" || kw == "EXPLAIN" || kw == "EXISTS"
+}
+
+fn ch_is_prewrite_stale_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "read") || strings.contains(&low, "exceed") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "is closed") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor")
+}
+
+fn ch_should_retry_resp(status_code int, err_msg &string, readonly bool) bool {
+    if err_msg.len > 0 {
+        if ch_is_prewrite_stale_err(err_msg) { << true }
+        << readonly && transport.sp_is_retriable_err(err_msg)
+    }
+    << readonly && (status_code == 429 || status_code >= 500)
+}
+
+pub fn (c $&Client) request_with_query(query_params string, sql_query string) Response {
+    if c.is_closed() { >> errors.new("clickhouse: client is closed") }
+    if sql_query.len > MAX_QUERY_BODY_BYTES { >> errors.new("clickhouse: query body exceeds max size") }
+    _ := c.validate_ch_headers() >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    ro := is_ch_readonly_sql(&sql_query) && !strings.contains(&query_params, "INSERT") && !strings.contains(&query_params, "insert")
+    $target := "/"
+    if query_params.len > 0 { target = "/?" + query_params }
+    if c.secure {
+        $req := "POST " + target + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+        if c.user.len > 0 { req = req + "X-ClickHouse-User: " + c.user + "\r\n" }
+        if c.password.len > 0 { req = req + "X-ClickHouse-Key: " + c.password + "\r\n" }
+        if c.database.len > 0 { req = req + "X-ClickHouse-Database: " + c.database + "\r\n" }
+        req = req + "Content-Type: text/plain; charset=utf-8\r\n"
+        req = req + "Content-Length: " + str(sql_query.len) + "\r\n"
+        req = req + "Connection: keep-alive\r\n\r\n"
+        _ := transport.validate_outbound_http_request_head(&req) >>>
+        if sql_query.len > 0 { req = req + sql_query }
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := ch_try_tls_once(c, &ck, &req, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                qid := ch_lookup_header(&resp.headers, "x-clickhouse-query-id")
+                sum := ch_lookup_header(&resp.headers, "x-clickhouse-summary")
+                << Response{status_code: resp.status_code, query_id: qid, summary: sum, body: resp.body}
+            }
+            if attempt < max_r && ch_should_retry_resp(resp.status_code, &err_msg, ro) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            qid := ch_lookup_header(&resp.headers, "x-clickhouse-query-id")
+            sum := ch_lookup_header(&resp.headers, "x-clickhouse-summary")
+            << Response{status_code: resp.status_code, query_id: qid, summary: sum, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := ch_try_plain_once(c, &addr, &query_params, &sql_query, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && ch_should_retry_resp(res.status_code, &err_msg, ro) {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, query_id: "", summary: "", body: ""}
+}
+
+pub fn (c $&Client) request(sql_query string) Response {
+    << c.request_with_query("", sql_query) >>>
+}
+
+fn (c $&Client) request_on_fd_with_query(fd int, query_params string, sql_query string, reusable $&bool) Response {
+    << c.request_on_fd_limit(fd, query_params, sql_query, "", MAX_QUERY_BODY_BYTES, reusable) >>>
+}
+
+fn (c $&Client) request_on_fd_limit(fd int, query_params string, payload string, content_encoding string, max_resp_bytes int, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("clickhouse: client is closed") }
+    if payload.len > MAX_QUERY_BODY_BYTES { >> errors.new("clickhouse: query body exceeds max size") }
+    _ := c.validate_ch_headers() >>>
+    if content_encoding.len > 0 {
+        _ := transport.validate_http_header_value(&content_encoding, "Content-Encoding") >>>
+    }
+    wait := c.effective_timeout_ns()
+    $target := "/"
+    if query_params.len > 0 { target = "/?" + query_params }
+    $req := "POST " + target + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    if c.user.len > 0 { req = req + "X-ClickHouse-User: " + c.user + "\r\n" }
+    if c.password.len > 0 { req = req + "X-ClickHouse-Key: " + c.password + "\r\n" }
+    if c.database.len > 0 { req = req + "X-ClickHouse-Database: " + c.database + "\r\n" }
+    if content_encoding.len > 0 { req = req + "Content-Encoding: " + content_encoding + "\r\n" }
+    req = req + "Content-Type: text/plain; charset=utf-8\r\n"
+    req = req + "Content-Length: " + str(payload.len) + "\r\n"
+    req = req + "Connection: keep-alive\r\n\r\n"
+    _ := transport.validate_outbound_http_request_head(&req) >>>
+    if payload.len > 0 { req = req + payload }
+
+    $eff_max := max_resp_bytes
+    if eff_max <= 0 || eff_max > MAX_QUERY_BODY_BYTES { eff_max = MAX_QUERY_BODY_BYTES }
+    $fd_keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, "POST", eff_max, wait, $&fd_keep) >>>
+    *reusable = fd_keep && resp.status_code >= 200 && resp.status_code < 500
+    qid := ch_lookup_header(&resp.headers, "x-clickhouse-query-id")
+    sum := ch_lookup_header(&resp.headers, "x-clickhouse-summary")
+    << Response{status_code: resp.status_code, query_id: qid, summary: sum, body: resp.body}
+}
+
+fn (c &Client) probe_head_at(fd int) bool {
+    wait := c.effective_timeout_ns()
+    $req := "HEAD /ping HTTP/1.1\r\nHost: " + c.host + ":" + str(c.port) + "\r\nConnection: keep-alive\r\n\r\n"
+    $fd_keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, "HEAD", 65536, wait, $&fd_keep) >>> (_) { << false }
+    << fd_keep && resp.status_code >= 200 && resp.status_code < 500
+}
+
+fn (c $&Client) request_on_fd(fd int, sql_query string, reusable $&bool) Response {
+    << c.request_on_fd_with_query(fd, "", sql_query, reusable) >>>
+}
+
+fn (c $&Client) request_at_with_query(fd int, query_params string, sql_query string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request_with_query(query_params, sql_query) >>>
+    }
+    if fd < 0 { << c.request_with_query(query_params, sql_query) >>> }
+    << c.request_on_fd_with_query(fd, query_params, sql_query, reusable) >>>
+}
+
+fn (c $&Client) request_at(fd int, sql_query string, reusable $&bool) Response {
+    << c.request_at_with_query(fd, "", sql_query, reusable) >>>
+}

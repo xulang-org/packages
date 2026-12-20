@@ -1,0 +1,398 @@
+@"github.com/xulang-org/packages/kafka"
+
+#net
+#errors
+#strings
+#time
+
+pub struct Client {
+    pub fd int
+    pub broker string
+    pub client_id string
+    pub next_correlation_id int
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+pub fn (c &Client) is_closed() bool {
+    << c.fd < 0
+}
+
+pub fn (c $&Client) close() {
+    if c.fd >= 0 {
+        safe_close(c.fd)
+        c.fd = -1
+    }
+}
+
+fn (c $&Client) abort_if_frame_err(err_msg &string) {
+    if !is_kafka_broker_app_err(err_msg) {
+        c.close()
+    }
+}
+
+pub fn (c $&Client) write_exact(data string) int {
+    if c.fd < 0 { >> errors.new("kafka: client is closed") }
+    $off := 0
+    while off < data.len {
+        part := data[off:data.len]
+        n := net.conn_write(c.fd, &part) >>> (err) {
+            c.close()
+            >> errors.new("kafka: write failed: " + err.msg())
+        }
+        if n <= 0 {
+            c.close()
+            >> errors.new("kafka: connection closed")
+        }
+        off = off + n
+    }
+    << 0
+}
+
+pub fn (c $&Client) read_exact(n int) string {
+    if c.fd < 0 { >> errors.new("kafka: client is closed") }
+    if n < 0 || n > MAX_KAFKA_FRAME_BYTES {
+        c.close()
+        >> errors.new("kafka: invalid read length: " + str(n))
+    }
+    $res := ""
+    while res.len < n {
+        chunk := net.conn_read(c.fd, n - res.len) >>> (err) {
+            c.close()
+            >> errors.new("kafka: read failed: " + err.msg())
+        }
+        if chunk.len == 0 {
+            c.close()
+            >> errors.new("kafka: connection closed")
+        }
+        res = res + chunk
+    }
+    << res
+}
+
+fn kafka_corr_matches(api_key int, req_corr int, resp &string) bool {
+    if resp.len < 4 { << false }
+    resp_corr := decode_i32(resp, 0)
+    if resp_corr == req_corr { << true }
+    if api_key == 18 && decode_i16(resp, 0) == req_corr && decode_i16(resp, 2) == 0 {
+        << true
+    }
+    << false
+}
+
+pub fn (c $&Client) round_trip(req_bytes string) string {
+    if c.fd < 0 { >> errors.new("kafka: client is closed") }
+    if req_bytes.len < 12 || req_bytes.len - 4 > MAX_KAFKA_FRAME_BYTES {
+        >> errors.new("kafka: invalid request frame size")
+    }
+    api_key := decode_i16(&req_bytes, 4)
+    req_corr := decode_i32(&req_bytes, 8)
+    c.write_exact(req_bytes) >>>
+
+    len_hdr := c.read_exact(4) >>>
+    resp_len := decode_i32(&len_hdr, 0)
+    if resp_len < 4 || resp_len > MAX_KAFKA_FRAME_BYTES {
+        c.close()
+        >> errors.new("kafka: invalid response length: " + str(resp_len))
+    }
+
+    body := c.read_exact(resp_len) >>>
+    if !kafka_corr_matches(api_key, req_corr, &body) {
+        c.close()
+        >> errors.new("kafka: correlation_id mismatch")
+    }
+    << body
+}
+
+pub fn connect(broker string, client_id string) Client {
+    $cid := client_id
+    if cid.len == 0 {
+        cid = "xu-kafka-client"
+    }
+    _ := validate_kafka_str(&cid, "client_id") >>>
+    fd := net.dial(strings.clone(&broker)) >>> (err) {
+        >> errors.new("kafka: dial failed: " + err.msg())
+    }
+    << Client{
+        fd: fd,
+        broker: broker,
+        client_id: cid,
+        next_correlation_id: 1
+    }
+}
+
+pub fn (c $&Client) ping() bool {
+    if c.fd < 0 { << false }
+    _ := validate_kafka_str(&c.client_id, "client_id") >>> (_) { << false }
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_apiversions_request(corr_id, c.client_id)
+    resp := c.round_trip(req) >>> (_) {
+        c.close()
+        << false
+    }
+    if resp.len >= 6 {
+        << decode_i16(&resp, 4) == 0
+    }
+    c.close()
+    << false
+}
+
+pub fn (c $&Client) metadata(topic string) bool {
+    if c.fd < 0 { << false }
+    _ := validate_kafka_str(&c.client_id, "client_id") >>> (_) { << false }
+    _ := validate_kafka_str(&topic, "topic") >>> (_) { << false }
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_metadata_request(corr_id, c.client_id, topic)
+    resp := c.round_trip(req) >>> (_) {
+        << false
+    }
+    << resp.len > 4
+}
+
+pub fn (c $&Client) produce(topic string, partition int, message string) int {
+    << c.produce_key_value(topic, partition, "", message) >>>
+}
+
+pub fn (c $&Client) produce_key_value(topic string, partition int, key string, val string) int {
+    << c.produce_compressed(topic, partition, key, val, COMPRESSION_NONE) >>>
+}
+
+pub fn (c $&Client) produce_compressed(topic string, partition int, key string, val string, codec int) int {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 { >> errors.new("kafka: negative partition " + str(partition)) }
+    if c.fd < 0 { >> errors.new("kafka: client is closed") }
+    c.metadata(topic + "")
+    if c.is_closed() { >> errors.new("kafka: connection closed during metadata refresh") }
+    $attempts := 0
+    $last_err := ""
+    while attempts < 10 {
+        attempts = attempts + 1
+        corr_id := c.next_correlation_id
+        c.next_correlation_id = c.next_correlation_id + 1
+
+        req := build_produce_request_compressed(corr_id, c.client_id, topic + "", partition, key + "", val + "", codec) >>>
+        resp := c.round_trip(req) >>>
+        offset := parse_produce_response(resp) >>> (err) {
+            last_err = err.msg()
+            c.abort_if_frame_err(&last_err)
+            if c.is_closed() { >> err }
+            if attempts < 10 {
+                time.sleep(400000000)
+                c.metadata(topic + "")
+                if c.is_closed() { >> errors.new("kafka: connection closed during metadata retry") }
+                ->
+            }
+            >> err
+        }
+        << offset
+    }
+    >> errors.new("kafka: produce failed after retries: " + last_err)
+}
+
+pub fn (c $&Client) fetch(topic string, partition int, offset int) []string {
+    recs := c.fetch_records(topic, partition, offset) >>>
+    $messages := []string{}
+    messages.reserve(recs.len)
+    for i in 0:recs.len {
+        messages.push(recs[i].value + "")
+    }
+    << messages
+}
+
+pub fn (c $&Client) fetch_metadata(topic string) ClusterMetadata {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_metadata_request(corr_id, c.client_id, topic)
+    resp := c.round_trip(req) >>>
+    << parse_metadata_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) produce_batch(topic string, partition int, acks int, records []ProduceRecord) int {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 { >> errors.new("kafka: negative partition " + str(partition)) }
+    if records.len > MAX_KAFKA_BATCH_RECORDS {
+        >> errors.new("kafka: batch record count exceeds limit")
+    }
+    for i in 0:records.len {
+        if records[i].headers.len > MAX_KAFKA_RECORD_HEADERS {
+            >> errors.new("kafka: record header count exceeds limit")
+        }
+    }
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_produce_batch_request(corr_id, c.client_id, topic, partition, acks, 5000, &records)
+    resp := c.round_trip(req) >>>
+    << parse_produce_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) produce_batch_compressed(topic string, partition int, acks int, records []ProduceRecord, codec int) int {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_produce_batch_request_compressed(corr_id, c.client_id, topic, partition, acks, 5000, &records, codec) >>>
+    resp := c.round_trip(req) >>>
+    << parse_produce_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) fetch_records_limit(topic string, partition int, offset int, max_decompressed_bytes int) []FetchRecord {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    if partition < 0 || offset < 0 {
+        >> errors.new("kafka: negative partition or offset")
+    }
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_fetch_request(corr_id, c.client_id, topic, partition, offset)
+    resp := c.round_trip(req) >>>
+    << parse_fetch_records_limit(resp, max_decompressed_bytes) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) fetch_records(topic string, partition int, offset int) []FetchRecord {
+    << c.fetch_records_limit(topic, partition, offset, MAX_KAFKA_DECOMPRESSED_BYTES) >>>
+}
+
+pub fn (c $&Client) list_offsets(topic string, partition int, timestamp int) int {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_list_offsets_request(corr_id, c.client_id, topic, partition, timestamp)
+    resp := c.round_trip(req) >>>
+    << parse_list_offsets_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) find_coordinator(group_id string) CoordinatorInfo {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&group_id, "group_id") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_find_coordinator_request(corr_id, c.client_id, group_id)
+    resp := c.round_trip(req) >>>
+    << parse_find_coordinator_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) commit_offset(group_id string, topic string, partition int, offset int, metadata string) bool {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&group_id, "group_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    _ := validate_kafka_str(&metadata, "metadata") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_offset_commit_request(corr_id, c.client_id, group_id, topic, partition, offset, metadata)
+    resp := c.round_trip(req) >>>
+    << parse_offset_commit_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) fetch_offset(group_id string, topic string, partition int) int {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&group_id, "group_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_offset_fetch_request(corr_id, c.client_id, group_id, topic, partition)
+    resp := c.round_trip(req) >>>
+    << parse_offset_fetch_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) create_topic(topic string, num_partitions int, replication_factor int, timeout_ms int) bool {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_create_topics_request(corr_id, c.client_id, topic, num_partitions, replication_factor, timeout_ms)
+    resp := c.round_trip(req) >>>
+    << parse_topic_errors_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) delete_topics(topics []string, timeout_ms int) bool {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    for i in 0:topics.len {
+        _ := validate_kafka_str(&topics[i], "topic") >>>
+    }
+    corr_id := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    req := build_delete_topics_request(corr_id, c.client_id, &topics, timeout_ms)
+    resp := c.round_trip(req) >>>
+    << parse_topic_errors_response(resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+}
+
+pub fn (c $&Client) sasl_plain_auth(username string, password string) bool {
+    _ := validate_kafka_str(&c.client_id, "client_id") >>>
+    c1 := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    hs_req := build_sasl_handshake_request(c1, c.client_id, "PLAIN")
+    hs_resp := c.round_trip(hs_req) >>>
+    _ := parse_sasl_handshake_response(hs_resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+    $auth_bytes := ""
+    auth_bytes.push_byte(0)
+    auth_bytes = auth_bytes + username
+    auth_bytes.push_byte(0)
+    auth_bytes = auth_bytes + password
+    c2 := c.next_correlation_id
+    c.next_correlation_id = c.next_correlation_id + 1
+    auth_req := build_sasl_authenticate_request(c2, c.client_id, auth_bytes)
+    auth_resp := c.round_trip(auth_req) >>>
+    _ := parse_sasl_authenticate_response(auth_resp) >>> (err) {
+        m := err.msg()
+        c.abort_if_frame_err(&m)
+        >> err
+    }
+    << true
+}

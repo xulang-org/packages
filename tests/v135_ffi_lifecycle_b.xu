@@ -1,0 +1,278 @@
+@main
+
+#errors
+vk #"github.com/xulang-org/packages/vulkan_native"
+sqn #"github.com/xulang-org/packages/sqlite_native"
+sqlite #"github.com/xulang-org/packages/sqlite"
+sql #database/sql
+
+const SQ_OK = 0
+const SQ_MISUSE = 21
+const SQ_ROW = 100
+
+fn assert_true(cond bool, msg string) int {
+    if !cond { >> errors.new("ASSERT FAILED: " + msg) }
+    << 0
+}
+
+fn contains_sub(hay &string, needle string) bool {
+    if needle.len == 0 { << true }
+    if hay.len < needle.len { << false }
+    limit := hay.len - needle.len + 1
+    for i in 0:limit {
+        if (*hay)[i:i + needle.len] == needle { << true }
+    }
+    << false
+}
+
+fn expect_vk_open_err(ord int) bool {
+    $d := vk.open(ord) >>> (_) { << true }
+    _ := d.close() >>> (_) { << false }
+    << false
+}
+
+fn expect_vk_buf_err(d &vk.VulkanDevice, sz int) bool {
+    $b := d.create_buffer(sz) >>> (_) { << true }
+    _ := b.close() >>> (_) { << false }
+    << false
+}
+
+fn expect_vk_pipe_err(d &vk.VulkanDevice, spv &[]int, pb int) bool {
+    $p := d.create_pipeline(spv, 3, pb) >>> (_) { << true }
+    _ := p.close() >>> (_) { << false }
+    << false
+}
+
+fn expect_vk_dispatch_err(d &vk.VulkanDevice, p &vk.VulkanPipeline, bufs &[]int, sizes &[]int, push &[]int) bool {
+    _ := d.dispatch(p, bufs, sizes, push, 1, 1, 1) >>> (_) { << true }
+    << false
+}
+
+fn expect_vk_add_err(d $&vk.VulkanDevice, dst $&vk.VulkanBuffer, a &vk.VulkanBuffer, b &vk.VulkanBuffer, n int) bool {
+    _ := d.add_f32(dst, a, b, n) >>> (_) { << true }
+    << false
+}
+
+fn catch_vk_to_f32_err(b &vk.VulkanBuffer) string {
+    _ := b.to_f32() >>> (err) { << err.msg() }
+    << ""
+}
+
+fn catch_vk_write_f32_err(b $&vk.VulkanBuffer, vals &[]f32) string {
+    _ := b.write_f32(vals) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn test_vulkan_lifecycle_tokens_pipelines_and_rollbacks() int {
+    assert_true(!vk.is_loaded(), "vulkan_native not loaded initially") >>>
+    assert_true(vk.available(), "mock vulkan available") >>>
+    assert_true(vk.is_loaded(), "vulkan_native loaded") >>>
+    assert_true(vk.live_handles() == 0, "initial vulkan live_handles == 0") >>>
+
+    // 1. Mid-open rollback: ordinal 1 fails vkCreateCommandPool after vkCreateDescriptorPool + vkCreateDevice + vkCreateInstance
+    assert_true(expect_vk_open_err(1), "vulkan.open(1) rolled back on vkCreateCommandPool failure") >>>
+    assert_true(vk.live_handles() == 0, "vulkan live_handles == 0 after mid-open rollback") >>>
+
+    $d := vk.open(0) >>>
+    assert_true(!d.is_closed() && d.name() == "MockVulkanGPU", "VulkanDevice open") >>>
+    assert_true(vk.live_handles() == 1, "live_handles == 1 after VulkanDevice open") >>>
+
+    // 2. Mid-buffer rollbacks: 4091 fails vkAllocateMemory, 4092 fails vkBindBufferMemory, 4093 fails vkMapMemory
+    for bad_sz in [4091, 4092, 4093] {
+        assert_true(expect_vk_buf_err(&d, bad_sz), "create_buffer rollback for size " + str(bad_sz)) >>>
+    }
+    assert_true(vk.live_handles() == 1, "live_handles == 1 after buffer fault rollbacks") >>>
+
+    // 3. Mid-pipeline rollbacks: push_bytes 120/124 fail pipeline_layout, 128 fails compute_pipelines
+    spv := vk.spv_add_f32()
+    for bad_pb in [120, 124, 128] {
+        assert_true(expect_vk_pipe_err(&d, &spv, bad_pb), "create_pipeline rollback for push_bytes " + str(bad_pb)) >>>
+    }
+    $ptmp := d.create_pipeline(&spv, 3, 16) >>>
+    ptmp.close() >>>
+    ptmp.close() >>>
+    assert_true(ptmp.is_closed(), "VulkanPipeline.close() idempotent") >>>
+    assert_true(vk.live_handles() == 1, "live_handles == 1 after pipeline fault rollbacks") >>>
+
+    // 4. dispatch pre-validation BEFORE allocating VkDescriptorSets + compute op verification
+    $user_pipe := d.create_pipeline(&spv, 3, 16) >>>
+    assert_true(vk.live_handles() == 2, "user VulkanPipeline counted in live_handles()") >>>
+
+    $a := d.create_f32_buffer(4) >>>
+    $b := d.create_f32_buffer(4) >>>
+    $dst := d.create_f32_buffer(4) >>>
+    $small := d.create_f32_buffer(2) >>>
+    a.write_f32(&[f32(2.0), f32(4.0), f32(6.0), f32(8.0)]) >>>
+    b.write_f32(&[f32(1.0), f32(3.0), f32(5.0), f32(7.0)]) >>>
+
+    bad_bufs := [int(dst.handle), int(a.handle)]
+    bad_sizes := [dst.byte_len, a.byte_len]
+    push := [4, 0, 0, 0]
+    assert_true(expect_vk_dispatch_err(&d, &user_pipe, &bad_bufs, &bad_sizes, &push), "dispatch rejects binding count mismatch") >>>
+
+    before_builtin := vk.live_handles()
+    d.add_f32($&dst, &a, &b, 4) >>>
+    assert_true(vk.live_handles() == before_builtin, "internal cached pipeline does not inflate user live_handles()") >>>
+    vals := dst.to_f32() >>>
+    assert_true(vals.len == 4 && vals[0] == f32(3.0) && vals[3] == f32(15.0), "vulkan add_f32 output") >>>
+
+    assert_true(expect_vk_add_err($&d, $&small, &a, &b, 4), "check_vk_buf rejects undersized buffer") >>>
+    small.close() >>>
+    small.close() >>>
+    assert_true(expect_vk_add_err($&d, $&dst, &small, &b, 2), "check_vk_buf rejects closed buffer") >>>
+
+    $d2 := vk.open(2) >>>
+    $other_buf := d2.create_f32_buffer(4) >>>
+    assert_true(expect_vk_add_err($&d, $&dst, &other_buf, &b, 4), "check_vk_buf rejects cross-device buffer") >>>
+    ok_bufs := [int(other_buf.handle), int(other_buf.handle), int(other_buf.handle)]
+    ok_sizes := [16, 16, 16]
+    assert_true(expect_vk_dispatch_err(&d2, &user_pipe, &ok_bufs, &ok_sizes, &push), "dispatch rejects cross-device VulkanPipeline") >>>
+    other_buf.close() >>>
+    d2.close() >>>
+
+    // 5. Parent-before-child VulkanDevice.close() anti-UAF on mapped pointer & VulkanPipeline
+    assert_true(a.is_device_alive() && !user_pipe.is_closed(), "children alive before parent close") >>>
+    d.close() >>>
+    d.close() >>>
+    assert_true(d.is_closed(), "parent VulkanDevice closed") >>>
+    assert_true(!a.is_device_alive(), "orphaned VulkanBuffer reports !is_device_alive()") >>>
+
+    orphan_msg := catch_vk_to_f32_err(&a)
+    assert_true(contains_sub(&orphan_msg, "parent device closed"), "orphaned VulkanBuffer read blocked: " + orphan_msg) >>>
+    orphan_write_msg := catch_vk_write_f32_err($&a, &[f32(1.0), f32(2.0), f32(3.0), f32(4.0)])
+    assert_true(contains_sub(&orphan_write_msg, "parent device closed"), "orphaned VulkanBuffer write blocked") >>>
+
+    d.close_pipeline($&user_pipe) >>>
+    user_pipe.close() >>>
+    dst.close() >>>
+    b.close() >>>
+    a.close() >>>
+    a.close() >>>
+    assert_true(vk.live_handles() == 0, "all vulkan live_handles returned to 0 after out-of-order close") >>>
+    << 0
+}
+
+fn sqlite_worker(worker_id int, done_ch chan int) {
+    $ok := 1
+    for iter in 0:12 {
+        tag := "w" + str(worker_id) + "_" + str(iter)
+        bid := sqn.buffer_from_string(&tag)
+        if bid <= 0 || !sqn.is_valid_buffer(bid) {
+            ok = 0
+            <-
+        }
+        taken := sqn.buffer_take_string(bid)
+        sqn.buffer_free(bid)
+        if taken != tag || sqn.is_valid_buffer(bid) {
+            ok = 0
+            <-
+        }
+
+        mem_uri := ":memory:"
+        path_buf := sqn.buffer_from_string(&mem_uri)
+        db_id := sqn.open(path_buf)
+        sqn.buffer_free(path_buf)
+        if db_id <= 0 || !sqn.is_valid_db(db_id) {
+            ok = 0
+            <-
+        }
+        ddl := "CREATE TABLE t(x INT, s TEXT); INSERT INTO t VALUES (42, 'ok');"
+        ddl_buf := sqn.buffer_from_string(&ddl)
+        rc_exec := sqn.exec_script(db_id, ddl_buf)
+        sqn.buffer_free(ddl_buf)
+        if rc_exec != SQ_OK {
+            _ := sqn.close(db_id)
+            ok = 0
+            <-
+        }
+        q := "SELECT x, s FROM t WHERE x = ?1"
+        q_buf := sqn.buffer_from_string(&q)
+        st_id := sqn.prepare(db_id, q_buf)
+        sqn.buffer_free(q_buf)
+        if st_id <= 0 || !sqn.is_valid_stmt(st_id) {
+            _ := sqn.close(db_id)
+            ok = 0
+            <-
+        }
+        _ := sqn.bind_int(st_id, 1, 42)
+        rc_step := sqn.step(st_id)
+        v := sqn.column_int(st_id, 0)
+        txt_buf := sqn.column_buffer(st_id, 1, 0)
+        txt := sqn.buffer_take_string(txt_buf)
+        if rc_step != SQ_ROW || v != 42 || txt != "ok" {
+            ok = 0
+        }
+        sqn.finalize(st_id)
+        sqn.finalize(st_id)
+        _ := sqn.close(db_id)
+        _ := sqn.close(db_id)
+    }
+    done_ch <- ok
+}
+
+fn test_sqlite_native_pinning_idempotence_and_concurrency() int {
+    assert_true(!sqn.is_loaded(), "sqlite_native not loaded before first call") >>>
+    mem := ":memory:"
+    pbuf := sqn.buffer_from_string(&mem)
+    assert_true(pbuf > 0 && sqn.is_loaded(), "sqlite_native loaded on first call") >>>
+    db := sqn.open(pbuf)
+    sqn.buffer_free(pbuf)
+    assert_true(db > 0 && sqn.live_databases() == 1 && sqn.live_buffers() == 0, "opened sqlite_native db") >>>
+
+    multi_sql := "SELECT 1; SELECT 2"
+    mbuf := sqn.buffer_from_string(&multi_sql)
+    bad_st := sqn.prepare(db, mbuf)
+    sqn.buffer_free(mbuf)
+    assert_true(bad_st == 0 && sqn.status(db) == SQ_MISUSE, "multi-statement prepare rejected with SQLITE_MISUSE") >>>
+    assert_true(sqn.live_statements() == 0, "multi-statement prepare did not leak statement") >>>
+
+    one_sql := "SELECT 99"
+    obuf := sqn.buffer_from_string(&one_sql)
+    child_st := sqn.prepare(db, obuf)
+    sqn.buffer_free(obuf)
+    assert_true(child_st > 0 && sqn.is_valid_stmt(child_st) && sqn.live_statements() == 1, "child statement live") >>>
+
+    rc_close1 := sqn.close(db)
+    assert_true(rc_close1 == SQ_OK, "parent db close succeeded") >>>
+    assert_true(!sqn.is_valid_db(db) && !sqn.is_valid_stmt(child_st), "parent db & child stmt retired together") >>>
+    // Late finalize / step on auto-retired child_st and second close on db must be idempotent without UAF
+    sqn.finalize(child_st)
+    assert_true(sqn.step(child_st) == SQ_MISUSE, "step on retired child stmt returns SQLITE_MISUSE") >>>
+    assert_true(sqn.close(db) == SQ_OK && sqn.status(db) == SQ_MISUSE, "second close on retired db is idempotent") >>>
+    assert_true(sqn.live_handles() == 0, "sqlite_native live_handles == 0 after parent-before-child close") >>>
+
+    $sdb := sql.open(sqlite.driver(), "file::memory:?_journal_mode=MEMORY&busy_timeout=1000") >>>
+    _ := sdb.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)") >>>
+    _ := sdb.exec("INSERT INTO items(id, name) VALUES (?, ?)", 7, "xu") >>>
+    $rows := sdb.query("SELECT name FROM items WHERE id = ?", 7) >>>
+    assert_true(rows.next(), "sqlite driver query row") >>>
+    rows.close()
+    _ := sdb.close() >>>
+    assert_true(sqn.live_handles() == 0, "sqlite_native live_handles == 0 after database/sql close") >>>
+
+    done_ch := chan int{cap: 8}
+    for w in 0:8 {
+        xu sqlite_worker(w, done_ch)
+    }
+    for _ in 0:8 {
+        w_ok := <-done_ch
+        assert_true(w_ok == 1, "sqlite_worker concurrent run succeeded") >>>
+    }
+    assert_true(sqn.live_handles() == 0 && sqn.live_buffers() == 0 && sqn.live_databases() == 0 && sqn.live_statements() == 0, "0 leaked sqlite_native handles after 8-coroutine stress") >>>
+    << 0
+}
+
+fn run_all() int {
+    test_vulkan_lifecycle_tokens_pipelines_and_rollbacks() >>>
+    test_sqlite_native_pinning_idempotence_and_concurrency() >>>
+    println("V135_PART_B_OK")
+    << 0
+}
+
+fn main() int {
+    run_all() >>> (err) {
+        eprintln("V135_PART_B_ERR: " + err.msg())
+        << 1
+    }
+    << 0
+}

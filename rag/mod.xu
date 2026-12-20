@@ -1,0 +1,421 @@
+@"github.com/xulang-org/packages/rag"
+
+#errors
+#tensor
+
+pub const MAX_RAG_DIM = 65536
+pub const MAX_RAG_TEXT_BYTES = 16777216
+pub const MAX_RAG_JSON_BYTES = 67108864
+pub const MAX_RAG_CHUNKS = 262144
+pub const MAX_GRAPH_TRIPLES = 262144
+pub const MAX_GRAPH_HOPS = 16
+
+pub struct Chunk {
+    pub id string
+    pub doc_id string
+    pub text string
+    pub source string
+    pub metadata_json string
+    pub embedding []f32
+}
+
+pub struct SearchHit {
+    pub chunk Chunk
+    pub score f64
+}
+
+pub struct MemoryStore {
+    pub dim int
+    pub chunks []Chunk
+    flat_vecs []f32
+    bm25_doc_lens []int
+    bm25_doc_tfs []map[string]int
+    bm25_df map[string]int
+    bm25_total_len int
+    bm25_dirty bool
+    max_cap int
+    evicted_total int
+    pub closed bool
+}
+
+pub struct MetaFilter {
+    pub key string
+    pub op string
+    pub value string
+}
+
+pub fn meta_filter(key string, op string, value string) MetaFilter {
+    << MetaFilter{key: key, op: op, value: value}
+}
+
+pub struct ParentChildDoc {
+    pub parents []Chunk
+    pub children []Chunk
+}
+
+fn rag_is_finite_f64(v f64) bool {
+    << v == v && v - v == 0.0
+}
+
+fn rag_is_finite_f64_vec(v &[]f64) bool {
+    for i in 0:v.len {
+        x := v[i]
+        if !(x == x && x - x == 0.0) { << false }
+    }
+    << true
+}
+
+fn rag_is_finite_f32_vec(v &[]f32) bool {
+    for i in 0:v.len {
+        x := f64(v[i])
+        if !(x == x && x - x == 0.0) { << false }
+    }
+    << true
+}
+
+pub fn new_store(dim int) MemoryStore {
+    << MemoryStore{
+        dim: dim,
+        chunks: []Chunk{},
+        flat_vecs: []f32{},
+        bm25_doc_lens: []int{},
+        bm25_doc_tfs: []map[string]int{},
+        bm25_df: map[string]int{},
+        bm25_total_len: 0,
+        bm25_dirty: true,
+        max_cap: 0,
+        evicted_total: 0,
+        closed: false
+    }
+}
+
+pub fn (s &MemoryStore) is_closed() bool {
+    << s.closed
+}
+
+pub fn (s $&MemoryStore) close() int {
+    if s.closed { << 0 }
+    s.closed = true
+    s.chunks = []Chunk{}
+    s.flat_vecs = []f32{}
+    s.bm25_doc_lens = []int{}
+    s.bm25_doc_tfs = []map[string]int{}
+    s.bm25_df = map[string]int{}
+    s.bm25_total_len = 0
+    s.bm25_dirty = true
+    << 0
+}
+
+pub fn (s &MemoryStore) len() int {
+    if s.closed { << 0 }
+    << s.chunks.len
+}
+
+fn copy_embedding(src &[]f32) []f32 {
+    $out := []f32{}
+    out.reserve(src.len)
+    for i in 0:src.len {
+        out.push(src[i])
+    }
+    << out
+}
+
+fn copy_chunk(c &Chunk) Chunk {
+    << Chunk{
+        id: c.id + "",
+        doc_id: c.doc_id + "",
+        text: c.text + "",
+        source: c.source + "",
+        metadata_json: c.metadata_json + "",
+        embedding: copy_embedding(&c.embedding)
+    }
+}
+
+pub fn (s &MemoryStore) is_compacted() bool {
+    if s.closed || s.dim <= 0 || s.dim > MAX_RAG_DIM || s.chunks.len == 0 || s.flat_vecs.len != s.chunks.len * s.dim {
+        << false
+    }
+    for i in 0:s.chunks.len {
+        if s.chunks[i].embedding.len != 0 { << false }
+    }
+    << true
+}
+
+fn store_has_vec_at(s &MemoryStore, idx int) bool {
+    if s.closed || s.dim <= 0 || s.dim > MAX_RAG_DIM || idx < 0 || idx >= s.chunks.len { << false }
+    if s.chunks[idx].embedding.len == s.dim { << true }
+    << (idx + 1) * s.dim <= s.flat_vecs.len
+}
+
+fn store_append_vec_at(s &MemoryStore, idx int, dst $&[]f32) bool {
+    if s.closed || s.dim <= 0 || s.dim > MAX_RAG_DIM || idx < 0 || idx >= s.chunks.len { << false }
+    if s.chunks[idx].embedding.len == s.dim {
+        for j in 0:s.dim { dst.push(s.chunks[idx].embedding[j]) }
+        << true
+    }
+    base := idx * s.dim
+    if base + s.dim <= s.flat_vecs.len {
+        for j in 0:s.dim { dst.push(s.flat_vecs[base + j]) }
+        << true
+    }
+    << false
+}
+
+fn store_vec_at(s &MemoryStore, idx int) []f32 {
+    $out := []f32{}
+    if s.dim > 0 && s.dim <= MAX_RAG_DIM { out.reserve(s.dim) }
+    _ := store_append_vec_at(s, idx, $&out)
+    << out
+}
+
+fn copy_store_chunk(s &MemoryStore, idx int) Chunk {
+    c := &s.chunks[idx]
+    << Chunk{
+        id: c.id + "",
+        doc_id: c.doc_id + "",
+        text: c.text + "",
+        source: c.source + "",
+        metadata_json: c.metadata_json + "",
+        embedding: store_vec_at(s, idx)
+    }
+}
+
+pub fn (s $&MemoryStore) rebuild_indices() {
+    if s.closed { << }
+    old_flat := copy_embedding(&s.flat_vecs)
+    s.flat_vecs = []f32{}
+    s.bm25_doc_lens = []int{}
+    s.bm25_doc_tfs = []map[string]int{}
+    s.bm25_df = map[string]int{}
+    s.bm25_total_len = 0
+    if s.dim > 0 && s.dim <= MAX_RAG_DIM {
+        s.flat_vecs.reserve(s.chunks.len * s.dim)
+    }
+    s.bm25_doc_lens.reserve(s.chunks.len)
+    for i in 0:s.chunks.len {
+        c := &s.chunks[i]
+        if s.dim > 0 && s.dim <= MAX_RAG_DIM {
+            if c.embedding.len == s.dim {
+                for j in 0:s.dim { s.flat_vecs.push(c.embedding[j]) }
+            } else if (i + 1) * s.dim <= old_flat.len {
+                base := i * s.dim
+                for j in 0:s.dim { s.flat_vecs.push(old_flat[base + j]) }
+            }
+        }
+        terms := tokenize_terms(&c.text)
+        s.bm25_doc_lens.push(terms.len)
+        s.bm25_total_len += terms.len
+        $tf := map[string]int{}
+        $d_seen := map[string]bool{}
+        for j in 0:terms.len {
+            t := terms[j]
+            tf[t] = tf.get_or(t, 0) + 1
+            if !d_seen.get_or(t, false) {
+                d_seen[t] = true
+                s.bm25_df[t] = s.bm25_df.get_or(t, 0) + 1
+            }
+        }
+        s.bm25_doc_tfs.push(~tf)
+    }
+    s.bm25_dirty = false
+}
+
+fn append_bm25_doc(s $&MemoryStore, text &string) {
+    terms := tokenize_terms(text)
+    s.bm25_doc_lens.push(terms.len)
+    s.bm25_total_len += terms.len
+    $tf := map[string]int{}
+    $d_seen := map[string]bool{}
+    for j in 0:terms.len {
+        t := terms[j]
+        tf[t] = tf.get_or(t, 0) + 1
+        if !d_seen.get_or(t, false) {
+            d_seen[t] = true
+            s.bm25_df[t] = s.bm25_df.get_or(t, 0) + 1
+        }
+    }
+    s.bm25_doc_tfs.push(~tf)
+}
+
+pub fn (s $&MemoryStore) add_chunk(id string, doc_id string, text string, source string,
+                                   metadata_json string, embedding &[]f64) int {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    if s.dim <= 0 || s.dim > MAX_RAG_DIM {
+        >> errors.new("rag: store dimension out of valid range")
+    }
+    if embedding.len != s.dim {
+        >> errors.new("rag: embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(embedding) {
+        >> errors.new("rag: non-finite embedding value")
+    }
+    if text.len > MAX_RAG_TEXT_BYTES || metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: chunk text or metadata exceeds max size")
+    }
+    if s.max_cap > 0 && s.chunks.len >= s.max_cap {
+        _ := s.evict_oldest(s.chunks.len - s.max_cap + 1) >>>
+    }
+    if s.chunks.len >= MAX_RAG_CHUNKS {
+        >> errors.new("rag: store chunk count limit exceeded")
+    }
+    was_compacted := s.is_compacted()
+    if s.flat_vecs.len != s.chunks.len * s.dim {
+        s.rebuild_indices()
+    }
+    $vec := []f32{}
+    if !was_compacted { vec.reserve(s.dim) }
+    for i in 0:s.dim {
+        fv := f32(embedding[i])
+        x := f64(fv)
+        if !(x == x && x - x == 0.0) {
+            >> errors.new("rag: embedding value overflows float32")
+        }
+        if !was_compacted { vec.push(fv) }
+        s.flat_vecs.push(fv)
+    }
+    $meta := metadata_json + ""
+    if meta.len == 0 { meta = "{}" }
+    txt_copy := text + ""
+    s.chunks.push(Chunk{
+        id: id,
+        doc_id: doc_id,
+        text: text,
+        source: source,
+        metadata_json: meta,
+        embedding: ~vec
+    })
+    if s.bm25_dirty || s.bm25_doc_lens.len != s.chunks.len - 1 {
+        s.rebuild_indices()
+    } else {
+        append_bm25_doc(s, &txt_copy)
+    }
+    << s.chunks.len - 1
+}
+
+pub fn (s $&MemoryStore) upsert_chunk(id string, doc_id string, text string, source string,
+                                      metadata_json string, embedding &[]f64) int {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    if s.dim <= 0 || s.dim > MAX_RAG_DIM {
+        >> errors.new("rag: store dimension out of valid range")
+    }
+    if embedding.len != s.dim {
+        >> errors.new("rag: embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(embedding) {
+        >> errors.new("rag: non-finite embedding value")
+    }
+    if text.len > MAX_RAG_TEXT_BYTES || metadata_json.len > MAX_RAG_TEXT_BYTES {
+        >> errors.new("rag: chunk text or metadata exceeds max size")
+    }
+    was_compacted := s.is_compacted()
+    $vec := []f32{}
+    vec.reserve(s.dim)
+    for i in 0:s.dim {
+        fv := f32(embedding[i])
+        x := f64(fv)
+        if !(x == x && x - x == 0.0) {
+            >> errors.new("rag: embedding value overflows float32")
+        }
+        vec.push(fv)
+    }
+    $meta := metadata_json + ""
+    if meta.len == 0 { meta = "{}" }
+    for i in 0:s.chunks.len {
+        if s.chunks[i].id == id {
+            s.chunks[i].doc_id = doc_id
+            s.chunks[i].text = text
+            s.chunks[i].source = source
+            s.chunks[i].metadata_json = meta
+            s.chunks[i].embedding = ~vec
+            s.rebuild_indices()
+            if was_compacted {
+                s.chunks[i].embedding = []f32{}
+            }
+            << i
+        }
+    }
+    << s.add_chunk(id, doc_id, text, source, meta, embedding) >>>
+}
+
+fn search_impl(s &MemoryStore, query_emb &[]f64, top_k int, filter_doc_id &string, filters &[]MetaFilter) []SearchHit {
+    if s.closed {
+        >> errors.new("rag: memory store is closed")
+    }
+    $hits := []SearchHit{}
+    if s.dim <= 0 || s.dim > MAX_RAG_DIM || top_k <= 0 || s.chunks.len == 0 { << hits }
+    if query_emb.len != s.dim {
+        >> errors.new("rag: query embedding dimension mismatch")
+    }
+    if !rag_is_finite_f64_vec(query_emb) {
+        >> errors.new("rag: non-finite query embedding")
+    }
+    $q_f32 := []f32{}
+    q_f32.reserve(s.dim)
+    for j in 0:s.dim {
+        fv := f32(query_emb[j])
+        x := f64(fv)
+        if !(x == x && x - x == 0.0) { >> errors.new("rag: query embedding overflows float32") }
+        q_f32.push(fv)
+    }
+    if filter_doc_id.len == 0 && filters.len == 0 && s.flat_vecs.len == s.chunks.len * s.dim {
+        $k := top_k
+        if k > s.chunks.len { k = s.chunks.len }
+        $out_idx := []int{}
+        $out_scores := []f32{}
+        for _ in 0:k {
+            out_idx.push(0)
+            out_scores.push(f32(0))
+        }
+        picked := tensor.topk_cosine_f32(&q_f32, &s.flat_vecs, s.chunks.len, s.dim, k, $&out_idx, $&out_scores)
+        for r in 0:picked {
+            orig := out_idx[r]
+            if orig >= 0 && orig < s.chunks.len {
+                hits.push(SearchHit{chunk: copy_store_chunk(s, orig), score: f64(out_scores[r])})
+            }
+        }
+        << hits
+    }
+    $matched := []int{}
+    $corpus := []f32{}
+    for i in 0:s.chunks.len {
+        c := &s.chunks[i]
+        if filter_doc_id.len > 0 && c.doc_id != *filter_doc_id { -> }
+        if !chunk_matches_filters(c, filters) { -> }
+        if !store_append_vec_at(s, i, $&corpus) { -> }
+        matched.push(i)
+    }
+    if matched.len == 0 { << hits }
+    $k := top_k
+    if k > matched.len { k = matched.len }
+    $out_idx := []int{}
+    $out_scores := []f32{}
+    for _ in 0:k {
+        out_idx.push(0)
+        out_scores.push(f32(0))
+    }
+    picked := tensor.topk_cosine_f32(&q_f32, &corpus, matched.len, s.dim, k, $&out_idx, $&out_scores)
+    for r in 0:picked {
+        m_i := out_idx[r]
+        if m_i >= 0 && m_i < matched.len {
+            orig := matched[m_i]
+            hits.push(SearchHit{
+                chunk: copy_store_chunk(s, orig),
+                score: f64(out_scores[r])
+            })
+        }
+    }
+    << hits
+}
+
+pub fn (s &MemoryStore) search(query_emb &[]f64, top_k int, filter_doc_id string) []SearchHit {
+    no_filters := []MetaFilter{}
+    << search_impl(s, query_emb, top_k, &filter_doc_id, &no_filters) >>>
+}
+
+pub fn (s &MemoryStore) search_by_filters(query_emb &[]f64, top_k int, filters &[]MetaFilter) []SearchHit {
+    << search_impl(s, query_emb, top_k, &"", filters) >>>
+}

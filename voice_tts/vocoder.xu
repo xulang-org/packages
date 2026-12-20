@@ -1,0 +1,484 @@
+@"github.com/xulang-org/packages/voice_tts"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+
+pub struct VocoderConfig {
+    pub arch string
+    pub sample_rate int
+    pub codebook_size int
+    pub channels int
+    pub n_fft int
+    pub hop int
+    pub n_blocks int
+    pub kernel_size int
+    pub ffn_mult int
+    pub upsample_rates []int
+    pub upsample_kernels []int
+    pub res_kernels []int
+}
+
+pub fn validate_vocoder_config(cfg &VocoderConfig) int {
+    if cfg.arch != "vocos" && cfg.arch != "hifigan" {
+        >> errors.new("voice_tts: unsupported vocoder arch: " + cfg.arch)
+    }
+    if cfg.sample_rate <= 0 || cfg.sample_rate > 384000 {
+        >> errors.new("voice_tts: invalid vocoder sample_rate")
+    }
+    if cfg.codebook_size <= 0 || cfg.codebook_size > 262144 || cfg.channels <= 0 || cfg.channels > 4096 {
+        >> errors.new("voice_tts: invalid vocoder codebook_size or channels")
+    }
+    if cfg.arch == "vocos" {
+        if !is_pow2_fft(cfg.n_fft) || cfg.hop <= 0 || cfg.hop > cfg.n_fft {
+            >> errors.new("voice_tts: vocos requires power-of-two n_fft and 0 < hop <= n_fft")
+        }
+        if cfg.n_blocks < 0 || cfg.n_blocks > 128 || cfg.ffn_mult <= 0 || cfg.ffn_mult > 16 {
+            >> errors.new("voice_tts: invalid vocos n_blocks or ffn_mult")
+        }
+        if cfg.kernel_size <= 0 || cfg.kernel_size > 65 || (cfg.kernel_size % 2) == 0 {
+            >> errors.new("voice_tts: vocos kernel_size must be positive odd <= 65")
+        }
+        << 0
+    }
+    if cfg.upsample_rates.len <= 0 || cfg.upsample_rates.len > 8 ||
+       cfg.upsample_rates.len != cfg.upsample_kernels.len ||
+       cfg.res_kernels.len <= 0 || cfg.res_kernels.len > 8 {
+        >> errors.new("voice_tts: invalid hifigan upsample/resblock config")
+    }
+    $cur_c := cfg.channels
+    for i in 0:cfg.upsample_rates.len {
+        r := cfg.upsample_rates[i]
+        uk := cfg.upsample_kernels[i]
+        if r <= 0 || r > 64 || uk < r || uk > 128 || ((uk - r) % 2) != 0 {
+            >> errors.new("voice_tts: invalid hifigan upsample rate/kernel")
+        }
+        cur_c = cur_c / 2
+        if cur_c <= 0 {
+            >> errors.new("voice_tts: hifigan channels underflow across upsample stages")
+        }
+    }
+    for i in 0:cfg.res_kernels.len {
+        rk := cfg.res_kernels[i]
+        if rk <= 0 || rk > 65 || (rk % 2) == 0 {
+            >> errors.new("voice_tts: hifigan res_kernel must be positive odd <= 65")
+        }
+    }
+    << 0
+}
+
+struct VocosBlock {
+    dw_w metal.F32Matrix
+    dw_b metal.F32Matrix
+    dw_has_b bool
+    ln_g metal.F32Matrix
+    ln_b metal.F32Matrix
+    pw1_w metal.F32Matrix
+    pw1_b metal.F32Matrix
+    pw2_w metal.F32Matrix
+    pw2_b metal.F32Matrix
+}
+
+struct HifiResLayer {
+    a1 metal.F32Matrix
+    b1 metal.F32Matrix
+    has_snake1 bool
+    c1_w metal.F32Matrix
+    c1_b metal.F32Matrix
+    c1_has_b bool
+    a2 metal.F32Matrix
+    b2 metal.F32Matrix
+    has_snake2 bool
+    c2_w metal.F32Matrix
+    c2_b metal.F32Matrix
+    c2_has_b bool
+    dilation int
+}
+
+struct HifiResBlock {
+    kernel_size int
+    layers []HifiResLayer
+}
+
+struct HifiUpStage {
+    alpha metal.F32Matrix
+    beta metal.F32Matrix
+    has_snake bool
+    up_w metal.F32Matrix
+    up_b metal.F32Matrix
+    up_has_b bool
+    rate int
+    kernel int
+    c_in int
+    c_out int
+    resblocks []HifiResBlock
+}
+
+pub struct MetalVocoder {
+    pub dev metal.Device
+    pub cfg VocoderConfig
+    embed metal.F32Matrix
+    conv_in_w metal.F32Matrix
+    conv_in_b metal.F32Matrix
+    conv_in_has_b bool
+    vocos_blocks []VocosBlock
+    final_ln_g metal.F32Matrix
+    final_ln_b metal.F32Matrix
+    head_w metal.F32Matrix
+    head_b metal.F32Matrix
+    head_has_b bool
+    hifi_stages []HifiUpStage
+    post_a metal.F32Matrix
+    post_b metal.F32Matrix
+    post_has_snake bool
+    post_w metal.F32Matrix
+    post_bias metal.F32Matrix
+    post_has_bias bool
+    pub closed bool
+}
+
+fn close_vocos_block(b $&VocosBlock) {
+    qclose_f32($&b.dw_w)
+    qclose_f32($&b.dw_b)
+    qclose_f32($&b.ln_g)
+    qclose_f32($&b.ln_b)
+    qclose_f32($&b.pw1_w)
+    qclose_f32($&b.pw1_b)
+    qclose_f32($&b.pw2_w)
+    qclose_f32($&b.pw2_b)
+}
+
+fn close_hifi_stage(st $&HifiUpStage) {
+    qclose_f32($&st.alpha)
+    qclose_f32($&st.beta)
+    qclose_f32($&st.up_w)
+    qclose_f32($&st.up_b)
+    for ri in 0:st.resblocks.len {
+        rb := $&st.resblocks[ri]
+        for li in 0:rb.layers.len {
+            ly := $&rb.layers[li]
+            qclose_f32($&ly.a1)
+            qclose_f32($&ly.b1)
+            qclose_f32($&ly.c1_w)
+            qclose_f32($&ly.c1_b)
+            qclose_f32($&ly.a2)
+            qclose_f32($&ly.b2)
+            qclose_f32($&ly.c2_w)
+            qclose_f32($&ly.c2_b)
+        }
+    }
+}
+
+pub fn (v &MetalVocoder) is_closed() bool {
+    << v.closed
+}
+
+pub fn (v $&MetalVocoder) close() int {
+    if v.closed { << 0 }
+    v.closed = true
+    qclose_f32($&v.embed)
+    qclose_f32($&v.conv_in_w)
+    qclose_f32($&v.conv_in_b)
+    for i in 0:v.vocos_blocks.len {
+        close_vocos_block($&v.vocos_blocks[i])
+    }
+    qclose_f32($&v.final_ln_g)
+    qclose_f32($&v.final_ln_b)
+    qclose_f32($&v.head_w)
+    qclose_f32($&v.head_b)
+    for i in 0:v.hifi_stages.len {
+        close_hifi_stage($&v.hifi_stages[i])
+    }
+    qclose_f32($&v.post_a)
+    qclose_f32($&v.post_b)
+    qclose_f32($&v.post_w)
+    qclose_f32($&v.post_bias)
+    vdev := $&v.dev
+    _ := vdev.retire() >>> (_) { << 0 }
+    << 0
+}
+
+fn (v $&MetalVocoder) drop() {
+    _ := v.close()
+}
+
+fn copy_ints_v(xs &[]int) []int {
+    $out := []int{}
+    for i in 0:xs.len { out.push(xs[i]) }
+    << out
+}
+
+fn alloc_empty_vocoder(dev metal.Device, cfg &VocoderConfig) MetalVocoder {
+    if dev.is_closed() { >> errors.new("voice_tts: device closed") }
+    $d := dev
+    $e0 := d.matrix_f32(1, 1) >>> (err) { qclose_dev($&d)
+        >> err }
+    $e1 := d.matrix_f32(1, 1) >>> (err) { qclose_f32($&e0)
+        qclose_dev($&d)
+        >> err }
+    $e2 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_2($&e0, $&e1)
+        qclose_dev($&d)
+        >> err }
+    $e3 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_2($&e0, $&e1)
+        qclose_f32($&e2)
+        qclose_dev($&d)
+        >> err }
+    $e4 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_dev($&d)
+        >> err }
+    $e5 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_f32($&e4)
+        qclose_dev($&d)
+        >> err }
+    $e6 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_f32_2($&e4, $&e5)
+        qclose_dev($&d)
+        >> err }
+    $e7 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_f32_2($&e4, $&e5)
+        qclose_f32($&e6)
+        qclose_dev($&d)
+        >> err }
+    $e8 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_f32_4($&e4, $&e5, $&e6, $&e7)
+        qclose_dev($&d)
+        >> err }
+    $e9 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_f32_4($&e4, $&e5, $&e6, $&e7)
+        qclose_f32($&e8)
+        qclose_dev($&d)
+        >> err }
+    e10 := d.matrix_f32(1, 1) >>> (err) { qclose_f32_4($&e0, $&e1, $&e2, $&e3)
+        qclose_f32_4($&e4, $&e5, $&e6, $&e7)
+        qclose_f32_2($&e8, $&e9)
+        qclose_dev($&d)
+        >> err }
+    << MetalVocoder{
+        dev: d,
+        cfg: VocoderConfig{
+            arch: cfg.arch + "", sample_rate: cfg.sample_rate, codebook_size: cfg.codebook_size,
+            channels: cfg.channels, n_fft: cfg.n_fft, hop: cfg.hop, n_blocks: cfg.n_blocks,
+            kernel_size: cfg.kernel_size, ffn_mult: cfg.ffn_mult,
+            upsample_rates: copy_ints_v(&cfg.upsample_rates),
+            upsample_kernels: copy_ints_v(&cfg.upsample_kernels),
+            res_kernels: copy_ints_v(&cfg.res_kernels)
+        },
+        embed: e0,
+        conv_in_w: e1,
+        conv_in_b: e2,
+        conv_in_has_b: false,
+        vocos_blocks: []VocosBlock{},
+        final_ln_g: e3,
+        final_ln_b: e4,
+        head_w: e5,
+        head_b: e6,
+        head_has_b: false,
+        hifi_stages: []HifiUpStage{},
+        post_a: e7,
+        post_b: e8,
+        post_has_snake: false,
+        post_w: e9,
+        post_bias: e10,
+        post_has_bias: false,
+        closed: false
+    }
+}
+
+pub fn load_vocoder(path string, cfg &VocoderConfig) MetalVocoder {
+    _ := validate_vocoder_config(cfg) >>>
+    if !metal.available() { >> errors.new("voice_tts: Metal GPU unavailable") }
+    $st := open_st(path + "") >>>
+    dev := metal.open() >>> (err) {
+        st.close()
+        >> err
+    }
+    $voc := alloc_empty_vocoder(dev, cfg) >>> (err) {
+        st.close()
+        >> err
+    }
+
+    c := cfg.channels
+    k_in := 7
+    qclose_f32($&voc.embed)
+    voc.embed = st.upload_f32(&voc.dev, "embed.weight", cfg.codebook_size, c) >>> (err) {
+        _ := voc.close()
+        st.close()
+        >> err
+    }
+    qclose_f32($&voc.conv_in_w)
+    voc.conv_in_w = st.upload_f32(&voc.dev, "conv_in.weight", c, c * k_in) >>> (err) {
+        _ := voc.close()
+        st.close()
+        >> err
+    }
+    qclose_f32($&voc.conv_in_b)
+    $hci := false
+    voc.conv_in_b = st.upload_opt_bias(&voc.dev, "conv_in.bias", c, $&hci) >>> (err) {
+        _ := voc.close()
+        st.close()
+        >> err
+    }
+    voc.conv_in_has_b = hci
+
+    if cfg.arch == "vocos" {
+        dw_k := cfg.kernel_size
+        ffn_d := c * cfg.ffn_mult
+        for i in 0:cfg.n_blocks {
+            px := "blocks." + str(i) + "."
+            dww := st.upload_f32(&voc.dev, px + "dwconv.weight", c, dw_k) >>> (err) {
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            $hdwb := false
+            dwb := st.upload_opt_bias(&voc.dev, px + "dwconv.bias", c, $&hdwb) >>> (err) {
+                $t := dww
+                qclose_f32($&t)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            lng := st.upload_f32(&voc.dev, px + "norm.weight", 1, c) >>> (err) {
+                $t1 := dww
+                $t2 := dwb
+                qclose_f32($&t1)
+                qclose_f32($&t2)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            lnb := st.upload_f32(&voc.dev, px + "norm.bias", 1, c) >>> (err) {
+                $t1 := dww
+                $t2 := dwb
+                $t3 := lng
+                qclose_f32($&t1)
+                qclose_f32($&t2)
+                qclose_f32($&t3)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            p1w := st.upload_f32(&voc.dev, px + "pwconv1.weight", ffn_d, c) >>> (err) {
+                $t1 := dww
+                $t2 := dwb
+                $t3 := lng
+                $t4 := lnb
+                qclose_f32($&t1)
+                qclose_f32($&t2)
+                qclose_f32($&t3)
+                qclose_f32($&t4)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            p1b := st.upload_f32(&voc.dev, px + "pwconv1.bias", 1, ffn_d) >>> (err) {
+                $t1 := dww
+                $t2 := dwb
+                $t3 := lng
+                $t4 := lnb
+                $t5 := p1w
+                qclose_f32($&t1)
+                qclose_f32($&t2)
+                qclose_f32($&t3)
+                qclose_f32($&t4)
+                qclose_f32($&t5)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            p2w := st.upload_f32(&voc.dev, px + "pwconv2.weight", c, ffn_d) >>> (err) {
+                $t1 := dww
+                $t2 := dwb
+                $t3 := lng
+                $t4 := lnb
+                $t5 := p1w
+                $t6 := p1b
+                qclose_f32($&t1)
+                qclose_f32($&t2)
+                qclose_f32($&t3)
+                qclose_f32($&t4)
+                qclose_f32($&t5)
+                qclose_f32($&t6)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            p2b := st.upload_f32(&voc.dev, px + "pwconv2.bias", 1, c) >>> (err) {
+                $t1 := dww
+                $t2 := dwb
+                $t3 := lng
+                $t4 := lnb
+                $t5 := p1w
+                $t6 := p1b
+                $t7 := p2w
+                qclose_f32($&t1)
+                qclose_f32($&t2)
+                qclose_f32($&t3)
+                qclose_f32($&t4)
+                qclose_f32($&t5)
+                qclose_f32($&t6)
+                qclose_f32($&t7)
+                _ := voc.close()
+                st.close()
+                >> err
+            }
+            voc.vocos_blocks.push(VocosBlock{
+                dw_w: dww, dw_b: dwb, dw_has_b: hdwb,
+                ln_g: lng, ln_b: lnb,
+                pw1_w: p1w, pw1_b: p1b,
+                pw2_w: p2w, pw2_b: p2b
+            })
+        }
+        qclose_f32($&voc.final_ln_g)
+        voc.final_ln_g = st.upload_f32(&voc.dev, "final_norm.weight", 1, c) >>> (err) {
+            _ := voc.close()
+            st.close()
+            >> err
+        }
+        qclose_f32($&voc.final_ln_b)
+        voc.final_ln_b = st.upload_f32(&voc.dev, "final_norm.bias", 1, c) >>> (err) {
+            _ := voc.close()
+            st.close()
+            >> err
+        }
+        qclose_f32($&voc.head_w)
+        voc.head_w = st.upload_f32(&voc.dev, "head.weight", cfg.n_fft + 2, c) >>> (err) {
+            _ := voc.close()
+            st.close()
+            >> err
+        }
+        qclose_f32($&voc.head_b)
+        $hhb := false
+        voc.head_b = st.upload_opt_bias(&voc.dev, "head.bias", cfg.n_fft + 2, $&hhb) >>> (err) {
+            _ := voc.close()
+            st.close()
+            >> err
+        }
+        voc.head_has_b = hhb
+    } else {
+        _ := load_hifi_vocoder_body($&voc, &st, cfg) >>> (err) {
+            _ := voc.close()
+            st.close()
+            >> err
+        }
+    }
+    st.close()
+    << voc
+}
+
+pub fn (v &MetalVocoder) decode_tokens(tokens &[]int) []f32 {
+    if v.closed { >> errors.new("voice_tts: vocoder closed") }
+    if tokens.len <= 0 { << []f32{} }
+    if tokens.len > MAX_VOCODER_TOKENS {
+        >> errors.new("voice_tts: vocoder token sequence exceeds maximum length")
+    }
+    for i in 0:tokens.len {
+        if tokens[i] < 0 || tokens[i] >= v.cfg.codebook_size {
+            >> errors.new("voice_tts: vocoder token id out of codebook bounds")
+        }
+    }
+    if v.cfg.arch == "vocos" {
+        << decode_vocos(v, tokens) >>>
+    }
+    << decode_hifigan(v, tokens) >>>
+}

@@ -1,0 +1,342 @@
+@"github.com/xulang-org/packages/llm_metal"
+
+#errors
+#math
+metal #"github.com/xulang-org/packages/metal"
+pub struct MetalKVCache {
+    pub max_seq int
+    pub pos int
+    k_caches []metal.F16Matrix
+    v_caches []metal.F16Matrix
+    x metal.F32Matrix
+    x_next metal.F32Matrix
+    norm1 metal.F32Matrix
+    q_raw metal.F32Matrix
+    k_raw metal.F32Matrix
+    q_tmp metal.F32Matrix
+    k_tmp metal.F32Matrix
+    q metal.F32Matrix
+    k metal.F32Matrix
+    v_tmp metal.F32Matrix
+    v metal.F32Matrix
+    att metal.F32Matrix
+    oproj metal.F32Matrix
+    norm2 metal.F32Matrix
+    gate metal.F32Matrix
+    up metal.F32Matrix
+    act metal.F32Matrix
+    ffn metal.F32Matrix
+    logits metal.F32Matrix
+    idx_mat metal.F32Matrix
+    mu_ch chan int
+    pub closed bool
+}
+
+pub struct MetalPagedKVCache {
+    pub max_seq int
+    pub block_size int
+    pub max_blocks int
+    pub pos int
+    k_pages []metal.F16Matrix
+    v_pages []metal.F16Matrix
+    block_table metal.F32Matrix
+    x metal.F32Matrix
+    x_next metal.F32Matrix
+    norm1 metal.F32Matrix
+    q_raw metal.F32Matrix
+    k_raw metal.F32Matrix
+    q_tmp metal.F32Matrix
+    k_tmp metal.F32Matrix
+    q metal.F32Matrix
+    k metal.F32Matrix
+    v_tmp metal.F32Matrix
+    v metal.F32Matrix
+    att metal.F32Matrix
+    oproj metal.F32Matrix
+    norm2 metal.F32Matrix
+    gate metal.F32Matrix
+    up metal.F32Matrix
+    act metal.F32Matrix
+    ffn metal.F32Matrix
+    logits metal.F32Matrix
+    idx_mat metal.F32Matrix
+    mu_ch chan int
+    pub closed bool
+}
+
+pub struct MetalLoRA {
+    pub rank int
+    pub alpha f64
+    pub scale f64
+    pub step int
+    pub a_mat metal.F32Matrix
+    pub b_mat metal.F32Matrix
+    m_a metal.F32Matrix
+    v_a metal.F32Matrix
+    m_b metal.F32Matrix
+    v_b metal.F32Matrix
+    mu_ch chan int
+    pub closed bool
+}
+
+fn mqclose_f32(x $&metal.F32Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn mqclose_f16(x $&metal.F16Matrix) {
+    _ := x.close() >>> (_) { << }
+}
+fn mqclose_fence(f $&metal.Fence) {
+    _ := f.close() >>> (_) { << }
+}
+fn mqclose_batch(b $&metal.Batch) {
+    _ := b.close() >>> (_) { << }
+}
+fn mqclose_kv(kv $&MetalKVCache) {
+    _ := kv.close()
+}
+fn mqclose_pkv(kv $&MetalPagedKVCache) {
+    _ := kv.close()
+}
+fn mqclose_lora(l $&MetalLoRA) {
+    _ := l.close()
+}
+
+fn check_model_open(m &MetalModel) int {
+    if m.is_closed() { >> errors.new("llm_metal: model is closed") }
+    << 0
+}
+
+fn check_model_kv_open(m &MetalModel, kv &MetalKVCache) int {
+    check_model_open(m) >>>
+    if kv.closed { >> errors.new("llm_metal: KV cache is closed") }
+    << 0
+}
+
+fn check_model_pkv_open(m &MetalModel, kv &MetalPagedKVCache) int {
+    check_model_open(m) >>>
+    if kv.closed { >> errors.new("llm_metal: paged KV cache is closed") }
+    << 0
+}
+
+fn batch_linear(b $&metal.Batch, dst $&metal.F32Matrix, x &metal.F32Matrix, w &GpuWeightRef, m &MetalModel) int {
+    wi := w.idx
+    if w.kind == WT_F32 {
+        << b.gemm_f32_nt(dst, x, &m.f32_mats[wi]) >>>
+    }
+    if w.kind == WT_Q4_0 {
+        << b.gemv_q4_0_f32(dst, x, &m.q4_mats[wi]) >>>
+    }
+    if w.kind == WT_Q5_0 {
+        << b.gemv_q5_0_f32(dst, x, &m.q5_mats[wi]) >>>
+    }
+    if w.kind == WT_Q8_0 {
+        << b.gemv_q8_0_f32(dst, x, &m.q8_mats[wi]) >>>
+    }
+    if w.kind == WT_Q4_K {
+        << b.gemv_q4_k_f32(dst, x, &m.q4k_mats[wi]) >>>
+    }
+    if w.kind == WT_Q5_K {
+        << b.gemv_q5_k_f32(dst, x, &m.q5k_mats[wi]) >>>
+    }
+    if w.kind == WT_Q6_K {
+        << b.gemv_q6_k_f32(dst, x, &m.q6k_mats[wi]) >>>
+    }
+    >> errors.new("llm_metal: unsupported weight kind " + str(w.kind))
+}
+
+fn close_f32_list(mats $&[]metal.F32Matrix) {
+    for i in 0:mats.len {
+        el := $&mats[i]
+        mqclose_f32(el)
+    }
+}
+
+fn close_f16_list(mats $&[]metal.F16Matrix) {
+    for i in 0:mats.len {
+        el := $&mats[i]
+        mqclose_f16(el)
+    }
+}
+
+fn alloc_kv_cache_pinned(m &MetalModel, max_seq_req int) MetalKVCache {
+    $ms := max_seq_req
+    if ms <= 0 { ms = m.cfg.max_seq_len }
+    if ms <= 0 { ms = 512 }
+    _ := check_kv_seq_bounds(ms, 16) >>>
+    dim := m.cfg.dim
+    $q_dim := m.cfg.q_dim
+    if q_dim <= 0 { q_dim = dim }
+    kv_dim := m.cfg.kv_dim
+    hid := m.cfg.hidden_dim
+    voc := m.cfg.vocab_size
+    sc := alloc_kv_base_struct(&m.dev, ms, dim, q_dim, kv_dim, hid, voc) >>>
+    $kv := sc
+    kv.k_caches.reserve(m.cfg.n_layers)
+    kv.v_caches.reserve(m.cfg.n_layers)
+    for _ in 0:m.cfg.n_layers {
+        $km := m.dev.matrix_f16(ms, kv_dim) >>> (err) {
+            mqclose_kv($&kv)
+            >> err
+        }
+        $vm := m.dev.matrix_f16(ms, kv_dim) >>> (err) {
+            mqclose_f16($&km)
+            mqclose_kv($&kv)
+            >> err
+        }
+        kv.k_caches.push(km)
+        kv.v_caches.push(vm)
+    }
+    << kv
+}
+
+pub fn new_kv_cache(m &MetalModel, max_seq_req int) MetalKVCache {
+    pin_model(m) >>>
+    kv := alloc_kv_cache_pinned(m, max_seq_req) >>> (err) {
+        unpin_model(m)
+        >> err
+    }
+    unpin_model(m)
+    << kv
+}
+
+pub fn (kv &MetalKVCache) is_closed() bool {
+    << kv.closed
+}
+
+pub fn (kv $&MetalKVCache) reset() {
+    _ := <-kv.mu_ch
+    if !kv.closed { kv.pos = 0 }
+    kv.mu_ch <- 1
+}
+
+pub fn (kv $&MetalKVCache) truncate(new_pos int) {
+    _ := <-kv.mu_ch
+    if !kv.closed {
+        $np := new_pos
+        if np < 0 { np = 0 }
+        if np > kv.pos { np = kv.pos }
+        kv.pos = np
+    }
+    kv.mu_ch <- 1
+}
+
+pub fn (kv $&MetalKVCache) close() int {
+    _ := <-kv.mu_ch
+    if kv.closed {
+        kv.mu_ch <- 1
+        << 0
+    }
+    kv.closed = true
+    close_f16_list($&kv.k_caches)
+    close_f16_list($&kv.v_caches)
+    mqclose_f32($&kv.x)
+    mqclose_f32($&kv.x_next)
+    mqclose_f32($&kv.norm1)
+    mqclose_f32($&kv.q_raw)
+    mqclose_f32($&kv.k_raw)
+    mqclose_f32($&kv.q_tmp)
+    mqclose_f32($&kv.k_tmp)
+    mqclose_f32($&kv.q)
+    mqclose_f32($&kv.k)
+    mqclose_f32($&kv.v_tmp)
+    mqclose_f32($&kv.v)
+    mqclose_f32($&kv.att)
+    mqclose_f32($&kv.oproj)
+    mqclose_f32($&kv.norm2)
+    mqclose_f32($&kv.gate)
+    mqclose_f32($&kv.up)
+    mqclose_f32($&kv.act)
+    mqclose_f32($&kv.ffn)
+    mqclose_f32($&kv.logits)
+    mqclose_f32($&kv.idx_mat)
+    kv.mu_ch <- 1
+    << 0
+}
+
+fn encode_rope(b $&metal.Batch, dst $&metal.F32Matrix, src &metal.F32Matrix, pos int, m &MetalModel) int {
+    if m.cfg.rope_interleaved {
+        << b.rope_interleaved_f32(dst, src, pos, m.cfg.head_dim, m.cfg.rope_theta) >>>
+    }
+    << b.rope_f32(dst, src, pos, m.cfg.head_dim, m.cfg.rope_theta) >>>
+}
+
+fn encode_attn_qkv_rope(b $&metal.Batch, m &MetalModel, lw &MetalLayerWeights,
+                         norm1 &metal.F32Matrix, q_raw $&metal.F32Matrix, q_tmp $&metal.F32Matrix, q $&metal.F32Matrix,
+                         k_raw $&metal.F32Matrix, k_tmp $&metal.F32Matrix, k $&metal.F32Matrix,
+                         v_tmp $&metal.F32Matrix, v $&metal.F32Matrix, pos int) int {
+    bv_i := lw.bv_idx
+    bq_i := lw.bq_idx
+    qn_i := lw.q_norm_idx
+    bk_i := lw.bk_idx
+    kn_i := lw.k_norm_idx
+    _ := batch_linear(b, q_raw, norm1, &lw.wq, m) >>>
+    _ := batch_linear(b, k_raw, norm1, &lw.wk, m) >>>
+    if bv_i >= 0 {
+        _ := batch_linear(b, v_tmp, norm1, &lw.wv, m) >>>
+        _ := b.add_f32(v, v_tmp, &m.f32_mats[bv_i]) >>>
+    } else {
+        _ := batch_linear(b, v, norm1, &lw.wv, m) >>>
+    }
+
+    if bq_i >= 0 {
+        _ := b.add_f32(q_tmp, q_raw, &m.f32_mats[bq_i]) >>>
+        if qn_i >= 0 {
+            _ := b.qk_norm_f32(q_raw, q_tmp, &m.f32_mats[qn_i], m.cfg.n_heads, m.cfg.eps) >>>
+            _ := encode_rope(b, q, q_raw, pos, m) >>>
+        } else {
+            _ := encode_rope(b, q, q_tmp, pos, m) >>>
+        }
+    } else if qn_i >= 0 {
+        _ := b.qk_norm_f32(q_tmp, q_raw, &m.f32_mats[qn_i], m.cfg.n_heads, m.cfg.eps) >>>
+        _ := encode_rope(b, q, q_tmp, pos, m) >>>
+    } else {
+        _ := encode_rope(b, q, q_raw, pos, m) >>>
+    }
+
+    if bk_i >= 0 {
+        _ := b.add_f32(k_tmp, k_raw, &m.f32_mats[bk_i]) >>>
+        if kn_i >= 0 {
+            _ := b.qk_norm_f32(k_raw, k_tmp, &m.f32_mats[kn_i], m.cfg.n_kv_heads, m.cfg.eps) >>>
+            _ := encode_rope(b, k, k_raw, pos, m) >>>
+        } else {
+            _ := encode_rope(b, k, k_tmp, pos, m) >>>
+        }
+    } else if kn_i >= 0 {
+        _ := b.qk_norm_f32(k_tmp, k_raw, &m.f32_mats[kn_i], m.cfg.n_kv_heads, m.cfg.eps) >>>
+        _ := encode_rope(b, k, k_tmp, pos, m) >>>
+    } else {
+        _ := encode_rope(b, k, k_raw, pos, m) >>>
+    }
+    << 0
+}
+
+fn encode_decode_layers(b $&metal.Batch, m &MetalModel, kv $&MetalKVCache, token int) int {
+    check_model_kv_open(m, kv) >>>
+    if kv.pos >= kv.max_seq { >> errors.new("llm_metal: KV cache full") }
+    check_token_id(m, token) >>>
+    ids := [token]
+    scale := 1.0 / math.sqrt(f64(m.cfg.head_dim))
+    _ := b.embedding_f32($&kv.x, &m.embed_table, &ids) >>>
+    for l in 0:m.cfg.n_layers {
+        lw := &m.layers[l]
+        an_i := lw.attn_norm_idx
+        fn_i := lw.ffn_norm_idx
+        _ := b.rmsnorm_f32($&kv.norm1, &kv.x, &m.f32_mats[an_i], m.cfg.eps) >>>
+        _ := encode_attn_qkv_rope(b, m, lw, &kv.norm1, $&kv.q_raw, $&kv.q_tmp, $&kv.q, $&kv.k_raw, $&kv.k_tmp, $&kv.k, $&kv.v_tmp, $&kv.v, kv.pos) >>>
+
+        _ := b.kv_cache_append_f16($&kv.k_caches[l], &kv.k, kv.pos) >>>
+        _ := b.kv_cache_append_f16($&kv.v_caches[l], &kv.v, kv.pos) >>>
+        _ := b.attention_decode_f16($&kv.att, &kv.q, &kv.k_caches[l], &kv.v_caches[l], kv.pos + 1, m.cfg.n_heads, m.cfg.n_kv_heads, scale) >>>
+        _ := batch_linear(b, $&kv.oproj, &kv.att, &lw.wo, m) >>>
+        _ := b.add_rmsnorm_f32($&kv.norm2, $&kv.x_next, &kv.x, &kv.oproj, &m.f32_mats[fn_i], m.cfg.eps) >>>
+        _ := batch_linear(b, $&kv.gate, &kv.norm2, &lw.wg, m) >>>
+        _ := batch_linear(b, $&kv.up, &kv.norm2, &lw.wu, m) >>>
+        _ := b.swiglu_f32($&kv.act, &kv.gate, &kv.up) >>>
+        _ := batch_linear(b, $&kv.ffn, &kv.act, &lw.wd, m) >>>
+        _ := b.add_f32($&kv.x, &kv.x_next, &kv.ffn) >>>
+    }
+    nm_i := m.norm_idx
+    _ := b.rmsnorm_f32($&kv.norm1, &kv.x, &m.f32_mats[nm_i], m.cfg.eps) >>>
+    _ := batch_linear(b, $&kv.logits, &kv.norm1, &m.lm_head, m) >>>
+    << 0
+}

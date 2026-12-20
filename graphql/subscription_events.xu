@@ -1,0 +1,150 @@
+@"github.com/xulang-org/packages/graphql"
+
+#encoding/json
+#strings
+ws #"github.com/xulang-org/packages/websocket"
+
+fn is_graphql_ws_stale_handshake_err(msg &string) bool {
+    if msg.len == 0 { << false }
+    if strings.contains(msg, "connection_error") ||
+       strings.contains(msg, "malformed") ||
+       strings.contains(msg, "non-text") {
+        << false
+    }
+    if strings.contains(msg, "failed to send connection_init") {
+        << true
+    }
+    prefix := "graphql: subscription closed before connection_ack: "
+    plen := prefix.len
+    if strings.has_prefix(msg, prefix) {
+        inner := (*msg)[plen:msg.len]
+        if inner == "closed" { << true }
+        << ws.is_ws_retriable_io_err(&inner)
+    }
+    << false
+}
+
+fn sub_protocol_err_event(s $&Subscription, msg string) SubscriptionEvent {
+    close_sub_transport(s)
+    errs := [GraphQLError{
+        message: msg,
+        locations: []Location{},
+        path_json: "",
+        extensions_json: ""
+    }]
+    << SubscriptionEvent{kind: "error", id: s.sub_id + "", data_json: "", errors: ~errs, done: true}
+}
+
+fn close_sub_transport(s $&Subscription) {
+    if !s.closed {
+        if s.secure {
+            s.ws_client.close_secure($&s.tc)
+        } else if s.fd >= 0 {
+            wc := s.ws_client.clone_client()
+            wc.close_conn(s.fd)
+            s.fd = -1
+        }
+        s.closed = true
+    }
+}
+
+pub fn (s $&Subscription) next_event() SubscriptionEvent {
+    if s.closed {
+        << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
+    }
+    $doc := json.new_arena_doc(2048)
+    $skipped := 0
+    for {
+        $rerr := ""
+        raw := sub_read_text_msg(s, $&rerr)
+        if rerr.len > 0 {
+            if rerr != "closed" && (strings.contains(&rerr, "non-text") || !ws.is_ws_retriable_io_err(&rerr)) {
+                << sub_protocol_err_event(s, rerr)
+            }
+            close_sub_transport(s)
+            << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
+        }
+        if raw.len == 0 {
+            << sub_protocol_err_event(s, "graphql: empty subscription frame")
+        }
+        json.parse_arena_into($&doc, &raw)
+        if !doc.ok() || !doc.is_dict(doc.root()) {
+            << sub_protocol_err_event(s, "graphql: malformed subscription frame JSON")
+        }
+        root := doc.root()
+        typ := gql_json_str(&doc, root, "type", "")
+        has_id := gql_doc_has(&doc, root, "id")
+        eid := gql_json_str(&doc, root, "id", s.sub_id + "")
+        if typ == "ping" {
+            if !sub_send_text(s, "{\"type\":\"pong\"}") {
+                close_sub_transport(s)
+                << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
+            }
+            skipped += 1
+            if skipped > MAX_SUB_SKIP_FRAMES {
+                << sub_protocol_err_event(s, "graphql: subscription control frame limit exceeded")
+            }
+            ->
+        }
+        if typ == "pong" {
+            skipped += 1
+            if skipped > MAX_SUB_SKIP_FRAMES {
+                << sub_protocol_err_event(s, "graphql: subscription control frame limit exceeded")
+            }
+            ->
+        }
+        if (typ == "complete" || typ == "next" || typ == "error") && has_id && eid != s.sub_id {
+            skipped += 1
+            if skipped > MAX_SUB_SKIP_FRAMES {
+                << sub_protocol_err_event(s, "graphql: mismatched subscription id flood")
+            }
+            ->
+        }
+        if typ == "complete" {
+            close_sub_transport(s)
+            << SubscriptionEvent{kind: "complete", id: eid, data_json: "", errors: []GraphQLError{}, done: true}
+        }
+        if typ == "next" {
+            $data_j := ""
+            $errs := []GraphQLError{}
+            if gql_doc_has(&doc, root, "payload") {
+                pn := gql_doc_get(&doc, root, "payload")
+                if pn >= 0 && doc.is_dict(pn) {
+                    if gql_doc_has(&doc, pn, "data") {
+                        dn := gql_doc_get(&doc, pn, "data")
+                        if dn >= 0 && !doc.is_null(dn) {
+                            data_j = gql_json_encode(&doc, dn, "")
+                        }
+                    }
+                    if gql_doc_has(&doc, pn, "errors") {
+                        en := gql_doc_get(&doc, pn, "errors")
+                        errs = parse_errors_array(&doc, en)
+                    }
+                }
+            }
+            << SubscriptionEvent{kind: "next", id: eid, data_json: data_j, errors: ~errs, done: false}
+        }
+        if typ == "error" {
+            $errs := []GraphQLError{}
+            if gql_doc_has(&doc, root, "payload") {
+                pn := gql_doc_get(&doc, root, "payload")
+                errs = parse_errors_array(&doc, pn)
+            }
+            close_sub_transport(s)
+            << SubscriptionEvent{kind: "error", id: eid, data_json: "", errors: ~errs, done: true}
+        }
+        skipped += 1
+        if skipped > MAX_SUB_SKIP_FRAMES {
+            << sub_protocol_err_event(s, "graphql: subscription unknown frame limit exceeded")
+        }
+    }
+    << SubscriptionEvent{kind: "closed", id: s.sub_id + "", data_json: "", errors: []GraphQLError{}, done: true}
+}
+
+pub fn (s $&Subscription) close() {
+    if !s.closed {
+        comp := "{\"id\":" + json.quote(&s.sub_id) + ",\"type\":\"complete\"}"
+        _ := sub_send_text(s, comp)
+        close_sub_transport(s)
+    }
+}

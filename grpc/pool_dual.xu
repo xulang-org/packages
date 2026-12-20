@@ -1,0 +1,259 @@
+@"github.com/xulang-org/packages/grpc"
+
+#crypto/tls
+
+pub struct Pool {
+    pub client GrpcClient
+    pub idle chan int
+    pub max_idle int
+    pub plain_pool PlainPool
+    pub tls_pool TlsPool
+}
+
+pub fn new_pool(endpoint string, max_idle int) Pool {
+    cli := new_client(endpoint + "")
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    ch := chan int{cap: cap_val}
+    pp := new_plain_pool(endpoint + "", cap_val)
+    tp := new_tls_pool(endpoint, cap_val)
+    << Pool{
+        client: cli,
+        idle: ch,
+        max_idle: cap_val,
+        plain_pool: pp,
+        tls_pool: tp
+    }
+}
+
+pub fn open_pool(endpoint string, max_idle int) Pool {
+    << new_pool(endpoint, max_idle)
+}
+
+pub fn (p &Pool) dup() Pool {
+    << Pool{
+        client: clone_grpc_client(&p.client),
+        idle: p.idle,
+        max_idle: p.max_idle,
+        plain_pool: p.plain_pool.dup(),
+        tls_pool: p.tls_pool.dup()
+    }
+}
+
+pub fn (p &Pool) is_closed() bool {
+    if p.client.secure {
+        << p.tls_pool.is_closed()
+    }
+    << p.plain_pool.is_closed()
+}
+
+pub fn (p &Pool) idle_count() int {
+    if p.client.secure {
+        << p.tls_pool.idle_count()
+    }
+    << p.plain_pool.idle_count()
+}
+
+pub fn (p &Pool) call_unary(path string, req_bytes string) Response {
+    if p.client.secure {
+        << p.tls_pool.call_unary(path, req_bytes) >>>
+    }
+    << p.plain_pool.call_unary(path, req_bytes) >>>
+}
+
+pub fn (p &Pool) call_unary_lz4(path string, req_bytes string) Response {
+    if p.client.secure {
+        << p.tls_pool.call_unary_lz4(path, req_bytes) >>>
+    }
+    << p.plain_pool.call_unary_lz4(path, req_bytes) >>>
+}
+
+pub fn (p $&Pool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    p.client.timeout_ns = ns
+    p.plain_pool.set_timeout_ns(ns)
+    p.tls_pool.set_timeout_ns(ns)
+}
+
+pub fn (p &Pool) timeout_ns() int {
+    if p.client.secure {
+        << p.tls_pool.timeout_ns()
+    }
+    << p.plain_pool.timeout_ns()
+}
+
+pub fn (p $&Pool) set_insecure_skip_verify(skip bool) {
+    p.client.tls_insecure_skip_verify = skip
+    tp := $&p.tls_pool
+    tp.set_insecure_skip_verify(skip)
+}
+
+pub fn (p $&Pool) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    cli := $&p.client
+    cli.set_tls_pem(root_ca_pem + "", cert_pem + "", key_pem + "", insecure_skip_verify)
+    tp := $&p.tls_pool
+    tp.set_tls_pem(root_ca_pem, cert_pem, key_pem, insecure_skip_verify)
+}
+
+pub fn (p $&Pool) set_server_name(server_name string) {
+    p.client.tls_server_name = server_name + ""
+    tp := $&p.tls_pool
+    tp.set_server_name(server_name)
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    p.plain_pool.set_idle_ttl_ns(ttl_ns)
+    p.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    if p.client.secure {
+        << p.tls_pool.idle_ttl_ns()
+    }
+    << p.plain_pool.idle_ttl_ns()
+}
+
+pub fn (p &Pool) evict_expired() int {
+    << p.plain_pool.evict_expired() + p.tls_pool.evict_expired()
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    p.plain_pool.set_ping_on_borrow(enable)
+    p.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    if p.client.secure {
+        << p.tls_pool.ping_on_borrow()
+    }
+    << p.plain_pool.ping_on_borrow()
+}
+
+pub fn (p &Pool) ping() bool {
+    if p.client.secure {
+        << p.tls_pool.ping()
+    }
+    << p.plain_pool.ping()
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    << p.plain_pool.seed_fd(fd) >>>
+}
+
+pub fn (p &Pool) seed_tls_conn(tc tls.Conn) int {
+    << p.tls_pool.seed_tls_conn(tc) >>>
+}
+
+pub fn (p &Pool) get_conn() int {
+    if p.is_closed() { << -1 }
+    select {
+        fd := <-p.idle {
+            if fd >= 0 {
+                if p.is_closed() {
+                    safe_close(fd)
+                    << -1
+                }
+                << fd
+            }
+        }
+        else {
+            $cli := clone_grpc_client(&p.client)
+            t := p.plain_pool.timeout_ns()
+            if t > 0 { cli.timeout_ns = t }
+            fd := cli.connect() >>> (_) {
+                << -1
+            }
+            if p.is_closed() {
+                safe_close(fd)
+                << -1
+            }
+            << fd
+        }
+    }
+    << -1
+}
+
+pub fn (p &Pool) put_conn(fd int) {
+    if fd < 0 {
+        <<
+    }
+    if p.is_closed() {
+        safe_close(fd)
+        <<
+    }
+    select {
+        p.idle <- fd {
+            if p.is_closed() {
+                $done := false
+                while !done {
+                    select {
+                        dfd := <-p.idle {
+                            safe_close(dfd)
+                        }
+                        else {
+                            done = true
+                            <-
+                        }
+                    }
+                }
+            }
+            <<
+        }
+        else {
+            safe_close(fd)
+        }
+    }
+}
+
+pub fn (p &Pool) call_unary_with_options(path string, req_bytes string, opts CallOptions) RichResponse {
+    if p.client.secure {
+        << p.tls_pool.call_unary_with_options(path, req_bytes, opts) >>>
+    }
+    << p.plain_pool.call_unary_with_options(path, req_bytes, opts) >>>
+}
+
+pub fn (p &Pool) call_server_stream(path string, req_bytes string, opts CallOptions) StreamResponse {
+    if p.client.secure {
+        << p.tls_pool.call_server_stream(path, req_bytes, opts) >>>
+    }
+    << p.plain_pool.call_server_stream(path, req_bytes, opts) >>>
+}
+
+pub fn (p &Pool) call_client_stream(path string, req_messages []string, opts CallOptions) RichResponse {
+    if p.client.secure {
+        << p.tls_pool.call_client_stream(path, req_messages, opts) >>>
+    }
+    << p.plain_pool.call_client_stream(path, req_messages, opts) >>>
+}
+
+pub fn (p &Pool) call_bidi_stream(path string, req_messages []string, opts CallOptions) StreamResponse {
+    if p.client.secure {
+        << p.tls_pool.call_bidi_stream(path, req_messages, opts) >>>
+    }
+    << p.plain_pool.call_bidi_stream(path, req_messages, opts) >>>
+}
+
+pub fn (p &Pool) health_check(service string) int {
+    if p.client.secure {
+        << p.tls_pool.health_check(service) >>>
+    }
+    << p.plain_pool.health_check(service) >>>
+}
+
+pub fn (p &Pool) close() {
+    _ := p.plain_pool.close()
+    _ := p.tls_pool.close()
+    $done := false
+    while !done {
+        select {
+            fd := <-p.idle {
+                safe_close(fd)
+            }
+            else {
+                done = true
+                <-
+            }
+        }
+    }
+}

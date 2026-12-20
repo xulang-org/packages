@@ -1,0 +1,453 @@
+@"github.com/xulang-org/packages/otel"
+
+#encoding/json
+#time
+
+pub const MAX_HISTOGRAM_BOUNDS = 256
+
+pub struct MetricSample {
+    pub name string
+    pub unit string
+    pub description string
+    pub is_counter bool
+    pub value f64
+    pub start_time_unix_nano int
+    pub time_unix_nano int
+    pub attributes []Attr
+}
+
+pub struct HistogramSample {
+    pub name string
+    pub unit string
+    pub description string
+    pub bounds []f64
+    pub bucket_counts []int
+    pub count int
+    pub sum f64
+    pub start_time_unix_nano int
+    pub time_unix_nano int
+    pub attributes []Attr
+}
+
+struct MeterState {
+    closed bool
+    resource_attrs []Attr
+    samples []MetricSample
+    histograms []HistogramSample
+    max_queue int
+    dropped int
+}
+
+struct DrainedMeterBatch {
+    samples []MetricSample
+    histograms []HistogramSample
+    payload string
+}
+
+pub struct Meter {
+    pub service_name string
+    pub service_version string
+    pub scope_name string
+    pub resource_attrs []Attr
+    state chan MeterState
+}
+
+fn clone_metric_sample(s &MetricSample) MetricSample {
+    << MetricSample{
+        name: otel_utf8_cap(&s.name, 512),
+        unit: otel_utf8_cap(&s.unit, 64),
+        description: otel_utf8_cap(&s.description, 1024),
+        is_counter: s.is_counter,
+        value: s.value,
+        start_time_unix_nano: s.start_time_unix_nano,
+        time_unix_nano: s.time_unix_nano,
+        attributes: clone_attrs(&s.attributes)
+    }
+}
+
+fn clone_histogram_sample(h &HistogramSample) HistogramSample {
+    $bs := []f64{}
+    bs.reserve(h.bounds.len)
+    for i in 0:h.bounds.len { bs.push(h.bounds[i]) }
+    $bc := []int{}
+    bc.reserve(h.bucket_counts.len)
+    for j in 0:h.bucket_counts.len { bc.push(h.bucket_counts[j]) }
+    << HistogramSample{
+        name: otel_utf8_cap(&h.name, 512),
+        unit: otel_utf8_cap(&h.unit, 64),
+        description: otel_utf8_cap(&h.description, 1024),
+        bounds: ~bs,
+        bucket_counts: ~bc,
+        count: h.count,
+        sum: h.sum,
+        start_time_unix_nano: h.start_time_unix_nano,
+        time_unix_nano: h.time_unix_nano,
+        attributes: clone_attrs(&h.attributes)
+    }
+}
+
+fn evict_oldest_meter_item(st $&MeterState) {
+    if st.samples.len == 0 && st.histograms.len == 0 { << }
+    $drop_sample := false
+    if st.samples.len > 0 && st.histograms.len == 0 {
+        drop_sample = true
+    } else if st.samples.len > 0 && st.histograms.len > 0 {
+        if st.samples[0].time_unix_nano <= st.histograms[0].time_unix_nano {
+            drop_sample = true
+        }
+    }
+    if drop_sample {
+        $kept := []MetricSample{}
+        for i in 1:st.samples.len { kept.push(clone_metric_sample(&st.samples[i])) }
+        st.samples = ~kept
+    } else {
+        $kept := []HistogramSample{}
+        for i in 1:st.histograms.len { kept.push(clone_histogram_sample(&st.histograms[i])) }
+        st.histograms = ~kept
+    }
+    st.dropped += 1
+}
+
+fn sanitize_otel_bounds(bounds &[]f64) []f64 {
+    $src := []f64{}
+    for i in 0:bounds.len {
+        if src.len >= MAX_HISTOGRAM_BOUNDS { <- }
+        if otel_is_finite_f64(bounds[i]) { src.push(bounds[i]) }
+    }
+    $i := 1
+    while i < src.len {
+        k := src[i]
+        $j := i - 1
+        while j >= 0 && src[j] > k {
+            src[j + 1] = src[j]
+            j -= 1
+        }
+        src[j + 1] = k
+        i += 1
+    }
+    $dedup := []f64{}
+    for bi in 0:src.len {
+        if dedup.len == 0 || src[bi] != dedup[dedup.len - 1] { dedup.push(src[bi]) }
+    }
+    << dedup
+}
+
+pub fn new_meter(service_name string, service_version string) Meter {
+    $sn := service_name + ""
+    if sn.len == 0 { sn = "xulang-service" }
+    ch := chan MeterState{cap: 1}
+    ch <- MeterState{
+        closed: false,
+        resource_attrs: []Attr{},
+        samples: []MetricSample{},
+        histograms: []HistogramSample{},
+        max_queue: DEFAULT_MAX_QUEUE,
+        dropped: 0
+    }
+    << Meter{
+        service_name: sn,
+        service_version: service_version,
+        scope_name: "xulang.packages.otel",
+        resource_attrs: []Attr{},
+        state: ch
+    }
+}
+
+pub fn (m &Meter) dup() Meter {
+    << Meter{
+        service_name: m.service_name + "",
+        service_version: m.service_version + "",
+        scope_name: m.scope_name + "",
+        resource_attrs: clone_attrs(&m.resource_attrs),
+        state: m.state
+    }
+}
+
+pub fn (m &Meter) is_closed() bool {
+    st := <-m.state
+    cl := st.closed
+    m.state <- st
+    << cl
+}
+
+pub fn (m &Meter) close() int {
+    $st := <-m.state
+    st.closed = true
+    st.samples = []MetricSample{}
+    st.histograms = []HistogramSample{}
+    m.state <- st
+    << 0
+}
+
+pub fn (m &Meter) set_max_queue_size(limit int) {
+    $lim := limit
+    if lim <= 0 { lim = DEFAULT_MAX_QUEUE }
+    if lim > MAX_OTEL_QUEUE_CAP { lim = MAX_OTEL_QUEUE_CAP }
+    $st := <-m.state
+    if st.closed {
+        m.state <- st
+        <<
+    }
+    st.max_queue = lim
+    while st.samples.len + st.histograms.len > lim {
+        evict_oldest_meter_item($&st)
+    }
+    m.state <- st
+}
+
+pub fn (m &Meter) dropped_count() int {
+    st := <-m.state
+    n := st.dropped
+    m.state <- st
+    << n
+}
+
+pub fn (m $&Meter) add_resource_attr(a Attr) {
+    if m.resource_attrs.len >= MAX_SPAN_ATTRS { << }
+    m.resource_attrs.push(clone_attr(&a))
+    $st := <-m.state
+    if !st.closed && st.resource_attrs.len < MAX_SPAN_ATTRS {
+        st.resource_attrs.push(clone_attr(&a))
+    }
+    m.state <- st
+}
+
+pub fn (m &Meter) record_counter(name string, unit string, value f64, attrs &[]Attr) {
+    if !otel_is_finite_f64(value) || value < 0.0 { << }
+    now_ns := time.now_time().unix_nano()
+    samp := MetricSample{
+        name: otel_utf8_cap(&name, 512),
+        unit: otel_utf8_cap(&unit, 64),
+        description: "",
+        is_counter: true,
+        value: value,
+        start_time_unix_nano: now_ns,
+        time_unix_nano: now_ns,
+        attributes: clone_attrs(attrs)
+    }
+    $st := <-m.state
+    if st.closed {
+        m.state <- st
+        <<
+    }
+    while st.max_queue > 0 && st.samples.len + st.histograms.len >= st.max_queue {
+        evict_oldest_meter_item($&st)
+    }
+    st.samples.push(samp)
+    m.state <- st
+}
+
+pub fn (m &Meter) record_gauge(name string, unit string, value f64, attrs &[]Attr) {
+    if !otel_is_finite_f64(value) { << }
+    now_ns := time.now_time().unix_nano()
+    samp := MetricSample{
+        name: otel_utf8_cap(&name, 512),
+        unit: otel_utf8_cap(&unit, 64),
+        description: "",
+        is_counter: false,
+        value: value,
+        start_time_unix_nano: now_ns,
+        time_unix_nano: now_ns,
+        attributes: clone_attrs(attrs)
+    }
+    $st := <-m.state
+    if st.closed {
+        m.state <- st
+        <<
+    }
+    while st.max_queue > 0 && st.samples.len + st.histograms.len >= st.max_queue {
+        evict_oldest_meter_item($&st)
+    }
+    st.samples.push(samp)
+    m.state <- st
+}
+
+pub fn (m &Meter) record_histogram(name string, unit string, bounds &[]f64, values &[]f64, attrs &[]Attr) {
+    now_ns := time.now_time().unix_nano()
+    bs := sanitize_otel_bounds(bounds)
+    $bc := []int{}
+    for _ in 0:(bs.len + 1) { bc.push(0) }
+    $sum := 0.0
+    $valid_cnt := 0
+    for vi in 0:values.len {
+        v := values[vi]
+        if !otel_is_finite_f64(v) { -> }
+        valid_cnt += 1
+        sum += v
+        $placed := false
+        for bi in 0:bs.len {
+            if v <= bs[bi] {
+                bc[bi] = bc[bi] + 1
+                placed = true
+                <-
+            }
+        }
+        if !placed { bc[bs.len] = bc[bs.len] + 1 }
+    }
+    hs := HistogramSample{
+        name: otel_utf8_cap(&name, 512),
+        unit: otel_utf8_cap(&unit, 64),
+        description: "",
+        bounds: ~bs,
+        bucket_counts: ~bc,
+        count: valid_cnt,
+        sum: sum,
+        start_time_unix_nano: now_ns,
+        time_unix_nano: now_ns,
+        attributes: clone_attrs(attrs)
+    }
+    $st := <-m.state
+    if st.closed {
+        m.state <- st
+        <<
+    }
+    while st.max_queue > 0 && st.samples.len + st.histograms.len >= st.max_queue {
+        evict_oldest_meter_item($&st)
+    }
+    st.histograms.push(hs)
+    m.state <- st
+}
+
+pub fn (m &Meter) pending_count() int {
+    st := <-m.state
+    $n := 0
+    if !st.closed { n = st.samples.len + st.histograms.len }
+    m.state <- st
+    << n
+}
+
+pub fn (m &Meter) clear() {
+    $st := <-m.state
+    st.samples = []MetricSample{}
+    st.histograms = []HistogramSample{}
+    m.state <- st
+}
+
+fn encode_metrics_payload(service_name &string, service_version &string, scope_name &string,
+                          rattrs &[]Attr, samples &[]MetricSample, histograms &[]HistogramSample) string {
+    $marr := "["
+    $first := true
+    for i in 0:samples.len {
+        if !first { marr.push_byte(44) }
+        first = false
+        s := &samples[i]
+        sts := str(s.start_time_unix_nano)
+        ets := str(s.time_unix_nano)
+        dp := "{\"attributes\":" + attrs_array_json(&s.attributes) +
+              ",\"startTimeUnixNano\":" + json.quote(&sts) +
+              ",\"timeUnixNano\":" + json.quote(&ets) +
+              ",\"asDouble\":" + otel_fmt_float(s.value) + "}"
+        $body := ""
+        if s.is_counter {
+            body = ",\"sum\":{\"dataPoints\":[" + dp + "],\"aggregationTemporality\":2,\"isMonotonic\":true}"
+        } else {
+            body = ",\"gauge\":{\"dataPoints\":[" + dp + "]}"
+        }
+        marr.push_str("{\"name\":" + json.quote(&s.name) + ",\"unit\":" + json.quote(&s.unit) + body + "}")
+    }
+    for hi in 0:histograms.len {
+        if !first { marr.push_byte(44) }
+        first = false
+        h := &histograms[hi]
+        sts := str(h.start_time_unix_nano)
+        ets := str(h.time_unix_nano)
+        cs := str(h.count)
+        $bcs := "["
+        for bi in 0:h.bucket_counts.len {
+            if bi > 0 { bcs.push_byte(44) }
+            cnt_s := str(h.bucket_counts[bi])
+            bcs.push_str(json.quote(&cnt_s))
+        }
+        bcs.push_str("]")
+        $ebs := "["
+        for ei in 0:h.bounds.len {
+            if ei > 0 { ebs.push_byte(44) }
+            ebs.push_str(otel_fmt_float(h.bounds[ei]))
+        }
+        ebs.push_str("]")
+        dp := "{\"attributes\":" + attrs_array_json(&h.attributes) +
+              ",\"startTimeUnixNano\":" + json.quote(&sts) +
+              ",\"timeUnixNano\":" + json.quote(&ets) +
+              ",\"count\":" + json.quote(&cs) +
+              ",\"sum\":" + otel_fmt_float(h.sum) +
+              ",\"bucketCounts\":" + bcs +
+              ",\"explicitBounds\":" + ebs + "}"
+        marr.push_str("{\"name\":" + json.quote(&h.name) + ",\"unit\":" + json.quote(&h.unit) +
+               ",\"histogram\":{\"dataPoints\":[" + dp + "],\"aggregationTemporality\":2}}")
+    }
+    marr.push_str("]")
+    res_j := resource_json(service_name, service_version, rattrs)
+    << "{\"resourceMetrics\":[{\"resource\":" + res_j +
+       ",\"scopeMetrics\":[{\"scope\":{\"name\":" + json.quote(scope_name) + ",\"version\":\"1.43.0\"},\"metrics\":" + marr + "}]}]}"
+}
+
+pub fn (m &Meter) encode_metrics_json() string {
+    st := <-m.state
+    $rattrs := clone_attrs(&st.resource_attrs)
+    $samps := []MetricSample{}
+    samps.reserve(st.samples.len)
+    for i in 0:st.samples.len { samps.push(clone_metric_sample(&st.samples[i])) }
+    $hists := []HistogramSample{}
+    hists.reserve(st.histograms.len)
+    for j in 0:st.histograms.len { hists.push(clone_histogram_sample(&st.histograms[j])) }
+    m.state <- st
+    if rattrs.len == 0 && m.resource_attrs.len > 0 {
+        rattrs = clone_attrs(&m.resource_attrs)
+    }
+    << encode_metrics_payload(&m.service_name, &m.service_version, &m.scope_name, &rattrs, &samps, &hists)
+}
+
+fn (m &Meter) drain_metrics_batch() DrainedMeterBatch {
+    $st := <-m.state
+    if st.closed || (st.samples.len == 0 && st.histograms.len == 0) {
+        m.state <- st
+        << DrainedMeterBatch{samples: []MetricSample{}, histograms: []HistogramSample{}, payload: ""}
+    }
+    $rattrs := clone_attrs(&st.resource_attrs)
+    $samps := []MetricSample{}
+    samps.reserve(st.samples.len)
+    for i in 0:st.samples.len { samps.push(clone_metric_sample(&st.samples[i])) }
+    $hists := []HistogramSample{}
+    hists.reserve(st.histograms.len)
+    for j in 0:st.histograms.len { hists.push(clone_histogram_sample(&st.histograms[j])) }
+    st.samples = []MetricSample{}
+    st.histograms = []HistogramSample{}
+    m.state <- st
+    if rattrs.len == 0 && m.resource_attrs.len > 0 {
+        rattrs = clone_attrs(&m.resource_attrs)
+    }
+    payload := encode_metrics_payload(&m.service_name, &m.service_version, &m.scope_name, &rattrs, &samps, &hists)
+    << DrainedMeterBatch{samples: samps, histograms: hists, payload: payload}
+}
+
+fn (m &Meter) requeue_metrics_front(samples &[]MetricSample, histograms &[]HistogramSample) {
+    if samples.len == 0 && histograms.len == 0 { << }
+    $st := <-m.state
+    if st.closed {
+        m.state <- st
+        <<
+    }
+    $ms := []MetricSample{}
+    ms.reserve(samples.len + st.samples.len)
+    for i in 0:samples.len { ms.push(clone_metric_sample(&samples[i])) }
+    for j in 0:st.samples.len { ms.push(clone_metric_sample(&st.samples[j])) }
+    $hs := []HistogramSample{}
+    hs.reserve(histograms.len + st.histograms.len)
+    for i in 0:histograms.len { hs.push(clone_histogram_sample(&histograms[i])) }
+    for j in 0:st.histograms.len { hs.push(clone_histogram_sample(&st.histograms[j])) }
+    st.samples = ~ms
+    st.histograms = ~hs
+    $lim := st.max_queue
+    if lim <= 0 { lim = DEFAULT_MAX_QUEUE }
+    while st.samples.len + st.histograms.len > lim {
+        evict_oldest_meter_item($&st)
+    }
+    m.state <- st
+}
+
+fn (m &Meter) add_dropped(n int) {
+    if n <= 0 { << }
+    $st := <-m.state
+    if !st.closed { st.dropped += n }
+    m.state <- st
+}

@@ -1,0 +1,374 @@
+@"github.com/xulang-org/packages/agent"
+
+#encoding/json
+#errors
+#strings
+mcp #github.com/xulang-org/packages/mcp
+transport #github.com/xulang-org/packages/transport
+
+pub fn utf8_truncate_prefix(s &string, max_bytes int) string {
+    if max_bytes <= 0 || s.len == 0 { << "" }
+    if s.len <= max_bytes { << (*s) + "" }
+    $end := max_bytes
+    while end > 0 && (((*s)[end] & 255) & 192) == 128 {
+        end -= 1
+    }
+    << (*s)[0:end]
+}
+
+pub fn utf8_truncate_suffix(s &string, max_bytes int) string {
+    if max_bytes <= 0 || s.len == 0 { << "" }
+    if s.len <= max_bytes { << (*s) + "" }
+    $start := s.len - max_bytes
+    while start < s.len && (((*s)[start] & 255) & 192) == 128 {
+        start += 1
+    }
+    << (*s)[start:s.len]
+}
+
+pub fn is_valid_tool_name(name &string) bool {
+    if name.len == 0 || name.len > MAX_TOOL_NAME_BYTES { << false }
+    for i in 0:name.len {
+        b := (*name)[i] & 255
+        if b <= 32 || b == 127 { << false }
+    }
+    << true
+}
+
+pub fn validate_tool_schema_json(raw &string) bool {
+    if raw.len == 0 || raw.len > MAX_TOOL_ARGS_BYTES { << false }
+    doc := json.parse_arena(raw)
+    << doc.ok() && doc.is_dict(doc.root())
+}
+
+fn sanitize_tool_schema_json(raw &string) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 || trimmed.len > MAX_TOOL_ARGS_BYTES {
+        << "{\"type\":\"object\"}"
+    }
+    doc := json.parse_arena(&trimmed)
+    if !doc.ok() || !doc.is_dict(doc.root()) {
+        << "{\"type\":\"object\"}"
+    }
+    << trimmed
+}
+
+pub fn (a $&Agent) add_tool_strict(name string, description string, parameters_json string,
+                                   handler fn(&string) string) int {
+    if !is_valid_tool_name(&name) {
+        >> errors.new("agent: invalid tool name")
+    }
+    $params := strings.trim_space(&parameters_json)
+    if params.len == 0 { params = "{\"type\":\"object\"}" }
+    if !validate_tool_schema_json(&params) {
+        >> errors.new("agent: tool parameters_json must be a valid JSON object within size bounds")
+    }
+    a.local_tools.push(LocalTool{
+        name: name,
+        description: description,
+        parameters_json: params,
+        handler: handler
+    })
+    << a.local_tools.len
+}
+
+pub fn normalize_tool_arguments_json(args_json &string) string {
+    if args_json.len > MAX_TOOL_ARGS_BYTES {
+        >> errors.new("tool arguments exceed max size")
+    }
+    trimmed := strings.trim_space(args_json)
+    if trimmed.len == 0 { << "{}" }
+    doc := json.parse_arena(&trimmed)
+    if !doc.ok() {
+        >> errors.new("malformed tool arguments JSON")
+    }
+    if !doc.is_dict(doc.root()) {
+        >> errors.new("tool arguments must be a JSON object")
+    }
+    << trimmed
+}
+
+fn validate_tool_call_spec(name &string, args_json &string, norm_args_out $&string) string {
+    if !is_valid_tool_name(name) {
+        *norm_args_out = "{}"
+        << "invalid tool name"
+    }
+    norm := normalize_tool_arguments_json(args_json) >>> (err) {
+        *norm_args_out = "{}"
+        << err.msg()
+    }
+    *norm_args_out = norm
+    << ""
+}
+
+fn call_mcp_http_safe(mc $&mcp.Client, name string, args string) mcp.ToolResult {
+    << mc.call_tool(name, args) >>> (err) {
+        << mcp.error_result("mcp error: " + err.msg())
+    }
+}
+
+fn call_mcp_stdio_safe(mc $&mcp.StdioClient, name string, args string) mcp.ToolResult {
+    << mc.call_tool(name, args) >>> (err) {
+        << mcp.error_result("mcp error: " + err.msg())
+    }
+}
+
+struct ToolExecItem {
+    idx int
+    output string
+    is_error bool
+}
+
+fn run_local_tool_async(idx int, handler fn(&string) string, args string, ch chan ToolExecItem) {
+    $a := args + ""
+    out := handler(&a)
+    ch <- ToolExecItem{idx: idx, output: out, is_error: false}
+}
+
+fn run_mcp_http_async(idx int, mc_in mcp.Client, name string, args string, ch chan ToolExecItem) {
+    $mc := mc_in
+    tres := call_mcp_http_safe($&mc, name, args)
+    out := join_mcp_result(&tres)
+    ch <- ToolExecItem{idx: idx, output: out, is_error: tres.is_error}
+}
+
+fn run_mcp_local_async(idx int, srv_in mcp.Server, name string, args string, ch chan ToolExecItem) {
+    $srv := srv_in
+    tres := call_local_mcp_tool($&srv, name, args)
+    out := join_mcp_result(&tres)
+    ch <- ToolExecItem{idx: idx, output: out, is_error: tres.is_error}
+}
+
+struct ToolExecSpec {
+    name string
+    arguments string
+}
+
+fn execute_tools_batch_all(local_tools &[]LocalTool, specs &[]ToolExecSpec, parallel bool,
+                           use_http_mcp bool, http_mc $&mcp.Client,
+                           use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                           use_local_mcp bool, local_srv $&mcp.Server,
+                           tool_hook fn(&string, &string) string) []ToolExecItem {
+    $results := []ToolExecItem{}
+    $blocked := []bool{}
+    $norm_args := []string{}
+    for i in 0:specs.len {
+        if i >= MAX_TOOL_CALLS_PER_TURN {
+            results.push(ToolExecItem{idx: i, output: "blocked: tool call batch limit exceeded", is_error: true})
+            blocked.push(true)
+            norm_args.push("{}")
+            ->
+        }
+        sp := &specs[i]
+        $clean_args := "{}"
+        verr := validate_tool_call_spec(&sp.name, &sp.arguments, $&clean_args)
+        if verr.len > 0 {
+            results.push(ToolExecItem{idx: i, output: "invalid tool call: " + verr, is_error: true})
+            blocked.push(true)
+            norm_args.push("{}")
+            ->
+        }
+        reason := tool_hook(&sp.name, &clean_args)
+        if reason.len > 0 {
+            results.push(ToolExecItem{idx: i, output: "blocked: " + reason, is_error: true})
+            blocked.push(true)
+            norm_args.push(clean_args)
+        } else {
+            results.push(ToolExecItem{idx: i, output: "", is_error: false})
+            blocked.push(false)
+            norm_args.push(clean_args)
+        }
+    }
+    if parallel && specs.len > 1 && !use_stdio_mcp {
+        $ch_cap := specs.len
+        if ch_cap > MAX_TOOL_CALLS_PER_TURN { ch_cap = MAX_TOOL_CALLS_PER_TURN }
+        rch := chan ToolExecItem{cap: ch_cap}
+        $pending := 0
+        for ti in 0:specs.len {
+            if blocked[ti] { -> }
+            sp := &specs[ti]
+            cargs := norm_args[ti] + ""
+            li := find_local_tool(local_tools, &sp.name)
+            if li >= 0 {
+                handler := local_tools[li].handler
+                xu run_local_tool_async(ti, handler, cargs, rch)
+                pending += 1
+            } else if use_local_mcp {
+                srv_dup := local_srv.dup()
+                xu run_mcp_local_async(ti, srv_dup, sp.name + "", cargs, rch)
+                pending += 1
+            } else if use_http_mcp {
+                mc_clone := http_mc.clone_client()
+                xu run_mcp_http_async(ti, mc_clone, sp.name + "", cargs, rch)
+                pending += 1
+            } else {
+                results[ti] = ToolExecItem{idx: ti, output: "unknown tool: " + sp.name, is_error: true}
+            }
+        }
+        for _ in 0:pending {
+            r := <-rch
+            if r.idx >= 0 && r.idx < results.len {
+                results[r.idx] = ~r
+            }
+        }
+        << results
+    }
+    for ti in 0:specs.len {
+        if blocked[ti] { -> }
+        sp := &specs[ti]
+        cargs := norm_args[ti] + ""
+        li := find_local_tool(local_tools, &sp.name)
+        if li >= 0 {
+            handler := local_tools[li].handler
+            results[ti] = ToolExecItem{idx: ti, output: handler(&cargs), is_error: false}
+        } else if use_local_mcp {
+            tres := call_local_mcp_tool(local_srv, sp.name + "", cargs)
+            results[ti] = ToolExecItem{idx: ti, output: join_mcp_result(&tres), is_error: tres.is_error}
+        } else if use_http_mcp {
+            tres := call_mcp_http_safe(http_mc, sp.name + "", cargs)
+            results[ti] = ToolExecItem{idx: ti, output: join_mcp_result(&tres), is_error: tres.is_error}
+        } else if use_stdio_mcp {
+            tres := call_mcp_stdio_safe(stdio_mc, sp.name + "", cargs)
+            results[ti] = ToolExecItem{idx: ti, output: join_mcp_result(&tres), is_error: tres.is_error}
+        } else {
+            results[ti] = ToolExecItem{idx: ti, output: "unknown tool: " + sp.name, is_error: true}
+        }
+    }
+    << results
+}
+
+fn extract_skill_arg_name(args_json &string) string {
+    if args_json.len > MAX_TOOL_ARGS_BYTES { << "" }
+    doc := json.parse_arena(args_json)
+    if doc.ok() && doc.is_dict(doc.root()) {
+        nm := transport.arena_str_or(&doc, doc.root(), "name", "")
+        if nm.len > 0 { << nm }
+        << transport.arena_str_or(&doc, doc.root(), "skill", "")
+    }
+    << ""
+}
+
+fn execute_tools_checked_all(local_tools &[]LocalTool, specs &[]ToolExecSpec, parallel bool,
+                             use_http_mcp bool, http_mc $&mcp.Client,
+                             use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                             use_local_mcp bool, local_srv $&mcp.Server,
+                             tool_hook fn(&string, &string) string,
+                             has_approval bool, approval_hook fn(&string, &string) bool) []ToolExecItem {
+    if !has_approval {
+        << execute_tools_batch_all(local_tools, specs, parallel, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_local_mcp, local_srv, tool_hook)
+    }
+    $out := []ToolExecItem{}
+    $allowed := []ToolExecSpec{}
+    $allowed_idx := []int{}
+    for i in 0:specs.len {
+        if i >= MAX_TOOL_CALLS_PER_TURN {
+            out.push(ToolExecItem{idx: i, output: "blocked: tool call batch limit exceeded", is_error: true})
+            ->
+        }
+        sp := &specs[i]
+        $clean_args := "{}"
+        verr := validate_tool_call_spec(&sp.name, &sp.arguments, $&clean_args)
+        if verr.len > 0 {
+            out.push(ToolExecItem{idx: i, output: "invalid tool call: " + verr, is_error: true})
+            ->
+        }
+        if approval_hook(&sp.name, &clean_args) {
+            out.push(ToolExecItem{idx: i, output: "", is_error: false})
+            allowed.push(ToolExecSpec{name: sp.name + "", arguments: clean_args})
+            allowed_idx.push(i)
+        } else {
+            out.push(ToolExecItem{idx: i, output: "denied by approval hook", is_error: true})
+        }
+    }
+    if allowed.len > 0 {
+        sub := execute_tools_batch_all(local_tools, &allowed, parallel, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_local_mcp, local_srv, tool_hook)
+        for j in 0:sub.len {
+            orig_i := allowed_idx[j]
+            sr := &sub[j]
+            out[orig_i] = ToolExecItem{idx: orig_i, output: sr.output + "", is_error: sr.is_error}
+        }
+    }
+    << out
+}
+
+fn execute_agent_tools_all(local_tools &[]LocalTool, specs &[]ToolExecSpec, parallel bool,
+                           use_http_mcp bool, http_mc $&mcp.Client,
+                           use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                           use_local_mcp bool, local_srv $&mcp.Server,
+                           tool_hook fn(&string, &string) string,
+                           has_approval bool, approval_hook fn(&string, &string) bool,
+                           skills &[]Skill, progressive_skills bool) []ToolExecItem {
+    if !progressive_skills || skills.len == 0 {
+        << execute_tools_checked_all(local_tools, specs, parallel, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_local_mcp, local_srv, tool_hook, has_approval, approval_hook)
+    }
+    $has_load := false
+    for i in 0:specs.len {
+        if specs[i].name == "load_skill" {
+            has_load = true
+            <-
+        }
+    }
+    if !has_load {
+        << execute_tools_checked_all(local_tools, specs, parallel, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_local_mcp, local_srv, tool_hook, has_approval, approval_hook)
+    }
+    $out := []ToolExecItem{}
+    $rest := []ToolExecSpec{}
+    $rest_idx := []int{}
+    for i in 0:specs.len {
+        if i >= MAX_TOOL_CALLS_PER_TURN {
+            out.push(ToolExecItem{idx: i, output: "blocked: tool call batch limit exceeded", is_error: true})
+            ->
+        }
+        sp := &specs[i]
+        if sp.name == "load_skill" {
+            $clean_args := "{}"
+            verr := validate_tool_call_spec(&sp.name, &sp.arguments, $&clean_args)
+            if verr.len > 0 {
+                out.push(ToolExecItem{idx: i, output: "invalid tool call: " + verr, is_error: true})
+            } else if has_approval && !approval_hook(&sp.name, &clean_args) {
+                out.push(ToolExecItem{idx: i, output: "denied by approval hook", is_error: true})
+            } else {
+                reason := tool_hook(&sp.name, &clean_args)
+                if reason.len > 0 {
+                    out.push(ToolExecItem{idx: i, output: "blocked: " + reason, is_error: true})
+                } else {
+                    sname := extract_skill_arg_name(&clean_args)
+                    if sname.len == 0 {
+                        out.push(ToolExecItem{idx: i, output: "invalid load_skill arguments: missing name", is_error: true})
+                    } else {
+                        body := lookup_skill_body(skills, &sname)
+                        if body.len == 0 {
+                            out.push(ToolExecItem{idx: i, output: "unknown skill: " + sname, is_error: true})
+                        } else {
+                            out.push(ToolExecItem{idx: i, output: body, is_error: false})
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(ToolExecItem{idx: i, output: "", is_error: false})
+            rest.push(ToolExecSpec{name: sp.name + "", arguments: sp.arguments + ""})
+            rest_idx.push(i)
+        }
+    }
+    if rest.len > 0 {
+        sub := execute_tools_checked_all(local_tools, &rest, parallel, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, use_local_mcp, local_srv, tool_hook, has_approval, approval_hook)
+        for j in 0:sub.len {
+            orig_i := rest_idx[j]
+            sr := &sub[j]
+            out[orig_i] = ToolExecItem{idx: orig_i, output: sr.output + "", is_error: sr.is_error}
+        }
+    }
+    << out
+}
+
+fn execute_agent_tools(local_tools &[]LocalTool, specs &[]ToolExecSpec, parallel bool,
+                       use_http_mcp bool, http_mc $&mcp.Client,
+                       use_stdio_mcp bool, stdio_mc $&mcp.StdioClient,
+                       tool_hook fn(&string, &string) string,
+                       has_approval bool, approval_hook fn(&string, &string) bool,
+                       skills &[]Skill, progressive_skills bool) []ToolExecItem {
+    $dummy_srv := mcp.new_server("noop", "0.0.0")
+    _ := dummy_srv.close()
+    << execute_agent_tools_all(local_tools, specs, parallel, use_http_mcp, http_mc, use_stdio_mcp, stdio_mc, false, $&dummy_srv, tool_hook, has_approval, approval_hook, skills, progressive_skills)
+}

@@ -1,0 +1,252 @@
+@"github.com/xulang-org/packages/mysql"
+
+#compress/lz4
+#database/sql
+#database/sql/driver
+#encoding/hex
+#errors
+#strings
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+pub const MAX_MYSQL_LZ4_PACKET_BYTES = 16777215
+pub const MAX_MYSQL_LZ4_BYTES = 67108864
+
+fn eff_mysql_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_MYSQL_LZ4_BYTES {
+        >> errors.new("mysql: invalid LZ4 max_bytes out of bounds")
+    }
+    << max_bytes
+}
+
+fn my_bytes_to_u8(s &string) []u8 {
+    $out := []u8{}
+    for i in 0:s.len {
+        out.push(u8((*s)[i] & 255))
+    }
+    << out
+}
+
+fn my_u8_to_str(bs &[]u8) string {
+    $out := ""
+    for i in 0:bs.len {
+        out.push_byte(int(bs[i]) & 255)
+    }
+    << out
+}
+
+fn my_is_lz4_magic(s &string) bool {
+    if s.len < 4 { << false }
+    << ((*s)[0] & 255) == 4 && ((*s)[1] & 255) == 34 && ((*s)[2] & 255) == 77 && ((*s)[3] & 255) == 24
+}
+
+fn my_extract_lz4_bytes(wire_or_cell &string) string {
+    if wire_or_cell.len == 0 {
+        >> errors.new("mysql: empty BLOB LZ4 payload")
+    }
+    if *wire_or_cell == "n:" {
+        >> errors.new("mysql: NULL BLOB LZ4 cell")
+    }
+    if strings.has_prefix(wire_or_cell, "y:") {
+        hx := (*wire_or_cell)[2:wire_or_cell.len]
+        if hx.len == 0 {
+            >> errors.new("mysql: empty BLOB LZ4 cell")
+        }
+        << hex.decode_string(hx) >>> (err) {
+            >> errors.new("mysql: malformed BLOB cell hex: " + err.msg())
+        }
+    }
+    $s := (*wire_or_cell) + ""
+    if strings.has_prefix(&s, "s:") {
+        s = s[2:s.len] + ""
+    }
+    if my_is_lz4_magic(&s) {
+        << s
+    }
+    if (strings.has_prefix(&s, "X'") || strings.has_prefix(&s, "x'")) && strings.has_suffix(&s, "'") && s.len >= 3 {
+        hx := s[2:(s.len - 1)]
+        if hx.len == 0 {
+            >> errors.new("mysql: empty X'...' BLOB literal")
+        }
+        << hex.decode_string(hx) >>> (err) {
+            >> errors.new("mysql: malformed X'...' BLOB literal: " + err.msg())
+        }
+    }
+    if strings.has_prefix(&s, "0x") || strings.has_prefix(&s, "0X") {
+        hx := s[2:s.len]
+        if hx.len == 0 {
+            >> errors.new("mysql: empty 0x BLOB literal")
+        }
+        << hex.decode_string(hx) >>> (err) {
+            >> errors.new("mysql: malformed 0x BLOB literal: " + err.msg())
+        }
+    }
+    if s.len == 0 || (s.len % 2) != 0 {
+        >> errors.new("mysql: malformed BLOB LZ4 hex or frame")
+    }
+    << hex.decode_string(s) >>> (err) {
+        >> errors.new("mysql: malformed BLOB hex string: " + err.msg())
+    }
+}
+
+pub fn compress_blob_lz4(raw &string) string {
+    if raw.len > MAX_MYSQL_LZ4_BYTES {
+        >> errors.new("mysql: BLOB payload exceeds MAX_MYSQL_LZ4_BYTES")
+    }
+    comp := lz4.compress(raw) >>>
+    if comp.len > MAX_MYSQL_LZ4_PACKET_BYTES {
+        >> errors.new("mysql: compressed BLOB LZ4 exceeds 16MiB-1 packet limit")
+    }
+    << comp
+}
+
+pub fn decompress_blob_lz4_limit(data &string, max_bytes int) string {
+    lim := eff_mysql_lz4_max(max_bytes) >>>
+    if data.len == 0 {
+        >> errors.new("mysql: empty compressed BLOB LZ4 payload")
+    }
+    if data.len > MAX_MYSQL_LZ4_BYTES {
+        >> errors.new("mysql: compressed BLOB LZ4 exceeds MAX_MYSQL_LZ4_BYTES")
+    }
+    << transport.lz4_decompress_limit(data, lim) >>>
+}
+
+pub fn decompress_blob_lz4(data &string) string {
+    << decompress_blob_lz4_limit(data, MAX_MYSQL_LZ4_BYTES) >>>
+}
+
+pub fn encode_blob_hex_lz4(raw &string) string {
+    comp := compress_blob_lz4(raw) >>>
+    if comp.len * 2 > MAX_MYSQL_LZ4_PACKET_BYTES - 64 {
+        >> errors.new("mysql: encoded BLOB LZ4 hex exceeds 16MiB-1 packet limit")
+    }
+    << hex.encode_to_string(comp)
+}
+
+pub fn blob_sql_literal_lz4(raw &string) string {
+    hx := encode_blob_hex_lz4(raw) >>>
+    << "X'" + hx + "'"
+}
+
+pub fn decode_blob_hex_lz4_limit(wire_or_cell &string, max_bytes int) string {
+    lim := eff_mysql_lz4_max(max_bytes) >>>
+    comp := my_extract_lz4_bytes(wire_or_cell) >>>
+    << decompress_blob_lz4_limit(&comp, lim) >>>
+}
+
+pub fn decode_blob_hex_lz4(wire_or_cell &string) string {
+    << decode_blob_hex_lz4_limit(wire_or_cell, MAX_MYSQL_LZ4_BYTES) >>>
+}
+
+pub fn blob_param_lz4(ordinal int, raw &string) driver.NamedValue {
+    if ordinal <= 0 {
+        >> errors.new("mysql: parameter ordinal must be positive")
+    }
+    comp := compress_blob_lz4(raw) >>>
+    if 3 + comp.len * 2 > MAX_MYSQL_LZ4_PACKET_BYTES - 64 {
+        >> errors.new("mysql: compressed BLOB parameter exceeds 16MiB-1 packet limit")
+    }
+    bs := my_bytes_to_u8(&comp)
+    << driver.NamedValue{name: "", ordinal: ordinal, value: ~bs}
+}
+
+// ---- driver.Conn (Plain FD + TLS/mTLS) Bounded LZ4 Helpers ----
+
+pub fn conn_exec_blob_lz4(c driver.Conn, q string, prefix_args []driver.NamedValue, raw &string) int {
+    if mysql_has_nul_byte(&q) {
+        >> errors.new("mysql: SQL contains NUL byte")
+    }
+    $args := prefix_args
+    p_lz4 := blob_param_lz4(args.len + 1, raw) >>>
+    args.push(p_lz4)
+    res := c.exec(q, args)
+    if res.err.len > 0 { >> errors.new(res.err) }
+    << res.rows_affected
+}
+
+pub fn conn_query_blob_lz4_limit(c driver.Conn, q string, args []driver.NamedValue, max_bytes int) string {
+    lim := eff_mysql_lz4_max(max_bytes) >>>
+    if mysql_has_nul_byte(&q) {
+        >> errors.new("mysql: SQL contains NUL byte")
+    }
+    rr := c.query(q, args)
+    if rr.err.len > 0 { >> errors.new(rr.err) }
+    if rr.cells.len == 0 {
+        >> errors.new("mysql: conn_query_blob_lz4 returned no rows")
+    }
+    << decode_blob_hex_lz4_limit(&rr.cells[0], lim) >>>
+}
+
+pub fn conn_query_blob_lz4(c driver.Conn, q string, args []driver.NamedValue) string {
+    << conn_query_blob_lz4_limit(c, q, args, MAX_MYSQL_LZ4_BYTES) >>>
+}
+
+// ---- WirePool Bounded LZ4 Helpers (Stale-Read Failover + Post-Write Non-Replay) ----
+
+pub fn (p &WirePool) exec_blob_sql_lz4(sql_prefix string, raw &string, sql_suffix string) int {
+    if mysql_has_nul_byte(&sql_prefix) || mysql_has_nul_byte(&sql_suffix) {
+        >> errors.new("mysql: SQL contains NUL byte")
+    }
+    lit := blob_sql_literal_lz4(raw) >>>
+    full_q := sql_prefix + lit + sql_suffix
+    if full_q.len + 1 > MAX_MYSQL_LZ4_PACKET_BYTES {
+        >> errors.new("mysql: SQL statement with BLOB LZ4 literal exceeds 16MiB-1 packet limit")
+    }
+    wr := p.exec_sql(full_q)
+    if wr.err.len > 0 { >> errors.new(wr.err) }
+    << wr.rows_affected
+}
+
+pub fn (p &WirePool) query_blob_lz4_limit(q string, max_bytes int) string {
+    lim := eff_mysql_lz4_max(max_bytes) >>>
+    if mysql_has_nul_byte(&q) {
+        >> errors.new("mysql: SQL contains NUL byte")
+    }
+    wr := p.query_sql(q)
+    if wr.err.len > 0 { >> errors.new(wr.err) }
+    if wr.cells.len == 0 {
+        >> errors.new("mysql: query_blob_lz4 returned no rows")
+    }
+    << decode_blob_hex_lz4_limit(&wr.cells[0], lim) >>>
+}
+
+pub fn (p &WirePool) query_blob_lz4(q string) string {
+    << p.query_blob_lz4_limit(q, MAX_MYSQL_LZ4_BYTES) >>>
+}
+
+// ---- database/sql.DB Pool Bounded LZ4 Helpers ----
+
+pub fn pool_exec_blob_lz4(db $&sql.DB, q string, key string, raw &string) int {
+    if mysql_has_nul_byte(&q) || mysql_has_nul_byte(&key) {
+        >> errors.new("mysql: SQL or key contains NUL byte")
+    }
+    comp := compress_blob_lz4(raw) >>>
+    if 3 + comp.len * 2 > MAX_MYSQL_LZ4_PACKET_BYTES - 64 {
+        >> errors.new("mysql: compressed BLOB parameter exceeds 16MiB-1 packet limit")
+    }
+    bs := my_bytes_to_u8(&comp)
+    res := db.exec(q, key, ~bs) >>>
+    << res.rows_affected()
+}
+
+pub fn pool_query_blob_lz4_limit(db $&sql.DB, q string, key string, max_bytes int) string {
+    lim := eff_mysql_lz4_max(max_bytes) >>>
+    if mysql_has_nul_byte(&q) || mysql_has_nul_byte(&key) {
+        >> errors.new("mysql: SQL or key contains NUL byte")
+    }
+    row := db.query_row(q, key)
+    vals := row.take() >>>
+    if vals.len == 0 {
+        >> errors.new("mysql: pool_query_blob_lz4 returned empty row")
+    }
+    if vals[0] is []u8 {
+        bs := vals[0] as []u8
+        comp := my_u8_to_str(&bs)
+        << decompress_blob_lz4_limit(&comp, lim) >>>
+    }
+    if vals[0] is string {
+        cell_s := vals[0] as string
+        << decode_blob_hex_lz4_limit(&cell_s, lim) >>>
+    }
+    >> errors.new("mysql: NULL or unsupported BLOB column value")
+}

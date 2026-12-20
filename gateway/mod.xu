@@ -1,0 +1,467 @@
+@"github.com/xulang-org/packages/gateway"
+
+#encoding/json
+#sync
+#time
+openai #"github.com/xulang-org/packages/openai"
+anthropic #"github.com/xulang-org/packages/anthropic"
+gemini #"github.com/xulang-org/packages/gemini"
+redis #"github.com/xulang-org/packages/redis"
+transport #"github.com/xulang-org/packages/transport"
+
+pub const DEFAULT_MAX_HTTP_BODY_BYTES = 10485760
+pub const DEFAULT_MAX_CONCURRENT_CONNS = 256
+pub const MAX_CONCURRENT_CONNS_CAP = 4096
+pub const MAX_CHAT_MESSAGES = 4096
+pub const MAX_CHAT_TOOLS = 256
+pub const MAX_SEMANTIC_CACHE_ENTRIES = 16384
+pub const MAX_SEMANTIC_CACHE_ENTRY_BYTES = 1048576
+pub const DEFAULT_SEMANTIC_CACHE_MAX_BYTES = 33554432
+
+pub struct ProviderPassthrough {
+    pub anthropic_cache_system bool
+    pub anthropic_cache_control string
+    pub anthropic_thinking_budget int
+    pub anthropic_extra_body_json string
+    pub gemini_safety_settings_json string
+    pub gemini_thinking_budget int
+    pub gemini_extra_body_json string
+    pub openai_extra_body_json string
+}
+
+pub fn empty_passthrough() ProviderPassthrough {
+    << ProviderPassthrough{
+        anthropic_cache_system: false,
+        anthropic_cache_control: "",
+        anthropic_thinking_budget: 0,
+        anthropic_extra_body_json: "",
+        gemini_safety_settings_json: "",
+        gemini_thinking_budget: -1,
+        gemini_extra_body_json: "",
+        openai_extra_body_json: ""
+    }
+}
+
+pub struct ProviderRoute {
+    pub name string
+    pub provider string
+    pub client openai.Client
+    anthropic_client anthropic.Client
+    gemini_client gemini.Client
+    pub model string
+    pub input_cost_per_1m f64
+    pub output_cost_per_1m f64
+    pub enabled bool
+    pub weight int
+    pub consecutive_failures int
+    pub circuit_open_until_ms int
+    pub half_open_in_flight bool
+    pub passthrough ProviderPassthrough
+}
+
+pub struct SemanticCacheEntry {
+    pub key_text string
+    pub scope_key string
+    pub embedding []f32
+    pub response_content string
+    pub model string
+    pub created_at_ms int
+}
+
+pub struct GatewayStats {
+    pub total_requests int
+    pub cache_hits int
+    pub fallbacks int
+    pub failed_requests int
+    pub total_prompt_tokens int
+    pub total_completion_tokens int
+    pub estimated_cost_usd f64
+}
+
+pub struct Gateway {
+    mu sync.Mutex
+    mu_ch chan int
+    routes []ProviderRoute
+    route_requests []int
+    route_errors []int
+    cache []SemanticCacheEntry
+    cache_enabled bool
+    cache_threshold f64
+    cache_max_entries int
+    cache_max_bytes int
+    cache_ttl_sec int
+    fail_threshold int
+    cooldown_ms int
+    rate_limit_rpm int
+    rate_limit_tpm int
+    window_start_ms int
+    window_requests int
+    window_tokens int
+    budget_limit_usd f64
+    rr_cursor int
+    stats GatewayStats
+    redis_enabled bool
+    redis_pool redis.Pool
+    redis_prefix string
+    has_cfg_idle_ttl bool
+    cfg_idle_ttl_ns int
+    has_cfg_ping_on_borrow bool
+    cfg_ping_on_borrow bool
+    cfg_route_timeout_ns int
+    cfg_route_max_retries int
+    srv_api_key string
+    srv_timeout_ns int
+    srv_max_body_bytes int
+    srv_max_conns int
+    srv_active_conns int
+    closed bool
+}
+
+fn new_gw_mu_ch() chan int {
+    ch := chan int{cap: 1}
+    ch <- 1
+    << ch
+}
+
+pub fn new_gateway() Gateway {
+    now_ms := time.now_time().unix_milli()
+    << Gateway{
+        mu: sync.mutex(),
+        mu_ch: new_gw_mu_ch(),
+        routes: []ProviderRoute{},
+        route_requests: []int{},
+        route_errors: []int{},
+        cache: []SemanticCacheEntry{},
+        cache_enabled: false,
+        cache_threshold: 0.92,
+        cache_max_entries: 128,
+        cache_max_bytes: DEFAULT_SEMANTIC_CACHE_MAX_BYTES,
+        cache_ttl_sec: 300,
+        fail_threshold: 0,
+        cooldown_ms: 0,
+        rate_limit_rpm: 0,
+        rate_limit_tpm: 0,
+        window_start_ms: now_ms,
+        window_requests: 0,
+        window_tokens: 0,
+        budget_limit_usd: 0.0,
+        rr_cursor: 0,
+        stats: GatewayStats{
+            total_requests: 0,
+            cache_hits: 0,
+            fallbacks: 0,
+            failed_requests: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            estimated_cost_usd: 0.0
+        },
+        redis_enabled: false,
+        redis_pool: redis.new_pool("", 1),
+        redis_prefix: "gw:",
+        has_cfg_idle_ttl: false,
+        cfg_idle_ttl_ns: transport.DEFAULT_IDLE_TTL_NS,
+        has_cfg_ping_on_borrow: false,
+        cfg_ping_on_borrow: false,
+        cfg_route_timeout_ns: 0,
+        cfg_route_max_retries: -1,
+        srv_api_key: "",
+        srv_timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        srv_max_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
+        srv_max_conns: DEFAULT_MAX_CONCURRENT_CONNS,
+        srv_active_conns: 0,
+        closed: false
+    }
+}
+
+pub fn (g $&Gateway) set_redis_pool(pool redis.Pool, prefix string) {
+    gw_lock(g)
+    if g.closed {
+        gw_unlock(g)
+        pool.close()
+        <<
+    }
+    was_redis := g.redis_enabled
+    old_pool := g.redis_pool.dup()
+    $pfx := prefix + ""
+    if pfx.len == 0 { pfx = "gw:" }
+    g.redis_pool = ~pool
+    g.redis_prefix = pfx
+    g.redis_enabled = true
+    if g.has_cfg_idle_ttl {
+        g.redis_pool.set_idle_ttl_ns(g.cfg_idle_ttl_ns)
+    }
+    if g.has_cfg_ping_on_borrow {
+        g.redis_pool.set_ping_on_borrow(g.cfg_ping_on_borrow)
+    }
+    gw_unlock(g)
+    if was_redis {
+        old_pool.close()
+    }
+}
+
+pub fn (g $&Gateway) set_redis_store(addr string, prefix string) {
+    pool := redis.new_pool(addr + "", 16)
+    g.set_redis_pool(~pool, prefix)
+}
+
+pub fn (g $&Gateway) set_redis_store_auth(addr string, password string, prefix string) {
+    pool := redis.new_pool_auth(addr + "", password + "", 16)
+    g.set_redis_pool(~pool, prefix)
+}
+
+pub fn (g $&Gateway) set_redis_url(raw_url string, prefix string) {
+    pool := redis.new_pool_url(raw_url + "", 16)
+    g.set_redis_pool(~pool, prefix)
+}
+
+pub fn (g $&Gateway) set_cache_ttl(seconds int) {
+    gw_lock(g)
+    if seconds > 0 { g.cache_ttl_sec = seconds }
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) is_redis_enabled() bool {
+    gw_lock_ro(g)
+    on := g.redis_enabled
+    gw_unlock_ro(g)
+    << on
+}
+
+pub fn (g $&Gateway) close_redis() {
+    gw_lock(g)
+    was_on := g.redis_enabled
+    old_pool := g.redis_pool.dup()
+    g.redis_enabled = false
+    gw_unlock(g)
+    if was_on {
+        old_pool.close()
+    }
+}
+
+pub fn (g $&Gateway) add_route(name string, client openai.Client, model string,
+                               input_cost_per_1m f64, output_cost_per_1m f64) {
+    g.add_weighted_route(name, ~client, model, input_cost_per_1m, output_cost_per_1m, 1)
+}
+
+pub fn (g $&Gateway) add_weighted_route(name string, client openai.Client, model string,
+                                        input_cost_per_1m f64, output_cost_per_1m f64, weight int) {
+    $w := weight
+    if w <= 0 { w = 1 }
+    $rt := ProviderRoute{
+        name: name,
+        provider: "openai",
+        client: ~client,
+        anthropic_client: anthropic.new_client(""),
+        gemini_client: gemini.new_client(""),
+        model: model,
+        input_cost_per_1m: input_cost_per_1m,
+        output_cost_per_1m: output_cost_per_1m,
+        enabled: true,
+        weight: w,
+        consecutive_failures: 0,
+        circuit_open_until_ms: 0,
+        half_open_in_flight: false,
+        passthrough: empty_passthrough()
+    }
+    gw_lock(g)
+    if g.closed {
+        gw_unlock(g)
+        _ := rt.client.close()
+        <<
+    }
+    gw_apply_saved_cfg_to_route(g, $&rt)
+    g.routes.push(~rt)
+    g.route_requests.push(0)
+    g.route_errors.push(0)
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) add_anthropic_route(name string, client anthropic.Client, model string,
+                                         input_cost_per_1m f64, output_cost_per_1m f64, weight int) {
+    $w := weight
+    if w <= 0 { w = 1 }
+    $rt := ProviderRoute{
+        name: name,
+        provider: "anthropic",
+        client: openai.new_client("", ""),
+        anthropic_client: ~client,
+        gemini_client: gemini.new_client(""),
+        model: model,
+        input_cost_per_1m: input_cost_per_1m,
+        output_cost_per_1m: output_cost_per_1m,
+        enabled: true,
+        weight: w,
+        consecutive_failures: 0,
+        circuit_open_until_ms: 0,
+        half_open_in_flight: false,
+        passthrough: empty_passthrough()
+    }
+    gw_lock(g)
+    if g.closed {
+        gw_unlock(g)
+        _ := rt.anthropic_client.close()
+        <<
+    }
+    gw_apply_saved_cfg_to_route(g, $&rt)
+    g.routes.push(~rt)
+    g.route_requests.push(0)
+    g.route_errors.push(0)
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) add_gemini_route(name string, client gemini.Client, model string,
+                                      input_cost_per_1m f64, output_cost_per_1m f64, weight int) {
+    $w := weight
+    if w <= 0 { w = 1 }
+    $rt := ProviderRoute{
+        name: name,
+        provider: "gemini",
+        client: openai.new_client("", ""),
+        anthropic_client: anthropic.new_client(""),
+        gemini_client: ~client,
+        model: model,
+        input_cost_per_1m: input_cost_per_1m,
+        output_cost_per_1m: output_cost_per_1m,
+        enabled: true,
+        weight: w,
+        consecutive_failures: 0,
+        circuit_open_until_ms: 0,
+        half_open_in_flight: false,
+        passthrough: empty_passthrough()
+    }
+    gw_lock(g)
+    if g.closed {
+        gw_unlock(g)
+        _ := rt.gemini_client.close()
+        <<
+    }
+    gw_apply_saved_cfg_to_route(g, $&rt)
+    g.routes.push(~rt)
+    g.route_requests.push(0)
+    g.route_errors.push(0)
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) set_route_passthrough(name string, pt ProviderPassthrough) bool {
+    gw_lock(g)
+    for i in 0:g.routes.len {
+        if g.routes[i].name == name {
+            g.routes[i].passthrough = ProviderPassthrough{
+                anthropic_cache_system: pt.anthropic_cache_system,
+                anthropic_cache_control: pt.anthropic_cache_control + "",
+                anthropic_thinking_budget: pt.anthropic_thinking_budget,
+                anthropic_extra_body_json: pt.anthropic_extra_body_json + "",
+                gemini_safety_settings_json: pt.gemini_safety_settings_json + "",
+                gemini_thinking_budget: pt.gemini_thinking_budget,
+                gemini_extra_body_json: pt.gemini_extra_body_json + "",
+                openai_extra_body_json: pt.openai_extra_body_json + ""
+            }
+            gw_unlock(g)
+            << true
+        }
+    }
+    gw_unlock(g)
+    << false
+}
+
+pub fn (g $&Gateway) set_circuit_breaker(fail_threshold int, cooldown_ms int) {
+    gw_lock(g)
+    g.fail_threshold = fail_threshold
+    g.cooldown_ms = cooldown_ms
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) reset_circuits() {
+    gw_lock(g)
+    $names := []string{}
+    for i in 0:g.routes.len {
+        g.routes[i].consecutive_failures = 0
+        g.routes[i].circuit_open_until_ms = 0
+        g.routes[i].half_open_in_flight = false
+        names.push(g.routes[i].name + "")
+    }
+    redis_on := g.redis_enabled
+    gw_unlock(g)
+    if redis_on {
+        for i in 0:names.len {
+            gw_redis_cb_success(g, &names[i])
+        }
+    }
+}
+
+fn gw_merge_passthrough(base &ProviderPassthrough, overlay &ProviderPassthrough) ProviderPassthrough {
+    $out := ProviderPassthrough{
+        anthropic_cache_system: base.anthropic_cache_system || overlay.anthropic_cache_system,
+        anthropic_cache_control: base.anthropic_cache_control + "",
+        anthropic_thinking_budget: base.anthropic_thinking_budget,
+        anthropic_extra_body_json: base.anthropic_extra_body_json + "",
+        gemini_safety_settings_json: base.gemini_safety_settings_json + "",
+        gemini_thinking_budget: base.gemini_thinking_budget,
+        gemini_extra_body_json: base.gemini_extra_body_json + "",
+        openai_extra_body_json: base.openai_extra_body_json + ""
+    }
+    if overlay.anthropic_cache_control.len > 0 { out.anthropic_cache_control = overlay.anthropic_cache_control + "" }
+    if overlay.anthropic_thinking_budget > 0 { out.anthropic_thinking_budget = overlay.anthropic_thinking_budget }
+    if overlay.anthropic_extra_body_json.len > 0 { out.anthropic_extra_body_json = overlay.anthropic_extra_body_json + "" }
+    if overlay.gemini_safety_settings_json.len > 0 { out.gemini_safety_settings_json = overlay.gemini_safety_settings_json + "" }
+    if overlay.gemini_thinking_budget >= 0 { out.gemini_thinking_budget = overlay.gemini_thinking_budget }
+    if overlay.gemini_extra_body_json.len > 0 { out.gemini_extra_body_json = overlay.gemini_extra_body_json + "" }
+    if overlay.openai_extra_body_json.len > 0 { out.openai_extra_body_json = overlay.openai_extra_body_json + "" }
+    << out
+}
+
+fn gw_doc_child(doc &json.ArenaDoc, obj int, key string) int {
+    << transport.arena_get(doc, obj, key)
+}
+
+fn gw_doc_bool(doc &json.ArenaDoc, obj int, key string, def bool) bool {
+    << transport.arena_bool_or(doc, obj, key, def)
+}
+
+fn gw_doc_str(doc &json.ArenaDoc, obj int, key string, def string) string {
+    << transport.arena_str_or(doc, obj, key, def)
+}
+
+fn gw_doc_int(doc &json.ArenaDoc, obj int, key string, def int) int {
+    << transport.arena_int_or(doc, obj, key, def)
+}
+
+fn gw_doc_f64(doc &json.ArenaDoc, obj int, key string, def f64) f64 {
+    << transport.arena_f64_or(doc, obj, key, def)
+}
+
+fn gw_doc_encode(doc &json.ArenaDoc, obj int, key string, def string) string {
+    n := gw_doc_child(doc, obj, key)
+    if n < 0 { << def }
+    << transport.encode_arena_or(doc, n, def)
+}
+
+fn parse_req_passthrough(req &openai.ChatRequest) ProviderPassthrough {
+    $pt := empty_passthrough()
+    if req.extra_body_json.len == 0 { << pt }
+    doc := json.parse_arena(&req.extra_body_json)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << pt }
+    root := doc.root()
+    an := gw_doc_child(&doc, root, "anthropic")
+    if an >= 0 && doc.is_dict(an) {
+        pt.anthropic_cache_system = gw_doc_bool(&doc, an, "cache_system", false)
+        pt.anthropic_cache_control = gw_doc_str(&doc, an, "cache_control", "")
+        pt.anthropic_thinking_budget = gw_doc_int(&doc, an, "thinking_budget_tokens", 0)
+        pt.anthropic_extra_body_json = gw_doc_encode(&doc, an, "extra_body", "")
+    }
+    gm := gw_doc_child(&doc, root, "gemini")
+    if gm >= 0 && doc.is_dict(gm) {
+        $ss := gw_doc_encode(&doc, gm, "safetySettings", "")
+        if ss.len == 0 { ss = gw_doc_encode(&doc, gm, "safety_settings", "") }
+        pt.gemini_safety_settings_json = ss
+        $tb := gw_doc_int(&doc, gm, "thinking_budget", -1)
+        if tb < 0 { tb = gw_doc_int(&doc, gm, "thinkingBudget", -1) }
+        pt.gemini_thinking_budget = tb
+        pt.gemini_extra_body_json = gw_doc_encode(&doc, gm, "extra_body", "")
+    }
+    op := gw_doc_child(&doc, root, "openai")
+    if op >= 0 && doc.is_dict(op) {
+        pt.openai_extra_body_json = gw_doc_encode(&doc, op, "extra_body", "")
+    }
+    << pt
+}

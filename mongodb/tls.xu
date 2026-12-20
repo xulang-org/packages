@@ -1,0 +1,335 @@
+@"github.com/xulang-org/packages/mongodb"
+
+#crypto/tls
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub struct TlsClient {
+    pub conn transport.Conn
+    pub host string
+    pub port int
+    pub next_req_id int
+    pub io_timeout_ns int
+}
+
+pub fn tls_connect_config_timeout(endpoint string, default_port int, cfg tls.Config, timeout_ns int) TlsClient {
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_MONGO_TIMEOUT_NS }
+    $ep := transport.parse_endpoint(endpoint, default_port) >>>
+    ep.scheme = "tls"
+    ep.secure = true
+    host := ep.host + ""
+    port := ep.port
+    tc := transport.dial(ep, cfg, wait) >>>
+    << TlsClient{conn: tc, host: host, port: port, next_req_id: 1, io_timeout_ns: wait}
+}
+
+pub fn tls_connect_config(endpoint string, default_port int, cfg tls.Config) TlsClient {
+    << tls_connect_config_timeout(endpoint, default_port, cfg, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_timeout(endpoint string, default_port int, timeout_ns int) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := tls.new_config(ep.host + "")
+    << tls_connect_config_timeout(raw + "", default_port, cfg, timeout_ns) >>>
+}
+
+pub fn tls_connect(endpoint string, default_port int) TlsClient {
+    << tls_connect_timeout(endpoint, default_port, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn tls_connect_pem(endpoint string, default_port int, root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) TlsClient {
+    raw := endpoint + ""
+    ep := transport.parse_endpoint(raw + "", default_port) >>>
+    cfg := transport.build_tls_config_pem(ep.host + "", "", root_ca_pem, cert_pem, key_pem, insecure_skip_verify) >>>
+    << tls_connect_config(raw + "", default_port, cfg) >>>
+}
+
+pub fn tls_from_conn(conn transport.Conn, host string, port int) TlsClient {
+    << TlsClient{conn: conn, host: host + "", port: port, next_req_id: 1, io_timeout_ns: DEFAULT_MONGO_TIMEOUT_NS}
+}
+
+pub fn (c $&TlsClient) set_timeout_ns(timeout_ns int) {
+    if timeout_ns > 0 { c.io_timeout_ns = timeout_ns }
+}
+
+pub fn (c &TlsClient) timeout_ns() int {
+    if c.io_timeout_ns > 0 { << c.io_timeout_ns }
+    << DEFAULT_MONGO_TIMEOUT_NS
+}
+
+pub fn (c &TlsClient) is_closed() bool {
+    << c.conn.closed
+}
+
+fn (c $&TlsClient) abort_conn() {
+    $tc := $&c.conn
+    if !tc.closed {
+        _ := tc.close() >>> (_) { << }
+    }
+}
+
+fn (c $&TlsClient) apply_deadline_ns(deadline_ns int) {
+    if c.conn.closed { << }
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    _ := tls_c.set_deadline(deadline_ns) >>> (_) { << }
+}
+
+pub fn (c $&TlsClient) write_all(data string) int {
+    if c.conn.closed { >> errors.new("mongodb: TLS client closed") }
+    $tc := $&c.conn
+    n := tc.write_all(data) >>> (err) {
+        c.abort_conn()
+        >> errors.new("mongodb: TLS write failed: " + err.msg())
+    }
+    << n
+}
+
+pub fn (c $&TlsClient) read(max int) string {
+    if c.conn.closed { >> errors.new("mongodb: TLS client closed") }
+    $tc := $&c.conn
+    << tc.read(max) >>> (err) {
+        c.abort_conn()
+        >> errors.new("mongodb: TLS read failed: " + err.msg())
+    }
+}
+
+pub fn (c $&TlsClient) read_exact(need int) string {
+    if c.conn.closed { >> errors.new("mongodb: TLS client closed") }
+    if need < 0 || need > MAX_BSON_BYTES {
+        c.abort_conn()
+        >> errors.new("mongodb: invalid TLS read length")
+    }
+    if need == 0 { << "" }
+    $out := ""
+    while out.len < need {
+        part := c.read(need - out.len) >>>
+        if part.len == 0 {
+            c.abort_conn()
+            >> errors.new("mongodb: TLS connection closed")
+        }
+        out = out + part
+    }
+    << out
+}
+
+pub fn (c $&TlsClient) close() int {
+    $tc := $&c.conn
+    if tc.closed { << 0 }
+    << tc.close() >>>
+}
+
+pub fn (c $&TlsClient) set_deadline(t_ns int) int {
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    << tls_c.set_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) set_read_deadline(t_ns int) int {
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    << tls_c.set_read_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) set_write_deadline(t_ns int) int {
+    $tc := $&c.conn
+    $tls_c := $&tc.tls_conn
+    << tls_c.set_write_deadline(t_ns) >>>
+}
+
+pub fn (c $&TlsClient) run_command_timeout(db_name string, cmd_elements string, timeout_ns int) string {
+    empty_col := ""
+    _ := validate_mongo_ns(&db_name, &empty_col, true) >>>
+    if c.conn.closed { >> errors.new("mongodb: TLS client closed") }
+    if c.next_req_id <= 0 { c.next_req_id = 1 }
+    elems := cmd_elements + bson_string("$db", db_name)
+    doc := build_doc(elems)
+    if doc.len > MAX_BSON_BYTES - 21 {
+        >> errors.new("mongodb: command exceeds maximum wire size")
+    }
+    $wait := timeout_ns
+    if wait <= 0 { wait = c.timeout_ns() }
+    c.apply_deadline_ns(time.now() + wait)
+    req_id := c.next_req_id
+    c.next_req_id = c.next_req_id + 1
+    wire_pkt := encode_op_msg(req_id, doc)
+    _ := c.write_all(wire_pkt) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    hdr := c.read_exact(16) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    msg_len := decode_i32_signed(&hdr, 0)
+    if msg_len < 25 || msg_len > MAX_BSON_BYTES {
+        c.apply_deadline_ns(0)
+        c.abort_conn()
+        >> errors.new("mongodb: invalid TLS message length in response header")
+    }
+    if decode_i32_signed(&hdr, 8) != req_id {
+        c.apply_deadline_ns(0)
+        c.abort_conn()
+        >> errors.new("mongodb: TLS responseTo does not match request")
+    }
+    opcode := decode_i32_signed(&hdr, 12)
+    if opcode != OP_MSG && opcode != OP_COMPRESSED {
+        c.apply_deadline_ns(0)
+        c.abort_conn()
+        >> errors.new("mongodb: unexpected TLS opcode in response: " + str(opcode))
+    }
+    rest := c.read_exact(msg_len - 16) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    full_resp := hdr + rest
+    res_doc := decode_wire_msg_doc(full_resp) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << validate_command_doc(&res_doc) >>>
+}
+
+pub fn (c $&TlsClient) run_command(db_name string, cmd_elements string) string {
+    << c.run_command_timeout(db_name, cmd_elements, c.timeout_ns()) >>>
+}
+
+pub fn (c $&TlsClient) hello() bool {
+    doc := c.run_command("admin", bson_int32("hello", 1)) >>> (_) { << false }
+    << is_bson_ok(doc)
+}
+
+pub fn (c $&TlsClient) ping() bool {
+    doc := c.run_command("admin", bson_int32("ping", 1)) >>> (_) { << false }
+    << is_bson_ok(doc)
+}
+
+pub fn (c $&TlsClient) insert_one(db_name string, col_name string, doc_bytes string) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    target_doc := ensure_doc(doc_bytes)
+    if !valid_bson(&target_doc) { >> errors.new("mongodb: malformed BSON document") }
+    arr := build_doc(bson_doc("0", target_doc))
+    elems := bson_string("insert", col_name) + bson_array("documents", arr)
+    _ := c.run_command(db_name, elems) >>>
+    << 0
+}
+
+pub fn (c $&TlsClient) find(db_name string, col_name string, filter_doc string, limit int, skip int, batch_size int) FindResult {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    if limit < 0 || skip < 0 || batch_size < 0 {
+        >> errors.new("mongodb: negative limit, skip, or batch_size")
+    }
+    $elems := bson_string("find", col_name)
+    if filter_doc.len > 0 { elems = elems + bson_doc("filter", ensure_doc(filter_doc)) }
+    if limit > 0 { elems = elems + bson_int32("limit", limit) }
+    if skip > 0 { elems = elems + bson_int32("skip", skip) }
+    if batch_size > 0 { elems = elems + bson_int32("batchSize", batch_size) }
+    res_doc := c.run_command(db_name, elems) >>>
+    << parse_cursor_result(res_doc, "firstBatch")
+}
+
+pub fn (c $&TlsClient) get_more(db_name string, col_name string, cursor_id int, batch_size int) FindResult {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    $elems := bson_int64("getMore", cursor_id) + bson_string("collection", col_name)
+    if batch_size > 0 { elems = elems + bson_int32("batchSize", batch_size) }
+    res_doc := c.run_command(db_name, elems) >>>
+    << parse_cursor_result(res_doc, "nextBatch")
+}
+
+pub fn (c $&TlsClient) kill_cursors(db_name string, col_name string, cursor_id int) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    id_arr := build_doc(bson_int64("0", cursor_id))
+    elems := bson_string("killCursors", col_name) + bson_array("cursors", id_arr)
+    _ := c.run_command(db_name, elems) >>>
+    << 0
+}
+
+fn (c $&TlsClient) find_stream_tracked(db_name string, col_name string, filter_doc string, batch_size int, max_total_bytes int, emitted_out $&int, on_doc fn(string) bool) int {
+    *emitted_out = 0
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    if max_total_bytes < 0 { >> errors.new("mongodb: negative TLS stream memory budget") }
+    $eff_max := max_total_bytes
+    if eff_max == 0 || eff_max > MAX_MONGO_CURSOR_STREAM_BYTES {
+        eff_max = MAX_MONGO_CURSOR_STREAM_BYTES
+    }
+    $bs := batch_size
+    if bs <= 0 { bs = 128 }
+    first := c.find(db_name + "", col_name + "", filter_doc, 0, 0, bs) >>>
+    $cid := first.cursor_id
+    $total_bytes := 0
+    $emitted := 0
+    for i in 0:first.docs.len {
+        d := first.docs[i] + ""
+        total_bytes += d.len
+        if total_bytes > eff_max {
+            if cid != 0 && !c.is_closed() { c.quiet_kill_cursors(db_name + "", col_name + "", cid) }
+            >> errors.new("mongodb: TLS cursor stream exceeds memory budget")
+        }
+        emitted += 1
+        *emitted_out = emitted
+        if !on_doc(d) {
+            if cid != 0 && !c.is_closed() { c.quiet_kill_cursors(db_name + "", col_name + "", cid) }
+            << emitted
+        }
+    }
+    $steps := 0
+    while cid != 0 && steps < MAX_MONGO_CURSOR_STEPS {
+        more := c.get_more(db_name + "", col_name + "", cid, bs) >>>
+        cid = more.cursor_id
+        for i in 0:more.docs.len {
+            d := more.docs[i] + ""
+            total_bytes += d.len
+            if total_bytes > eff_max {
+                if cid != 0 && !c.is_closed() { c.quiet_kill_cursors(db_name + "", col_name + "", cid) }
+                >> errors.new("mongodb: TLS cursor stream exceeds memory budget")
+            }
+            emitted += 1
+            *emitted_out = emitted
+            if !on_doc(d) {
+                if cid != 0 && !c.is_closed() { c.quiet_kill_cursors(db_name + "", col_name + "", cid) }
+                << emitted
+            }
+        }
+        steps += 1
+    }
+    if cid != 0 {
+        if !c.is_closed() { c.quiet_kill_cursors(db_name + "", col_name + "", cid) }
+        >> errors.new("mongodb: TLS cursor stream step limit exceeded")
+    }
+    << emitted
+}
+
+pub fn (c $&TlsClient) find_stream(db_name string, col_name string, filter_doc string, batch_size int, max_total_bytes int, on_doc fn(string) bool) int {
+    $emitted_n := 0
+    << c.find_stream_tracked(db_name, col_name, filter_doc, batch_size, max_total_bytes, $&emitted_n, on_doc) >>>
+}
+
+pub fn (c $&TlsClient) find_one(db_name string, col_name string, filter_doc string) string {
+    r := c.find(db_name, col_name, filter_doc, 1, 0, 1) >>>
+    if r.docs.len == 0 { << "" }
+    << r.docs[0] + ""
+}
+
+pub fn (c $&TlsClient) count_documents(db_name string, col_name string, filter_doc string) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    $elems := bson_string("count", col_name)
+    if filter_doc.len > 0 { elems = elems + bson_doc("query", ensure_doc(filter_doc)) }
+    res_doc := c.run_command(db_name, elems) >>>
+    << find_bson_int32(res_doc, "n")
+}
+
+pub fn (c $&TlsClient) delete_one(db_name string, col_name string, filter_doc string) int {
+    _ := validate_mongo_ns(&db_name, &col_name, false) >>>
+    spec := build_doc(bson_doc("q", ensure_doc(filter_doc)) + bson_int32("limit", 1))
+    elems := bson_string("delete", col_name) + bson_array("deletes", build_doc(bson_doc("0", spec)))
+    res_doc := c.run_command(db_name, elems) >>>
+    << find_bson_int32(res_doc, "n")
+}
+
+fn (c $&TlsClient) quiet_kill_cursors(db_name string, col_name string, cid int) {
+    _ := c.kill_cursors(db_name, col_name, cid) >>> (_) { << }
+}

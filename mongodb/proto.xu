@@ -1,0 +1,418 @@
+@"github.com/xulang-org/packages/mongodb"
+
+#compress/lz4
+#compress/zstd
+#errors
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+// MongoDB OP_MSG (2013) & OP_COMPRESSED (2012) Wire Protocol Framer
+
+pub const OP_COMPRESSED = 2012
+pub const OP_MSG = 2013
+pub const COMPRESSOR_NOOP = 0
+pub const COMPRESSOR_ZSTD = 3
+pub const COMPRESSOR_LZ4 = 4
+pub const MAX_MONGO_CURSOR_STREAM_BYTES = 67108864
+pub const MAX_MONGO_CURSOR_STEPS = 10000
+pub const DEFAULT_MONGO_TIMEOUT_NS = 10000000000
+
+pub fn validate_mongo_ns(db_name &string, col_name &string, allow_empty_col bool) int {
+    if db_name.len == 0 || db_name.len > 64 {
+        >> errors.new("mongodb: invalid database name length")
+    }
+    for i in 0:db_name.len {
+        b := (*db_name)[i] & 255
+        if b < 32 || b == 127 || b == 47 || b == 92 || b == 32 || b == 34 || b == 46 {
+            >> errors.new("mongodb: invalid character in database name")
+        }
+    }
+    if allow_empty_col && col_name.len == 0 { << 0 }
+    if col_name.len == 0 || col_name.len > 255 {
+        >> errors.new("mongodb: invalid collection name length")
+    }
+    for i in 0:col_name.len {
+        b := (*col_name)[i] & 255
+        if b < 32 || b == 127 || b == 36 {
+            >> errors.new("mongodb: invalid character in collection name")
+        }
+    }
+    << 0
+}
+
+pub fn validate_mongo_compressor_id(compressor_id int) int {
+    if compressor_id == COMPRESSOR_NOOP || compressor_id == COMPRESSOR_ZSTD || compressor_id == COMPRESSOR_LZ4 {
+        << 0
+    }
+    >> errors.new("mongodb: unsupported OP_COMPRESSED compressorId " + str(compressor_id))
+}
+
+pub fn is_mongo_server_app_err(msg &string) bool {
+    << strings.has_prefix(msg, "mongodb: command error:") ||
+       strings.has_prefix(msg, "mongodb: write error:") ||
+       strings.has_prefix(msg, "mongodb: write concern error:") ||
+       (*msg) == "mongodb: command returned not ok"
+}
+
+pub fn is_mongo_retriable_prewrite_err(msg &string) bool {
+    if msg.len == 0 || is_mongo_server_app_err(msg) { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "read") || strings.contains(&low, "exceed") ||
+       strings.contains(&low, "invalid") || strings.contains(&low, "malformed") ||
+       strings.contains(&low, "unsupported") || strings.contains(&low, "mismatch") ||
+       strings.contains(&low, "not match") || strings.contains(&low, "unexpected opcode") ||
+       strings.contains(&low, "pool is closed") || strings.contains(&low, "tlspool is closed") {
+        << false
+    }
+    << strings.contains(&low, "write failed") ||
+       strings.contains(&low, "closed during write") ||
+       strings.contains(&low, "client closed") ||
+       strings.contains(&low, "broken pipe") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "bad file descriptor")
+}
+
+pub fn is_mongo_retriable_stale_read_err(msg &string) bool {
+    if is_mongo_retriable_prewrite_err(msg) { << true }
+    if msg.len == 0 || is_mongo_server_app_err(msg) { << false }
+    low := strings.to_lower(msg)
+    if strings.contains(&low, "exceed") || strings.contains(&low, "invalid") ||
+       strings.contains(&low, "malformed") || strings.contains(&low, "unsupported") ||
+       strings.contains(&low, "mismatch") || strings.contains(&low, "not match") ||
+       strings.contains(&low, "unexpected opcode") || strings.contains(&low, "out of bounds") ||
+       strings.contains(&low, "decompress failed") || strings.contains(&low, "timeout") ||
+       strings.contains(&low, "timed out") || strings.contains(&low, "deadline") ||
+       strings.contains(&low, "pool is closed") || strings.contains(&low, "tlspool is closed") {
+        << false
+    }
+    << strings.contains(&low, "read failed") ||
+       strings.contains(&low, "socket closed") ||
+       strings.contains(&low, "connection closed") ||
+       strings.contains(&low, "unexpected eof") ||
+       strings.contains(&low, "closed network connection") ||
+       strings.contains(&low, "eof") ||
+       strings.contains(&low, "reset")
+}
+
+pub fn encode_op_msg(request_id int, doc_bytes string) string {
+    total_len := 16 + 4 + 1 + doc_bytes.len
+
+    $pkt := ""
+    pkt = pkt + encode_i32(total_len)
+    pkt = pkt + encode_i32(request_id)
+    pkt = pkt + encode_i32(0)
+    pkt = pkt + encode_i32(OP_MSG)
+
+    pkt = pkt + encode_i32(0)
+    pkt.push_byte(0)
+    pkt = pkt + doc_bytes
+
+    << pkt
+}
+
+pub fn encode_op_compressed(request_id int, response_to int, doc_bytes string, compressor_id int) string {
+    _ := validate_mongo_compressor_id(compressor_id) >>>
+    inner_body := encode_i32(0) + string_from_byte(0) + doc_bytes
+    if inner_body.len > MAX_BSON_BYTES - 16 {
+        >> errors.new("mongodb: command exceeds maximum wire size")
+    }
+    $comp := ""
+    if compressor_id == COMPRESSOR_NOOP {
+        comp = inner_body + ""
+    } else if compressor_id == COMPRESSOR_ZSTD {
+        comp = zstd.compress(&inner_body) >>> (err) {
+            >> errors.new("mongodb: zstd compress failed: " + err.msg())
+        }
+    } else {
+        comp = lz4.compress(&inner_body)
+    }
+    total_len := 16 + 9 + comp.len
+    if total_len > MAX_BSON_BYTES {
+        >> errors.new("mongodb: compressed frame exceeds maximum wire size")
+    }
+    $pkt := encode_i32(total_len)
+    pkt = pkt + encode_i32(request_id)
+    pkt = pkt + encode_i32(response_to)
+    pkt = pkt + encode_i32(OP_COMPRESSED)
+    pkt = pkt + encode_i32(OP_MSG)
+    pkt = pkt + encode_i32(inner_body.len)
+    pkt.push_byte(compressor_id & 255)
+    << pkt + comp
+}
+
+pub fn encode_op_compressed_zstd(request_id int, response_to int, doc_bytes string) string {
+    << encode_op_compressed(request_id, response_to, doc_bytes, COMPRESSOR_ZSTD) >>>
+}
+
+pub fn encode_op_compressed_lz4(request_id int, response_to int, doc_bytes string) string {
+    << encode_op_compressed(request_id, response_to, doc_bytes, COMPRESSOR_LZ4) >>>
+}
+
+pub fn decode_op_msg_doc(raw string) string {
+    if raw.len < 26 || raw.len > MAX_BSON_BYTES || decode_i32_signed(&raw, 0) != raw.len || decode_i32_signed(&raw, 12) != OP_MSG {
+        >> errors.new("mongodb: malformed OP_MSG")
+    }
+    flags := decode_i32(&raw, 16)
+    if (flags & 65534) != 0 {
+        >> errors.new("mongodb: unsupported OP_MSG flags")
+    }
+    $doc_end := raw.len
+    if (flags & 1) != 0 {
+        if raw.len < 30 { >> errors.new("mongodb: malformed OP_MSG checksum") }
+        doc_end = raw.len - 4
+    }
+    kind := raw[20] & 255
+    if kind != 0 {
+        >> errors.new("mongodb: unsupported OP_MSG section")
+    }
+    doc := raw[21:doc_end] + ""
+    if !valid_bson(&doc) { >> errors.new("mongodb: malformed BSON response") }
+    << doc
+}
+
+pub fn decode_wire_msg_doc(raw string) string {
+    if raw.len < 25 || raw.len > MAX_BSON_BYTES || decode_i32_signed(&raw, 0) != raw.len {
+        >> errors.new("mongodb: malformed wire message length")
+    }
+    opcode := decode_i32_signed(&raw, 12)
+    if opcode == OP_MSG {
+        << decode_op_msg_doc(raw) >>>
+    }
+    if opcode != OP_COMPRESSED {
+        >> errors.new("mongodb: unexpected opcode in response: " + str(opcode))
+    }
+    orig_op := decode_i32_signed(&raw, 16)
+    if orig_op != OP_MSG {
+        >> errors.new("mongodb: unsupported compressed inner opcode " + str(orig_op))
+    }
+    uncomp_size := decode_i32_signed(&raw, 20)
+    if uncomp_size < 10 || uncomp_size > MAX_BSON_BYTES - 16 {
+        >> errors.new("mongodb: OP_COMPRESSED uncompressedSize out of bounds")
+    }
+    comp_id := raw[24] & 255
+    comp_data := raw[25:raw.len] + ""
+    $inner_body := ""
+    if comp_id == COMPRESSOR_NOOP {
+        inner_body = comp_data
+    } else if comp_id == COMPRESSOR_ZSTD {
+        inner_body = zstd.decompress_limit(&comp_data, uncomp_size, zstd.DEFAULT_MAX_WINDOW) >>> (err) {
+            >> errors.new("mongodb: OP_COMPRESSED zstd decompress failed: " + err.msg())
+        }
+    } else if comp_id == COMPRESSOR_LZ4 {
+        inner_body = transport.lz4_decompress_limit(&comp_data, uncomp_size) >>> (err) {
+            >> errors.new("mongodb: OP_COMPRESSED lz4 decompress failed: " + err.msg())
+        }
+    } else {
+        >> errors.new("mongodb: unsupported OP_COMPRESSED compressorId " + str(comp_id))
+    }
+    if inner_body.len != uncomp_size {
+        >> errors.new("mongodb: OP_COMPRESSED uncompressedSize mismatch")
+    }
+    rebuilt := encode_i32(16 + inner_body.len) + raw[4:12] + encode_i32(OP_MSG) + inner_body
+    << decode_op_msg_doc(rebuilt) >>>
+}
+
+fn validate_command_doc(res_doc &string) string {
+    if !is_bson_ok((*res_doc) + "") {
+        errmsg := find_bson_string((*res_doc) + "", "errmsg")
+        if errmsg.len > 0 {
+            >> errors.new("mongodb: command error: " + errmsg)
+        }
+        >> errors.new("mongodb: command returned not ok")
+    }
+    errors_field := bson_field(res_doc, "writeErrors")
+    if errors_field.typ >= 0 && errors_field.typ != 4 { >> errors.new("mongodb: malformed writeErrors") }
+    write_errors := find_bson_document((*res_doc) + "", "writeErrors")
+    if write_errors.len > 5 {
+        first := find_bson_document(write_errors, "0")
+        errmsg := find_bson_string(first, "errmsg")
+        >> errors.new("mongodb: write error: " + errmsg)
+    }
+    concern_field := bson_field(res_doc, "writeConcernError")
+    if concern_field.typ >= 0 && concern_field.typ != 3 { >> errors.new("mongodb: malformed writeConcernError") }
+    concern := find_bson_document((*res_doc) + "", "writeConcernError")
+    if concern.len > 0 {
+        errmsg := find_bson_string(concern, "errmsg")
+        >> errors.new("mongodb: write concern error: " + errmsg)
+    }
+    << (*res_doc) + ""
+}
+
+pub fn (c $&Client) run_command_compressed_timeout(db_name string, cmd_elements string, compressor_id int, timeout_ns int) string {
+    empty_col := ""
+    _ := validate_mongo_ns(&db_name, &empty_col, true) >>>
+    _ := validate_mongo_compressor_id(compressor_id) >>>
+    if c.fd < 0 { >> errors.new("mongodb: client closed") }
+    if c.next_req_id <= 0 { c.next_req_id = 1 }
+    $wait := timeout_ns
+    if wait <= 0 { wait = DEFAULT_MONGO_TIMEOUT_NS }
+    deadline_ns := time.now() + wait
+
+    elems := cmd_elements + bson_string("$db", db_name)
+    doc := build_doc(elems)
+    if doc.len > MAX_BSON_BYTES - 25 {
+        >> errors.new("mongodb: command exceeds maximum wire size")
+    }
+
+    req_id := c.next_req_id
+    c.next_req_id = c.next_req_id + 1
+
+    wire_pkt := encode_op_compressed(req_id, 0, doc, compressor_id) >>>
+    c.write_exact_deadline(&wire_pkt, wait, deadline_ns) >>>
+
+    hdr := c.read_exact_deadline(16, wait, deadline_ns) >>>
+    msg_len := decode_i32_signed(&hdr, 0)
+    if msg_len < 25 || msg_len > MAX_BSON_BYTES {
+        c.close()
+        >> errors.new("mongodb: invalid message length in response header")
+    }
+    if decode_i32_signed(&hdr, 8) != req_id {
+        c.close()
+        >> errors.new("mongodb: responseTo does not match request")
+    }
+    opcode := decode_i32_signed(&hdr, 12)
+    if opcode != OP_MSG && opcode != OP_COMPRESSED {
+        c.close()
+        >> errors.new("mongodb: unexpected opcode in response: " + str(opcode))
+    }
+
+    rest := c.read_exact_deadline(msg_len - 16, wait, deadline_ns) >>>
+    res_doc := decode_wire_msg_doc(hdr + rest) >>> (err) {
+        c.close()
+        >> err
+    }
+    << validate_command_doc(&res_doc) >>>
+}
+
+pub fn (c $&Client) run_command_compressed(db_name string, cmd_elements string, compressor_id int) string {
+    << c.run_command_compressed_timeout(db_name, cmd_elements, compressor_id, DEFAULT_MONGO_TIMEOUT_NS) >>>
+}
+
+pub fn (c $&Client) run_command_lz4(db_name string, cmd_elements string) string {
+    << c.run_command_compressed(db_name, cmd_elements, COMPRESSOR_LZ4) >>>
+}
+
+pub fn (c $&TlsClient) run_command_compressed_timeout(db_name string, cmd_elements string, compressor_id int, timeout_ns int) string {
+    empty_col := ""
+    _ := validate_mongo_ns(&db_name, &empty_col, true) >>>
+    _ := validate_mongo_compressor_id(compressor_id) >>>
+    if c.conn.closed { >> errors.new("mongodb: TLS client closed") }
+    if c.next_req_id <= 0 { c.next_req_id = 1 }
+    elems := cmd_elements + bson_string("$db", db_name)
+    doc := build_doc(elems)
+    if doc.len > MAX_BSON_BYTES - 25 {
+        >> errors.new("mongodb: command exceeds maximum wire size")
+    }
+    $wait := timeout_ns
+    if wait <= 0 { wait = c.timeout_ns() }
+    c.apply_deadline_ns(time.now() + wait)
+    req_id := c.next_req_id
+    c.next_req_id = c.next_req_id + 1
+    wire_pkt := encode_op_compressed(req_id, 0, doc, compressor_id) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    _ := c.write_all(wire_pkt) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    hdr := c.read_exact(16) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    msg_len := decode_i32_signed(&hdr, 0)
+    if msg_len < 25 || msg_len > MAX_BSON_BYTES {
+        c.apply_deadline_ns(0)
+        c.abort_conn()
+        >> errors.new("mongodb: invalid TLS message length in response header")
+    }
+    if decode_i32_signed(&hdr, 8) != req_id {
+        c.apply_deadline_ns(0)
+        c.abort_conn()
+        >> errors.new("mongodb: TLS responseTo does not match request")
+    }
+    opcode := decode_i32_signed(&hdr, 12)
+    if opcode != OP_MSG && opcode != OP_COMPRESSED {
+        c.apply_deadline_ns(0)
+        c.abort_conn()
+        >> errors.new("mongodb: unexpected TLS opcode in response: " + str(opcode))
+    }
+    rest := c.read_exact(msg_len - 16) >>> (err) {
+        c.apply_deadline_ns(0)
+        >> err
+    }
+    c.apply_deadline_ns(0)
+    res_doc := decode_wire_msg_doc(hdr + rest) >>> (err) {
+        c.abort_conn()
+        >> err
+    }
+    << validate_command_doc(&res_doc) >>>
+}
+
+pub fn (c $&TlsClient) run_command_compressed(db_name string, cmd_elements string, compressor_id int) string {
+    << c.run_command_compressed_timeout(db_name, cmd_elements, compressor_id, c.timeout_ns()) >>>
+}
+
+pub fn (c $&TlsClient) run_command_lz4(db_name string, cmd_elements string) string {
+    << c.run_command_compressed(db_name, cmd_elements, COMPRESSOR_LZ4) >>>
+}
+
+pub fn (p &Pool) run_command_compressed(db_name string, cmd_elements string, compressor_id int) string {
+    empty_col := ""
+    _ := validate_mongo_ns(&db_name, &empty_col, true) >>>
+    _ := validate_mongo_compressor_id(compressor_id) >>>
+    wait := p.timeout_ns()
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.run_command_compressed_timeout(~db_name, ~cmd_elements, compressor_id, wait) >>> (err) {
+        m := err.msg()
+        if !(p.can_redial_prewrite(reused, &c, &m)) {
+            p.recycle_or_close(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.run_command_compressed_timeout(db_name, cmd_elements, compressor_id, wait) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &Pool) run_command_lz4(db_name string, cmd_elements string) string {
+    << p.run_command_compressed(db_name, cmd_elements, COMPRESSOR_LZ4) >>>
+}
+
+pub fn (p &TlsPool) run_command_compressed(db_name string, cmd_elements string, compressor_id int) string {
+    empty_col := ""
+    _ := validate_mongo_ns(&db_name, &empty_col, true) >>>
+    _ := validate_mongo_compressor_id(compressor_id) >>>
+    $reused := false
+    $c := p.get_tracked($&reused) >>>
+    res := c.run_command_compressed(~db_name, ~cmd_elements, compressor_id) >>> (err) {
+        m := err.msg()
+        if !(p.can_redial_prewrite_tls(reused, &c, &m)) {
+            p.recycle_or_close_tls(c, &m)
+            >> err
+        }
+        $c2 := p.get() >>>
+        res2 := c2.run_command_compressed(db_name, cmd_elements, compressor_id) >>> (err2) {
+            m2 := err2.msg()
+            p.recycle_or_close_tls(c2, &m2)
+            >> err2
+        }
+        p.put(c2)
+        << res2
+    }
+    p.put(c)
+    << res
+}
+
+pub fn (p &TlsPool) run_command_lz4(db_name string, cmd_elements string) string {
+    << p.run_command_compressed(db_name, cmd_elements, COMPRESSOR_LZ4) >>>
+}

@@ -1,0 +1,494 @@
+@"github.com/xulang-org/packages/postgres"
+
+#database/sql/driver
+#encoding/hex
+#strconv
+#strings
+#time
+transport #github.com/xulang-org/packages/transport
+pub struct PostgresDriver {
+    pub tag int
+    pub dsn string
+}
+
+pub struct Notification {
+    pub pid int
+    pub channel string
+    pub payload string
+}
+
+struct PgState {
+    pub fd int
+    pub secure int
+    pub tc_chan chan transport.Conn
+    pub closed int
+    pub open_err string
+    pub tx int
+    pub next_stmt_id int
+    pub io_timeout_ns int
+    pub deadline_ns int
+    pub notifications []Notification
+}
+
+pub struct PgConn {
+    pub st chan PgState
+}
+
+struct PgStmtState {
+    pub name string
+    pub q string
+    pub num_params int
+    pub col_names []string
+    pub col_oids []int
+    pub closed int
+    pub prep_err string
+}
+
+struct PgStmt {
+    pub st chan PgState
+    pub sst chan PgStmtState
+}
+
+struct PgTx {
+    pub st chan PgState
+    pub err string
+}
+
+fn begin_pg_op_deadline(s $&PgState, ctx_deadline_ns int) int {
+    prev := s.deadline_ns
+    $dl := prev
+    if s.io_timeout_ns > 0 {
+        io_dl := time.now() + s.io_timeout_ns
+        if dl <= 0 || io_dl < dl { dl = io_dl }
+    }
+    if ctx_deadline_ns > 0 {
+        if dl <= 0 || ctx_deadline_ns < dl { dl = ctx_deadline_ns }
+    }
+    s.deadline_ns = dl
+    << prev
+}
+
+fn end_pg_op_deadline(s $&PgState, prev int) {
+    s.deadline_ns = prev
+}
+
+fn oid_cell(oid int, payload string) string {
+    if oid == 16 {
+        if payload == "t" || payload == "true" { << "b:1" }
+        << "b:0"
+    }
+    if oid == 20 || oid == 21 || oid == 23 || oid == 26 || oid == 28 || oid == 29 {
+        << "i:" + payload
+    }
+    if oid == 700 || oid == 701 || oid == 1700 {
+        << "f:" + payload
+    }
+    if oid == 17 && strings.has_prefix(&payload, "\\x") {
+        raw := hex.decode_string(payload[2:payload.len]) >>> (err) { << "s:" + payload }
+        $bs := []u8{}
+        for k in 0:raw.len { bs.push(u8(raw[k] & 255)) }
+        << driver.encode_value(bs)
+    }
+    << "s:" + payload
+}
+
+pub fn parse_pg_array(s &string) []string {
+    $out := []string{}
+    trimmed := strings.trim_space(s)
+    if trimmed.len < 2 || (trimmed[0] & 255) != 123 || (trimmed[trimmed.len - 1] & 255) != 125 {
+        << out
+    }
+    inner := trimmed[1:(trimmed.len - 1)] + ""
+    if inner.len == 0 { << out }
+    $i := 0
+    while i < inner.len {
+        ch := inner[i] & 255
+        if ch == 34 {
+            i += 1
+            $elem := ""
+            while i < inner.len {
+                c := inner[i] & 255
+                if c == 92 && i + 1 < inner.len {
+                    elem.push_byte(inner[i + 1] & 255)
+                    i += 2
+                    ->
+                }
+                if c == 34 {
+                    i += 1
+                    <-
+                }
+                elem.push_byte(c)
+                i += 1
+            }
+            out.push(elem)
+            while i < inner.len && (inner[i] & 255) != 44 { i += 1 }
+            if i < inner.len && (inner[i] & 255) == 44 { i += 1 }
+        } else {
+            $start := i
+            while i < inner.len && (inner[i] & 255) != 44 { i += 1 }
+            tok := inner[start:i] + ""
+            if tok == "NULL" { out.push("") } else { out.push(tok) }
+            if i < inner.len && (inner[i] & 255) == 44 { i += 1 }
+        }
+    }
+    << out
+}
+
+fn parse_row_description(body string) QueryResult {
+    if body.len < 2 {
+        $q := empty_query()
+        q.err = "postgres: malformed RowDescription"
+        q.desync = 1
+        << q
+    }
+    n := be16_at(&body, 0)
+    if n < 0 || n > 4096 {
+        $q := empty_query()
+        q.err = "postgres: malformed RowDescription"
+        q.desync = 1
+        << q
+    }
+    $off := 2
+    $cols := []string{}
+    $types := []int{}
+    for i in 0:n {
+        r := cstring(&body, off)
+        if r.err.len > 0 {
+            $q := empty_query()
+            q.err = r.err
+            q.desync = 1
+            << q
+        }
+        cols.push(r.data)
+        off += r.data.len + 1
+        if 18 > body.len - off {
+            $q := empty_query()
+            q.err = "postgres: malformed RowDescription"
+            q.desync = 1
+            << q
+        }
+        types.push(be32_at(&body, off + 6))
+        off += 18
+    }
+    if off != body.len {
+        $q := empty_query()
+        q.err = "postgres: malformed RowDescription"
+        q.desync = 1
+        << q
+    }
+    << QueryResult{columns: cols, cells: []string{}, ncols: n, last_id: 0, rows_affected: 0, err: "", desync: 0, tx_status: PG_TX_IDLE}
+}
+
+fn append_data_row(qr $&QueryResult, body string, types &[]int) string {
+    if body.len < 2 { << "postgres: malformed DataRow" }
+    n := be16_at(&body, 0)
+    if n != qr.ncols || n > types.len { << "postgres: DataRow column count mismatch" }
+    $off := 2
+    for i in 0:n {
+        if 4 > body.len - off { << "postgres: malformed DataRow" }
+        len := be_i32_at(&body, off)
+        off += 4
+        if len == -1 { qr.cells.push("n:") }
+        else {
+            if len < 0 { << "postgres: invalid DataRow length" }
+            if len > body.len - off { << "postgres: malformed DataRow" }
+            payload := body[off:off + len] + ""
+            off += len
+            qr.cells.push(oid_cell(types[i], payload))
+        }
+    }
+    if off != body.len { << "postgres: trailing DataRow bytes" }
+    << ""
+}
+
+fn command_rows(tag string) int {
+    $end := tag.len
+    while end > 0 && (tag[end - 1] & 255) == 32 { end -= 1 }
+    $start := end
+    while start > 0 {
+        c := tag[start - 1] & 255
+        if c < 48 || c > 57 { <- }
+        start -= 1
+    }
+    if start == end { << 0 }
+    part := tag[start:end] + ""
+    n := strconv.atoi(&part) >>> (err) { << 0 }
+    << n
+}
+
+fn parse_row_oids(body &string, ncols int) []int {
+    $types := []int{}
+    $off := 2
+    for i in 0:ncols {
+        r := cstring(body, off)
+        if r.err.len > 0 { << types }
+        off += r.data.len + 1
+        if 18 > body.len - off { << types }
+        types.push(be32_at(body, off + 6))
+        off += 18
+    }
+    << types
+}
+
+fn parse_notification(body &string) Notification {
+    if body.len < 6 { << Notification{pid: 0, channel: "", payload: ""} }
+    pid := be_i32_at(body, 0)
+    ch := cstring(body, 4)
+    if ch.err.len > 0 { << Notification{pid: pid, channel: "", payload: ""} }
+    pl_off := 4 + ch.data.len + 1
+    pl := cstring(body, pl_off)
+    if pl.err.len > 0 { << Notification{pid: pid, channel: ch.data, payload: ""} }
+    << Notification{pid: pid, channel: ch.data, payload: pl.data}
+}
+
+fn record_notification(s $&PgState, body &string) {
+    if s.notifications.len >= MAX_PG_NOTIFICATIONS {
+        $trimmed := []Notification{}
+        for i in 1:s.notifications.len {
+            n := s.notifications[i]
+            trimmed.push(Notification{pid: n.pid, channel: n.channel + "", payload: n.payload + ""})
+        }
+        s.notifications = trimmed
+    }
+    s.notifications.push(parse_notification(body))
+}
+
+fn send_state(s $&PgState, typ int, body string) string {
+    if s.secure != 0 {
+        if s.deadline_ns > 0 && time.now() >= s.deadline_ns {
+            << "postgres: connection: i/o timeout"
+        }
+        $tc := <-s.tc_chan
+        if s.deadline_ns > 0 {
+            apply_pg_tls_deadline($&tc, s.deadline_ns)
+        } else {
+            apply_pg_tls_timeout($&tc, s.io_timeout_ns)
+        }
+        e := send_packet_tls($&tc, typ, body)
+        s.tc_chan <- tc
+        << e
+    }
+    << send_packet_deadline(s.fd, typ, body, s.io_timeout_ns, s.deadline_ns)
+}
+
+fn recv_state(s $&PgState) Packet {
+    if s.secure != 0 {
+        if s.deadline_ns > 0 && time.now() >= s.deadline_ns {
+            << Packet{typ: 0, body: "", err: "postgres: connection: i/o timeout"}
+        }
+        $tc := <-s.tc_chan
+        if s.deadline_ns > 0 {
+            apply_pg_tls_deadline($&tc, s.deadline_ns)
+        } else {
+            apply_pg_tls_timeout($&tc, s.io_timeout_ns)
+        }
+        p := recv_packet_tls($&tc)
+        s.tc_chan <- tc
+        << p
+    }
+    << recv_packet_deadline(s.fd, s.io_timeout_ns, s.deadline_ns)
+}
+
+fn copy_ints(src &[]int) []int {
+    $out := []int{}
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn drain_to_ready(s $&PgState) string {
+    $err_msg := ""
+    $done := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            if err_msg.len == 0 { err_msg = p.err }
+            << err_msg
+        }
+        if p.typ == 65 { record_notification(s, &p.body) }
+        else if p.typ == 69 { err_msg = error_text(p.body) }
+        else if p.typ == 90 { done = 1 }
+    }
+    << err_msg
+}
+
+fn query_state_inner(s $&PgState, q string, args []driver.NamedValue, want_rows int) QueryResult {
+    _ := want_rows
+    $qr := empty_query()
+    if pg_has_nul_byte(&q) {
+        qr.err = "postgres: SQL query contains NUL byte"
+        << qr
+    }
+    $types := []int{}
+    $e := ""
+    n_args := args.len
+    if n_args > 65535 {
+        qr.err = "postgres: too many query parameters"
+        << qr
+    }
+    pargs := pg_args(args)
+    if n_args == 0 {
+        e = send_state(s, 81, q + string_from_byte(0))
+        if e.len > 0 {
+            qr.err = e
+            if e != "postgres: outgoing packet exceeds maximum size" { qr.desync = 1 }
+            << qr
+        }
+    } else {
+        e = send_state(s, 80, string_from_byte(0) + q + string_from_byte(0) + be16(0))
+        if e.len > 0 {
+            qr.err = e
+            if e != "postgres: outgoing packet exceeds maximum size" { qr.desync = 1 }
+            << qr
+        }
+        e = send_state(s, 66, string_from_byte(0) + string_from_byte(0) + be16(0) + be16(n_args) + pargs + be16(0))
+        if e.len > 0 {
+            qr.err = e
+            qr.desync = 1
+            << qr
+        }
+        e = send_state(s, 68, string_from_byte(80) + string_from_byte(0))
+        if e.len > 0 {
+            qr.err = e
+            qr.desync = 1
+            << qr
+        }
+        e = send_state(s, 69, string_from_byte(0) + be32(0))
+        if e.len > 0 {
+            qr.err = e
+            qr.desync = 1
+            << qr
+        }
+        e = send_state(s, 83, "")
+        if e.len > 0 {
+            qr.err = e
+            qr.desync = 1
+            << qr
+        }
+    }
+    $done := 0
+    $total_bytes := 0
+    while done == 0 {
+        p := recv_state(s)
+        if p.err.len > 0 {
+            qr.err = p.err
+            qr.desync = 1
+            << qr
+        }
+        if p.typ == 84 {
+            total_bytes += p.body.len
+            if total_bytes > MAX_PG_RESULT_BYTES {
+                qr.err = "postgres: result set exceeds maximum size"
+                qr.desync = 1
+                << qr
+            }
+            desc := parse_row_description(p.body + "")
+            if desc.err.len > 0 {
+                qr.err = desc.err
+                qr.desync = 1
+                << qr
+            }
+            qr.columns = copy_strings(&desc.columns)
+            qr.ncols = desc.ncols
+            types = parse_row_oids(&p.body, qr.ncols)
+        } else if p.typ == 68 {
+            total_bytes += p.body.len
+            if total_bytes > MAX_PG_RESULT_BYTES {
+                qr.err = "postgres: result set exceeds maximum size"
+                qr.desync = 1
+                << qr
+            }
+            e2 := append_data_row($&qr, p.body, &types)
+            if e2.len > 0 {
+                qr.err = e2
+                qr.desync = 1
+                << qr
+            }
+        } else if p.typ == 67 {
+            tag := cstring(&p.body, 0)
+            if tag.err.len == 0 { qr.rows_affected = command_rows(tag.data) }
+        } else if p.typ == 65 {
+            record_notification(s, &p.body)
+        } else if p.typ == 69 {
+            pe := parse_pg_error(p.body + "")
+            if pe.severity == "FATAL" || pe.severity == "PANIC" { qr.desync = 1 }
+            qr.err = error_text(p.body)
+        } else if p.typ == 90 {
+            if p.body.len > 0 {
+                qr.tx_status = p.body[0] & 255
+            }
+            done = 1
+        }
+    }
+    if qr.desync == 0 {
+        if qr.tx_status == PG_TX_ACTIVE || qr.tx_status == PG_TX_FAILED {
+            if s.tx == 0 { s.tx = 2 }
+        } else if qr.tx_status == PG_TX_IDLE {
+            if s.tx == 2 { s.tx = 0 }
+        }
+    }
+    << qr
+}
+
+fn query_state(s $&PgState, q string, args []driver.NamedValue, want_rows int) QueryResult {
+    prev := begin_pg_op_deadline(s, 0)
+    qr := query_state_inner(s, q, args, want_rows)
+    end_pg_op_deadline(s, prev)
+    << qr
+}
+
+fn query_wire_timeout(fd int, q string, args []driver.NamedValue, want_rows int, timeout_ns int) QueryResult {
+    $s := PgState{fd: fd, secure: 0, tc_chan: closed_tc_chan(), closed: 0, open_err: "", tx: 0, next_stmt_id: 0, io_timeout_ns: timeout_ns, deadline_ns: 0, notifications: []Notification{}}
+    << query_state($&s, q, args, want_rows)
+}
+
+fn query_wire(fd int, q string, args []driver.NamedValue, want_rows int) QueryResult {
+    << query_wire_timeout(fd, q, args, want_rows, 0)
+}
+
+fn pg_text(s string) string {
+    << be32(s.len) + s
+}
+
+fn pg_text_bool(x bool) string {
+    if x { << pg_text("true") }
+    << pg_text("false")
+}
+
+fn pg_text_f64(x f64) string {
+    fs := strconv.format_float(x, 103, -1) >>> (err) { << pg_text("0") }
+    << pg_text(fs)
+}
+
+fn pg_text_bytes(bs []u8) string {
+    $raw := ""
+    for k in 0:bs.len { raw.push_byte(int(bs[k]) & 255) }
+    << pg_text("\\x" + hex.encode_to_string(raw))
+}
+
+fn pg_args(args []driver.NamedValue) string {
+    $out := ""
+    for i in 0:args.len {
+        if args[i].value is int {
+            x := args[i].value as int
+            out = out + pg_text(str(x))
+        } else if args[i].value is string {
+            x := args[i].value as string
+            out = out + pg_text(x)
+        } else if args[i].value is bool {
+            x := args[i].value as bool
+            out = out + pg_text_bool(x)
+        } else if args[i].value is f64 {
+            x := args[i].value as f64
+            out = out + pg_text_f64(x)
+        } else if args[i].value is time.Time {
+            x := args[i].value as time.Time
+            out = out + pg_text(x.format_rfc3339())
+        } else if args[i].value is []u8 {
+            bs := args[i].value as []u8
+            out = out + pg_text_bytes(bs)
+        } else {
+            out = out + be32(-1)
+        }
+    }
+    << out
+}

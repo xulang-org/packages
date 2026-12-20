@@ -1,0 +1,183 @@
+@"github.com/xulang-org/packages/cohere"
+
+#errors
+#net/http
+transport #github.com/xulang-org/packages/transport
+
+struct CohereLocalHook {
+    mode int
+    raw_fn fn(&string, &string) string
+    chat_fn fn(&ChatRequest) ChatResponse
+}
+
+fn noop_cohere_raw_fn(path &string, body &string) string {
+    _ := path
+    _ := body
+    << ""
+}
+
+fn noop_cohere_chat_fn(req &ChatRequest) ChatResponse {
+    _ := req
+    << ChatResponse{
+        id: "", text: "", finish_reason: "", tool_calls: []ToolCall{},
+        input_tokens: 0, output_tokens: 0
+    }
+}
+
+fn new_cohere_local_chan(mode int, rfn fn(&string, &string) string,
+                         cfn fn(&ChatRequest) ChatResponse) chan CohereLocalHook {
+    ch := chan CohereLocalHook{cap: 1}
+    ch <- CohereLocalHook{mode: mode, raw_fn: rfn, chat_fn: cfn}
+    << ch
+}
+
+fn new_empty_cohere_local() chan CohereLocalHook {
+    << new_cohere_local_chan(0, noop_cohere_raw_fn, noop_cohere_chat_fn)
+}
+
+fn new_local_cohere_with_chan(ch chan CohereLocalHook) Client {
+    << Client{
+        base_url: "",
+        api_key: "",
+        timeout_ns: DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        extra_headers: []string{},
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_insecure_skip_verify: false,
+        local: ch,
+        pool: transport.new_pool_cache(1)
+    }
+}
+
+pub fn new_local_client(handler fn(&string, &string) string) Client {
+    << new_local_cohere_with_chan(new_cohere_local_chan(1, handler, noop_cohere_chat_fn))
+}
+
+pub fn new_local_chat_client(handler fn(&ChatRequest) ChatResponse) Client {
+    << new_local_cohere_with_chan(new_cohere_local_chan(2, noop_cohere_raw_fn, handler))
+}
+
+pub fn (c &Client) set_local_handler(handler fn(&string, &string) string) {
+    _ := <-c.local
+    c.local <- CohereLocalHook{mode: 1, raw_fn: handler, chat_fn: noop_cohere_chat_fn}
+}
+
+pub fn (c &Client) set_local_chat_handler(handler fn(&ChatRequest) ChatResponse) {
+    _ := <-c.local
+    c.local <- CohereLocalHook{mode: 2, raw_fn: noop_cohere_raw_fn, chat_fn: handler}
+}
+
+fn (c &Client) local_mode() int {
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    c.local <- CohereLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn}
+    << m
+}
+
+pub fn (c &Client) is_local() bool {
+    << c.local_mode() != 0
+}
+
+fn validate_local_cohere_client(c &Client) int {
+    if c.is_closed() {
+        >> errors.new("cohere: client is closed")
+    }
+    << validate_cohere_headers(c) >>>
+}
+
+fn local_request_raw(c &Client, suffix &string, body &string) http.Response {
+    _ := validate_local_cohere_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    c.local <- CohereLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn}
+    if m != 1 {
+        >> errors.new("cohere: local typed client does not support raw endpoint " + (*suffix))
+    }
+    raw_out := rfn(suffix, body)
+    << transport.memory_http_response(&raw_out, transport.MAX_MESSAGE_BYTES) >>>
+}
+
+fn local_open_stream(c &Client, body &string) transport.HttpStream {
+    _ := validate_local_cohere_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    c.local <- CohereLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn}
+    if m != 1 {
+        >> errors.new("cohere: local typed client does not support raw stream")
+    }
+    path := "/v2/chat"
+    raw_out := rfn(&path, body)
+    $hs := transport.memory_http_stream(&raw_out, c.effective_timeout_ns()) >>>
+    if hs.status_code >= 200 && hs.status_code < 300 {
+        << hs
+    }
+    err_body := hs.read_all_body_quiet()
+    _ := hs.close()
+    _ := check_http_error(hs.status_code, &err_body) >>>
+    << hs
+}
+
+fn copy_cohere_response(src &ChatResponse) ChatResponse {
+    << ChatResponse{
+        id: src.id + "",
+        text: src.text + "",
+        finish_reason: src.finish_reason + "",
+        tool_calls: copy_cohere_tcs(&src.tool_calls),
+        input_tokens: src.input_tokens,
+        output_tokens: src.output_tokens
+    }
+}
+
+fn local_typed_chat(c &Client, req &ChatRequest) ChatResponse {
+    _ := validate_local_cohere_client(c) >>>
+    hk := <-c.local
+    m := hk.mode
+    rfn := hk.raw_fn
+    cfn := hk.chat_fn
+    c.local <- CohereLocalHook{mode: m, raw_fn: rfn, chat_fn: cfn}
+    out := cfn(req) >>>
+    << copy_cohere_response(&out)
+}
+
+fn local_typed_chat_stream(c &Client, req &ChatRequest, use_cb bool, on_delta fn(&string) bool,
+                           has_ch bool, ch chan ChatStreamEvent) ChatResponse {
+    out := local_typed_chat(c, req) >>>
+    $stopped := false
+    if out.text.len > 0 {
+        txt := out.text + ""
+        if has_ch {
+            ch <- ChatStreamEvent{delta: txt + "", tool_calls: []ToolCall{}, finish_reason: "", done: false, err: ""}
+        }
+        if use_cb {
+            if !on_delta(&txt) { stopped = true }
+        }
+    }
+    if !stopped && has_ch && out.tool_calls.len > 0 {
+        ch <- ChatStreamEvent{
+            delta: "",
+            tool_calls: copy_cohere_tcs(&out.tool_calls),
+            finish_reason: "",
+            done: false,
+            err: ""
+        }
+    }
+    if has_ch {
+        ch <- ChatStreamEvent{
+            delta: "",
+            tool_calls: copy_cohere_tcs(&out.tool_calls),
+            finish_reason: out.finish_reason + "",
+            done: true,
+            err: ""
+        }
+    }
+    << out
+}

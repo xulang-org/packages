@@ -1,0 +1,304 @@
+@"github.com/xulang-org/packages/synth"
+
+#compress/lz4
+#errors
+#os
+#strings
+openai #github.com/xulang-org/packages/openai
+anthropic #github.com/xulang-org/packages/anthropic
+gemini #github.com/xulang-org/packages/gemini
+transport #github.com/xulang-org/packages/transport
+
+pub const ENCODING_LZ4 = "lz4"
+
+fn eff_synth_lz4_max(max_bytes int) int {
+    if max_bytes <= 0 || max_bytes > MAX_SYNTH_DATASET_BYTES {
+        >> errors.new("synth: invalid LZ4 max_bytes out of bounds")
+    }
+    << max_bytes
+}
+
+pub fn compress_dataset_lz4(raw &string) string {
+    if raw.len > MAX_SYNTH_DATASET_BYTES {
+        >> errors.new("synth: dataset payload exceeds MAX_SYNTH_DATASET_BYTES")
+    }
+    << lz4.compress(raw) >>>
+}
+
+pub fn decompress_dataset_lz4_limit(data &string, max_bytes int) string {
+    lim := eff_synth_lz4_max(max_bytes) >>>
+    if data.len == 0 {
+        >> errors.new("synth: empty compressed LZ4 dataset payload")
+    }
+    if data.len > MAX_SYNTH_DATASET_BYTES + 65536 {
+        >> errors.new("synth: compressed LZ4 dataset exceeds max size")
+    }
+    << transport.lz4_decompress_limit(data, lim) >>>
+}
+
+pub fn decompress_dataset_lz4(data &string) string {
+    << decompress_dataset_lz4_limit(data, MAX_SYNTH_DATASET_BYTES) >>>
+}
+
+pub fn save_sft_jsonl_lz4(path string, examples &[]SftExample) int {
+    _ := transport.validate_persist_path(&path) >>>
+    jsonl := format_sft_jsonl(examples) >>>
+    comp := compress_dataset_lz4(&jsonl) >>>
+    _ := transport.atomic_write_file(path + "", &comp, MAX_SYNTH_DATASET_BYTES + 65536) >>>
+    << examples.len
+}
+
+pub fn load_sft_jsonl_lz4_limit(path string, max_bytes int) []SftExample {
+    lim := eff_synth_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    comp := os.read(path + "") >>>
+    jsonl := decompress_dataset_lz4_limit(&comp, lim) >>>
+    << parse_sft_jsonl(&jsonl) >>>
+}
+
+pub fn load_sft_jsonl_lz4(path string) []SftExample {
+    << load_sft_jsonl_lz4_limit(path, MAX_SYNTH_DATASET_BYTES) >>>
+}
+
+fn try_load_sft_lz4_cand(cand string, lim int, ok_out $&bool) []SftExample {
+    *ok_out = false
+    exs := load_sft_jsonl_lz4_limit(cand + "", lim) >>> (_) {
+        << []SftExample{}
+    }
+    *ok_out = true
+    << exs
+}
+
+pub fn load_sft_jsonl_lz4_recoverable_limit(path string, max_bytes int) []SftExample {
+    lim := eff_synth_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    $ok := false
+    primary := try_load_sft_lz4_cand(path + "", lim, $&ok)
+    if ok {
+        transport.cleanup_stale_persist_tmp(path + "")
+        << primary
+    }
+    tmp_cand := try_load_sft_lz4_cand(path + ".tmp", lim, $&ok)
+    if ok {
+        _ := save_sft_jsonl_lz4(path + "", &tmp_cand) >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << tmp_cand
+    }
+    bak_cand := try_load_sft_lz4_cand(path + ".bak", lim, $&ok)
+    if ok {
+        _ := save_sft_jsonl_lz4(path + "", &bak_cand) >>>
+        transport.cleanup_stale_persist_tmp(path + "")
+        << bak_cand
+    }
+    >> errors.new("synth: unable to recover corrupted or missing SFT LZ4 dataset: " + path)
+}
+
+pub fn save_dpo_jsonl_lz4(path string, pairs &[]DpoPair) int {
+    _ := transport.validate_persist_path(&path) >>>
+    jsonl := format_dpo_jsonl(pairs) >>>
+    comp := compress_dataset_lz4(&jsonl) >>>
+    _ := transport.atomic_write_file(path + "", &comp, MAX_SYNTH_DATASET_BYTES + 65536) >>>
+    << pairs.len
+}
+
+pub fn load_dpo_jsonl_lz4_limit(path string, max_bytes int) []DpoPair {
+    lim := eff_synth_lz4_max(max_bytes) >>>
+    _ := transport.validate_persist_path(&path) >>>
+    comp := os.read(path + "") >>>
+    jsonl := decompress_dataset_lz4_limit(&comp, lim) >>>
+    << parse_dpo_jsonl(&jsonl) >>>
+}
+
+pub fn load_dpo_jsonl_lz4(path string) []DpoPair {
+    << load_dpo_jsonl_lz4_limit(path, MAX_SYNTH_DATASET_BYTES) >>>
+}
+
+// ---- Outbound LZ4 Generation & Distillation ----
+
+pub fn generate_sft_openai_lz4(client &openai.Client, model string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 { usr = usr + "\nTarget system persona: " + system_hint }
+    req := openai.chat_request(model + "", [openai.message("system", sys), openai.message("user", usr)])
+    resp := client.chat_lz4(&req) >>>
+    << parse_sft_examples_from_raw(&resp.content, system_hint) >>>
+}
+
+pub fn generate_sft_anthropic_lz4(client &anthropic.Client, model string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 { usr = usr + "\nTarget system persona: " + system_hint }
+    $req := anthropic.messages_request(model + "", [anthropic.message("user", usr)], 1024)
+    req.system = sys
+    resp := client.messages_lz4(&req) >>>
+    << parse_sft_examples_from_raw(&resp.content, system_hint) >>>
+}
+
+pub fn generate_sft_gemini_lz4(client &gemini.Client, model string, topic string, count int, system_hint string) []SftExample {
+    _ := validate_synth_prompt_size(&topic, "topic") >>>
+    _ := validate_synth_prompt_size(&system_hint, "system_hint") >>>
+    n := clamp_synth_batch_count(count)
+    sys := "You are a synthetic dataset generator. Output ONLY a JSON array of objects, each with keys \"instruction\", \"input\", and \"output\"."
+    $usr := "Topic: " + topic + "\nGenerate " + str(n) + " high-quality supervised fine-tuning examples."
+    if system_hint.len > 0 { usr = usr + "\nTarget system persona: " + system_hint }
+    $req := gemini.generate_request(model + "", [gemini.user_text(usr)])
+    req.system_instruction = sys
+    req.response_mime_type = "application/json"
+    resp := client.generate_lz4(&req) >>>
+    << parse_sft_examples_from_raw(&resp.text, system_hint) >>>
+}
+
+pub fn generate_dpo_pair_openai_lz4(client &openai.Client, strong_model string, weak_model string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    req_c := openai.chat_request(strong_model + "", [openai.message("user", prompt_txt + "")])
+    resp_c := client.chat_lz4(&req_c) >>>
+    req_r := openai.chat_request(weak_model + "", [openai.message("user", prompt_txt + "")])
+    resp_r := client.chat_lz4(&req_r) >>>
+    << DpoPair{prompt: prompt_txt + "", chosen: strings.trim_space(&resp_c.content), rejected: strings.trim_space(&resp_r.content)}
+}
+
+pub fn generate_dpo_pair_anthropic_lz4(client &anthropic.Client, strong_model string, weak_model string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    req_c := anthropic.messages_request(strong_model + "", [anthropic.message("user", prompt_txt + "")], 1024)
+    resp_c := client.messages_lz4(&req_c) >>>
+    req_r := anthropic.messages_request(weak_model + "", [anthropic.message("user", prompt_txt + "")], 1024)
+    resp_r := client.messages_lz4(&req_r) >>>
+    << DpoPair{prompt: prompt_txt + "", chosen: strings.trim_space(&resp_c.content), rejected: strings.trim_space(&resp_r.content)}
+}
+
+pub fn generate_dpo_pair_gemini_lz4(client &gemini.Client, strong_model string, weak_model string, prompt_txt string) DpoPair {
+    _ := validate_synth_prompt_size(&prompt_txt, "prompt") >>>
+    req_c := gemini.generate_request(strong_model + "", [gemini.user_text(prompt_txt + "")])
+    resp_c := client.generate_lz4(&req_c) >>>
+    req_r := gemini.generate_request(weak_model + "", [gemini.user_text(prompt_txt + "")])
+    resp_r := client.generate_lz4(&req_r) >>>
+    << DpoPair{prompt: prompt_txt + "", chosen: strings.trim_space(&resp_c.text), rejected: strings.trim_space(&resp_r.text)}
+}
+
+pub fn distill_dataset_openai_lz4(teacher &openai.Client, teacher_model string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES { >> errors.new("synth: prompts count exceeds max examples") }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        $msgs := []openai.Message{}
+        if system_prompt.len > 0 { msgs.push(openai.message("system", system_prompt + "")) }
+        msgs.push(openai.message("user", prompts[i] + ""))
+        req := openai.chat_request(teacher_model + "", ~msgs)
+        resp := teacher.chat_lz4(&req) >>>
+        out.push(SftExample{instruction: prompts[i] + "", input: "", output: strings.trim_space(&resp.content), system: system_prompt + ""})
+    }
+    << out
+}
+
+pub fn distill_dataset_anthropic_lz4(teacher &anthropic.Client, teacher_model string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES { >> errors.new("synth: prompts count exceeds max examples") }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        $req := anthropic.messages_request(teacher_model + "", [anthropic.message("user", prompts[i] + "")], 1024)
+        if system_prompt.len > 0 { req.system = system_prompt + "" }
+        resp := teacher.messages_lz4(&req) >>>
+        out.push(SftExample{instruction: prompts[i] + "", input: "", output: strings.trim_space(&resp.content), system: system_prompt + ""})
+    }
+    << out
+}
+
+pub fn distill_dataset_gemini_lz4(teacher &gemini.Client, teacher_model string, prompts &[]string, system_prompt string) []SftExample {
+    if prompts.len > MAX_SYNTH_EXAMPLES { >> errors.new("synth: prompts count exceeds max examples") }
+    _ := validate_synth_prompt_size(&system_prompt, "system_prompt") >>>
+    $out := []SftExample{}
+    for i in 0:prompts.len {
+        _ := validate_synth_prompt_size(&prompts[i], "prompt") >>>
+        $req := gemini.generate_request(teacher_model + "", [gemini.user_text(prompts[i] + "")])
+        if system_prompt.len > 0 { req.system_instruction = system_prompt + "" }
+        resp := teacher.generate_lz4(&req) >>>
+        out.push(SftExample{instruction: prompts[i] + "", input: "", output: strings.trim_space(&resp.text), system: system_prompt + ""})
+    }
+    << out
+}
+
+// ---- Pooled Generator LZ4 Methods ----
+
+pub fn (g &Generator) generate_sft_lz4(topic string, count int, system_hint string) []SftExample {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << generate_sft_local(g.local_fn, topic, count, system_hint) >>> }
+    if g.backend == "anthropic" { << generate_sft_anthropic_lz4(&g.ant, g.model + "", topic, count, system_hint) >>> }
+    if g.backend == "gemini" { << generate_sft_gemini_lz4(&g.gem, g.model + "", topic, count, system_hint) >>> }
+    << generate_sft_openai_lz4(&g.oai, g.model + "", topic, count, system_hint) >>>
+}
+
+pub fn (g &Generator) generate_dpo_pair_lz4(weak_model string, prompt_txt string) DpoPair {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << generate_dpo_pair_local(g.local_fn, g.local_fn, prompt_txt) >>> }
+    if g.backend == "anthropic" { << generate_dpo_pair_anthropic_lz4(&g.ant, g.model + "", weak_model, prompt_txt) >>> }
+    if g.backend == "gemini" { << generate_dpo_pair_gemini_lz4(&g.gem, g.model + "", weak_model, prompt_txt) >>> }
+    << generate_dpo_pair_openai_lz4(&g.oai, g.model + "", weak_model, prompt_txt) >>>
+}
+
+pub fn (g &Generator) distill_dataset_lz4(prompts &[]string, system_prompt string) []SftExample {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << distill_dataset_local(g.local_fn, prompts, system_prompt) >>> }
+    if g.backend == "anthropic" { << distill_dataset_anthropic_lz4(&g.ant, g.model + "", prompts, system_prompt) >>> }
+    if g.backend == "gemini" { << distill_dataset_gemini_lz4(&g.gem, g.model + "", prompts, system_prompt) >>> }
+    << distill_dataset_openai_lz4(&g.oai, g.model + "", prompts, system_prompt) >>>
+}
+
+fn (g &Generator) prompt_once_lz4(prompt_txt &string) string {
+    _ := validate_synth_prompt_size(prompt_txt, "prompt") >>>
+    if g.backend == "local" {
+        sys := ""
+        h := g.local_fn
+        out := h(&sys, prompt_txt)
+        if out.len > MAX_SYNTH_TEXT_BYTES { >> errors.new("synth: local RLVR output exceeds max size") }
+        << out
+    }
+    if g.backend == "anthropic" {
+        req := anthropic.messages_request(g.model + "", [anthropic.message("user", (*prompt_txt) + "")], 1024)
+        resp := g.ant.messages_lz4(&req) >>>
+        << resp.content
+    }
+    if g.backend == "gemini" {
+        req := gemini.generate_request(g.model + "", [gemini.user_text((*prompt_txt) + "")])
+        resp := g.gem.generate_lz4(&req) >>>
+        << resp.text
+    }
+    req := openai.chat_request(g.model + "", [openai.message("user", (*prompt_txt) + "")])
+    resp := g.oai.chat_lz4(&req) >>>
+    << resp.content
+}
+
+pub fn (g &Generator) evolve_instruction_lz4(seed_instruction string, strategy string) string {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if g.backend == "local" { << evolve_instruction_local(g.local_fn, seed_instruction, strategy) >>> }
+    _ := validate_synth_prompt_size(&seed_instruction, "seed_instruction") >>>
+    _ := validate_synth_prompt_size(&strategy, "strategy") >>>
+    usr := build_evol_prompt(&seed_instruction, &strategy)
+    out := g.prompt_once_lz4(&usr) >>>
+    << strings.trim_space(&out)
+}
+
+pub fn (g &Generator) generate_rlvr_lz4(tasks &[]RlvrTask, verify fn(&string, &string) bool, max_attempts int) []SftExample {
+    if g.is_closed() { >> errors.new("synth: generator is closed") }
+    if tasks.len > MAX_SYNTH_EXAMPLES { >> errors.new("synth: RLVR tasks count exceeds max limit") }
+    attempts := clamp_rlvr_attempts(max_attempts)
+    $out := []SftExample{}
+    for ti in 0:tasks.len {
+        t := &tasks[ti]
+        for _ in 0:attempts {
+            cand := g.prompt_once_lz4(&t.prompt) >>>
+            if verify(&cand, &t.expected) {
+                out.push(SftExample{instruction: t.prompt + "", input: "", output: strings.trim_space(&cand), system: ""})
+                <-
+            }
+        }
+    }
+    << out
+}

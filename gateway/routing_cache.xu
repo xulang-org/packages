@@ -1,0 +1,353 @@
+@"github.com/xulang-org/packages/gateway"
+
+#time
+openai #"github.com/xulang-org/packages/openai"
+#errors
+#strings
+
+pub fn (g $&Gateway) set_rate_limit(requests_per_min int) {
+    gw_lock(g)
+    g.rate_limit_rpm = requests_per_min
+    g.window_start_ms = time.now_time().unix_milli()
+    g.window_requests = 0
+    g.window_tokens = 0
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) set_tpm_limit(tpm int) {
+    gw_lock(g)
+    g.rate_limit_tpm = tpm
+    g.window_start_ms = time.now_time().unix_milli()
+    g.window_tokens = 0
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) set_budget_limit_usd(max_usd f64) {
+    gw_lock(g)
+    g.budget_limit_usd = max_usd
+    gw_unlock(g)
+}
+
+pub fn (g $&Gateway) enable_semantic_cache(threshold f64, max_entries int) {
+    gw_lock(g)
+    g.cache_enabled = true
+    if gw_is_finite_f64(threshold) && threshold > 0.0 && threshold <= 1.0 {
+        g.cache_threshold = threshold
+    }
+    if max_entries > 0 {
+        $lim := max_entries
+        if lim > MAX_SEMANTIC_CACHE_ENTRIES { lim = MAX_SEMANTIC_CACHE_ENTRIES }
+        g.cache_max_entries = lim
+    }
+    gw_unlock(g)
+}
+
+pub fn (g &Gateway) estimate_cost_usd(route_idx int, prompt_tokens int, completion_tokens int) f64 {
+    gw_lock_ro(g)
+    if route_idx < 0 || route_idx >= g.routes.len {
+        gw_unlock_ro(g)
+        << 0.0
+    }
+    in_p := g.routes[route_idx].input_cost_per_1m
+    out_p := g.routes[route_idx].output_cost_per_1m
+    gw_unlock_ro(g)
+    in_c := (f64(prompt_tokens) / 1000000.0) * in_p
+    out_c := (f64(completion_tokens) / 1000000.0) * out_p
+    << in_c + out_c
+}
+
+fn gw_lock_ro(g &Gateway) {
+    _ := <-g.mu_ch
+}
+
+fn gw_unlock_ro(g &Gateway) {
+    g.mu_ch <- 1
+}
+
+fn gw_lock(g $&Gateway) {
+    _ := <-g.mu_ch
+}
+
+fn gw_unlock(g $&Gateway) {
+    g.mu_ch <- 1
+}
+
+fn is_trip_worthy_error(msg &string) bool {
+    if strings.contains(msg, "HTTP 400") || strings.contains(msg, "HTTP 401") ||
+       strings.contains(msg, "HTTP 403") || strings.contains(msg, "HTTP 404") ||
+       strings.contains(msg, "HTTP 422") ||
+       strings.contains(msg, "status 400") || strings.contains(msg, "status 401") ||
+       strings.contains(msg, "status 403") || strings.contains(msg, "status 404") ||
+       strings.contains(msg, "status 422") ||
+       strings.contains(msg, "HTTP error 400") || strings.contains(msg, "HTTP error 401") ||
+       strings.contains(msg, "HTTP error 403") || strings.contains(msg, "HTTP error 404") ||
+       strings.contains(msg, "HTTP error 422") {
+        << false
+    }
+    << true
+}
+
+fn check_gw_rate_limit(g $&Gateway, now_ms int) int {
+    gw_lock(g)
+    if g.closed {
+        gw_unlock(g)
+        >> errors.new("gateway: gateway is closed")
+    }
+    if now_ms - g.window_start_ms >= 60000 {
+        g.window_start_ms = now_ms
+        g.window_requests = 0
+        g.window_tokens = 0
+    }
+    if g.budget_limit_usd > 0.0 && g.stats.estimated_cost_usd >= g.budget_limit_usd {
+        g.stats.failed_requests += 1
+        gw_unlock(g)
+        gw_record_stats_req(g, false, false, true, 0, 0, 0.0)
+        >> errors.new("gateway: budget limit exceeded")
+    }
+    if g.rate_limit_tpm > 0 && g.window_tokens >= g.rate_limit_tpm {
+        g.stats.failed_requests += 1
+        gw_unlock(g)
+        gw_record_stats_req(g, false, false, true, 0, 0, 0.0)
+        >> errors.new("gateway: tpm rate limit exceeded")
+    }
+    rpm := g.rate_limit_rpm
+    redis_on := g.redis_enabled
+    if rpm <= 0 {
+        gw_unlock(g)
+        << 0
+    }
+    if !redis_on {
+        if g.window_requests >= rpm {
+            g.stats.failed_requests += 1
+            gw_unlock(g)
+            >> errors.new("gateway: rate limit exceeded")
+        }
+        g.window_requests += 1
+        gw_unlock(g)
+        << 0
+    }
+    gw_unlock(g)
+    bucket := now_ms / 60000
+    elapsed_ms := now_ms % 60000
+    prev_weight := f64(60000 - elapsed_ms) / 60000.0
+    $found_prev := false
+    prev_s := gw_redis_get_str(g, g.redis_prefix + "rpm:" + str(bucket - 1), $&found_prev)
+    prev_cnt := gw_parse_int_or(&prev_s, 0)
+    cur_key := g.redis_prefix + "rpm:" + str(bucket)
+    cur_cnt := gw_redis_incr(g, "" + cur_key, 120)
+    eff := f64(prev_cnt) * prev_weight + f64(cur_cnt)
+    if eff > f64(rpm) {
+        gw_redis_decr(g, cur_key)
+        gw_lock(g)
+        g.stats.failed_requests += 1
+        gw_unlock(g)
+        gw_record_stats_req(g, false, false, true, 0, 0, 0.0)
+        >> errors.new("gateway: rate limit exceeded")
+    }
+    << 0
+}
+
+fn try_claim_route(g $&Gateway, i int, now_ms int, last_err $&string) bool {
+    gw_lock(g)
+    if g.closed || i < 0 || i >= g.routes.len {
+        *last_err = "gateway: gateway is closed"
+        gw_unlock(g)
+        << false
+    }
+    rt := $&g.routes[i]
+    if !rt.enabled {
+        gw_unlock(g)
+        << false
+    }
+    if rt.circuit_open_until_ms > now_ms {
+        *last_err = rt.name + ": circuit open"
+        gw_unlock(g)
+        << false
+    }
+    $need_redis_cb := false
+    $rt_name := rt.name + ""
+    if rt.circuit_open_until_ms > 0 {
+        if rt.half_open_in_flight {
+            *last_err = rt.name + ": circuit half-open busy"
+            gw_unlock(g)
+            << false
+        }
+        rt.half_open_in_flight = true
+    } else if g.redis_enabled {
+        need_redis_cb = true
+    }
+    if !need_redis_cb {
+        if i < g.route_requests.len {
+            g.route_requests[i] += 1
+        }
+    }
+    gw_unlock(g)
+    if need_redis_cb {
+        if gw_redis_cb_open(g, &rt_name, now_ms) {
+            *last_err = rt_name + ": circuit open"
+            << false
+        }
+        gw_lock(g)
+        if i < g.route_requests.len {
+            g.route_requests[i] += 1
+        }
+        gw_unlock(g)
+    }
+    << true
+}
+
+fn record_route_success(g $&Gateway, i int, pt_u int, ct_u int, cached_u int, total_u int) {
+    $eff_pt := f64(pt_u)
+    if cached_u > 0 && cached_u <= pt_u {
+        eff_pt = f64(pt_u - cached_u) + f64(cached_u) * 0.1
+    }
+    gw_lock(g)
+    if i < 0 || i >= g.routes.len {
+        gw_unlock(g)
+        <<
+    }
+    g.routes[i].consecutive_failures = 0
+    g.routes[i].circuit_open_until_ms = 0
+    g.routes[i].half_open_in_flight = false
+    in_cost := (eff_pt / 1000000.0) * g.routes[i].input_cost_per_1m
+    out_cost := (f64(ct_u) / 1000000.0) * g.routes[i].output_cost_per_1m
+    cost := in_cost + out_cost
+    g.stats.total_prompt_tokens += pt_u
+    g.stats.total_completion_tokens += ct_u
+    g.stats.estimated_cost_usd += cost
+    $tok_add := total_u
+    if tok_add <= 0 { tok_add = pt_u + ct_u }
+    g.window_tokens += tok_add
+    rname := g.routes[i].name + ""
+    gw_unlock(g)
+    gw_redis_cb_success(g, &rname)
+    gw_record_stats_req(g, false, false, false, pt_u, ct_u, cost)
+}
+
+fn record_route_fail_idx(g $&Gateway, i int, now_ms int, err_msg string, last_err $&string) {
+    trip := is_trip_worthy_error(&err_msg)
+    gw_lock(g)
+    if i < 0 || i >= g.routes.len {
+        gw_unlock(g)
+        <<
+    }
+    if i < g.route_errors.len {
+        g.route_errors[i] += 1
+    }
+    g.routes[i].half_open_in_flight = false
+    if trip {
+        g.routes[i].consecutive_failures += 1
+        if g.fail_threshold > 0 && g.routes[i].consecutive_failures >= g.fail_threshold {
+            $cd := g.cooldown_ms
+            if cd <= 0 { cd = 30000 }
+            g.routes[i].circuit_open_until_ms = now_ms + cd
+        }
+    }
+    rname := g.routes[i].name + ""
+    ft := g.fail_threshold
+    cm := g.cooldown_ms
+    gw_unlock(g)
+    if trip {
+        gw_redis_cb_failure(g, &rname, ft, cm, now_ms)
+    }
+    *last_err = rname + ": " + err_msg
+}
+
+fn try_route_at(g $&Gateway, req &openai.ChatRequest, i int, now_ms int, tried $&int, last_err $&string, pt_override &ProviderPassthrough) RouteAttempt {
+    if !try_claim_route(g, i, now_ms, last_err) {
+        << RouteAttempt{ok: false, err_msg: *last_err, resp: empty_gw_chat_resp()}
+    }
+    $snap_ok := false
+    rt_snap := gw_snapshot_route(g, i, $&snap_ok)
+    if !snap_ok {
+        *last_err = "gateway: gateway is closed"
+        << RouteAttempt{ok: false, err_msg: *last_err, resp: empty_gw_chat_resp()}
+    }
+    if *tried > 0 {
+        gw_lock(g)
+        g.stats.fallbacks += 1
+        gw_unlock(g)
+        gw_record_stats_req(g, false, true, false, 0, 0, 0.0)
+    }
+    *tried += 1
+    att := try_route_dispatch(&rt_snap, req, pt_override)
+    if att.ok {
+        record_route_success(g, i, att.resp.usage.prompt_tokens, att.resp.usage.completion_tokens,
+                             att.resp.usage.cached_tokens, att.resp.usage.total_tokens)
+        << att
+    }
+    record_route_fail_idx(g, i, now_ms, att.err_msg + "", last_err)
+    << att
+}
+
+pub fn (g $&Gateway) chat_with_passthrough(req &openai.ChatRequest, pt &ProviderPassthrough) openai.ChatResponse {
+    gw_lock(g)
+    is_cl := g.closed
+    n_routes := g.routes.len
+    gw_unlock(g)
+    if is_cl {
+        >> errors.new("gateway: gateway is closed")
+    }
+    if n_routes == 0 {
+        >> errors.new("gateway: no provider routes configured")
+    }
+    now_ms := time.now_time().unix_milli()
+    _ := check_gw_rate_limit(g, now_ms) >>>
+    gw_lock(g)
+    g.stats.total_requests += 1
+    gw_unlock(g)
+    gw_record_stats_req(g, false, false, false, 0, 0, 0.0)
+    $last_err := "gateway: all routes failed"
+    $tried := 0
+    for i in 0:n_routes {
+        att := try_route_at(g, req, i, now_ms, $&tried, $&last_err, pt)
+        if att.ok { << ~att.resp }
+    }
+    gw_lock(g)
+    g.stats.failed_requests += 1
+    gw_unlock(g)
+    gw_record_stats_req(g, false, false, true, 0, 0, 0.0)
+    >> errors.new(last_err)
+}
+
+pub fn (g $&Gateway) chat_with_fallback(req &openai.ChatRequest) openai.ChatResponse {
+    empty_pt := empty_passthrough()
+    << g.chat_with_passthrough(req, &empty_pt) >>>
+}
+
+pub fn (g $&Gateway) chat_weighted(req &openai.ChatRequest) openai.ChatResponse {
+    gw_lock(g)
+    is_cl := g.closed
+    n_init := g.routes.len
+    gw_unlock(g)
+    if is_cl {
+        >> errors.new("gateway: gateway is closed")
+    }
+    if n_init == 0 {
+        >> errors.new("gateway: no provider routes configured")
+    }
+    now_ms := time.now_time().unix_milli()
+    _ := check_gw_rate_limit(g, now_ms) >>>
+    gw_lock(g)
+    g.stats.total_requests += 1
+    gw_unlock(g)
+    gw_record_stats_req(g, false, false, false, 0, 0, 0.0)
+
+    $n_routes := 0
+    start := gw_pick_weighted_start(g, now_ms, $&n_routes)
+    $last_err := "gateway: all routes failed"
+    $tried := 0
+    empty_pt := empty_passthrough()
+    if n_routes > 0 {
+        for off in 0:n_routes {
+            idx := (start + off) % n_routes
+            att := try_route_at(g, req, idx, now_ms, $&tried, $&last_err, &empty_pt)
+            if att.ok { << ~att.resp }
+        }
+    }
+    gw_lock(g)
+    g.stats.failed_requests += 1
+    gw_unlock(g)
+    gw_record_stats_req(g, false, false, true, 0, 0, 0.0)
+    >> errors.new(last_err)
+}

@@ -1,0 +1,450 @@
+@"github.com/xulang-org/packages/kafka"
+
+#compress/gzip
+#compress/lz4
+#compress/zstd
+#errors
+#hash/crc32
+#strings
+#time
+transport #"github.com/xulang-org/packages/transport"
+
+pub const COMPRESSION_NONE = 0
+pub const COMPRESSION_GZIP = 1
+pub const COMPRESSION_LZ4 = 3
+pub const COMPRESSION_ZSTD = 4
+pub const MAX_KAFKA_FRAME_BYTES = 67108864
+pub const MAX_KAFKA_DECOMPRESSED_BYTES = 67108864
+pub const MAX_KAFKA_STR_BYTES = 32767
+pub const MAX_KAFKA_BATCH_RECORDS = 262144
+pub const MAX_KAFKA_RECORD_HEADERS = 1024
+
+pub fn validate_kafka_str(s &string, label string) int {
+    if s.len > MAX_KAFKA_STR_BYTES {
+        >> errors.new("kafka: " + label + " exceeds INT16 max length")
+    }
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 {
+            >> errors.new("kafka: " + label + " contains NUL byte")
+        }
+    }
+    << 0
+}
+
+pub fn is_kafka_broker_app_err(msg &string) bool {
+    << strings.contains(msg, "produce error code ") ||
+       strings.contains(msg, "fetch error code ") ||
+       strings.contains(msg, "list_offsets error ") ||
+       strings.contains(msg, "find_coordinator error ") ||
+       strings.contains(msg, "offset_commit error ") ||
+       strings.contains(msg, "offset_fetch error ") ||
+       strings.contains(msg, "topic op failed for ") ||
+       strings.contains(msg, "sasl_handshake error ") ||
+       strings.contains(msg, "sasl_authenticate error ")
+}
+
+fn kafka_crc32c(data string) int {
+    << crc32.checksum_castagnoli(&data)
+}
+
+pub fn verify_record_batch_crc(batch &string) bool {
+    if batch.len < 61 { << false }
+    batch_len := decode_i32(batch, 8)
+    if batch_len < 49 || batch_len > batch.len - 12 { << false }
+    if (batch[16] & 255) != 2 { << false }
+    expected := decode_i32(batch, 17) & 4294967295
+    actual := kafka_crc32c((*batch)[21:(12 + batch_len)] + "") & 4294967295
+    << expected == actual
+}
+
+fn compress_records_payload(records_blob &string, codec int) string {
+    if codec == COMPRESSION_NONE {
+        << (*records_blob) + ""
+    }
+    if codec == COMPRESSION_GZIP {
+        << gzip.compress(records_blob) >>> (err) {
+            >> errors.new("kafka: gzip compress failed: " + err.msg())
+        }
+    }
+    if codec == COMPRESSION_LZ4 {
+        << lz4.compress(records_blob)
+    }
+    if codec == COMPRESSION_ZSTD {
+        << zstd.compress(records_blob) >>> (err) {
+            >> errors.new("kafka: zstd compress failed: " + err.msg())
+        }
+    }
+    >> errors.new("kafka: unsupported compression codec " + str(codec))
+}
+
+pub fn decompress_records_payload_limit(raw_records &string, codec int, limit_bytes int) string {
+    if limit_bytes < 0 || limit_bytes > MAX_KAFKA_DECOMPRESSED_BYTES {
+        >> errors.new("kafka: invalid decompression limit " + str(limit_bytes))
+    }
+    if codec == COMPRESSION_NONE {
+        if raw_records.len > limit_bytes {
+            >> errors.new("kafka: uncompressed record batch exceeds limit")
+        }
+        << (*raw_records) + ""
+    }
+    if raw_records.len == 0 {
+        << ""
+    }
+    if limit_bytes == 0 {
+        >> errors.new("kafka: decompressed records exceed memory budget")
+    }
+    if codec == COMPRESSION_GZIP {
+        << transport.gunzip_limit(raw_records, limit_bytes) >>> (err) {
+            >> errors.new("kafka: gzip decompress failed: " + err.msg())
+        }
+    }
+    if codec == COMPRESSION_LZ4 {
+        << transport.lz4_decompress_limit(raw_records, limit_bytes) >>> (err) {
+            >> errors.new("kafka: lz4 decompress failed: " + err.msg())
+        }
+    }
+    if codec == COMPRESSION_ZSTD {
+        << zstd.decompress_limit(raw_records, limit_bytes, zstd.DEFAULT_MAX_WINDOW) >>> (err) {
+            >> errors.new("kafka: zstd decompress failed: " + err.msg())
+        }
+    }
+    >> errors.new("kafka: unsupported compression codec " + str(codec))
+}
+
+fn decompress_records_payload(raw_records &string, codec int) string {
+    << decompress_records_payload_limit(raw_records, codec, MAX_KAFKA_DECOMPRESSED_BYTES) >>>
+}
+
+pub fn encode_i8(v int) string {
+    $b := ""
+    b.push_byte(v & 255)
+    << b
+}
+
+pub fn encode_i16(v int) string {
+    $b := ""
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+pub fn encode_i32(v int) string {
+    $b := ""
+    b.push_byte((v >> 24) & 255)
+    b.push_byte((v >> 16) & 255)
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+pub fn encode_i64(v int) string {
+    $b := ""
+    b.push_byte((v >> 56) & 255)
+    b.push_byte((v >> 48) & 255)
+    b.push_byte((v >> 40) & 255)
+    b.push_byte((v >> 32) & 255)
+    b.push_byte((v >> 24) & 255)
+    b.push_byte((v >> 16) & 255)
+    b.push_byte((v >> 8) & 255)
+    b.push_byte(v & 255)
+    << b
+}
+
+pub fn encode_string(s string) string {
+    if s.len == 0 {
+        << encode_i16(0)
+    }
+    << encode_i16(s.len) + s
+}
+
+pub fn encode_null_string() string {
+    << encode_i16(-1)
+}
+
+pub fn encode_bytes(b string) string {
+    if b.len == 0 {
+        << encode_i32(0)
+    }
+    << encode_i32(b.len) + b
+}
+
+pub fn encode_null_bytes() string {
+    << encode_i32(-1)
+}
+
+pub fn encode_zigzag_i32(n int) string {
+    $z := ((n << 1) ^ (n >> 31)) & 4294967295
+    $out := ""
+    while z >= 128 {
+        out.push_byte((z & 127) | 128)
+        z = z >> 7
+    }
+    out.push_byte(z & 127)
+    << out
+}
+
+pub fn encode_zigzag_i64(n int) string {
+    $z := (n << 1) ^ (n >> 63)
+    $out := ""
+    $steps := 0
+    while steps < 10 {
+        steps += 1
+        if z >= 0 && z < 128 {
+            out.push_byte(z & 127)
+            <-
+        }
+        if steps == 10 {
+            out.push_byte(z & 1)
+            <-
+        }
+        out.push_byte((z & 127) | 128)
+        z = (z >> 7) & 144115188075855871
+    }
+    << out
+}
+
+pub struct VarintResult {
+    pub value int
+    pub bytes_read int
+}
+
+pub fn decode_varint(s &string, off int) VarintResult {
+    if off < 0 || off >= s.len {
+        << VarintResult{value: 0, bytes_read: 0}
+    }
+    $val := 0
+    $shift := 0
+    $i := 0
+    while off + i < s.len {
+        if shift >= 64 {
+            << VarintResult{value: 0, bytes_read: 0}
+        }
+        b := s[off + i] & 255
+        if shift == 63 && (b & 127) > 1 {
+            << VarintResult{value: 0, bytes_read: 0}
+        }
+        val = val | ((b & 127) << shift)
+        i = i + 1
+        if (b & 128) == 0 {
+            << VarintResult{value: val, bytes_read: i}
+        }
+        shift = shift + 7
+    }
+    << VarintResult{value: 0, bytes_read: 0}
+}
+
+pub fn decode_zigzag(s &string, off int) VarintResult {
+    res := decode_varint(s, off)
+    if res.bytes_read <= 0 {
+        << VarintResult{value: 0, bytes_read: 0}
+    }
+    z := res.value
+    $orig := (z >> 1) & 9223372036854775807
+    if (z & 1) != 0 {
+        orig = -(orig + 1)
+    }
+    << VarintResult{value: orig, bytes_read: res.bytes_read}
+}
+
+pub fn decode_i16(s &string, off int) int {
+    if off < 0 || off + 2 > s.len {
+        << 0
+    }
+    b0 := s[off] & 255
+    b1 := s[off + 1] & 255
+    $v := (b0 << 8) | b1
+    if (v & 0x8000) != 0 {
+        v = v - 0x10000
+    }
+    << v
+}
+
+pub fn decode_i32(s &string, off int) int {
+    if off < 0 || off + 4 > s.len {
+        << 0
+    }
+    b0 := s[off] & 255
+    b1 := s[off + 1] & 255
+    b2 := s[off + 2] & 255
+    b3 := s[off + 3] & 255
+    $v := (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    if (v & 0x80000000) != 0 {
+        v = v - 0x100000000
+    }
+    << v
+}
+
+pub fn decode_i64(s &string, off int) int {
+    if off < 0 || off + 8 > s.len {
+        << 0
+    }
+    $v := 0
+    $i := 0
+    while i < 8 {
+        b := s[off + i] & 255
+        v = (v << 8) | b
+        i = i + 1
+    }
+    << v
+}
+
+pub fn build_request(api_key int, api_version int, correlation_id int, client_id string, body string) string {
+    $hdr := encode_i16(api_key)
+    hdr = hdr + encode_i16(api_version)
+    hdr = hdr + encode_i32(correlation_id)
+    hdr = hdr + encode_string(client_id)
+
+    total_len := hdr.len + body.len
+    << encode_i32(total_len) + hdr + body
+}
+
+fn assemble_record_batch(records_payload &string, rcount int, codec int) string {
+    now_ms := time.now_time().unix_nano() / 1000000
+    $last_delta := rcount - 1
+    if last_delta < 0 {
+        last_delta = 0
+    }
+    $batch_payload := encode_i16(codec & 7)
+    batch_payload = batch_payload + encode_i32(last_delta)
+    batch_payload = batch_payload + encode_i64(now_ms)
+    batch_payload = batch_payload + encode_i64(now_ms)
+    batch_payload = batch_payload + encode_i64(-1)
+    batch_payload = batch_payload + encode_i16(-1)
+    batch_payload = batch_payload + encode_i32(-1)
+    batch_payload = batch_payload + encode_i32(rcount)
+    batch_payload = batch_payload + (*records_payload)
+
+    crc := kafka_crc32c(batch_payload + "")
+    $batch_after_magic := encode_i32(crc) + batch_payload
+    $batch_header := encode_i32(-1) + encode_i8(2) + batch_after_magic
+    << encode_i64(0) + encode_i32(batch_header.len) + batch_header
+}
+
+fn encode_single_record_v2(key &string, val &string) string {
+    $rec_body := encode_i8(0)
+    rec_body = rec_body + encode_zigzag_i64(0)
+    rec_body = rec_body + encode_zigzag_i32(0)
+    if key.len > 0 {
+        rec_body = rec_body + encode_zigzag_i32(key.len) + (*key)
+    } else {
+        rec_body = rec_body + encode_zigzag_i32(-1)
+    }
+    rec_body = rec_body + encode_zigzag_i32(val.len) + (*val)
+    rec_body = rec_body + encode_zigzag_i32(0)
+    << encode_zigzag_i32(rec_body.len) + rec_body
+}
+
+pub fn build_record_batch(key string, val string) string {
+    record := encode_single_record_v2(&key, &val)
+    << assemble_record_batch(&record, 1, COMPRESSION_NONE)
+}
+
+pub fn build_record_batch_compressed(key string, val string, codec int) string {
+    record := encode_single_record_v2(&key, &val)
+    compressed := compress_records_payload(&record, codec) >>>
+    << assemble_record_batch(&compressed, 1, codec)
+}
+
+pub fn build_produce_request(correlation_id int, client_id string, topic string, partition int, key string, val string) string {
+    record_batch := build_record_batch(key, val)
+
+    $body := encode_null_string()
+    body = body + encode_i16(1)
+    body = body + encode_i32(5000)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i32(record_batch.len)
+    body = body + record_batch
+
+    << build_request(0, 3, correlation_id, client_id, body)
+}
+
+pub fn build_produce_request_compressed(correlation_id int, client_id string, topic string, partition int, key string, val string, codec int) string {
+    _ := validate_kafka_str(&client_id, "client_id") >>>
+    _ := validate_kafka_str(&topic, "topic") >>>
+    record_batch := build_record_batch_compressed(key, val, codec) >>>
+    $body := encode_null_string()
+    body = body + encode_i16(1)
+    body = body + encode_i32(5000)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i32(record_batch.len)
+    body = body + record_batch
+    << build_request(0, 3, correlation_id, client_id, body)
+}
+
+pub fn build_fetch_request(correlation_id int, client_id string, topic string, partition int, offset int) string {
+    $body := encode_i32(-1)
+    body = body + encode_i32(2000)
+    body = body + encode_i32(1)
+    body = body + encode_i32(10485760)
+    body = body + encode_i8(0)
+    body = body + encode_i32(1)
+    body = body + encode_string(topic)
+    body = body + encode_i32(1)
+    body = body + encode_i32(partition)
+    body = body + encode_i64(offset)
+    body = body + encode_i32(1048576)
+
+    << build_request(1, 4, correlation_id, client_id, body)
+}
+
+pub fn build_metadata_request(correlation_id int, client_id string, topic string) string {
+    $body := ""
+    if topic.len > 0 {
+        body = encode_i32(1) + encode_string(topic)
+    } else {
+        body = encode_i32(0)
+    }
+    << build_request(3, 0, correlation_id, client_id, body)
+}
+
+pub fn build_apiversions_request(correlation_id int, client_id string) string {
+    << build_request(18, 0, correlation_id, client_id, "")
+}
+
+pub fn parse_produce_response(resp string) int {
+    if resp.len < 10 {
+        >> errors.new("kafka: response too short")
+    }
+    $off := 4
+    num_topics := decode_i32(&resp, off)
+    off = off + 4
+    if num_topics <= 0 {
+        >> errors.new("kafka: no topics in produce response")
+    }
+    if off + 2 > resp.len {
+        >> errors.new("kafka: truncated produce topic header")
+    }
+    topic_len := decode_i16(&resp, off)
+    off = off + 2
+    if topic_len < -1 || (topic_len > 0 && topic_len > resp.len - off) {
+        >> errors.new("kafka: truncated produce topic name")
+    }
+    if topic_len > 0 {
+        off = off + topic_len
+    }
+    if off + 4 > resp.len {
+        >> errors.new("kafka: truncated produce partitions header")
+    }
+    num_parts := decode_i32(&resp, off)
+    off = off + 4
+    if num_parts <= 0 {
+        >> errors.new("kafka: no partitions in produce response")
+    }
+    if off + 14 > resp.len {
+        >> errors.new("kafka: truncated produce partition entry")
+    }
+    _ := decode_i32(&resp, off)
+    off = off + 4
+    err_code := decode_i16(&resp, off)
+    off = off + 2
+    if err_code != 0 {
+        >> errors.new("kafka: produce error code " + str(err_code))
+    }
+    << decode_i64(&resp, off)
+}

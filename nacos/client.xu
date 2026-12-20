@@ -1,0 +1,420 @@
+@"github.com/xulang-org/packages/nacos"
+
+#net
+#net/http
+#crypto/tls
+#crypto/x509
+#errors
+#os
+#strings
+#time
+#encoding/json
+#net/url
+transport #github.com/xulang-org/packages/transport
+
+pub const MAX_CONFIG_BYTES = 16777216
+
+pub struct Response {
+    pub status_code int
+    pub headers string
+    pub body string
+}
+
+pub struct Client {
+    pub host string
+    pub port int
+    pub secure bool
+    pub namespace_id string
+    pub access_token string
+    pub timeout_ns int
+    pub max_retries int
+    pub tls_insecure_skip_verify bool
+    pub tls_server_name string
+    pub tls_root_ca_pem string
+    pub tls_cert_pem string
+    pub tls_key_pem string
+    tls_pool transport.PoolCache
+}
+
+fn parse_int_def(s string, def int) int {
+    if s.len == 0 {
+        << def
+    }
+    n := parse_int(s) >>> (err) {
+        << def
+    }
+    << n
+}
+
+fn safe_close(fd int) {
+    if fd >= 0 {
+        net.conn_close(fd) >>> (e) {
+            <<
+        }
+    }
+}
+
+fn nacos_apply_fd_timeout(fd int, timeout_ns int) {
+    if fd >= 0 {
+        transport.enable_fd_nosigpipe(fd)
+        if timeout_ns > 0 {
+            _ := os.set_sock_timeout(fd, timeout_ns) >>> (_) { << }
+        }
+    }
+}
+
+fn nacos_base_client(host string, port int, secure bool, namespace string, access_token string, max_idle int) Client {
+    << Client{
+        host: host,
+        port: port,
+        secure: secure,
+        namespace_id: namespace,
+        access_token: access_token,
+        timeout_ns: transport.DEFAULT_TIMEOUT_NS,
+        max_retries: 0,
+        tls_insecure_skip_verify: false,
+        tls_server_name: "",
+        tls_root_ca_pem: "",
+        tls_cert_pem: "",
+        tls_key_pem: "",
+        tls_pool: transport.new_pool_cache(max_idle)
+    }
+}
+
+pub fn (c &Client) clone_client() Client {
+    << Client{
+        host: strings.clone(&c.host),
+        port: c.port,
+        secure: c.secure,
+        namespace_id: strings.clone(&c.namespace_id),
+        access_token: strings.clone(&c.access_token),
+        timeout_ns: c.timeout_ns,
+        max_retries: c.max_retries,
+        tls_insecure_skip_verify: c.tls_insecure_skip_verify,
+        tls_server_name: strings.clone(&c.tls_server_name),
+        tls_root_ca_pem: strings.clone(&c.tls_root_ca_pem),
+        tls_cert_pem: strings.clone(&c.tls_cert_pem),
+        tls_key_pem: strings.clone(&c.tls_key_pem),
+        tls_pool: c.tls_pool.dup()
+    }
+}
+
+fn (c &Client) effective_timeout_ns() int {
+    if c.timeout_ns <= 0 { << transport.DEFAULT_TIMEOUT_NS }
+    << c.timeout_ns
+}
+
+pub fn (c $&Client) set_timeout_ns(ns int) {
+    if ns > 0 { c.timeout_ns = ns }
+}
+
+pub fn (c $&Client) set_max_retries(n int) {
+    $v := n
+    if v < 0 { v = 0 }
+    c.max_retries = v
+}
+
+pub fn (c $&Client) set_tls_server_name(name string) {
+    c.tls_server_name = name + ""
+}
+
+pub fn (c $&Client) set_insecure_skip_verify(skip bool) {
+    c.tls_insecure_skip_verify = skip
+}
+
+pub fn (c $&Client) set_tls_pem(root_ca_pem string, cert_pem string, key_pem string, insecure_skip_verify bool) {
+    c.tls_root_ca_pem = root_ca_pem + ""
+    c.tls_cert_pem = cert_pem + ""
+    c.tls_key_pem = key_pem + ""
+    c.tls_insecure_skip_verify = insecure_skip_verify
+}
+
+pub fn (c &Client) set_idle_ttl_ns(ttl_ns int) {
+    c.tls_pool.set_idle_ttl_ns(ttl_ns)
+}
+
+pub fn (c &Client) idle_ttl_ns() int {
+    << c.tls_pool.idle_ttl_ns()
+}
+
+pub fn (c &Client) evict_expired() int {
+    << c.tls_pool.evict_expired()
+}
+
+pub fn (c &Client) set_ping_on_borrow(enable bool) {
+    c.tls_pool.set_ping_on_borrow(enable)
+}
+
+pub fn (c &Client) ping_on_borrow() bool {
+    << c.tls_pool.ping_on_borrow()
+}
+
+pub fn (c &Client) idle_connections() int {
+    << c.tls_pool.idle_count()
+}
+
+pub fn (c &Client) close() int {
+    << c.tls_pool.close()
+}
+
+fn nacos_bool_str(v bool) string {
+    if v { << "1" }
+    << "0"
+}
+
+fn (c &Client) build_tls_cfg() tls.Config {
+    $sni := c.host + ""
+    if c.tls_server_name.len > 0 { sni = c.tls_server_name + "" }
+    $cfg := tls.new_config(sni)
+    cfg.insecure_skip_verify = c.tls_insecure_skip_verify
+    cfg.cert_pem = c.tls_cert_pem + ""
+    cfg.key_pem = c.tls_key_pem + ""
+    if c.tls_root_ca_pem.len > 0 {
+        _ := x509.append_certificates($&cfg.root_cas, &c.tls_root_ca_pem) >>> (err) {
+            >> errors.new("nacos: invalid tls_root_ca_pem: " + err.msg())
+        }
+    }
+    << cfg
+}
+
+fn (c &Client) tls_cache_key() string {
+    << "https://" + c.host + ":" + str(c.port) + "|" + nacos_bool_str(c.tls_insecure_skip_verify) + "|" +
+       c.tls_server_name + "|" + c.tls_root_ca_pem + "|" + c.tls_cert_pem
+}
+
+pub fn new_client(endpoint string, namespace string) Client {
+    << new_client_token(endpoint, namespace, "")
+}
+
+pub fn new_client_token(endpoint string, namespace string, access_token string) Client {
+    if strings.has_prefix(&endpoint, "https://") {
+        ep := transport.parse_endpoint(endpoint, 8848) >>> (err) {
+            << nacos_base_client("127.0.0.1", 8848, true, namespace, access_token, 8)
+        }
+        << nacos_base_client(ep.host, ep.port, true, namespace, access_token, 8)
+    }
+    $ep := endpoint
+    prefix_http := "http://"
+    if ep.len >= prefix_http.len && ep[0:prefix_http.len] == prefix_http {
+        ep = ep[prefix_http.len:ep.len]
+    }
+    $host := "127.0.0.1"
+    $port := 8848
+    $colon := -1
+    $i := 0
+    while i < ep.len {
+        if (ep[i] & 255) == 58 {
+            colon = i
+            <-
+        }
+        i = i + 1
+    }
+    if colon >= 0 {
+        host = ep[0:colon]
+        p_str := ep[(colon + 1):ep.len]
+        port = parse_int_def(p_str, 8848)
+    } else {
+        if ep.len > 0 {
+            host = ep
+        }
+    }
+    << nacos_base_client(host, port, false, namespace, access_token, 8)
+}
+
+pub fn (c Client) request(method string, path string, body string) Response {
+    << c.request_with_headers(method, path, body, "") >>>
+}
+
+fn nacos_try_tls_once(c &Client, ck &string, req &string, method &string, wait int, err_out $&string) http.Response {
+    *err_out = ""
+    ep := transport.Endpoint{scheme: "https", host: c.host + "", port: c.port, path: "", secure: true}
+    cfg := c.build_tls_cfg() >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+    << c.tls_pool.request_with_limit(ck, ep, cfg, *req + "", *method + "", wait, MAX_CONFIG_BYTES) >>> (err) {
+        *err_out = err.msg()
+        << http.new_response()
+    }
+}
+
+fn nacos_try_plain_once(c Client, addr &string, method &string, path &string, body &string, extra_headers &string, wait int, err_out $&string) Response {
+    *err_out = ""
+    fd := net.dial_ns((*addr) + "", wait) >>> (err) {
+        *err_out = "nacos dial failed: " + err.msg()
+        << Response{status_code: 0, headers: "", body: ""}
+    }
+    nacos_apply_fd_timeout(fd, wait)
+    $reusable := false
+    res := c.request_on_fd_headers(fd, (*method) + "", (*path) + "", (*body) + "", (*extra_headers) + "", $&reusable) >>> (err) {
+        safe_close(fd)
+        *err_out = err.msg()
+        << Response{status_code: 0, headers: "", body: ""}
+    }
+    safe_close(fd)
+    << res
+}
+
+fn validate_nacos_extra_headers(raw &string) int {
+    if raw.len == 0 { << 0 }
+    if strings.contains(raw, "\r\n\r\n") || !strings.has_suffix(raw, "\r\n") {
+        >> errors.new("nacos: invalid extra_headers framing")
+    }
+    trimmed := (*raw)[0:raw.len - 2]
+    lines := strings.split(&trimmed, "\r\n")
+    _ := transport.validate_header_lines(&lines) >>>
+    if transport.has_header_line(&lines, "host") ||
+       transport.has_header_line(&lines, "content-length") ||
+       transport.has_header_line(&lines, "transfer-encoding") ||
+       transport.has_header_line(&lines, "content-type") {
+        >> errors.new("nacos: extra_headers cannot override framing headers")
+    }
+    << 0
+}
+
+fn nacos_should_retry_resp(err_msg &string, status_code int) bool {
+    if err_msg.len == 0 {
+        << status_code == 429 || status_code >= 500
+    }
+    << transport.sp_is_retriable_err(err_msg)
+}
+
+pub fn (c Client) request_with_headers(method string, path string, body string, extra_headers string) Response {
+    if c.is_closed() { >> errors.new("nacos: client is closed") }
+    if body.len > MAX_CONFIG_BYTES { >> errors.new("nacos: request body exceeds max size") }
+    _ := validate_nacos_extra_headers(&extra_headers) >>>
+    wait := c.effective_timeout_ns()
+    $max_r := c.max_retries
+    if max_r < 0 { max_r = 0 }
+    $p := path + ""
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+    if c.secure {
+        $req := method + " " + p + " HTTP/1.1\r\n"
+        req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+        req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+        if extra_headers.len > 0 { req = req + extra_headers }
+        if body.len > 0 || method != "HEAD" {
+            req = req + "Content-Type: application/x-www-form-urlencoded\r\n"
+            req = req + "Content-Length: " + str(body.len) + "\r\n"
+        }
+        req = req + "Connection: keep-alive\r\n\r\n"
+        if body.len > 0 { req = req + body }
+        ck := c.tls_cache_key()
+        $attempt := 0
+        for {
+            $err_msg := ""
+            resp := nacos_try_tls_once(&c, &ck, &req, &method, wait, $&err_msg)
+            if err_msg.len == 0 && resp.status_code != 429 && resp.status_code < 500 {
+                << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+            }
+            if attempt < max_r && nacos_should_retry_resp(&err_msg, resp.status_code) {
+                time.sleep(transport.retry_backoff_ns(attempt, &resp.headers))
+                attempt += 1
+                ->
+            }
+            if err_msg.len > 0 { >> errors.new(err_msg) }
+            << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+        }
+    }
+    addr := c.host + ":" + str(c.port)
+    $attempt := 0
+    for {
+        $err_msg := ""
+        res := nacos_try_plain_once(c.clone_client(), &addr, &method, &p, &body, &extra_headers, wait, $&err_msg)
+        if err_msg.len == 0 && res.status_code != 429 && res.status_code < 500 {
+            << res
+        }
+        if attempt < max_r && nacos_should_retry_resp(&err_msg, res.status_code) {
+            time.sleep(transport.retry_backoff_ns(attempt, &res.headers))
+            attempt += 1
+            ->
+        }
+        if err_msg.len > 0 { >> errors.new(err_msg) }
+        << res
+    }
+    << Response{status_code: 0, headers: "", body: ""}
+}
+
+fn (c Client) request_at(fd int, method string, path string, body string, reusable $&bool) Response {
+    << c.request_at_headers(fd, method, path, body, "", reusable) >>>
+}
+
+fn (c Client) request_at_headers(fd int, method string, path string, body string, extra_headers string, reusable $&bool) Response {
+    if c.secure {
+        *reusable = false
+        << c.request_with_headers(method, path, body, extra_headers) >>>
+    }
+    if fd < 0 { << c.request_with_headers(method, path, body, extra_headers) >>> }
+    << c.request_on_fd_headers(fd, method, path, body, extra_headers, reusable) >>>
+}
+
+fn (c Client) request_on_fd(fd int, method string, path string, body string, reusable $&bool) Response {
+    << c.request_on_fd_headers(fd, method, path, body, "", reusable) >>>
+}
+
+fn (c Client) request_on_fd_headers(fd int, method string, path string, body string, extra_headers string, reusable $&bool) Response {
+    *reusable = false
+    if c.is_closed() { >> errors.new("nacos: client is closed") }
+    if body.len > MAX_CONFIG_BYTES { >> errors.new("nacos: request body exceeds max size") }
+    _ := validate_nacos_extra_headers(&extra_headers) >>>
+
+    $p := path
+    if p.len == 0 || (p[0] & 255) != 47 { p = "/" + p }
+    _ := transport.validate_http_target(&p) >>>
+
+    $req := method + " " + p + " HTTP/1.1\r\n"
+    req = req + "Host: " + c.host + ":" + str(c.port) + "\r\n"
+    req = req + "Accept-Encoding: gzip, zstd, lz4\r\n"
+    if extra_headers.len > 0 { req = req + extra_headers }
+    if body.len > 0 || method != "HEAD" {
+        req = req + "Content-Type: application/x-www-form-urlencoded\r\n"
+        req = req + "Content-Length: " + str(body.len) + "\r\n"
+    }
+    req = req + "Connection: keep-alive\r\n\r\n"
+    if body.len > 0 { req = req + body }
+
+    $keep := false
+    resp := transport.roundtrip_fd_limit_timeout(fd, &req, method + "", MAX_CONFIG_BYTES, c.effective_timeout_ns(), $&keep) >>>
+    *reusable = keep && resp.status_code >= 200 && resp.status_code < 500
+    << Response{status_code: resp.status_code, headers: resp.headers, body: resp.body}
+}
+
+pub fn (c Client) ping() bool {
+    $reusable := false
+    << c.ping_at(-1, $&reusable)
+}
+
+fn (c Client) ping_at(fd int, reusable $&bool) bool {
+    resp := c.request_at(fd, "GET", "/nacos/v1/console/health/liveness", "", reusable) >>> (_) {
+        << false
+    }
+    << resp.status_code == 200
+}
+
+fn (c Client) probe_head_at(fd int) bool {
+    $reusable := false
+    resp := c.request_on_fd(fd, "HEAD", "/nacos/v1/console/health/liveness", "", $&reusable) >>> (_) {
+        << false
+    }
+    << reusable && resp.status_code >= 200 && resp.status_code < 500
+}
+
+pub fn (c Client) login(username string, password string) string {
+    u := url.query_escape(&username)
+    p := url.query_escape(&password)
+    body := "username=" + u + "&password=" + p
+    resp := c.request("POST", "/nacos/v1/auth/login", body) >>>
+    if resp.status_code != 200 {
+        >> errors.new("nacos: login failed (" + str(resp.status_code) + "): " + resp.body)
+    }
+    d := json.parse_arena(&resp.body)
+    if d.ok() && d.is_dict(d.root()) {
+        tn := transport.arena_get(&d, d.root(), "accessToken")
+        if tn >= 0 && d.is_string(tn) {
+            tok := d.as_string(tn) >>> (_) { << "" }
+            if tok.len > 0 { << tok }
+        }
+    }
+    >> errors.new("nacos: missing accessToken in login response")
+}

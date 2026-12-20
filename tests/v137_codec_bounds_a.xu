@@ -1,0 +1,278 @@
+@main
+
+#errors
+#strings
+agent #"github.com/xulang-org/packages/agent"
+gateway #"github.com/xulang-org/packages/gateway"
+openai #"github.com/xulang-org/packages/openai"
+postgres #"github.com/xulang-org/packages/postgres"
+prompt #"github.com/xulang-org/packages/prompt"
+
+fn expect_pgvec_decode_err(raw string) bool {
+    _ := postgres.vector_decode(&raw) >>> (_) { << true }
+    << false
+}
+
+fn expect_pgvec_enc_err(v &[]f32) bool {
+    _ := postgres.vector_encode_checked(v) >>> (_) { << true }
+    << false
+}
+
+fn expect_pgvec_enc64_err(v &[]f64) bool {
+    _ := postgres.vector_encode_f64_checked(v) >>> (_) { << true }
+    << false
+}
+
+fn expect_load_strict_err(path string) bool {
+    _ := agent.load_skill_file_strict(path) >>> (_) { << true }
+    << false
+}
+
+fn expect_load_mem_sqlite_err(path string) bool {
+    _ := agent.load_memory_sqlite(path) >>> (_) { << true }
+    << false
+}
+
+fn reg_worker(reg agent.SkillRegistry, wid int, done chan int) {
+    for i in 0:6 {
+        nm := "item_" + str(wid) + "_" + str(i)
+        reg.register(agent.Skill{
+            name: nm + "",
+            description: "entry " + nm,
+            body: "data " + str(i),
+            path: nm + ".txt"
+        })
+        _ := reg.format_catalog()
+    }
+    done <- 1
+}
+
+fn test_pgvector_bounds() int {
+    ok_raw := "[1.5, -2.25, 3.0]"
+    v := postgres.vector_decode(&ok_raw) >>>
+    if v.len != 3 || v[0] != f32(1.5) || v[1] != f32(-2.25) || v[2] != f32(3.0) {
+        >> errors.new("pgvector valid decode mismatch")
+    }
+    if !expect_pgvec_decode_err("[1.0, NaN]") ||
+       !expect_pgvec_decode_err("[1.0, Inf]") ||
+       !expect_pgvec_decode_err("[1.0, -Inf]") ||
+       !expect_pgvec_decode_err("[1.0, 1e400]") ||
+       !expect_pgvec_decode_err("[1.0, ]") {
+        >> errors.new("pgvector failed to reject malformed or non-finite literal")
+    }
+    $huge_lit := "["
+    for i in 0:(postgres.MAX_PGVECTOR_DIM + 1) {
+        if i > 0 { huge_lit.push_str(",") }
+        huge_lit.push_str("1")
+    }
+    huge_lit.push_str("]")
+    if !expect_pgvec_decode_err(huge_lit) {
+        >> errors.new("pgvector failed to enforce MAX_PGVECTOR_DIM")
+    }
+    nan64 := 0.0 / 0.0
+    inf64 := 1.0 / 0.0
+    bad32 := [f32(1.0), f32(nan64)]
+    bad64 := [1.0, inf64]
+    if !expect_pgvec_enc_err(&bad32) || !expect_pgvec_enc64_err(&bad64) {
+        >> errors.new("pgvector checked encoders did not reject NaN/Inf")
+    }
+    sanitized := postgres.vector_encode_f64(&bad64)
+    if sanitized != "[1,0]" {
+        >> errors.new("pgvector vector_encode_f64 sanitize mismatch: " + sanitized)
+    }
+    << 0
+}
+
+fn test_yaml_entries_and_compacted_memory() int {
+    sreg := agent.new_skill_registry()
+    sm := sreg.load_file_strict("v137_ok_meta.md") >>>
+    if sm.name != "calc-unit" || sm.tags.len != 2 || sm.allowed_tools.len != 2 {
+        >> errors.new("strict YAML header parse mismatch")
+    }
+    if sm.metadata.get_or("owner", "") != "core" ||
+       sm.metadata.get_or("bad_nan", "x") != "" ||
+       sm.metadata.get_or("bad_inf", "x") != "" {
+        >> errors.new("YAML non-finite metadata was not sanitized")
+    }
+    hr_meta := agent.load_skill_file_strict("v137_hr_doc.md") >>>
+    if hr_meta.name != "v137_hr_doc.md" || !strings.contains(&hr_meta.body, "Heading") {
+        >> errors.new("horizontal rule falsely treated as YAML header")
+    }
+    if !expect_load_strict_err("v137_bad_unclosed.md") ||
+       !expect_load_strict_err("v137_bad_list.md") {
+        >> errors.new("load_skill_file_strict failed to reject malformed header")
+    }
+
+    sreg.set_max_skills(8)
+    sdone := chan int{cap: 4}
+    for w in 0:4 {
+        xu reg_worker(sreg.dup(), w, sdone)
+    }
+    for _ in 0:4 { _ := <-sdone }
+    if sreg.len() != 8 {
+        >> errors.new("SkillRegistry max_skills cap mismatch: " + str(sreg.len()))
+    }
+
+    $mem := agent.new_memory(3)
+    id1 := mem.remember("alpha zero vector orth", "t1", &[0.0, 1.0, 0.0]) >>>
+    id2 := mem.remember("beta removed row", "t2", &[1.0, 0.0, 0.0]) >>>
+    id3 := mem.remember("gamma tail item", "t3", &[0.0, 0.0, 1.0]) >>>
+    _ := id1
+    _ := id3
+    st_ref := $&mem.store
+    _ := st_ref.compact_vectors()
+    if !mem.store.is_compacted() {
+        >> errors.new("expected compacted AgentMemory store")
+    }
+    if !mem.forget(id2) || !mem.store.is_compacted() || mem.store.len() != 2 {
+        >> errors.new("compacted AgentMemory forget broke compaction or count")
+    }
+    hits := mem.recall("alpha", &[0.0, 1.0, 0.0], 2)
+    if hits.len != 2 || hits[0].chunk.embedding.len != 3 || hits[0].chunk.embedding[1] != f32(1.0) {
+        >> errors.new("compacted AgentMemory recall lost vector after forget")
+    }
+    db_path := "v137_ok_vec.db"
+    saved := mem.save_sqlite(db_path + "") >>>
+    if saved != 2 {
+        >> errors.new("compacted AgentMemory save_sqlite count mismatch")
+    }
+    loaded := agent.load_memory_sqlite(db_path) >>>
+    lhits := loaded.recall("gamma", &[0.0, 0.0, 1.0], 2)
+    if loaded.store.len() != 2 || lhits.len != 2 || lhits[0].chunk.embedding.len != 3 {
+        >> errors.new("compacted AgentMemory sqlite roundtrip lost vectors")
+    }
+    if !expect_load_mem_sqlite_err("v137_corrupt_vec.db") {
+        >> errors.new("load_memory_sqlite accepted corrupt vector row")
+    }
+    << 0
+}
+
+fn expect_render_err(tpl string, vars &map[string]string, req &[]string) bool {
+    _ := prompt.render_template(&tpl, vars, req) >>> (_) { << true }
+    << false
+}
+
+fn expect_gw_cached_err(sgw &gateway.SharedGateway, req &openai.ChatRequest, emb &[]f32) bool {
+    _ := sgw.chat_cached(req, emb) >>> (_) { << true }
+    << false
+}
+
+fn prompt_worker(reg prompt.PromptRegistry, wid int, done chan int) {
+    reqs := ["k"]
+    for i in 0:6 {
+        nm := "tpl_" + str(wid) + "_" + str(i)
+        reg.register(prompt.new_template(nm, "v1", "v_sys", "v_usr", &reqs))
+        _ := reg.list_names()
+    }
+    done <- 1
+}
+
+fn gw_ro_worker(sgw gateway.SharedGateway, done chan int) {
+    for _ in 0:20 {
+        _ := sgw.get_stats()
+        _ := sgw.format_metrics_prometheus()
+        _ := sgw.idle_connections()
+        if sgw.is_closed() {
+            done <- 0
+            <<
+        }
+    }
+    done <- 1
+}
+
+fn test_prompt_and_gateway_bounds() int {
+    open_if := string_from_byte(123) + string_from_byte(123) + "#if ok" + string_from_byte(125) + string_from_byte(125)
+    close_if := string_from_byte(123) + string_from_byte(123) + "/if" + string_from_byte(125) + string_from_byte(125)
+    var_ref := string_from_byte(123) + string_from_byte(123) + "big" + string_from_byte(125) + string_from_byte(125)
+    $deep := ""
+    for _ in 0:66 { deep.push_str(open_if) }
+    deep.push_str("x")
+    for _ in 0:66 { deep.push_str(close_if) }
+    $vars := map[string]string{}
+    vars["ok"] = "true"
+    empty_req := []string{}
+    if !expect_render_err(deep, &vars, &empty_req) {
+        >> errors.new("prompt failed to reject >64 conditional depth")
+    }
+    if !expect_render_err(open_if + "unclosed", &vars, &empty_req) {
+        >> errors.new("prompt failed to reject unclosed conditional")
+    }
+    $chunk64k := ""
+    for _ in 0:65536 { chunk64k.push_byte(65) }
+    vars["big"] = chunk64k
+    $large_tpl := ""
+    for _ in 0:80 { large_tpl.push_str(var_ref) }
+    if !expect_render_err(large_tpl, &vars, &empty_req) {
+        >> errors.new("prompt failed to cap >4MiB template output expansion")
+    }
+
+    preg := prompt.new_registry()
+    preg.set_max_templates(7)
+    pdone := chan int{cap: 4}
+    for w in 0:4 {
+        xu prompt_worker(preg.dup(), w, pdone)
+    }
+    for _ in 0:4 { _ := <-pdone }
+    if preg.len() != 7 {
+        >> errors.new("PromptRegistry max_templates cap mismatch: " + str(preg.len()))
+    }
+
+    nan32 := f32(0.0 / 0.0)
+    exs := [
+        prompt.FewShotExample{input: "bad", output: "nan", embedding: [nan32, f32(1.0)]},
+        prompt.FewShotExample{input: "good", output: "ok", embedding: [f32(1.0), f32(0.0)]}
+    ]
+    picked := prompt.select_few_shot(&exs, &[f32(1.0), f32(0.0)], 2)
+    if picked.len != 1 || picked[0].output != "ok" {
+        >> errors.new("select_few_shot failed to filter NaN example")
+    }
+    if prompt.select_few_shot(&exs, &[nan32, f32(1.0)], 1).len != 1 {
+        >> errors.new("select_few_shot NaN query fallback mismatch")
+    }
+
+    crlf := string_from_byte(13) + string_from_byte(10)
+    $gw := gateway.new_gateway()
+    oc := openai.new_client("http://localhost:8080", "tok")
+    gw.add_route("r1" + crlf + "lbl", oc, "m1" + crlf + "mod", 0.0, 0.0)
+    gw.enable_semantic_cache(0.9, 8)
+    sgw := gateway.share_gateway(~gw)
+    gdone := chan int{cap: 4}
+    for _ in 0:4 {
+        xu gw_ro_worker(sgw.dup(), gdone)
+    }
+    for _ in 0:4 {
+        if (<-gdone) != 1 { >> errors.new("gateway concurrent ro worker failed") }
+    }
+    prom := sgw.format_metrics_prometheus()
+    if !strings.contains(&prom, "route=\"r1\\r\\nlbl\"") || !strings.contains(&prom, "model=\"m1\\r\\nmod\"") {
+        >> errors.new("gateway prometheus CR/LF label escape mismatch: " + prom)
+    }
+    $over_vec := []f32{}
+    over_vec.reserve(gateway.MAX_SEMANTIC_CACHE_DIM + 2)
+    for _ in 0:(gateway.MAX_SEMANTIC_CACHE_DIM + 2) { over_vec.push(f32(0.1)) }
+    creq := openai.chat_request("m1", [openai.message("user", "hi")])
+    if !expect_gw_cached_err(&sgw, &creq, &over_vec) {
+        >> errors.new("gateway chat_cached failed to reject oversized query embedding")
+    }
+    _ := sgw.close()
+    if !sgw.is_closed() {
+        >> errors.new("SharedGateway expected closed after close()")
+    }
+    << 0
+}
+
+fn main() {
+    _ := test_pgvector_bounds() >>> (err) {
+        eprintln("V137_PART_A_ERR: " + err.msg())
+        <<< 1
+    }
+    _ := test_yaml_entries_and_compacted_memory() >>> (err) {
+        eprintln("V137_PART_A_ERR: " + err.msg())
+        <<< 1
+    }
+    _ := test_prompt_and_gateway_bounds() >>> (err) {
+        eprintln("V137_PART_A_ERR: " + err.msg())
+        <<< 1
+    }
+    println("V137_PART_A_OK")
+}

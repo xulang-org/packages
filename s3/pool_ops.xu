@@ -1,0 +1,343 @@
+@"github.com/xulang-org/packages/s3"
+
+#errors
+#time
+transport #github.com/xulang-org/packages/transport
+
+pub fn (p &Pool) list_buckets() []BucketInfo {
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.list_buckets() >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        result := c.list_buckets_at(fd, $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << result
+    }
+    << []BucketInfo{}
+}
+
+pub fn (p &Pool) make_bucket(bucket string) int {
+    _ := validate_s3_bucket(&bucket) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.make_bucket(bucket) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        result := c.make_bucket_at(fd, bucket + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << result
+    }
+    << 0
+}
+
+pub fn (p &Pool) bucket_exists(bucket string) bool {
+    _ := validate_s3_bucket(&bucket) >>> (_) { << false }
+    if p.secure {
+        if p.is_closed() { << false }
+        $c := p.get()
+        result := c.bucket_exists(bucket) >>> (_) { << false }
+        << result
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        $c := p.get()
+        result := c.bucket_exists_at(fd, bucket + "", $&reusable)
+        if reusable {
+            p.put_conn(fd)
+            << result
+        }
+        p.discard_conn(fd)
+        if !result && reused && !stale_retried && !p.is_closed() {
+            stale_retried = true
+            ->
+        }
+        << result
+    }
+    << false
+}
+
+pub fn (p &Pool) remove_bucket(bucket string) int {
+    _ := validate_s3_bucket(&bucket) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.remove_bucket(bucket) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        result := c.remove_bucket_at(fd, bucket + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << result
+    }
+    << 0
+}
+
+pub fn (p &Pool) put_object(bucket string, key string, data string, content_type string) int {
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if data.len > MAX_UPLOAD_OBJECT_BYTES { >> errors.new("s3: request body exceeds max size") }
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.put_object(bucket, key, data, content_type) >>>
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := s3_try_put_obj_fd(p, fd, &bucket, &key, &data, &content_type, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+            stale_retried = true
+            ->
+        }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << 0
+}
+
+pub fn (p &Pool) get_object(bucket string, key string) string {
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.get_object(bucket, key) >>>
+    }
+    max_r := p.max_retries()
+    $attempt := 0
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $err_msg := ""
+        res := s3_try_get_obj_fd(p, fd, &bucket, &key, $&reusable, $&err_msg)
+        if err_msg.len == 0 {
+            if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+            << res
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        if !reusable && reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+            stale_retried = true
+            ->
+        }
+        if !reusable && transport.sp_is_retriable_err(&err_msg) && attempt < max_r {
+            empty_h := ""
+            time.sleep(transport.retry_backoff_ns(attempt, &empty_h))
+            attempt += 1
+            ->
+        }
+        >> errors.new(err_msg)
+    }
+    << ""
+}
+
+pub fn (p &Pool) remove_object(bucket string, key string) int {
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.remove_object(bucket, key) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        result := c.remove_object_at(fd, bucket + "", key + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << result
+    }
+    << 0
+}
+
+pub fn (p &Pool) object_exists(bucket string, key string) bool {
+    _ := s3_bucket_key_path(&bucket, &key) >>> (_) { << false }
+    if p.secure {
+        if p.is_closed() { << false }
+        $c := p.get()
+        result := c.object_exists(bucket, key) >>> (_) { << false }
+        << result
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { << false }
+        $reusable := false
+        $c := p.get()
+        result := c.object_exists_at(fd, bucket + "", key + "", $&reusable)
+        if reusable {
+            p.put_conn(fd)
+            << result
+        }
+        p.discard_conn(fd)
+        if !result && reused && !stale_retried && !p.is_closed() {
+            stale_retried = true
+            ->
+        }
+        << result
+    }
+    << false
+}
+
+pub fn (p &Pool) list_objects_v2(bucket string, prefix string, delimiter string, continuation_token string, max_keys int) ListObjectsResult {
+    _ := validate_s3_bucket(&bucket) >>>
+    if max_keys < 0 { >> errors.new("s3: negative max_keys in list_objects_v2") }
+    _ := transport.validate_no_crlf_nul(&prefix, "s3 prefix") >>>
+    _ := transport.validate_no_crlf_nul(&delimiter, "s3 delimiter") >>>
+    _ := transport.validate_no_crlf_nul(&continuation_token, "s3 continuation_token") >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.list_objects_v2(bucket, prefix, delimiter, continuation_token, max_keys) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        result := c.list_objects_v2_at(fd, bucket + "", prefix + "", delimiter + "", continuation_token + "", max_keys, $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << result
+    }
+    << ListObjectsResult{objects: []ObjectInfo{}, is_truncated: false, next_continuation_token: "", common_prefixes: []string{}}
+}
+
+pub fn (p &Pool) head_object(bucket string, key string) ObjectInfo {
+    _ := s3_bucket_key_path(&bucket, &key) >>>
+    if p.secure {
+        $c := p.secure_client() >>>
+        << c.head_object(bucket, key) >>>
+    }
+    $stale_retried := false
+    for {
+        $reused := false
+        fd := p.get_conn_ex($&reused)
+        if fd < 0 { >> errors.new("s3: pool closed or dial failed") }
+        $reusable := false
+        $c := p.get()
+        result := c.head_object_at(fd, bucket + "", key + "", $&reusable) >>> (err) {
+            if reusable {
+                p.put_conn(fd)
+                >> err
+            }
+            p.discard_conn(fd)
+            err_msg := err.msg()
+            if reused && !stale_retried && transport.sp_is_stale_conn_err(&err_msg) && !p.is_closed() {
+                stale_retried = true
+                ->
+            }
+            >> errors.new(err_msg)
+        }
+        if reusable { p.put_conn(fd) } else { p.discard_conn(fd) }
+        << result
+    }
+    << ObjectInfo{key: "", size: 0, etag: "", last_modified: "", content_type: ""}
+}
+
+pub fn (p &Pool) presign_get_url(bucket string, key string, expires_sec int) string {
+    $c := p.get()
+    << c.presign_get_url(bucket, key, expires_sec)
+}
+
+pub fn (p &Pool) presign_put_url(bucket string, key string, expires_sec int) string {
+    $c := p.get()
+    << c.presign_put_url(bucket, key, expires_sec)
+}

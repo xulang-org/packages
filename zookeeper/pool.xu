@@ -1,0 +1,312 @@
+@"github.com/xulang-org/packages/zookeeper"
+
+#errors
+#time
+
+const DEFAULT_ZK_POOL_IDLE_TTL_NS = 60000000000
+
+struct ZkPlainPoolMeta {
+    closed bool
+    max_idle int
+    count int
+    idle_ttl_ns int
+    io_timeout_ns int
+    ping_on_borrow bool
+}
+
+pub struct Pool {
+    pub client Client
+    pub timeout_ms int
+    pub idle chan int
+    pub max_idle int
+    meta chan ZkPlainPoolMeta
+    idle_sessions chan Session
+    idle_since chan int
+}
+
+pub fn new_pool_timeout(endpoint string, timeout_ms int, max_idle int) Pool {
+    $tmo := timeout_ms
+    if tmo <= 0 { tmo = 10000 }
+    cli := new_client_timeout(endpoint, tmo)
+    $cap_val := max_idle
+    if cap_val <= 0 { cap_val = 10 }
+    if cap_val > 4096 { cap_val = 4096 }
+    ch := chan int{cap: cap_val}
+    mch := chan ZkPlainPoolMeta{cap: 1}
+    mch <- ZkPlainPoolMeta{
+        closed: false,
+        max_idle: cap_val,
+        count: 0,
+        idle_ttl_ns: DEFAULT_ZK_POOL_IDLE_TTL_NS,
+        io_timeout_ns: zk_timeout_ms_to_ns(tmo),
+        ping_on_borrow: false
+    }
+    sch := chan Session{cap: cap_val}
+    tch := chan int{cap: cap_val}
+    << Pool{
+        client: cli,
+        timeout_ms: tmo,
+        idle: ch,
+        max_idle: cap_val,
+        meta: mch,
+        idle_sessions: sch,
+        idle_since: tch
+    }
+}
+
+pub fn new_pool(endpoint string, max_idle int) Pool {
+    << new_pool_timeout(endpoint, 10000, max_idle)
+}
+
+pub fn open_pool(endpoint string, max_idle int) Pool {
+    << new_pool(endpoint, max_idle)
+}
+
+pub fn (p &Pool) dup() Pool {
+    wait := p.timeout_ns()
+    << Pool{
+        client: Client{host: p.client.host + "", port: p.client.port, timeout_ns: wait},
+        timeout_ms: p.timeout_ms,
+        idle: p.idle,
+        max_idle: p.max_idle,
+        meta: p.meta,
+        idle_sessions: p.idle_sessions,
+        idle_since: p.idle_since
+    }
+}
+
+pub fn (p &Pool) set_timeout_ns(ns int) {
+    if ns <= 0 { << }
+    $m := <-p.meta
+    m.io_timeout_ns = ns
+    p.meta <- m
+}
+
+pub fn (p &Pool) timeout_ns() int {
+    m := <-p.meta
+    t := m.io_timeout_ns
+    p.meta <- m
+    if t <= 0 { << zk_timeout_ms_to_ns(p.timeout_ms) }
+    << t
+}
+
+pub fn (p &Pool) set_idle_ttl_ns(ttl_ns int) {
+    $m := <-p.meta
+    if ttl_ns <= 0 { m.idle_ttl_ns = 0 } else { m.idle_ttl_ns = ttl_ns }
+    p.meta <- m
+}
+
+pub fn (p &Pool) idle_ttl_ns() int {
+    m := <-p.meta
+    ttl := m.idle_ttl_ns
+    p.meta <- m
+    << ttl
+}
+
+pub fn (p &Pool) set_ping_on_borrow(enable bool) {
+    $m := <-p.meta
+    m.ping_on_borrow = enable
+    p.meta <- m
+}
+
+pub fn (p &Pool) ping_on_borrow() bool {
+    m := <-p.meta
+    v := m.ping_on_borrow
+    p.meta <- m
+    << v
+}
+
+fn quiet_close_zk_plain_sess(s $&Session) {
+    _ := s.close()
+}
+
+pub fn (p &Pool) evict_expired() int {
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.idle_ttl_ns <= 0 || m.count == 0 {
+        p.meta <- m
+        << 0
+    }
+    ttl := m.idle_ttl_ns
+    n := m.count
+    kept_c := chan Session{cap: n}
+    kept_s := chan int{cap: n}
+    dead_c := chan Session{cap: n}
+    $kept_n := 0
+    $dead_n := 0
+    for _ in 0:n {
+        cand := <-p.idle_sessions
+        since := <-p.idle_since
+        if cand.fd < 0 || now_ns - since >= ttl {
+            dead_c <- cand
+            dead_n = dead_n + 1
+            ->
+        }
+        kept_c <- cand
+        kept_s <- since
+        kept_n = kept_n + 1
+    }
+    for _ in 0:kept_n {
+        p.idle_sessions <- (<-kept_c)
+        p.idle_since <- (<-kept_s)
+    }
+    m.count = kept_n
+    p.meta <- m
+    for _ in 0:dead_n {
+        $item := <-dead_c
+        quiet_close_zk_plain_sess($&item)
+    }
+    << dead_n
+}
+
+pub fn (p &Pool) is_closed() bool {
+    m := <-p.meta
+    closed := m.closed
+    p.meta <- m
+    << closed
+}
+
+pub fn (p &Pool) seed_fd(fd int) int {
+    if fd < 0 { >> errors.new("zookeeper: invalid seed fd") }
+    if p.is_closed() {
+        safe_close(fd)
+        >> errors.new("zookeeper: Pool is closed")
+    }
+    wait := p.timeout_ns()
+    $tmo_ms := wait / 1000000
+    if tmo_ms <= 0 { tmo_ms = 1 }
+    $sess := session_from_fd(fd, p.client.host + "", p.client.port, tmo_ms) >>>
+    sess.set_timeout_ns(wait)
+    p.put_session(sess)
+    << 0
+}
+
+fn (p &Pool) get_session_ex(reused_out $&bool) Session {
+    *reused_out = false
+    now_ns := time.now()
+    for {
+        $m := <-p.meta
+        if m.closed {
+            p.meta <- m
+            >> errors.new("zookeeper: Pool is closed")
+        }
+        ttl := m.idle_ttl_ns
+        do_ping := m.ping_on_borrow
+        wait := m.io_timeout_ns
+        if m.count == 0 {
+            p.meta <- m
+            addr := p.client.host + ":" + str(p.client.port)
+            $tmo_ms := p.timeout_ms
+            if wait > 0 {
+                tmo_ms = wait / 1000000
+                if tmo_ms <= 0 { tmo_ms = 1 }
+            }
+            $sess := connect_session(addr, tmo_ms) >>>
+            if wait > 0 { sess.set_timeout_ns(wait) }
+            if p.is_closed() {
+                quiet_close_zk_plain_sess($&sess)
+                >> errors.new("zookeeper: Pool is closed")
+            }
+            << sess
+        }
+        $cand := <-p.idle_sessions
+        since := <-p.idle_since
+        m.count = m.count - 1
+        p.meta <- m
+        if cand.fd < 0 { -> }
+        if ttl > 0 && now_ns - since >= ttl {
+            quiet_close_zk_plain_sess($&cand)
+            ->
+        }
+        if wait > 0 { cand.set_timeout_ns(wait) }
+        if do_ping && !cand.ping() {
+            quiet_close_zk_plain_sess($&cand)
+            ->
+        }
+        *reused_out = true
+        << cand
+    }
+    >> errors.new("zookeeper: Pool acquire failed")
+}
+
+pub fn (p &Pool) get_session() Session {
+    $reused := false
+    << p.get_session_ex($&reused) >>>
+}
+
+pub fn (p &Pool) put_session(s Session) {
+    $ms := s
+    if ms.fd < 0 { << }
+    now_ns := time.now()
+    $m := <-p.meta
+    if m.closed || m.count >= m.max_idle {
+        p.meta <- m
+        quiet_close_zk_plain_sess($&ms)
+        <<
+    }
+    p.idle_sessions <- ms
+    p.idle_since <- now_ns
+    m.count = m.count + 1
+    p.meta <- m
+}
+
+pub fn (p &Pool) idle_count() int {
+    m := <-p.meta
+    n := m.count
+    p.meta <- m
+    << n
+}
+
+pub fn (p &Pool) ping() bool {
+    $reused := false
+    $s := p.get_session_ex($&reused) >>> (_) { << false }
+    if s.ping() {
+        p.put_session(s)
+        << true
+    }
+    quiet_close_zk_plain_sess($&s)
+    if !reused { << false }
+    $s2 := p.get_session() >>> (_) { << false }
+    if !s2.ping() {
+        quiet_close_zk_plain_sess($&s2)
+        << false
+    }
+    p.put_session(s2)
+    << true
+}
+
+fn (p &Pool) recycle_or_close_sess(s Session) {
+    $ms := s
+    if ms.is_closed() {
+        quiet_close_zk_plain_sess($&ms)
+        <<
+    }
+    p.put_session(ms)
+}
+
+pub fn (p &Pool) close() {
+    $m := <-p.meta
+    if !m.closed {
+        rem := m.count
+        m.count = 0
+        m.closed = true
+        p.meta <- m
+        for _ in 0:rem {
+            $item := <-p.idle_sessions
+            _ := <-p.idle_since
+            quiet_close_zk_plain_sess($&item)
+        }
+    } else {
+        p.meta <- m
+    }
+    $done := false
+    while !done {
+        select {
+            fd := <-p.idle { safe_close(fd) }
+            else {
+                done = true
+                <-
+            }
+        }
+    }
+}
