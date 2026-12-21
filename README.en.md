@@ -268,6 +268,11 @@ External imports in Xu require an explicit alias, which does not change the unde
 
 Constants use `UPPER_SNAKE_CASE`, including exported driver constants such as `redis.TYPE_STR` and `transport.DEFAULT_TIMEOUT_NS`. Update references to the former lowercase constant names. This breaking change moved the root packages module from 0.2.0 to 1.0.0. The current module version and selected Xu compiler release are recorded separately in the root `xu.xun`; internal packages do not have independent versions.
 
+
+## References & Acknowledgments
+
+See [REFERENCES.md](REFERENCES.md) for the academic papers, technical specifications, and standards cited by this repository (audited and updated before every release).
+
 ## License
 
 Code and documentation authored in this repository are licensed under the [Xu Commercial License 1.0](LICENSE) (free for personal, non-commercial, and evaluation use; commercial, production, and AI/ML training uses require a separate written commercial license — see [xulang.org](https://xulang.org)). Third-party source code retains its respective notices; for example, see [sqlite/vendor/README.md](sqlite/vendor/README.md) for SQLite's origin and public-domain dedication.
