@@ -243,4 +243,4 @@ Constants use `UPPER_SNAKE_CASE`, including exported driver constants such as `r
 
 ## 许可证
 
-本仓库自有代码和文档采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（禁止 Anthropic/Claude 使用、训练、评估及查阅）。第三方源码保留各自声明；例如 SQLite 的来源与公有领域说明见 [sqlite/vendor/README.md](sqlite/vendor/README.md)。
+本仓库自有代码和文档采用 [Xu Commercial License 1.0](LICENSE) 商业授权协议（个人学习、非商业与评估用途免费；任何商业、企业、生产环境使用及 AI/ML 训练与数据挖掘均需获取书面商业授权，详见 [xulang.org](https://xulang.org)）。第三方源码保留各自声明；例如 SQLite 的来源与公有领域说明见 [sqlite/vendor/README.md](sqlite/vendor/README.md)。

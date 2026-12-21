@@ -270,4 +270,4 @@ Constants use `UPPER_SNAKE_CASE`, including exported driver constants such as `r
 
 ## License
 
-Code and documentation authored in this repository are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (prohibits Anthropic/Claude use, viewing, reading, and inspection). Third-party source code retains its respective notices; for example, see [sqlite/vendor/README.md](sqlite/vendor/README.md) for SQLite's origin and public-domain dedication.
+Code and documentation authored in this repository are licensed under the [Xu Commercial License 1.0](LICENSE) (free for personal, non-commercial, and evaluation use; commercial, production, and AI/ML training uses require a separate written commercial license — see [xulang.org](https://xulang.org)). Third-party source code retains its respective notices; for example, see [sqlite/vendor/README.md](sqlite/vendor/README.md) for SQLite's origin and public-domain dedication.
