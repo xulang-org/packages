@@ -39,7 +39,7 @@ class V164AvatarDriveTests(unittest.TestCase):
         self.assertFalse((pkg_dir / "xu.xun").exists())
 
         xu_files = sorted(pkg_dir.glob("*.xu"))
-        self.assertEqual(len(xu_files), 6)
+        self.assertEqual(len(xu_files), 7)
         for xf in xu_files + [ROOT / "tests" / "v164_avatar_drive_suite.xu"]:
             txt = xf.read_text(encoding="utf-8")
             n_lines = len(txt.splitlines())
