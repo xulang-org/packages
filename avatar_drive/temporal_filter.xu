@@ -1,0 +1,254 @@
+@"github.com/xulang-org/packages/avatar_drive"
+
+#errors
+#math
+
+pub struct TemporalFaceFilter {
+    min_cutoff f64
+    beta f64
+    d_cutoff f64
+    mask_gaze bool
+    has_identity_lock bool
+    locked_identity []f64
+    initialized bool
+    closed bool
+    prev_oxr []f64
+    prev_oxr_dx []f64
+    prev_expr []f64
+    prev_expr_dx []f64
+    prev_joints []Vec3f
+    prev_joints_dx []Vec3f
+    prev_tr Vec3f
+    prev_tr_dx Vec3f
+}
+
+fn one_euro_alpha(cutoff f64, dt f64) f64 {
+    if cutoff <= 1e-6 || dt <= 1e-6 { << 1.0 }
+    tau := 1.0 / (2.0 * math.pi() * cutoff)
+    denom := tau + dt
+    if denom <= 0.0 { << 1.0 }
+    << clamp_f64(dt / denom, 0.0, 1.0)
+}
+
+fn one_euro_step(x f64, prev_x f64, prev_dx f64, dt f64, min_cut f64, beta f64, d_cut f64, out_dx $&f64) f64 {
+    $safe_dt := dt
+    if safe_dt <= 1e-6 { safe_dt = 1e-6 }
+    raw_dx := (x - prev_x) / safe_dt
+    a_d := one_euro_alpha(d_cut, safe_dt)
+    dx_hat := a_d * raw_dx + (1.0 - a_d) * prev_dx
+    *out_dx = dx_hat
+    cutoff := min_cut + beta * math.abs(dx_hat)
+    a := one_euro_alpha(cutoff, safe_dt)
+    << a * x + (1.0 - a) * prev_x
+}
+
+fn clamp_joint_angles(joint_idx int, r Vec3f) Vec3f {
+    deg2rad := math.pi() / 180.0
+    if joint_idx == XUHEAD_JOINT_NECK {
+        << vec3f(
+            clamp_f64(r.x, -30.0 * deg2rad, 30.0 * deg2rad),
+            clamp_f64(r.y, -45.0 * deg2rad, 45.0 * deg2rad),
+            clamp_f64(r.z, -25.0 * deg2rad, 25.0 * deg2rad)
+        )
+    }
+    if joint_idx == XUHEAD_JOINT_HEAD {
+        << vec3f(
+            clamp_f64(r.x, -45.0 * deg2rad, 45.0 * deg2rad),
+            clamp_f64(r.y, -70.0 * deg2rad, 70.0 * deg2rad),
+            clamp_f64(r.z, -35.0 * deg2rad, 35.0 * deg2rad)
+        )
+    }
+    if joint_idx == XUHEAD_JOINT_EYE_L || joint_idx == XUHEAD_JOINT_EYE_R {
+        << vec3f(
+            clamp_f64(r.x, -25.0 * deg2rad, 25.0 * deg2rad),
+            clamp_f64(r.y, -35.0 * deg2rad, 35.0 * deg2rad),
+            clamp_f64(r.z, -5.0 * deg2rad, 5.0 * deg2rad)
+        )
+    }
+    << r
+}
+
+pub fn new_temporal_face_filter(min_cutoff f64, beta f64, d_cutoff f64) TemporalFaceFilter {
+    if !is_finite_f64(min_cutoff) || min_cutoff <= 0.0 {
+        >> errors.new("avatar_drive: min_cutoff must be > 0")
+    }
+    if !is_finite_f64(beta) || beta < 0.0 {
+        >> errors.new("avatar_drive: beta must be >= 0")
+    }
+    if !is_finite_f64(d_cutoff) || d_cutoff <= 0.0 {
+        >> errors.new("avatar_drive: d_cutoff must be > 0")
+    }
+    << TemporalFaceFilter{
+        min_cutoff: min_cutoff,
+        beta: beta,
+        d_cutoff: d_cutoff,
+        mask_gaze: true,
+        has_identity_lock: false,
+        locked_identity: []f64{},
+        initialized: false,
+        closed: false,
+        prev_oxr: []f64{},
+        prev_oxr_dx: []f64{},
+        prev_expr: []f64{},
+        prev_expr_dx: []f64{},
+        prev_joints: []Vec3f{},
+        prev_joints_dx: []Vec3f{},
+        prev_tr: vec3f(0.0, 0.0, 0.0),
+        prev_tr_dx: vec3f(0.0, 0.0, 0.0)
+    }
+}
+
+pub fn (f &TemporalFaceFilter) is_closed() bool { << f.closed }
+pub fn (f $&TemporalFaceFilter) set_mask_gaze(mask bool) { f.mask_gaze = mask }
+
+pub fn (f $&TemporalFaceFilter) lock_identity(identity &[]f64) int {
+    if f.closed { >> errors.new("avatar_drive: TemporalFaceFilter is closed") }
+    if identity.len > MAX_AVATAR_PARAM_DIM {
+        >> errors.new("avatar_drive: locked identity exceeds MAX_AVATAR_PARAM_DIM")
+    }
+    $copy := []f64{}
+    copy.reserve(identity.len)
+    for i in 0:identity.len {
+        if !is_finite_f64(identity[i]) {
+            >> errors.new("avatar_drive: non-finite value in locked identity")
+        }
+        copy.push(identity[i])
+    }
+    f.locked_identity = copy
+    f.has_identity_lock = true
+    << 0
+}
+
+pub fn (f $&TemporalFaceFilter) unlock_identity() {
+    f.has_identity_lock = false
+    f.locked_identity = []f64{}
+}
+
+pub fn (f $&TemporalFaceFilter) reset() {
+    f.initialized = false
+    f.prev_oxr = []f64{}
+    f.prev_oxr_dx = []f64{}
+    f.prev_expr = []f64{}
+    f.prev_expr_dx = []f64{}
+    f.prev_joints = []Vec3f{}
+    f.prev_joints_dx = []Vec3f{}
+    f.prev_tr = vec3f(0.0, 0.0, 0.0)
+    f.prev_tr_dx = vec3f(0.0, 0.0, 0.0)
+}
+
+pub fn (f $&TemporalFaceFilter) close() int {
+    if f.closed { << 0 }
+    f.closed = true
+    f.reset()
+    f.unlock_identity()
+    << 0
+}
+
+fn (f $&TemporalFaceFilter) drop() {
+    f.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn (f $&TemporalFaceFilter) filter_frame(raw &AvatarDriveFrame, dt_sec f64) AvatarDriveFrame {
+    if f.closed { >> errors.new("avatar_drive: TemporalFaceFilter is closed") }
+    raw.validate() >>>
+    if !is_finite_f64(dt_sec) || dt_sec <= 0.0 || dt_sec > 10.0 {
+        >> errors.new("avatar_drive: dt_sec out of range (0, 10]")
+    }
+
+    $out := clone_drive_frame(raw)
+
+    if f.has_identity_lock {
+        $id_copy := []f64{}
+        id_copy.reserve(f.locked_identity.len)
+        for i in 0:f.locked_identity.len { id_copy.push(f.locked_identity[i]) }
+        out.identity = id_copy
+    }
+
+    if !f.initialized || f.prev_oxr.len != out.openxr_weights.len ||
+        f.prev_expr.len != out.expression.len || f.prev_joints.len != out.joint_rotations.len {
+        f.prev_oxr = []f64{}
+        f.prev_oxr_dx = []f64{}
+        for i in 0:out.openxr_weights.len {
+            f.prev_oxr.push(out.openxr_weights[i])
+            f.prev_oxr_dx.push(0.0)
+        }
+        f.prev_expr = []f64{}
+        f.prev_expr_dx = []f64{}
+        for i in 0:out.expression.len {
+            f.prev_expr.push(out.expression[i])
+            f.prev_expr_dx.push(0.0)
+        }
+        f.prev_joints = []Vec3f{}
+        f.prev_joints_dx = []Vec3f{}
+        for i in 0:out.joint_rotations.len {
+            f.prev_joints.push(out.joint_rotations[i])
+            f.prev_joints_dx.push(vec3f(0.0, 0.0, 0.0))
+        }
+        f.prev_tr = out.translation
+        f.prev_tr_dx = vec3f(0.0, 0.0, 0.0)
+        f.initialized = true
+    } else {
+        for i in 0:out.openxr_weights.len {
+            $dx := f.prev_oxr_dx[i]
+            val := one_euro_step(out.openxr_weights[i], f.prev_oxr[i], dx, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&dx)
+            out.openxr_weights[i] = val
+            f.prev_oxr[i] = val
+            f.prev_oxr_dx[i] = dx
+        }
+        for i in 0:out.expression.len {
+            $dx := f.prev_expr_dx[i]
+            val := one_euro_step(out.expression[i], f.prev_expr[i], dx, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&dx)
+            out.expression[i] = val
+            f.prev_expr[i] = val
+            f.prev_expr_dx[i] = dx
+        }
+        for i in 0:out.joint_rotations.len {
+            r := out.joint_rotations[i]
+            pr := f.prev_joints[i]
+            pdx := f.prev_joints_dx[i]
+            $dx := pdx.x
+            $dy := pdx.y
+            $dz := pdx.z
+            nx := one_euro_step(r.x, pr.x, dx, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&dx)
+            ny := one_euro_step(r.y, pr.y, dy, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&dy)
+            nz := one_euro_step(r.z, pr.z, dz, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&dz)
+            out.joint_rotations[i] = vec3f(nx, ny, nz)
+            f.prev_joints[i] = vec3f(nx, ny, nz)
+            f.prev_joints_dx[i] = vec3f(dx, dy, dz)
+        }
+        $txd := f.prev_tr_dx.x
+        $tyd := f.prev_tr_dx.y
+        $tzd := f.prev_tr_dx.z
+        ntx := one_euro_step(out.translation.x, f.prev_tr.x, txd, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&txd)
+        nty := one_euro_step(out.translation.y, f.prev_tr.y, tyd, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&tyd)
+        ntz := one_euro_step(out.translation.z, f.prev_tr.z, tzd, dt_sec, f.min_cutoff, f.beta, f.d_cutoff, $&tzd)
+        out.translation = vec3f(ntx, nty, ntz)
+        f.prev_tr = out.translation
+        f.prev_tr_dx = vec3f(txd, tyd, tzd)
+    }
+
+    if out.openxr_weights.len == OPENXR_FACE_PARAM_COUNT {
+        for i in 0:OPENXR_FACE_PARAM_COUNT {
+            if f.mask_gaze && i >= OPENXR_GAZE_START && i < OPENXR_GAZE_END {
+                out.openxr_weights[i] = 0.0
+            } else {
+                out.openxr_weights[i] = clamp_f64(out.openxr_weights[i], 0.0, 1.0)
+            }
+        }
+        jaw := out.openxr_weights[OXR_JAW_DROP]
+        if jaw > 0.45 {
+            scale := clamp_f64(1.0 - (jaw - 0.45) * 1.6, 0.0, 1.0)
+            out.openxr_weights[OXR_LIPS_TOWARD] = out.openxr_weights[OXR_LIPS_TOWARD] * scale
+            out.openxr_weights[OXR_LIP_PRESS_L] = out.openxr_weights[OXR_LIP_PRESS_L] * scale
+            out.openxr_weights[OXR_LIP_PRESS_R] = out.openxr_weights[OXR_LIP_PRESS_R] * scale
+        }
+    }
+
+    for j in 0:out.joint_rotations.len {
+        out.joint_rotations[j] = clamp_joint_angles(j, out.joint_rotations[j])
+    }
+    << out
+}

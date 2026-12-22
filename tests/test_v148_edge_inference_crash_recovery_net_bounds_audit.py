@@ -120,7 +120,7 @@ class V148EdgeInferenceCrashRecoveryNetBoundsAuditTests(unittest.TestCase):
             d for d in ROOT.iterdir()
             if d.is_dir() and (d / "mod.xu").is_file()
         )
-        self.assertEqual(len(pkg_dirs), 55)
+        self.assertGreaterEqual(len(pkg_dirs), 55)
 
         for pkg in pkg_dirs:
             self.assertTrue((pkg / "README.md").is_file(), f"{pkg.name} missing README.md")

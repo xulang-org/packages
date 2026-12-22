@@ -1,0 +1,258 @@
+@main
+
+ad #"github.com/xulang-org/packages/avatar_drive"
+vt #"github.com/xulang-org/packages/voice_tts"
+#errors
+#math
+#os
+
+fn expect_ok(ok bool, msg string) int {
+    if !ok { >> errors.new("v164_avatar_drive: " + msg) }
+    << 0
+}
+
+fn approx(a f64, b f64, eps f64) bool {
+    << math.abs(a - b) <= eps
+}
+
+fn try_decode_params(raw &string) int {
+    _ := ad.decode_xuhead_params_json(raw) >>> (err) {
+        _ := err
+        << 0
+    }
+    << 1
+}
+
+fn make_sine_pcm(n int, sr f64, freq f64, amp f64) []f32 {
+    $out := []f32{}
+    out.reserve(n)
+    two_pi := 2.0 * math.pi()
+    for i in 0:n {
+        t := f64(i) / sr
+        out.push(f32(amp * math.sin(two_pi * freq * t)))
+    }
+    << out
+}
+
+fn make_canonical_landmarks68(ear_scale f64, mar_gap f64, nose_dx f64) []f32 {
+    $pts := []f32{}
+    pts.reserve(136)
+    for _ in 0:136 { pts.push(f32(0.0)) }
+
+    // Left brow (17..21) and right brow (22..26)
+    pts[17 * 2] = f32(100.0)
+    pts[17 * 2 + 1] = f32(108.0)
+    pts[21 * 2] = f32(142.0)
+    pts[21 * 2 + 1] = f32(105.0)
+    pts[22 * 2] = f32(178.0)
+    pts[22 * 2 + 1] = f32(105.0)
+    pts[26 * 2] = f32(220.0)
+    pts[26 * 2 + 1] = f32(108.0)
+
+    // Nose tip (30)
+    pts[30 * 2] = f32(160.0 + nose_dx)
+    pts[30 * 2 + 1] = f32(182.0)
+
+    // Left eye (36..41), center=(120, 140), width=30
+    eh := 4.5 * ear_scale
+    pts[36 * 2] = f32(105.0)
+    pts[36 * 2 + 1] = f32(140.0)
+    pts[39 * 2] = f32(135.0)
+    pts[39 * 2 + 1] = f32(140.0)
+    pts[37 * 2] = f32(115.0)
+    pts[37 * 2 + 1] = f32(140.0 - eh)
+    pts[38 * 2] = f32(125.0)
+    pts[38 * 2 + 1] = f32(140.0 - eh)
+    pts[41 * 2] = f32(115.0)
+    pts[41 * 2 + 1] = f32(140.0 + eh)
+    pts[40 * 2] = f32(125.0)
+    pts[40 * 2 + 1] = f32(140.0 + eh)
+
+    // Right eye (42..47), center=(200, 140), width=30
+    pts[42 * 2] = f32(185.0)
+    pts[42 * 2 + 1] = f32(140.0)
+    pts[45 * 2] = f32(215.0)
+    pts[45 * 2 + 1] = f32(140.0)
+    pts[43 * 2] = f32(195.0)
+    pts[43 * 2 + 1] = f32(140.0 - eh)
+    pts[44 * 2] = f32(205.0)
+    pts[44 * 2 + 1] = f32(140.0 - eh)
+    pts[47 * 2] = f32(195.0)
+    pts[47 * 2 + 1] = f32(140.0 + eh)
+    pts[46 * 2] = f32(205.0)
+    pts[46 * 2 + 1] = f32(140.0 + eh)
+
+    // Mouth corners (48, 54), outer lips (51, 57), inner lips (62, 66)
+    pts[48 * 2] = f32(130.0)
+    pts[48 * 2 + 1] = f32(220.0)
+    pts[54 * 2] = f32(190.0)
+    pts[54 * 2 + 1] = f32(220.0)
+    pts[51 * 2] = f32(160.0)
+    pts[51 * 2 + 1] = f32(212.0)
+    pts[57 * 2] = f32(160.0)
+    pts[57 * 2 + 1] = f32(228.0)
+    pts[62 * 2] = f32(160.0)
+    pts[62 * 2 + 1] = f32(220.0 - mar_gap * 0.5)
+    pts[66 * 2] = f32(160.0)
+    pts[66 * 2 + 1] = f32(220.0 + mar_gap * 0.5)
+    << pts
+}
+
+fn producer_task(ring ad.SharedFrameRingBuffer, done chan int) {
+    for i in 0:60 {
+        $f := ad.new_avatar_drive_frame(0, 0, ad.XUHEAD_STD_JOINTS)
+        f.seq = i
+        f.timestamp_ms = i * 33
+        f.openxr_weights[ad.OXR_JAW_DROP] = ad.clamp_f64(f64(i) / 60.0, 0.0, 1.0)
+        _ := ring.push_frame(&f) >>> (err) {
+            _ := err
+            done <- -1
+            <<
+        }
+    }
+    done <- 60
+}
+
+fn run() int {
+    args := os.args()
+    $emit_path := ""
+    $ai := 1
+    while ai < args.len {
+        if args[ai] == "--emit-params" && ai + 1 < args.len {
+            emit_path = args[ai + 1] + ""
+            ai += 2
+        } else {
+            ai += 1
+        }
+    }
+
+    // T1: OpenXR 68 names, validation & json.ArenaDoc wire round-trip
+    names := ad.openxr_expression_names()
+    expect_ok(names.len == 68 && names[0] == "BROW_LOWERER_L" && names[24] == "JAW_DROP" && names[67] == "TONGUE_RIGHT",
+        "T1: OpenXR 68 catalog mismatch") >>>
+    $f1 := ad.new_avatar_drive_frame(7, 10, ad.XUHEAD_STD_JOINTS)
+    f1.identity[0] = 0.35
+    f1.openxr_weights[ad.OXR_JAW_DROP] = 0.62
+    f1.openxr_weights[ad.OXR_EYES_CLOSED_L] = 0.85
+    f1.joint_rotations[ad.XUHEAD_JOINT_HEAD] = ad.vec3f(0.05, 0.25, -0.02)
+    jraw := ad.encode_xuhead_params_json(&f1) >>>
+    f1d := ad.decode_xuhead_params_json(&jraw) >>>
+    expect_ok(approx(f1d.identity[0], 0.35, 1e-5) && approx(f1d.openxr_weights[ad.OXR_JAW_DROP], 0.62, 1e-5) &&
+        approx(f1d.joint_rotations[ad.XUHEAD_JOINT_HEAD].y, 0.25, 1e-5), "T1: JSON round-trip mismatch") >>>
+    bad_json := "{\"format\":\"wrong.format\"}"
+    expect_ok(try_decode_params(&bad_json) == 0, "T1: bad format should be rejected") >>>
+    println("  [OK] T1: OpenXR 68 & ArenaDoc nexus.xuhead_params round-trip")
+
+    // T2: AudioFaceDriver + voice_tts.SharedAudioRingBuffer (zero-alloc read_into_f32)
+    fmt := vt.default_audio_format(vt.PLATFORM_DESKTOP, 24000)
+    $aring := vt.new_shared_audio_ring_buffer(fmt, 64)
+    $drv := ad.new_audio_face_driver(24000, 30.0)
+    fs := drv.expected_frame_samples()
+
+    silence := make_sine_pcm(fs * 2, 24000.0, 400.0, 0.0)
+    _ := aring.write_f32(&silence) >>>
+    fsil := drv.step_from_shared_ring(&aring, 0) >>>
+    expect_ok(fsil.openxr_weights[ad.OXR_JAW_DROP] < 0.05, "T2: silence jaw_drop too high") >>>
+
+    vowel := make_sine_pcm(fs * 4, 24000.0, 420.0, 0.45)
+    _ := aring.write_f32(&vowel) >>>
+    $fvow := ad.new_avatar_drive_frame(0, 0, ad.XUHEAD_STD_JOINTS)
+    for step in 0:3 {
+        fvow = drv.step_from_shared_ring(&aring, (step + 1) * 33) >>>
+    }
+    expect_ok(fvow.openxr_weights[ad.OXR_JAW_DROP] > 0.25, "T2: low-band vowel should drive JAW_DROP > 0.25") >>>
+
+    fric := make_sine_pcm(fs * 4, 24000.0, 3600.0, 0.45)
+    _ := aring.write_f32(&fric) >>>
+    $ffric := ad.new_avatar_drive_frame(0, 0, ad.XUHEAD_STD_JOINTS)
+    for step in 0:3 {
+        ffric = drv.step_from_shared_ring(&aring, 200 + step * 33) >>>
+    }
+    expect_ok(ffric.openxr_weights[ad.OXR_LIP_TIGHTENER_L] > fvow.openxr_weights[ad.OXR_LIP_TIGHTENER_L] + 0.05,
+        "T2: high-band fricative should increase LIP_TIGHTENER_L") >>>
+
+    // Check autonomous blink happens within ~4 seconds (120 frames at 30 fps)
+    $max_blink := 0.0
+    for bi in 0:120 {
+        fb := drv.step_pcm_f32(&silence, 400 + bi * 33) >>>
+        if fb.openxr_weights[ad.OXR_EYES_CLOSED_L] > max_blink {
+            max_blink = fb.openxr_weights[ad.OXR_EYES_CLOSED_L]
+        }
+    }
+    expect_ok(max_blink > 0.6, "T2: autonomous blink did not trigger within 4s") >>>
+    _ := aring.close() >>>
+    _ := drv.close() >>>
+    println("  [OK] T2: AudioFaceDriver + voice_tts.SharedAudioRingBuffer (vowel/fricative/blink)")
+
+    // T3: One-Euro TemporalFaceFilter + anatomical clamps + shared identity lock
+    $flt := ad.new_temporal_face_filter(1.0, 0.05, 1.0)
+    id_lock := [0.25, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0]
+    flt.lock_identity(&id_lock) >>>
+    $raw_j := ad.new_avatar_drive_frame(7, 0, ad.XUHEAD_STD_JOINTS)
+    raw_j.openxr_weights[ad.OXR_JAW_DROP] = 0.90
+    raw_j.openxr_weights[ad.OXR_LIPS_TOWARD] = 0.90
+    raw_j.openxr_weights[16] = 0.77 // gaze channel should be masked to 0
+    raw_j.joint_rotations[ad.XUHEAD_JOINT_HEAD] = ad.vec3f(3.0, 3.0, 3.0)
+    raw_j.joint_rotations[ad.XUHEAD_JOINT_EYE_L] = ad.vec3f(2.0, 2.0, 2.0)
+    s0 := flt.filter_frame(&raw_j, 0.033) >>>
+    expect_ok(approx(s0.identity[0], 0.25, 1e-6), "T3: identity lock not applied") >>>
+    expect_ok(s0.openxr_weights[16] == 0.0, "T3: gaze channel not masked") >>>
+    expect_ok(s0.openxr_weights[ad.OXR_LIPS_TOWARD] < 0.35, "T3: lip-jaw collision guard did not damp LIPS_TOWARD") >>>
+    expect_ok(s0.joint_rotations[ad.XUHEAD_JOINT_HEAD].y <= 1.23, "T3: head yaw clamp exceeded") >>>
+    expect_ok(s0.joint_rotations[ad.XUHEAD_JOINT_EYE_L].y <= 0.62, "T3: eye yaw clamp exceeded") >>>
+    _ := flt.close() >>>
+    println("  [OK] T3: One-Euro TemporalFaceFilter, identity lock, gaze mask & physiological clamps")
+
+    // T4: SharedFrameRingBuffer concurrent producer + drop counter
+    sring := ad.new_shared_frame_ring_buffer(64)
+    done := chan int{cap: 1}
+    xu producer_task(sring.dup(), done)
+    res := <-done
+    expect_ok(res == 60 && sring.available() == 60, "T4: concurrent producer frame count mismatch") >>>
+    first := sring.pop_frame() >>>
+    expect_ok(first.seq == 0, "T4: FIFO order mismatch") >>>
+    _ := sring.close() >>>
+    expect_ok(sring.is_closed(), "T4: close state mismatch") >>>
+    println("  [OK] T4: SharedFrameRingBuffer concurrent producer & FIFO lifecycle")
+
+    // T5: Pure-Xu 68-point geometric landmark solver + tracker
+    $trk := ad.new_landmark_tracker(1.5, 0.1, 1.0)
+    conf := []f32{}
+    lm_closed := make_canonical_landmarks68(0.20, 26.0, 22.0)
+    lf := trk.step_landmarks(&lm_closed, &conf, 320, 320, 0) >>>
+    expect_ok(lf.openxr_weights[ad.OXR_EYES_CLOSED_L] > 0.6, "T5: closed eye EAR should trigger blink") >>>
+    expect_ok(lf.openxr_weights[ad.OXR_JAW_DROP] > 0.5, "T5: open mouth MAR should trigger jaw drop") >>>
+    expect_ok(lf.joint_rotations[ad.XUHEAD_JOINT_HEAD].y > 0.3, "T5: yawed nose should yield positive head yaw") >>>
+    _ := trk.close() >>>
+    println("  [OK] T5: pure-Xu LandmarkTracker (blink, jaw drop, head yaw)")
+
+    // T6: Agent emotion cue JSON + xuhead.studio JSON-RPC builders
+    cue := "{\"mood\":\"happy\",\"arousal\":0.7}"
+    emo := ad.parse_agent_cue_json(&cue) >>>
+    expect_ok(emo.smile_bias > 0.7 && approx(emo.arousal, 0.7, 1e-6), "T6: agent cue parse mismatch") >>>
+    rpc_map := ad.build_nexus_mcp_xuhead_map_rpc(7, &lf.openxr_weights) >>>
+    rpc_exp := ad.build_nexus_mcp_xuhead_export_rpc(8, "native", "/tmp/p.json", "/tmp/out", 256)
+    expect_ok(rpc_map.len > 60 && rpc_exp.len > 60, "T6: RPC payload build failed") >>>
+
+    if emit_path.len > 0 {
+        $emit_f := ad.new_avatar_drive_frame(7, 10, ad.XUHEAD_STD_JOINTS)
+        emit_f.identity[0] = 0.25
+        for wi in 0:lf.openxr_weights.len {
+            emit_f.openxr_weights[wi] = lf.openxr_weights[wi]
+        }
+        ad.apply_emotion_bias($&emit_f, &emo) >>>
+        emit_f.joint_rotations[ad.XUHEAD_JOINT_HEAD] = ad.vec3f(0.05, 0.22, 0.0)
+        encoded_emit := ad.encode_xuhead_params_json(&emit_f) >>>
+        os.write(emit_path, encoded_emit) >>>
+    }
+    println("  [OK] T6: agent emotion cue & xuhead.studio MCP RPC builders")
+    println("PASS: v164_avatar_drive_suite")
+    << 0
+}
+
+fn main() int {
+    << run() >>> (err) {
+        eprintln(err.msg())
+        <<< 1
+    }
+}

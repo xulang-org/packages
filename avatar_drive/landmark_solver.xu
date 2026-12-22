@@ -1,0 +1,211 @@
+@"github.com/xulang-org/packages/avatar_drive"
+
+#errors
+#math
+
+pub const LANDMARK_COUNT_68 = 68
+
+// Pure-Xu geometric solver for canonical 68-point facial landmarks (zero FFI/dlopen).
+// Index conventions:
+//   17..21 left brow, 22..26 right brow, 27..30 nose bridge, 30 nose tip,
+//   36..41 left eye, 42..47 right eye, 48 mouth L corner, 54 mouth R corner,
+//   51/62 upper lip, 57/66 lower lip, 8 chin bottom.
+
+pub struct LandmarkTracker {
+    filter TemporalFaceFilter
+    seq int
+    closed bool
+    last_ts_ms int
+    has_ts bool
+}
+
+fn lm_x(pts_xy &[]f32, idx int) f64 { << f64(pts_xy[idx * 2]) }
+fn lm_y(pts_xy &[]f32, idx int) f64 { << f64(pts_xy[idx * 2 + 1]) }
+
+fn lm_dist(pts_xy &[]f32, a int, b int) f64 {
+    dx := lm_x(pts_xy, a) - lm_x(pts_xy, b)
+    dy := lm_y(pts_xy, a) - lm_y(pts_xy, b)
+    << math.sqrt(dx * dx + dy * dy)
+}
+
+fn safe_ratio(num f64, den f64) f64 {
+    if den <= 1e-4 { << 0.0 }
+    << num / den
+}
+
+pub fn solve_landmarks_to_drive_frame(
+    pts_xy &[]f32,
+    conf &[]f32,
+    img_w int,
+    img_h int,
+    timestamp_ms int
+) AvatarDriveFrame {
+    if img_w <= 0 || img_h <= 0 {
+        >> errors.new("avatar_drive: image dimensions must be positive")
+    }
+    if pts_xy.len != LANDMARK_COUNT_68 * 2 {
+        >> errors.new("avatar_drive: expected 68*2 floats in pts_xy")
+    }
+    if conf.len != 0 && conf.len != LANDMARK_COUNT_68 {
+        >> errors.new("avatar_drive: conf must be empty or length 68")
+    }
+    for i in 0:pts_xy.len {
+        if !is_finite_f64(f64(pts_xy[i])) {
+            >> errors.new("avatar_drive: non-finite landmark coordinate")
+        }
+    }
+    $mean_conf := 1.0
+    if conf.len == LANDMARK_COUNT_68 {
+        $csum := 0.0
+        for i in 0:LANDMARK_COUNT_68 {
+            c := f64(conf[i])
+            if !is_finite_f64(c) {
+                >> errors.new("avatar_drive: non-finite landmark confidence")
+            }
+            csum += clamp_f64(c, 0.0, 1.0)
+        }
+        mean_conf = csum / f64(LANDMARK_COUNT_68)
+    }
+
+    // Bilateral eye centers and inter-ocular normalization scale
+    eye_l_x := 0.5 * (lm_x(pts_xy, 36) + lm_x(pts_xy, 39))
+    eye_l_y := 0.5 * (lm_y(pts_xy, 36) + lm_y(pts_xy, 39))
+    eye_r_x := 0.5 * (lm_x(pts_xy, 42) + lm_x(pts_xy, 45))
+    eye_r_y := 0.5 * (lm_y(pts_xy, 42) + lm_y(pts_xy, 45))
+    dx_eye := eye_r_x - eye_l_x
+    dy_eye := eye_r_y - eye_l_y
+    iod := math.sqrt(dx_eye * dx_eye + dy_eye * dy_eye)
+    if iod <= 1e-4 {
+        >> errors.new("avatar_drive: degenerate inter-ocular distance")
+    }
+
+    // Eye Aspect Ratio (EAR) -> blink / wide-eye OpenXR weights
+    ear_l_num := 0.5 * (lm_dist(pts_xy, 37, 41) + lm_dist(pts_xy, 38, 40))
+    ear_r_num := 0.5 * (lm_dist(pts_xy, 43, 47) + lm_dist(pts_xy, 44, 46))
+    ear_l := safe_ratio(ear_l_num, lm_dist(pts_xy, 36, 39))
+    ear_r := safe_ratio(ear_r_num, lm_dist(pts_xy, 42, 45))
+    blink_l := clamp_f64((0.28 - ear_l) / 0.16, 0.0, 1.0)
+    blink_r := clamp_f64((0.28 - ear_r) / 0.16, 0.0, 1.0)
+    wide_l := clamp_f64((ear_l - 0.34) / 0.14, 0.0, 1.0)
+    wide_r := clamp_f64((ear_r - 0.34) / 0.14, 0.0, 1.0)
+
+    // Mouth Aspect Ratio (MAR), width & lip corner curvature
+    mouth_w := lm_dist(pts_xy, 48, 54)
+    inner_h := lm_dist(pts_xy, 62, 66)
+    mar := safe_ratio(inner_h, mouth_w)
+    jaw_drop := clamp_f64((mar - 0.06) / 0.52, 0.0, 1.0)
+    mw_norm := safe_ratio(mouth_w, iod)
+    pucker := clamp_f64((0.76 - mw_norm) / 0.28, 0.0, 1.0)
+
+    lip_mid_y := 0.5 * (lm_y(pts_xy, 51) + lm_y(pts_xy, 57))
+    corner_l_lift := safe_ratio(lip_mid_y - lm_y(pts_xy, 48), iod)
+    corner_r_lift := safe_ratio(lip_mid_y - lm_y(pts_xy, 54), iod)
+    smile_l := clamp_f64(corner_l_lift * 6.0, 0.0, 1.0)
+    smile_r := clamp_f64(corner_r_lift * 6.0, 0.0, 1.0)
+    frown_l := clamp_f64(-corner_l_lift * 6.0, 0.0, 1.0)
+    frown_r := clamp_f64(-corner_r_lift * 6.0, 0.0, 1.0)
+
+    // Brow-to-eye elevation (image Y increases downward)
+    brow_l_inner := safe_ratio(eye_l_y - lm_y(pts_xy, 21), iod)
+    brow_r_inner := safe_ratio(eye_r_y - lm_y(pts_xy, 22), iod)
+    brow_l_outer := safe_ratio(eye_l_y - lm_y(pts_xy, 17), iod)
+    brow_r_outer := safe_ratio(eye_r_y - lm_y(pts_xy, 26), iod)
+    ibrow_up_l := clamp_f64((brow_l_inner - 0.34) / 0.20, 0.0, 1.0)
+    ibrow_up_r := clamp_f64((brow_r_inner - 0.34) / 0.20, 0.0, 1.0)
+    obrow_up_l := clamp_f64((brow_l_outer - 0.30) / 0.20, 0.0, 1.0)
+    obrow_up_r := clamp_f64((brow_r_outer - 0.30) / 0.20, 0.0, 1.0)
+    brow_dn_l := clamp_f64((0.29 - brow_l_inner) / 0.16, 0.0, 1.0)
+    brow_dn_r := clamp_f64((0.29 - brow_r_inner) / 0.16, 0.0, 1.0)
+
+    // Head pose from nose-tip asymmetry, vertical projection, and eye-line roll
+    eye_mid_x := 0.5 * (eye_l_x + eye_r_x)
+    eye_mid_y := 0.5 * (eye_l_y + eye_r_y)
+    nose_x := lm_x(pts_xy, 30)
+    nose_y := lm_y(pts_xy, 30)
+    yaw_rad := clamp_f64(safe_ratio(nose_x - eye_mid_x, iod) * 1.9, -1.22, 1.22)
+    pitch_rad := clamp_f64((safe_ratio(nose_y - eye_mid_y, iod) - 0.52) * 2.1, -0.78, 0.78)
+    roll_rad := clamp_f64(math.atan2(dy_eye, dx_eye), -0.61, 0.61)
+
+    $frame := new_avatar_drive_frame(0, 0, XUHEAD_STD_JOINTS)
+    frame.timestamp_ms = timestamp_ms
+    frame.confidence = mean_conf
+    frame.openxr_weights[OXR_EYES_CLOSED_L] = blink_l
+    frame.openxr_weights[OXR_EYES_CLOSED_R] = blink_r
+    frame.openxr_weights[OXR_UPPER_LID_RAISER_L] = wide_l
+    frame.openxr_weights[OXR_UPPER_LID_RAISER_R] = wide_r
+    frame.openxr_weights[OXR_JAW_DROP] = jaw_drop
+    frame.openxr_weights[OXR_LIP_PUCKER_L] = pucker
+    frame.openxr_weights[OXR_LIP_PUCKER_R] = pucker
+    frame.openxr_weights[OXR_LIP_CORNER_PULLER_L] = smile_l
+    frame.openxr_weights[OXR_LIP_CORNER_PULLER_R] = smile_r
+    frame.openxr_weights[OXR_LIP_CORNER_DEPRESSOR_L] = frown_l
+    frame.openxr_weights[OXR_LIP_CORNER_DEPRESSOR_R] = frown_r
+    frame.openxr_weights[OXR_INNER_BROW_RAISER_L] = ibrow_up_l
+    frame.openxr_weights[OXR_INNER_BROW_RAISER_R] = ibrow_up_r
+    frame.openxr_weights[OXR_OUTER_BROW_RAISER_L] = obrow_up_l
+    frame.openxr_weights[OXR_OUTER_BROW_RAISER_R] = obrow_up_r
+    frame.openxr_weights[OXR_BROW_LOWERER_L] = brow_dn_l
+    frame.openxr_weights[OXR_BROW_LOWERER_R] = brow_dn_r
+    frame.joint_rotations[XUHEAD_JOINT_HEAD] = vec3f(pitch_rad, yaw_rad, roll_rad)
+    frame.validate() >>>
+    << frame
+}
+
+pub fn new_landmark_tracker(min_cutoff f64, beta f64, d_cutoff f64) LandmarkTracker {
+    flt := new_temporal_face_filter(min_cutoff, beta, d_cutoff) >>>
+    << LandmarkTracker{
+        filter: flt,
+        seq: 0,
+        closed: false,
+        last_ts_ms: 0,
+        has_ts: false
+    }
+}
+
+pub fn (t &LandmarkTracker) is_closed() bool { << t.closed }
+
+pub fn (t $&LandmarkTracker) lock_identity(identity &[]f64) int {
+    if t.closed { >> errors.new("avatar_drive: LandmarkTracker is closed") }
+    << t.filter.lock_identity(identity) >>>
+}
+
+pub fn (t $&LandmarkTracker) reset() {
+    t.filter.reset()
+    t.seq = 0
+    t.last_ts_ms = 0
+    t.has_ts = false
+}
+
+pub fn (t $&LandmarkTracker) close() int {
+    if t.closed { << 0 }
+    t.closed = true
+    _ := t.filter.close()
+    << 0
+}
+
+fn (t $&LandmarkTracker) drop() {
+    t.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn (t $&LandmarkTracker) step_landmarks(
+    pts_xy &[]f32,
+    conf &[]f32,
+    img_w int,
+    img_h int,
+    timestamp_ms int
+) AvatarDriveFrame {
+    if t.closed { >> errors.new("avatar_drive: LandmarkTracker is closed") }
+    $raw := solve_landmarks_to_drive_frame(pts_xy, conf, img_w, img_h, timestamp_ms) >>>
+    raw.seq = t.seq
+    t.seq += 1
+    $dt := 1.0 / 30.0
+    if t.has_ts && timestamp_ms > t.last_ts_ms {
+        dt = clamp_f64(f64(timestamp_ms - t.last_ts_ms) / 1000.0, 0.001, 2.0)
+    }
+    t.last_ts_ms = timestamp_ms
+    t.has_ts = true
+    << t.filter.filter_frame(&raw, dt) >>>
+}

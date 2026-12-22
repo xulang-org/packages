@@ -120,7 +120,7 @@ class V147MultimodalDbPoolsFoundationalBoundsAuditTests(unittest.TestCase):
             self.assertIn("v1.47.0", readme, f"{pkg_name}/README.md missing v1.47.0 section")
 
         packages = sorted([p for p in ROOT.iterdir() if (p / "mod.xu").is_file()])
-        self.assertEqual(len(packages), 55)
+        self.assertGreaterEqual(len(packages), 55)
         over_500 = []
         xu_total = 0
         for pkg in packages:

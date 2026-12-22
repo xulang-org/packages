@@ -1,0 +1,275 @@
+@"github.com/xulang-org/packages/avatar_drive"
+
+voice_tts #"github.com/xulang-org/packages/voice_tts"
+#errors
+#math
+
+pub const MAX_AUDIO_STEP_SAMPLES = 96000
+pub const MIN_AUDIO_SAMPLE_RATE = 8000
+pub const MAX_AUDIO_SAMPLE_RATE = 48000
+const BLINK_CYCLE_S = 3.4
+const BLINK_DURATION_S = 0.16
+
+pub struct AudioFaceDriver {
+    sample_rate int
+    fps f64
+    frame_samples int
+    closed bool
+    seq int
+    env_rms f64
+    noise_floor f64
+    prev_rms f64
+    blink_phase_s f64
+    time_s f64
+    emotion EmotionState
+    pcm_scratch []f32
+}
+
+pub fn new_audio_face_driver(sample_rate int, fps f64) AudioFaceDriver {
+    if sample_rate < MIN_AUDIO_SAMPLE_RATE || sample_rate > MAX_AUDIO_SAMPLE_RATE {
+        >> errors.new("avatar_drive: sample_rate out of range [8000, 48000]")
+    }
+    if !is_finite_f64(fps) || fps < 1.0 || fps > 240.0 {
+        >> errors.new("avatar_drive: fps out of range [1, 240]")
+    }
+    $fs := int(math.round(f64(sample_rate) / fps))
+    if fs < 16 { fs = 16 }
+    if fs > MAX_AUDIO_STEP_SAMPLES { fs = MAX_AUDIO_STEP_SAMPLES }
+    $scratch := []f32{}
+    scratch.reserve(fs)
+    for _ in 0:fs { scratch.push(f32(0.0)) }
+    << AudioFaceDriver{
+        sample_rate: sample_rate,
+        fps: fps,
+        frame_samples: fs,
+        closed: false,
+        seq: 0,
+        env_rms: 0.0,
+        noise_floor: 0.004,
+        prev_rms: 0.0,
+        blink_phase_s: 0.0,
+        time_s: 0.0,
+        emotion: neutral_emotion(),
+        pcm_scratch: scratch
+    }
+}
+
+pub fn (d &AudioFaceDriver) is_closed() bool { << d.closed }
+pub fn (d &AudioFaceDriver) expected_frame_samples() int { << d.frame_samples }
+
+pub fn (d $&AudioFaceDriver) reset() int {
+    if d.closed { >> errors.new("avatar_drive: AudioFaceDriver is closed") }
+    d.seq = 0
+    d.env_rms = 0.0
+    d.noise_floor = 0.004
+    d.prev_rms = 0.0
+    d.blink_phase_s = 0.0
+    d.time_s = 0.0
+    << 0
+}
+
+pub fn (d $&AudioFaceDriver) close() int {
+    if d.closed { << 0 }
+    d.closed = true
+    d.pcm_scratch = []f32{}
+    << 0
+}
+
+fn (d $&AudioFaceDriver) drop() {
+    d.close() >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+pub fn (d $&AudioFaceDriver) set_emotion(emo EmotionState) int {
+    if d.closed { >> errors.new("avatar_drive: AudioFaceDriver is closed") }
+    if !is_finite_f64(emo.valence) || !is_finite_f64(emo.arousal) ||
+        !is_finite_f64(emo.smile_bias) || !is_finite_f64(emo.brow_furrow) || !is_finite_f64(emo.surprise) {
+        >> errors.new("avatar_drive: non-finite emotion state")
+    }
+    d.emotion = emo
+    << 0
+}
+
+fn goertzel_band_energy(pcm &[]f32, n int, sr f64, freq_hz f64) f64 {
+    if n <= 0 || sr <= 0.0 || freq_hz <= 0.0 || freq_hz >= sr * 0.49 {
+        << 0.0
+    }
+    w := 2.0 * math.pi() * freq_hz / sr
+    coeff := 2.0 * math.cos(w)
+    $q0 := 0.0
+    $q1 := 0.0
+    $q2 := 0.0
+    for i in 0:n {
+        q0 = coeff * q1 - q2 + f64(pcm[i])
+        q2 = q1
+        q1 = q0
+    }
+    power := q1 * q1 + q2 * q2 - q1 * q2 * coeff
+    if power <= 0.0 { << 0.0 }
+    norm := f64(n) * f64(n)
+    if norm <= 0.0 { << 0.0 }
+    << math.sqrt(power / norm)
+}
+
+fn (d $&AudioFaceDriver) step_pcm_len(pcm &[]f32, use_scratch bool, n int, timestamp_ms int) AvatarDriveFrame {
+    if d.closed { >> errors.new("avatar_drive: AudioFaceDriver is closed") }
+    $src_len := pcm.len
+    if use_scratch { src_len = d.pcm_scratch.len }
+    if n < 0 || n > src_len || n > MAX_AUDIO_STEP_SAMPLES {
+        >> errors.new("avatar_drive: invalid PCM sample count")
+    }
+    for i in 0:n {
+        $sv := f32(0.0)
+        if use_scratch { sv = d.pcm_scratch[i] } else { sv = pcm[i] }
+        if !is_finite_f64(f64(sv)) {
+            >> errors.new("avatar_drive: non-finite PCM sample")
+        }
+    }
+
+    $rms := 0.0
+    $zcr := 0.0
+    $low_e := 0.0
+    $mid_e := 0.0
+    $high_e := 0.0
+    sr_f := f64(d.sample_rate)
+
+    if n > 0 {
+        $sum_sq := 0.0
+        $zc := 0
+        $p0 := f32(0.0)
+        if use_scratch { p0 = d.pcm_scratch[0] } else { p0 = pcm[0] }
+        $prev_s := f64(p0)
+        for i in 0:n {
+            $sv := f32(0.0)
+            if use_scratch { sv = d.pcm_scratch[i] } else { sv = pcm[i] }
+            s := f64(sv)
+            sum_sq += s * s
+            if i > 0 && ((prev_s >= 0.0 && s < 0.0) || (prev_s < 0.0 && s >= 0.0)) {
+                zc += 1
+            }
+            prev_s = s
+        }
+        rms = math.sqrt(sum_sq / f64(n))
+        if n > 1 { zcr = f64(zc) / f64(n - 1) }
+        if use_scratch {
+            low_e = 0.5 * (goertzel_band_energy(&d.pcm_scratch, n, sr_f, 350.0) + goertzel_band_energy(&d.pcm_scratch, n, sr_f, 550.0))
+            mid_e = 0.5 * (goertzel_band_energy(&d.pcm_scratch, n, sr_f, 1000.0) + goertzel_band_energy(&d.pcm_scratch, n, sr_f, 1600.0))
+            high_e = 0.5 * (goertzel_band_energy(&d.pcm_scratch, n, sr_f, 3200.0) + goertzel_band_energy(&d.pcm_scratch, n, sr_f, 4800.0))
+        } else {
+            low_e = 0.5 * (goertzel_band_energy(pcm, n, sr_f, 350.0) + goertzel_band_energy(pcm, n, sr_f, 550.0))
+            mid_e = 0.5 * (goertzel_band_energy(pcm, n, sr_f, 1000.0) + goertzel_band_energy(pcm, n, sr_f, 1600.0))
+            high_e = 0.5 * (goertzel_band_energy(pcm, n, sr_f, 3200.0) + goertzel_band_energy(pcm, n, sr_f, 4800.0))
+        }
+    }
+
+    if rms < d.noise_floor * 1.8 {
+        d.noise_floor = d.noise_floor * 0.95 + rms * 0.05
+    }
+    if rms > d.env_rms {
+        d.env_rms = d.env_rms * 0.35 + rms * 0.65
+    } else {
+        d.env_rms = d.env_rms * 0.78 + rms * 0.22
+    }
+
+    eff_energy := math.max(0.0, d.env_rms - d.noise_floor)
+    speech_lvl := clamp_f64(eff_energy * 3.8, 0.0, 1.0)
+    band_sum := low_e + mid_e + high_e + 1e-6
+    low_ratio := clamp_f64(low_e / band_sum, 0.0, 1.0)
+    mid_ratio := clamp_f64(mid_e / band_sum, 0.0, 1.0)
+    high_ratio := clamp_f64(high_e / band_sum, 0.0, 1.0)
+    zcr_norm := clamp_f64(zcr * 2.6, 0.0, 1.0)
+
+    $dt := 1.0 / 30.0
+    if d.fps > 0.0 { dt = 1.0 / d.fps }
+    d.time_s += dt
+    d.blink_phase_s += dt
+    if d.blink_phase_s >= BLINK_CYCLE_S { d.blink_phase_s -= BLINK_CYCLE_S }
+
+    $frame := new_avatar_drive_frame(0, 0, XUHEAD_STD_JOINTS)
+    frame.timestamp_ms = timestamp_ms
+    frame.seq = d.seq
+    d.seq += 1
+    frame.speech_energy = speech_lvl
+    frame.confidence = 1.0
+
+    jaw := clamp_f64(speech_lvl * (0.28 + 0.72 * low_ratio), 0.0, 0.92)
+    frame.openxr_weights[OXR_JAW_DROP] = jaw
+    frame.openxr_weights[OXR_LOWER_LIP_DEPRESSOR_L] = jaw * 0.45
+    frame.openxr_weights[OXR_LOWER_LIP_DEPRESSOR_R] = jaw * 0.45
+    frame.openxr_weights[OXR_CHIN_RAISER_B] = clamp_f64(speech_lvl * mid_ratio * 0.28, 0.0, 0.5)
+
+    pucker := clamp_f64(speech_lvl * mid_ratio * 0.85, 0.0, 0.85)
+    frame.openxr_weights[OXR_LIP_PUCKER_L] = pucker * 0.65
+    frame.openxr_weights[OXR_LIP_PUCKER_R] = pucker * 0.65
+    frame.openxr_weights[OXR_LIP_FUNNEL_LB] = pucker * 0.55
+    frame.openxr_weights[OXR_LIP_FUNNEL_LT] = pucker * 0.55
+    frame.openxr_weights[OXR_LIP_FUNNEL_RB] = pucker * 0.55
+    frame.openxr_weights[OXR_LIP_FUNNEL_RT] = pucker * 0.55
+    spread := clamp_f64(speech_lvl * (1.0 - low_ratio) * 0.40, 0.0, 0.6)
+    frame.openxr_weights[OXR_LIP_STRETCH_L] = spread
+    frame.openxr_weights[OXR_LIP_STRETCH_R] = spread
+
+    fric := clamp_f64(speech_lvl * (0.55 * high_ratio + 0.45 * zcr_norm), 0.0, 1.0)
+    frame.openxr_weights[OXR_LIP_TIGHTENER_L] = fric * 0.72
+    frame.openxr_weights[OXR_LIP_TIGHTENER_R] = fric * 0.72
+    frame.openxr_weights[OXR_LIP_SUCK_LB] = fric * 0.45
+    frame.openxr_weights[OXR_LIP_SUCK_RB] = fric * 0.45
+    frame.openxr_weights[OXR_UPPER_LIP_RAISER_L] = fric * 0.35
+    frame.openxr_weights[OXR_UPPER_LIP_RAISER_R] = fric * 0.35
+    frame.openxr_weights[OXR_TONGUE_UP] = clamp_f64(fric * 0.45, 0.0, 0.6)
+
+    if (rms - d.prev_rms) > 0.08 && d.prev_rms < 0.04 {
+        frame.openxr_weights[OXR_LIPS_TOWARD] = 0.55
+        frame.openxr_weights[OXR_LIP_PRESS_L] = 0.50
+        frame.openxr_weights[OXR_LIP_PRESS_R] = 0.50
+    }
+    d.prev_rms = rms
+
+    brow_emp := clamp_f64(speech_lvl * (0.18 + 0.25 * math.max(0.0, d.emotion.arousal)), 0.0, 0.5)
+    frame.openxr_weights[OXR_INNER_BROW_RAISER_L] = brow_emp
+    frame.openxr_weights[OXR_INNER_BROW_RAISER_R] = brow_emp
+    frame.openxr_weights[OXR_OUTER_BROW_RAISER_L] = brow_emp * 0.55
+    frame.openxr_weights[OXR_OUTER_BROW_RAISER_R] = brow_emp * 0.55
+
+    $blink := 0.0
+    if d.blink_phase_s >= (BLINK_CYCLE_S - BLINK_DURATION_S) {
+        u := (d.blink_phase_s - (BLINK_CYCLE_S - BLINK_DURATION_S)) / BLINK_DURATION_S
+        blink = 0.5 * (1.0 - math.cos(2.0 * math.pi() * clamp_f64(u, 0.0, 1.0)))
+    }
+    frame.openxr_weights[OXR_EYES_CLOSED_L] = blink
+    frame.openxr_weights[OXR_EYES_CLOSED_R] = blink
+
+    head_pitch := 0.04 * speech_lvl * math.sin(d.time_s * 3.1)
+    head_yaw := 0.05 * speech_lvl * math.sin(d.time_s * 1.4)
+    frame.joint_rotations[XUHEAD_JOINT_HEAD] = vec3f(head_pitch, head_yaw, 0.015 * speech_lvl * math.sin(d.time_s * 0.9))
+    gaze_x := 0.03 * math.sin(d.time_s * 0.7)
+    gaze_y := 0.02 * math.cos(d.time_s * 1.1)
+    frame.joint_rotations[XUHEAD_JOINT_EYE_L] = vec3f(gaze_y, gaze_x, 0.0)
+    frame.joint_rotations[XUHEAD_JOINT_EYE_R] = vec3f(gaze_y, gaze_x, 0.0)
+
+    apply_emotion_bias($&frame, &d.emotion) >>>
+    frame.validate() >>>
+    << frame
+}
+
+pub fn (d $&AudioFaceDriver) step_pcm_f32(pcm &[]f32, timestamp_ms int) AvatarDriveFrame {
+    << d.step_pcm_len(pcm, false, pcm.len, timestamp_ms) >>>
+}
+
+pub fn (d $&AudioFaceDriver) step_from_ring(ring $&voice_tts.AudioRingBuffer, timestamp_ms int) AvatarDriveFrame {
+    if d.closed { >> errors.new("avatar_drive: AudioFaceDriver is closed") }
+    if ring.is_closed() { >> errors.new("avatar_drive: AudioRingBuffer is closed") }
+    got := ring.read_into_f32($&d.pcm_scratch, d.frame_samples)
+    empty := []f32{}
+    << d.step_pcm_len(&empty, true, got, timestamp_ms) >>>
+}
+
+pub fn (d $&AudioFaceDriver) step_from_shared_ring(ring &voice_tts.SharedAudioRingBuffer, timestamp_ms int) AvatarDriveFrame {
+    if d.closed { >> errors.new("avatar_drive: AudioFaceDriver is closed") }
+    if ring.is_closed() { >> errors.new("avatar_drive: SharedAudioRingBuffer is closed") }
+    got := ring.read_into_f32($&d.pcm_scratch, d.frame_samples)
+    empty := []f32{}
+    << d.step_pcm_len(&empty, true, got, timestamp_ms) >>>
+}

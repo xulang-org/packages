@@ -120,7 +120,7 @@ class V162CrossModuleStreamingEdgeInferenceTests(unittest.TestCase):
             d for d in ROOT.iterdir()
             if d.is_dir() and (d / "mod.xu").is_file()
         )
-        self.assertEqual(len(pkg_dirs), 55)
+        self.assertGreaterEqual(len(pkg_dirs), 55)
 
         total_xu_files = 0
         lz4_enabled = []

@@ -23,3 +23,9 @@ The official Xu ecosystem packages (`github.com/xulang-org/packages`) build on f
 - **Core Internet Protocols**: IETF [*RFC 9113 (HTTP/2)*](https://www.rfc-editor.org/rfc/rfc9113) (`grpc/`), [*RFC 6455 (WebSocket)*](https://www.rfc-editor.org/rfc/rfc6455) (`websocket/`), [*RFC 1035 (DNS)*](https://www.rfc-editor.org/rfc/rfc1035) (`dns/`), and [*RFC 5321 (SMTP)*](https://www.rfc-editor.org/rfc/rfc5321) (`smtp/`).
 - **Pub/Sub & Telemetry Standards**: OASIS [*MQTT v5.0*](https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html), AMQP 0-9-1 (`rabbitmq/`), OpenTelemetry / OTLP, Prometheus Exposition Format, Model Context Protocol (`mcp/`), and Agent2Agent (`a2a/`).
 - **GPU Compute Specifications**: Khronos Vulkan & SPIR-V (`vulkan_native/`), Apple Metal (`metal/`, `llm_metal/`), and NVIDIA CUDA (`cuda_native/`).
+
+## Parametric Avatar Driving & Real-Time Signal Filtering
+
+- **Generative aNthropometric Model (Architectural Inspiration)**: Google Research (July 2026), [*GNM Head: A Generative aNthropometric Model of the human head*](https://arxiv.org/abs/2607.23687) — architectural design inspiration for decoupled facial parameter spaces and identity-locked temporal stabilization; independently implemented in pure Xu with zero external weights or runtime dependencies in `avatar_drive/`.
+- **OpenXR Facial Tracking (`XR_ANDROID_face_tracking`)**: Khronos Group OpenXR Specification ([`XrFaceParameterIndicesANDROID`, 68 facial & tongue parameters](https://registry.khronos.org/OpenXR/specs/1.1/man/html/XrFaceParameterIndicesANDROID.html)) — `avatar_drive/mod.xu`.
+- **One-Euro Adaptive Low-Pass Filter**: Géry Casiez, Nicolas Roussel, Daniel Vogel (ACM CHI 2012), [*1€ Filter: A Simple Speed-based Low-pass Filter for Noisy Input in Interactive Systems*](https://doi.org/10.1145/2207676.2208639) — `avatar_drive/temporal_filter.xu`.
