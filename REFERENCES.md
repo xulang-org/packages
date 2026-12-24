@@ -23,3 +23,7 @@ The official Xu ecosystem packages (`github.com/xulang-org/packages`) build on f
 - **Core Internet Protocols**: IETF [*RFC 9113 (HTTP/2)*](https://www.rfc-editor.org/rfc/rfc9113) (`grpc/`), [*RFC 6455 (WebSocket)*](https://www.rfc-editor.org/rfc/rfc6455) (`websocket/`), [*RFC 1035 (DNS)*](https://www.rfc-editor.org/rfc/rfc1035) (`dns/`), and [*RFC 5321 (SMTP)*](https://www.rfc-editor.org/rfc/rfc5321) (`smtp/`).
 - **Pub/Sub & Telemetry Standards**: OASIS [*MQTT v5.0*](https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html), AMQP 0-9-1 (`rabbitmq/`), OpenTelemetry / OTLP, Prometheus Exposition Format, Model Context Protocol (`mcp/`), and Agent2Agent (`a2a/`).
 - **GPU Compute Specifications**: Khronos Vulkan & SPIR-V (`vulkan_native/`), Apple Metal (`metal/`, `llm_metal/`), and NVIDIA CUDA (`cuda_native/`).
+
+## Databases & Embedded Storage
+
+- **SQLite Security Hardening & Prepared Statements**: SQLite Consortium, [*Defense Against the Dark Arts*](https://www.sqlite.org/security.html) (`PRAGMA trusted_schema=OFF` and `sqlite3_enable_load_extension(db, 0)` safe defaults) and [*SQLite C/C++ Interface — Prepared Statement Reuse*](https://www.sqlite.org/c3ref/stmt.html) (`sqlite3_reset` / `sqlite3_clear_bindings`) — implemented in `sqlite/` and `sqlite_native/`.
