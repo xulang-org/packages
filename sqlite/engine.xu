@@ -35,7 +35,69 @@ fn db_error_text(handle int) string {
     << "sqlite: " + message
 }
 
+fn clear_stmt_cache(st $&SqliteState) {
+    for i in 0:st.stmt_cache.len {
+        h := st.stmt_cache[i].stmt
+        if h != 0 {
+            sqlite_native.finalize(h)
+        }
+    }
+    st.stmt_cache = []CachedStmt{}
+}
+
+fn is_schema_mutating_kw(kw &string) bool {
+    << *kw == "CREATE" || *kw == "DROP" || *kw == "ALTER" ||
+       *kw == "ATTACH" || *kw == "DETACH" || *kw == "PRAGMA" ||
+       *kw == "VACUUM" || *kw == "REINDEX" || *kw == "ANALYZE"
+}
+
+fn is_cacheable_stmt_kw(kw &string) bool {
+    << *kw == "SELECT" || *kw == "INSERT" || *kw == "UPDATE" ||
+       *kw == "DELETE" || *kw == "REPLACE" || *kw == "WITH"
+}
+
+fn stmt_cache_find(st &SqliteState, query &string) int {
+    for i in 0:st.stmt_cache.len {
+        if st.stmt_cache[i].sql == *query {
+            << i
+        }
+    }
+    << -1
+}
+
+fn stmt_cache_store(st $&SqliteState, query &string, stmt int) {
+    if st.stmt_cache_cap <= 0 || stmt == 0 {
+        if stmt != 0 { sqlite_native.finalize(stmt) }
+        <<
+    }
+    st.stmt_cache_clock += 1
+    stamp := st.stmt_cache_clock
+    existing := stmt_cache_find(st, query)
+    if existing >= 0 {
+        old := st.stmt_cache[existing].stmt
+        if old != 0 && old != stmt { sqlite_native.finalize(old) }
+        st.stmt_cache[existing] = CachedStmt{sql: strings.clone(query), stmt: stmt, last_used: stamp}
+        <<
+    }
+    if st.stmt_cache.len >= st.stmt_cache_cap {
+        $victim := 0
+        $oldest := st.stmt_cache[0].last_used
+        for i in 1:st.stmt_cache.len {
+            if st.stmt_cache[i].last_used < oldest {
+                oldest = st.stmt_cache[i].last_used
+                victim = i
+            }
+        }
+        old := st.stmt_cache[victim].stmt
+        if old != 0 { sqlite_native.finalize(old) }
+        st.stmt_cache[victim] = CachedStmt{sql: strings.clone(query), stmt: stmt, last_used: stamp}
+        <<
+    }
+    st.stmt_cache.push(CachedStmt{sql: strings.clone(query), stmt: stmt, last_used: stamp})
+}
+
 fn stop_session(st $&SqliteState) string {
+    clear_stmt_cache(st)
     if st.closed != 0 || st.handle == 0 {
         st.handle = 0
         st.closed = 1
@@ -59,10 +121,16 @@ fn stop_session(st $&SqliteState) string {
 fn start_session_opts(path string, opts OpenOptions) SqliteState {
     $bt := opts.busy_timeout_ms
     if bt <= 0 { bt = 5000 }
+    $cache_cap := opts.stmt_cache_size
+    if cache_cap < 0 || cache_cap > MAX_STMT_CACHE_SIZE {
+        cache_cap = 0
+    }
     $st := SqliteState{
         path: path + "", closed: 0, tx: 0, tx_seq: 0, tx_err: "",
         read_only: opts.read_only, tx_query_only: false, open_err: "", handle: 0, tx_mode: opts.tx_mode + "",
-        busy_timeout_ms: bt
+        busy_timeout_ms: bt,
+        stmt_cache: []CachedStmt{}, stmt_cache_cap: cache_cap,
+        stmt_cache_clock: 0, stmt_cache_hits: 0, stmt_cache_misses: 0
     }
     if sqlite_has_nul_byte(&path) {
         st.open_err = "sqlite: path contains NUL byte"
@@ -81,6 +149,17 @@ fn start_session_opts(path string, opts OpenOptions) SqliteState {
     sqlite_native.buffer_free(buffer)
     if st.handle == 0 { st.open_err = "sqlite: open failed: invalid path or allocation failure" }
     else if sqlite_native.status(st.handle) != 0 { st.open_err = db_error_text(st.handle) }
+    if st.open_err.len == 0 && opts.allow_load_extension {
+        if sqlite_native.set_load_extension(st.handle, true) != 0 {
+            st.open_err = "sqlite: enable_load_extension failed"
+        }
+    }
+    if st.open_err.len == 0 {
+        $ts_cmd := "PRAGMA trusted_schema=OFF"
+        if opts.trusted_schema { ts_cmd = "PRAGMA trusted_schema=ON" }
+        e := session_command($&st, ts_cmd)
+        if e.len > 0 { st.open_err = e }
+    }
     if st.open_err.len == 0 && opts.wal_mode && !opts.read_only {
         e := session_command($&st, "PRAGMA journal_mode=WAL")
         if e.len > 0 { st.open_err = e }
@@ -143,6 +222,10 @@ fn prepare_all_bindings(args []driver.NamedValue) []BindArg {
     << values
 }
 
+fn free_all_bindings(values &[]BindArg) {
+    for i in 0:values.len { sqlite_native.buffer_free(values[i].buffer) }
+}
+
 fn bind_index(stmt int, index int, values &[]BindArg, i int) int {
     kind := values[i].kind
     if kind == 0 { << sqlite_native.bind_null(stmt, index) }
@@ -153,8 +236,7 @@ fn bind_index(stmt int, index int, values &[]BindArg, i int) int {
     << sqlite_native.bind_buffer(stmt, index, values[i].buffer, 0)
 }
 
-fn bind_parameters(stmt int, args []driver.NamedValue) string {
-    count := sqlite_native.parameter_count(stmt)
+fn extract_arg_names(args &[]driver.NamedValue, named_out $&int) []string {
     $names := []string{}
     $named := 0
     for i in 0:args.len {
@@ -162,12 +244,15 @@ fn bind_parameters(stmt int, args []driver.NamedValue) string {
         if nm.len > 0 { named += 1 }
         names.push(nm)
     }
-    if named > 0 && named != args.len { << "sqlite: mixed named and positional parameters" }
-    if named == 0 && count != args.len { << "sqlite: incorrect parameter count" }
-    values := prepare_all_bindings(args)
-    result := bind_prepared(stmt, count, named > 0, &names, &values)
-    for i in 0:values.len { sqlite_native.buffer_free(values[i].buffer) }
-    << result
+    *named_out = named
+    << names
+}
+
+fn bind_parameters_bound(stmt int, names &[]string, named_count int, values &[]BindArg) string {
+    count := sqlite_native.parameter_count(stmt)
+    if named_count > 0 && named_count != names.len { << "sqlite: mixed named and positional parameters" }
+    if named_count == 0 && count != names.len { << "sqlite: incorrect parameter count" }
+    << bind_prepared(stmt, count, named_count > 0, names, values)
 }
 
 fn bind_prepared(stmt int, count int, named bool, names &[]string, values &[]BindArg) string {
@@ -357,6 +442,7 @@ fn session_exec_script(st $&SqliteState, sql string) string {
     if sqlite_has_nul_byte(&sql) {
         << "sqlite: SQL contains NUL byte"
     }
+    clear_stmt_cache(st)
     buffer := native_buffer(&sql)
     if buffer == 0 { << "sqlite: SQL allocation failed or exceeds 16 MiB" }
     rc := sqlite_native.exec_script(st.handle, buffer)
@@ -383,18 +469,65 @@ fn session_query(st $&SqliteState, query string, args []driver.NamedValue) Query
     if sqlite_has_nul_byte(&query) {
         << query_error("sqlite: SQL contains NUL byte")
     }
+    kw := sqlite_first_kw_upper(&query)
+    if is_schema_mutating_kw(&kw) {
+        clear_stmt_cache(st)
+    }
     arg_count := args.len
+    $named_count := 0
+    names := extract_arg_names(&args, $&named_count)
+    values := prepare_all_bindings(args)
+    can_cache := st.stmt_cache_cap > 0 && query.len > 0 && query.len <= 8192 && is_cacheable_stmt_kw(&kw)
+    if can_cache {
+        idx := stmt_cache_find(st, &query)
+        if idx >= 0 {
+            cached_stmt := st.stmt_cache[idx].stmt
+            st.stmt_cache_hits += 1
+            st.stmt_cache_clock += 1
+            st.stmt_cache[idx].last_used = st.stmt_cache_clock
+            _ := sqlite_native.reset(cached_stmt)
+            _ := sqlite_native.clear_bindings(cached_stmt)
+            reply := read_statement_bound(st, cached_stmt, &names, named_count, &values)
+            $is_schema_err := false
+            if reply.err.len > 0 {
+                if (sqlite_native.extended_errcode(st.handle) & 255) == 17 {
+                    is_schema_err = true
+                }
+            }
+            _ := sqlite_native.reset(cached_stmt)
+            _ := sqlite_native.clear_bindings(cached_stmt)
+            if is_schema_err {
+                clear_stmt_cache(st)
+            } else {
+                free_all_bindings(&values)
+                << reply
+            }
+        } else {
+            st.stmt_cache_misses += 1
+        }
+    }
     buffer := native_buffer(&query)
-    if buffer == 0 { << query_error("sqlite: SQL allocation failed or exceeds 16 MiB") }
+    if buffer == 0 {
+        free_all_bindings(&values)
+        << query_error("sqlite: SQL allocation failed or exceeds 16 MiB")
+    }
     stmt := sqlite_native.prepare(st.handle, buffer)
     sqlite_native.buffer_free(buffer)
     if stmt == 0 {
+        free_all_bindings(&values)
         if sqlite_native.status(st.handle) != 0 { << query_error(db_error_text(st.handle)) }
         if arg_count > 0 { << query_error("sqlite: incorrect parameter count") }
         << QueryReply{err: "", columns: []string{}, cells: []string{}, last_id: 0, affected: 0}
     }
-    reply := read_statement(st, stmt, args)
-    sqlite_native.finalize(stmt)
+    reply := read_statement_bound(st, stmt, &names, named_count, &values)
+    free_all_bindings(&values)
+    if can_cache && reply.err.len == 0 {
+        _ := sqlite_native.reset(stmt)
+        _ := sqlite_native.clear_bindings(stmt)
+        stmt_cache_store(st, &query, stmt)
+    } else {
+        sqlite_native.finalize(stmt)
+    }
     if reply.err.len == 0 {
         track_raw_sqlite_tx_kw(st, &query)
     }
@@ -402,7 +535,16 @@ fn session_query(st $&SqliteState, query string, args []driver.NamedValue) Query
 }
 
 fn read_statement(st $&SqliteState, stmt int, args []driver.NamedValue) QueryReply {
-    bound := bind_parameters(stmt, args)
+    $named_count := 0
+    names := extract_arg_names(&args, $&named_count)
+    values := prepare_all_bindings(args)
+    reply := read_statement_bound(st, stmt, &names, named_count, &values)
+    free_all_bindings(&values)
+    << reply
+}
+
+fn read_statement_bound(st $&SqliteState, stmt int, names &[]string, named_count int, values &[]BindArg) QueryReply {
+    bound := bind_parameters_bound(stmt, names, named_count, values)
     if bound.len > 0 { << query_error(bound) }
     $columns := []string{}
     $cells := []string{}

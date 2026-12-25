@@ -12,21 +12,46 @@ from pathlib import Path
 
 from tests.test_v116_batch1_hardening import ROOT, REPO, XU, build_xu_no_codesign, xu_env
 
-sys.path.insert(0, str(REPO / "scripts"))
-from test_llm_engine import (  # noqa: E402
-    CFG,
-    REQUESTS,
-    bits_to_f32,
-    f32,
-    gen_weights,
-    generate_weight_dict,
-    pack_gguf_str,
-    parse_bench,
-    py_run_request,
-    quantize_q4_k_matrix,
-    write_gguf_q4_0,
-    write_safetensors,
-)
+_xllm_env = os.environ.get("XU_XLLM_ROOT")
+for _cand in (
+    Path(_xllm_env).expanduser().resolve() / "scripts" if _xllm_env else None,
+    ROOT.parent / "xllm/scripts",
+    REPO.parent / "xllm/scripts",
+    REPO / "scripts",
+    ROOT.parent / "xu/scripts",
+):
+    if _cand is not None and _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+try:
+    from test_xllm import (  # noqa: E402
+        CFG,
+        REQUESTS,
+        bits_to_f32,
+        f32,
+        gen_weights,
+        generate_weight_dict,
+        pack_gguf_str,
+        parse_bench,
+        py_run_request,
+        quantize_q4_k_matrix,
+        write_gguf_q4_0,
+        write_safetensors,
+    )
+except ModuleNotFoundError:
+    from test_llm_engine import (  # noqa: E402
+        CFG,
+        REQUESTS,
+        bits_to_f32,
+        f32,
+        gen_weights,
+        generate_weight_dict,
+        pack_gguf_str,
+        parse_bench,
+        py_run_request,
+        quantize_q4_k_matrix,
+        write_gguf_q4_0,
+        write_safetensors,
+    )
 
 
 def metal_env(work: Path) -> dict:

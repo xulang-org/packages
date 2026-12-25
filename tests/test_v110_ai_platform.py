@@ -327,10 +327,21 @@ fn main() int {
             server.server_close()
 
     def test_v110_live_llm_engine_ollama_and_metrics(self):
-        sys.path.insert(0, str(REPO / "scripts"))
-        import test_llm_engine as tle
-
         xllm_env = os.environ.get("XU_XLLM_ROOT")
+        for cand in (
+            Path(xllm_env).expanduser().resolve() / "scripts" if xllm_env else None,
+            ROOT.parent / "xllm/scripts",
+            REPO.parent / "xllm/scripts",
+            REPO / "scripts",
+            ROOT.parent / "xu/scripts",
+        ):
+            if cand is not None and cand.is_dir() and str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+        try:
+            import test_xllm as tle
+        except ModuleNotFoundError:
+            import test_llm_engine as tle
+
         llm_src = Path(xllm_env).expanduser().resolve() / "main.xu" if xllm_env else ROOT.parent / "xllm/main.xu"
         if not llm_src.is_file():
             llm_src = REPO.parent / "xllm/main.xu"

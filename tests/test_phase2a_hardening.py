@@ -152,13 +152,10 @@ class Phase2AHardeningTests(unittest.TestCase):
 #os
 
 fn worker(path string, tid int, ch chan string) {
-    opts := sqlite.OpenOptions{
-        read_only: false,
-        busy_timeout_ms: 5000,
-        wal_mode: true,
-        foreign_keys: true,
-        tx_mode: "immediate"
-    }
+    $opts := sqlite.default_options()
+    opts.wal_mode = true
+    opts.foreign_keys = true
+    opts.tx_mode = "immediate"
     $db := sqlite.open_pool_with_options(path + "", 2, 1, opts)
     for i in 0:15 {
         id := 1000 + tid * 100 + i
@@ -184,13 +181,10 @@ fn worker(path string, tid int, ch chan string) {
 }
 
 fn run(db_path string) int {
-    opts := sqlite.OpenOptions{
-        read_only: false,
-        busy_timeout_ms: 5000,
-        wal_mode: true,
-        foreign_keys: true,
-        tx_mode: "immediate"
-    }
+    $opts := sqlite.default_options()
+    opts.wal_mode = true
+    opts.foreign_keys = true
+    opts.tx_mode = "immediate"
     conn := sqlite.open_conn(db_path + "", opts)
     script_err := conn.exec_script("CREATE TABLE parents (id INTEGER PRIMARY KEY); CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id), txt TEXT, raw BLOB); INSERT INTO parents VALUES (1);")
     if script_err.len > 0 {
@@ -294,7 +288,9 @@ fn run(db_path string) int {
     }
 
     // Read-only rejection and pre-canceled context checks.
-    ro := sqlite.open_conn(db_path + "", sqlite.OpenOptions{read_only: true, busy_timeout_ms: 5000, wal_mode: false, foreign_keys: true, tx_mode: ""})
+    $ro_opts := sqlite.default_options()
+    ro_opts.read_only = true
+    ro := sqlite.open_conn(db_path + "", ro_opts)
     ro_dc := ro.dup()
     ro_res := ro_dc.exec("INSERT INTO parents VALUES (2)", []driver.NamedValue{})
     if ro_res.err.len == 0 {

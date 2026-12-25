@@ -12,6 +12,19 @@ pub struct SqliteDriver {
     pub opts OpenOptions
 }
 
+struct CachedStmt {
+    pub sql string
+    pub stmt int
+    pub last_used int
+}
+
+pub struct StmtCacheStats {
+    pub entries int
+    pub capacity int
+    pub hits int
+    pub misses int
+}
+
 struct SqliteState {
     pub path string
     pub closed int
@@ -24,6 +37,11 @@ struct SqliteState {
     pub handle int
     pub tx_mode string
     pub busy_timeout_ms int
+    pub stmt_cache []CachedStmt
+    pub stmt_cache_cap int
+    pub stmt_cache_clock int
+    pub stmt_cache_hits int
+    pub stmt_cache_misses int
 }
 
 pub struct SqliteConn {
@@ -72,7 +90,7 @@ fn (d SqliteDriver) connect(ctx &context.Context) driver.Conn {
     cerr := ctx_err_msg(ctx)
     if cerr.len > 0 {
         ch := chan SqliteState{cap: 1}
-        ch <- SqliteState{path: d.path + "", closed: 1, tx: 0, tx_seq: 0, tx_err: "", read_only: d.opts.read_only, tx_query_only: false, open_err: cerr, handle: 0, tx_mode: d.opts.tx_mode + "", busy_timeout_ms: d.opts.busy_timeout_ms}
+        ch <- SqliteState{path: d.path + "", closed: 1, tx: 0, tx_seq: 0, tx_err: "", read_only: d.opts.read_only, tx_query_only: false, open_err: cerr, handle: 0, tx_mode: d.opts.tx_mode + "", busy_timeout_ms: d.opts.busy_timeout_ms, stmt_cache: []CachedStmt{}, stmt_cache_cap: 0, stmt_cache_clock: 0, stmt_cache_hits: 0, stmt_cache_misses: 0}
         << driver.Conn(SqliteConn{st: ch})
     }
     << d.open(d.path + "")
@@ -90,6 +108,18 @@ pub fn (c SqliteConn) is_closed() bool {
     cl := st.closed != 0
     put_st(&c, st)
     << cl
+}
+
+pub fn (c SqliteConn) stmt_cache_stats() StmtCacheStats {
+    st := take_st(&c)
+    stats := StmtCacheStats{
+        entries: st.stmt_cache.len,
+        capacity: st.stmt_cache_cap,
+        hits: st.stmt_cache_hits,
+        misses: st.stmt_cache_misses
+    }
+    put_st(&c, st)
+    << stats
 }
 
 fn (c SqliteConn) ping() string {
@@ -359,6 +389,10 @@ fn run_stmt_step(s &SqliteStmt, deadline_ns int, args []driver.NamedValue, out_e
     }
     _ := sqlite_native.reset(sst.stmt)
     _ := sqlite_native.clear_bindings(sst.stmt)
+    qkw := sqlite_first_kw_upper(&s.q)
+    if is_schema_mutating_kw(&qkw) {
+        clear_stmt_cache($&st)
+    }
     $armed := false
     $rem_ms := 0
     $eff_bt := st.busy_timeout_ms

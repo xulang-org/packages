@@ -429,10 +429,21 @@ fn main() int {{
 
     def test_v19_live_llm_engine_responses_and_responses_agent(self):
         # End-to-end live integration: llm_engine serve /v1/responses + packages/agent ResponsesAgent & ResponsesSession
-        sys.path.insert(0, str(REPO / "scripts"))
-        import test_llm_engine as tle
-
         xllm_env = os.environ.get("XU_XLLM_ROOT")
+        for cand in (
+            Path(xllm_env).expanduser().resolve() / "scripts" if xllm_env else None,
+            PACKAGES.parent / "xllm/scripts",
+            REPO.parent / "xllm/scripts",
+            REPO / "scripts",
+            PACKAGES.parent / "xu/scripts",
+        ):
+            if cand is not None and cand.is_dir() and str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+        try:
+            import test_xllm as tle
+        except ModuleNotFoundError:
+            import test_llm_engine as tle
+
         llm_src = Path(xllm_env).expanduser().resolve() / "main.xu" if xllm_env else PACKAGES.parent / "xllm/main.xu"
         if not llm_src.is_file():
             llm_src = REPO.parent / "xllm/main.xu"
